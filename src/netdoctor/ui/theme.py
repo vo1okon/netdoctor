@@ -174,7 +174,7 @@ OVERRIDE_LAYER_HINTS: dict[str, str] = {
     "direct": "Открывать сайт напрямую без обхода и без VPN.",
 }
 
-LOG_FILES = ("winws2.log", "sing-box.log", "tg-ws-proxy.log")
+LOG_FILES = ("winws2-tcp.log", "winws2-udp.log", "winws2.log", "sing-box.log", "tg-ws-proxy.log")
 VPN_MODE_AUTO_LABEL = "Автовыбор лучшего сервера"
 VPN_MODE_PRIORITY_LABEL = "Приоритетный сервер"
 PROCESS_LEDS: tuple[tuple[str, str, str], ...] = (

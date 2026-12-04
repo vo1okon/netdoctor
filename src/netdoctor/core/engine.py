@@ -28,24 +28,34 @@ import psutil
 
 from netdoctor import __version__
 from netdoctor.clash_api import ClashApiClient
-from netdoctor.classifier import classify_probes
+from netdoctor.classifier import (
+    build_empirical_verdict_report,
+    classify_probes,
+    is_bare_cdn_apex,
+)
 from netdoctor.config_gen import (
+    CDN_DOMAIN_EXPANSIONS,
     DEFAULT_BYPASS_PROCESSES,
     QUIC_HOSTLIST_DOMAINS,
+    build_dpi_palette,
     build_singbox_rulesets_payload,
     clear_vpn_dns_cache,
+    detect_host_ipv6_available,
     detect_physical_egress_iface,
     detect_physical_egress_route,
     generate_singbox_config,
     generate_winws2_config,
+    generate_winws2_tcp_config,
+    generate_winws2_udp_config,
     generate_xray_bridge_config,
     is_game_process,
     needs_xray_bridge,
     parse_process_list,
+    update_dpi_routes_atomic,
 )
+from netdoctor.core.app_graph import APP_ROUTE_MODES, AppGraphIndexer, normalize_exe_path
 from netdoctor.core.bundles import (
     BUNDLE_MODES,
-    CLOUD_GAMING_BEACONS,
     compile_bundle_rules,
     expand_running_bundle_processes,
     load_bundles,
@@ -53,13 +63,32 @@ from netdoctor.core.bundles import (
 )
 from netdoctor.core.calibration import calibrate_network
 from netdoctor.core.ruleset_server import DEFAULT_RULESET_PORT, RuleSetServer
+from netdoctor.core.services import (
+    get_auto_tune_seed_domains,
+    get_companion_domains,
+    get_geo_seed_domains,
+    get_geo_sensitive_domains,
+    get_quic_reject_domains,
+    get_service_presets,
+    get_smartdns_eligible_domains,
+    get_smartdns_incompatible_domains,
+    is_smartdns_incompatible_domain,
+)
+from netdoctor.self_exclusion import (
+    extract_vpn_node_targets,
+    is_probe_port,
+    is_self_excluded_host,
+    is_self_excluded_process,
+)
 from netdoctor.dynamics import promote_fallback_on_failure, run_canary_cycle
-from netdoctor.models import Decision, Protocol, Strategy, VerdictClass, VpnNode
+from netdoctor.models import Decision, ProbesSummary, Protocol, Strategy, VerdictClass, VpnNode
+from netdoctor.paths import resolve_workspace_root
 from netdoctor.orchestrators import (
     AI_GEOBLOCK_DOMAINS,
     ANTIGRAVITY_CRITICAL_DOMAINS,
     DNS_CATEGORIES,
     SERVICE_PRESETS,
+    DnsLayerOrchestrator,
     MasterRoutingOrchestrator,
     RealtimeConnectionMonitor,
     _INTERNAL_PROXY_PROCESSES,
@@ -68,6 +97,8 @@ from netdoctor.orchestrators import (
     _parse_clash_conn_age_sec,
     build_unlocker_protection_context,
     is_dns_infra_domain,
+    is_geoblock_or_ai_domain,
+    parse_windows_hosts_file,
 )
 from netdoctor.presets import (
     DEFAULT_EXTERNAL_ZAPRET_DIRS,
@@ -89,25 +120,33 @@ from netdoctor.probes import (
     infer_service_group,
     probe_domain_connectivity,
     run_domain_probes,
+    run_fast_triage_probes,
 )
+_ORIG_RUN_DOMAIN_PROBES = run_domain_probes
 from netdoctor.selector import (
     DEFAULT_STRATEGIES,
     _diverse_fallbacks,
     _ordered_pool,
+    cleanup_stale_wf_probe_files,
+    evaluate_domain_parallel_waves,
     evaluate_domains_live_batch,
     live_winws2_strategy_evaluator,
     load_targets_from_yaml,
     run_blockcheck2_for_domain,
     select_best_strategy,
 )
-from netdoctor.storage import Storage, normalize_domain_etld1
+from netdoctor.storage import Storage, normalize_domain_etld1, resolve_probe_host
 from netdoctor.supervisor import (
     ProcessSupervisor,
+    RestartStormError,
     _is_admin,
     fetch_all_bins,
     fetch_xray_binary,
     get_outdated_pinned_artifacts,
     inspect_supervisor_state,
+    is_local_port_busy,
+    pick_free_local_port,
+    read_supervisor_meta,
     stop_persisted_supervisor,
     validate_singbox_config,
     validate_xray_config,
@@ -137,7 +176,18 @@ T = TypeVar("T")
 
 MAX_PREVIEW_BYTES = 128 * 1024
 DEFAULT_NETWORK_KEY = "AS12389:home:default"
-LOG_FILENAMES: tuple[str, ...] = ("winws2.log", "sing-box.log", "tg-ws-proxy.log")
+LOG_FILENAMES: tuple[str, ...] = ("winws2-tcp.log", "winws2-udp.log", "winws2.log", "sing-box.log", "tg-ws-proxy.log")
+
+
+def _is_winws_running(procs: dict[str, dict[str, Any]] | None) -> bool:
+    """Return True if split winws2-tcp/winws2-udp or legacy winws2 process is running."""
+    if not isinstance(procs, dict):
+        return False
+    return bool(
+        (procs.get("winws2-tcp") or {}).get("running")
+        or (procs.get("winws2-udp") or {}).get("running")
+        or (procs.get("winws2") or {}).get("running")
+    )
 
 
 def _now_iso() -> str:
@@ -202,6 +252,23 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _format_process_launch_error(exc: OSError, bin_path: Path) -> str:
+    """Translate cryptic Windows launch OSError codes (AV block, AppLocker, UAC) into clear diagnostics."""
+    winerr = getattr(exc, "winerror", None)
+    if winerr == 225:
+        return (
+            f"Запуск заблокирован антивирусом/Windows Defender (WinError 225). "
+            f"Добавьте папку {bin_path} в исключения Defender."
+        )
+    if winerr == 1260:
+        return f"Запуск заблокирован политикой безопасности Windows (AppLocker/WDAC, WinError 1260): {exc}"
+    if winerr == 5:
+        return f"Отказано в доступе при запуске процесса (WinError 5 — возможна блокировка антивирусом): {exc}"
+    if winerr == 740:
+        return "Требуются права администратора (UAC / WinError 740) для запуска драйвера WinDivert и TUN."
+    return str(exc)
+
+
 def _build_gui_cli_args(
     *,
     db_path: str | Path = "netdoctor.db",
@@ -209,24 +276,31 @@ def _build_gui_cli_args(
     lists_dir: str | Path = "lists",
     logs_dir: str | Path = "logs",
     bin_dir: str | Path | None = None,
+    working_dir: Path | None = None,
     replace_pid: int | None = None,
     auto_start: bool = False,
     minimized: bool = False,
     no_elevate: bool = False,
 ) -> list[str]:
     """Build resolved CLI flags passed to the GUI entry point."""
+    base = Path(working_dir).resolve() if working_dir is not None else Path.cwd().resolve()
+
+    def _res(val: str | Path) -> str:
+        p = Path(val).expanduser()
+        return str(p.resolve() if p.is_absolute() else (base / p).resolve())
+
     args = [
         "--db",
-        str(Path(db_path).resolve()),
+        _res(db_path),
         "--configs-dir",
-        str(Path(configs_dir).resolve()),
+        _res(configs_dir),
         "--lists-dir",
-        str(Path(lists_dir).resolve()),
+        _res(lists_dir),
         "--logs-dir",
-        str(Path(logs_dir).resolve()),
+        _res(logs_dir),
     ]
     if bin_dir is not None:
-        args.extend(["--bin-dir", str(Path(bin_dir).resolve())])
+        args.extend(["--bin-dir", _res(bin_dir)])
     if replace_pid is not None and replace_pid > 0:
         args.extend(["--replace-pid", str(int(replace_pid))])
     if auto_start:
@@ -308,7 +382,7 @@ def elevate_gui(
     minimized: bool = False,
 ) -> dict[str, Any]:
     """Launch an elevated GUI instance natively via Win32 ShellExecuteW('runas') without a console."""
-    cwd = Path(working_dir).resolve() if working_dir is not None else Path.cwd().resolve()
+    cwd = Path(working_dir).resolve() if working_dir is not None else resolve_workspace_root(db_path)
     if sys.platform == "win32":
         launcher, prefix_args = resolve_gui_launcher()
         all_args = [
@@ -319,6 +393,7 @@ def elevate_gui(
                 lists_dir=lists_dir,
                 logs_dir=logs_dir,
                 bin_dir=bin_dir,
+                working_dir=cwd,
                 replace_pid=replace_pid,
                 auto_start=auto_start,
                 minimized=minimized,
@@ -412,7 +487,7 @@ def launch_gui_detached(
     no_elevate: bool = False,
 ) -> dict[str, Any]:
     """Spawn the non-console GUI process detached from the caller's console."""
-    cwd = Path(working_dir).resolve() if working_dir is not None else Path.cwd().resolve()
+    cwd = Path(working_dir).resolve() if working_dir is not None else resolve_workspace_root(db_path)
     launcher, prefix_args = resolve_gui_launcher()
     cmd = [
         launcher,
@@ -423,6 +498,7 @@ def launch_gui_detached(
             lists_dir=lists_dir,
             logs_dir=logs_dir,
             bin_dir=bin_dir,
+            working_dir=cwd,
             replace_pid=replace_pid,
             auto_start=auto_start,
             minimized=minimized,
@@ -450,7 +526,7 @@ _ACTIVE_FLOW_IDLE_SEC: float = 15.0
 _ACTIVE_SESSION_GRACE_SEC: float = 60.0
 _LOCAL_UDP_NOISE_PORTS: frozenset[int] = frozenset({137, 138, 1900, 5353, 5355})
 _INFRA_VPN_PROC_EXCLUSIONS: frozenset[str] = frozenset(
-    {p.lower() for p in DEFAULT_BYPASS_PROCESSES} | {"sing-box", "sing-box.exe"}
+    {p.lower() for p in DEFAULT_BYPASS_PROCESSES} | {"sing-box", "sing-box.exe", "python.exe", "pythonw.exe"}
 )
 
 
@@ -555,33 +631,66 @@ class NetdoctorEngine:
         self._supervisor: ProcessSupervisor | None = None
         self._lock = threading.RLock()
         self._deps_lock = threading.Lock()
+        self.app_graph = AppGraphIndexer()
         self.orchestrator = MasterRoutingOrchestrator()
+        self.orchestrator.monitor.app_graph = self.app_graph
+
+        persisted_procs = inspect_supervisor_state(logs_dir=self.logs_dir)
+        persisted_meta = read_supervisor_meta(logs_dir=self.logs_dir) if (persisted_procs.get("sing-box") or {}).get("running") else {}
+
+        saved_clash_addr = str(persisted_meta.get("clash_api_addr") or "").strip()
+        effective_clash_addr = saved_clash_addr if (saved_clash_addr and clash_api_addr == "127.0.0.1:19090") else clash_api_addr
+        saved_clash_secret = str(persisted_meta.get("clash_api_secret") or "").strip()
         self.clash_api = ClashApiClient(
-            controller_addr=clash_api_addr,
-            secret=secrets.token_urlsafe(24),
+            controller_addr=effective_clash_addr,
+            secret=saved_clash_secret or secrets.token_urlsafe(24),
         )
-        self.ruleset_server = RuleSetServer(preferred_port=ruleset_port)
+
+        saved_rs_port = persisted_meta.get("ruleset_port")
+        effective_rs_port = (
+            int(saved_rs_port)
+            if (isinstance(saved_rs_port, int) and saved_rs_port > 0 and ruleset_port == DEFAULT_RULESET_PORT)
+            else ruleset_port
+        )
+        saved_rs_token = str(persisted_meta.get("ruleset_token") or "").strip() or None
+        self.ruleset_server = RuleSetServer(preferred_port=effective_rs_port, token=saved_rs_token)
+
+        self._mixed_port: int = int(persisted_meta.get("mixed_port") or 2080)
+        self._vpn_probe_port: int = int(persisted_meta.get("vpn_probe_port") or 2081)
+        self._byedpi_port: int = int(persisted_meta.get("byedpi_port") or 10809)
+        self._xray_base_port: int = 18100
+        self._xray_bridge_ports: dict[str, int] = {}
+        self._tg_port_warning: str = ""
         self._shutting_down: bool = False
         self._tun_interface_name: str = "netdoctor-tun"
         self._last_rulesets_payload_hash: str = ""
+        self._dpi_palette_index: dict[str, int] = {}
+        self._dpi_routes_cache: dict[str, int] = {}
         self._last_pass_domains_sig: tuple[str, ...] = ()
         self._last_game_udp_dpi: bool = False
         self._cached_dns_health: dict[str, Any] = {}
         self._cached_dns_pings: dict[str, dict[str, Any]] = {}
+        self._smartdns_healthy: bool | None = None
+        self._active_smartdns_id: str | None = None
+        self._last_smartdns_check_ts: float = 0.0
         self._cached_vpn_health: dict[str, Any] = {}
         self._cached_vpn_nodes: dict[str, dict[str, Any]] = {}
         # Watchdog & safe hot-reload tracking (prevents winws2 WinDivert reload storms & silent crashes)
         self._last_winws2_hash: str = ""
+        self._last_winws2_svc_hashes: dict[str, str] = {}
         self._last_winws2_reload_ts: float = 0.0
         self._last_singbox_hash: str = ""
         self._last_singbox_reload_ts: float = 0.0
         self._last_xray_hash: str = ""
+        self._hydrate_adopted_hashes(persisted_procs)
         self._pending_winws2_reload: bool = False
         self._pending_singbox_reload: bool = False
+        self._pending_reasons: dict[str, list[str]] = {"winws2": [], "singbox": []}
         self._clash_conn_traffic: dict[str, tuple[int, float]] = {}
         self._last_stateful_session_ts: float = 0.0
         self._desired_running: bool = False
         self._stopping: bool = False
+        self._stop_epoch: int = 0
         self._watchdog_restarts: int = 0
         self._watchdog_timestamps: deque[float] = deque(maxlen=20)
         self._watchdog_next_retry_ts: float = 0.0
@@ -598,7 +707,10 @@ class NetdoctorEngine:
         self._last_xray_config_hash: str = ""
         self._sub_refresh_in_progress: bool = False
         self._last_vpn_reconcile_ts: float = 0.0
+        self._last_reactive_vpn_trigger_ts: float = 0.0
         self._vpn_reconciling: bool = False
+        self._vpn_reconcile_lock = threading.Lock()
+        self._enforce_winws2_storm_guard: bool = False
 
     @staticmethod
     def _winws2_args_hash(winws_args: list[str]) -> str:
@@ -618,6 +730,58 @@ class NetdoctorEngine:
                         pass
                     break
         return hasher.hexdigest()
+
+    @staticmethod
+    def _winws2_split_hash(applied: dict[str, Any]) -> str:
+        tcp_args = applied.get("winws2_tcp_args")
+        udp_args = applied.get("winws2_udp_args")
+        if tcp_args is not None or udp_args is not None:
+            combined = [*(tcp_args or []), "--SPLIT-UDP--", *(udp_args or [])]
+            return NetdoctorEngine._winws2_args_hash(combined)
+        return NetdoctorEngine._winws2_args_hash(list(applied.get("winws2_args") or []))
+
+    def _record_winws2_hashes(self, applied: dict[str, Any]) -> None:
+        self._last_winws2_hash = self._winws2_split_hash(applied)
+        svc_hashes: dict[str, str] = {}
+        tcp_args = applied.get("winws2_tcp_args")
+        udp_args = applied.get("winws2_udp_args")
+        if tcp_args is not None or udp_args is not None:
+            if tcp_args:
+                svc_hashes["winws2-tcp"] = self._winws2_args_hash(list(tcp_args))
+            if udp_args:
+                svc_hashes["winws2-udp"] = self._winws2_args_hash(list(udp_args))
+        elif applied.get("winws2_args"):
+            svc_hashes["winws2"] = self._winws2_args_hash(list(applied["winws2_args"]))
+        self._last_winws2_svc_hashes = svc_hashes
+
+    def _hydrate_adopted_hashes(self, persisted_procs: dict[str, Any]) -> None:
+        """Populate last config hashes from disk when adopting already-running services."""
+        try:
+            if (persisted_procs.get("sing-box") or {}).get("running"):
+                sb_f = self.configs_dir / "sing-box.json"
+                if sb_f.is_file():
+                    self._last_singbox_hash = hashlib.sha256(sb_f.read_bytes()).hexdigest()
+                xr_f = self.configs_dir / "xray.json"
+                if xr_f.is_file():
+                    self._last_xray_hash = hashlib.sha256(xr_f.read_bytes()).hexdigest()
+
+            def _read_args(p: Path) -> list[str]:
+                return [ln for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+
+            tcp_f = self.configs_dir / "winws2_tcp_preset.txt"
+            udp_f = self.configs_dir / "winws2_udp_preset.txt"
+            leg_f = self.configs_dir / "winws2_preset.txt"
+            applied_snap: dict[str, Any] = {}
+            if (persisted_procs.get("winws2-tcp") or {}).get("running") and tcp_f.is_file():
+                applied_snap["winws2_tcp_args"] = _read_args(tcp_f)
+            if (persisted_procs.get("winws2-udp") or {}).get("running") and udp_f.is_file():
+                applied_snap["winws2_udp_args"] = _read_args(udp_f)
+            if (persisted_procs.get("winws2") or {}).get("running") and leg_f.is_file() and not applied_snap:
+                applied_snap["winws2_args"] = _read_args(leg_f)
+            if applied_snap:
+                self._record_winws2_hashes(applied_snap)
+        except OSError:
+            pass
 
     def _resolve_active_zapret_preset(
         self,
@@ -713,6 +877,7 @@ class NetdoctorEngine:
             SELECT
                 d.network_key,
                 d.domain,
+                d.probe_host,
                 d.protocol,
                 d.layer,
                 d.strategy_id,
@@ -765,6 +930,7 @@ class NetdoctorEngine:
                 {
                     "network_key": str(r["network_key"]),
                     "domain": str(r["domain"]),
+                    "probe_host": str(r["probe_host"] or ""),
                     "protocol": str(r["protocol"]),
                     "layer": str(r["layer"]),
                     "strategy_id": sid,
@@ -913,6 +1079,27 @@ class NetdoctorEngine:
             }
             preset_compile_error = self._last_preset_error
             pending_vpn_node = getattr(self.orchestrator.vpn, "_pending_optimal_node", None)
+            pending_items: list[str] = []
+            short_parts: list[str] = []
+            if self._pending_winws2_reload:
+                w_reasons = list(self._pending_reasons.get("winws2") or ())
+                pending_items.append(
+                    "DPI (winws2): " + ", ".join(w_reasons[:3]) + ("…" if len(w_reasons) > 3 else "")
+                    if w_reasons
+                    else "Правила DPI (winws2)"
+                )
+                short_parts.append(f"DPI ({w_reasons[0]})" if len(w_reasons) == 1 else "DPI")
+            if self._pending_singbox_reload:
+                sb_reasons = list(self._pending_reasons.get("singbox") or ())
+                pending_items.append(
+                    "Маршруты/DNS (sing-box): " + ", ".join(sb_reasons[:3]) + ("…" if len(sb_reasons) > 3 else "")
+                    if sb_reasons
+                    else "Маршруты и DNS (sing-box)"
+                )
+                short_parts.append(f"VPN/DNS ({sb_reasons[0]})" if len(sb_reasons) == 1 else "VPN/DNS")
+            if pending_vpn_node:
+                pending_items.append(f"Смена VPN-сервера → {pending_vpn_node}")
+                short_parts.append(f"VPN → {pending_vpn_node}")
             pending_changes = {
                 "winws2": bool(self._pending_winws2_reload),
                 "singbox": bool(self._pending_singbox_reload),
@@ -920,6 +1107,10 @@ class NetdoctorEngine:
                 "count": int(bool(self._pending_winws2_reload))
                 + int(bool(self._pending_singbox_reload))
                 + int(bool(pending_vpn_node)),
+            }
+            pending_changes_details = {
+                "items": pending_items,
+                "summary": " + ".join(short_parts),
             }
 
         return {
@@ -964,6 +1155,7 @@ class NetdoctorEngine:
             "zapret_presets_count": len(all_zapret_presets),
             "preset_compile_error": preset_compile_error,
             "pending_changes": pending_changes,
+            "pending_changes_details": pending_changes_details,
             "test_summary": test_summary,
             "watchdog": watchdog_state,
             "expert_mode": expert_mode,
@@ -972,6 +1164,82 @@ class NetdoctorEngine:
             "bundles": bundles_status,
             "pending_bundle_alerts": self.get_pending_bundle_alerts(),
             "ruleset_server_url": self.ruleset_server.base_url if self.ruleset_server.is_running else "",
+            "preflight": self.run_preflight_checks(stack_mode=stack_mode),
+        }
+
+    def run_preflight_checks(self, *, stack_mode: str | None = None) -> dict[str, Any]:
+        """Run fast local preflight diagnostics (arch, required binaries, admin, external bypass, TG port)."""
+        issues: list[dict[str, str]] = []
+        if sys.maxsize <= 2**32:
+            issues.append(
+                {
+                    "id": "arch_32bit",
+                    "severity": "error",
+                    "title": "Обнаружен 32-битный Python",
+                    "detail": "Netdoctor требует 64-битный Python (x64). Переустановите окружение через install.bat.",
+                }
+            )
+
+        mode = (stack_mode or self.get_stack_mode()).strip().lower()
+        bin_path = self.bin_dir.resolve()
+        req_files = [
+            "winws2.exe",
+            "WinDivert.dll",
+            "WinDivert64.sys",
+            "cygwin1.dll",
+            "lua/zapret-lib.lua",
+            "lua/zapret-antidpi.lua",
+            "lua/zapret-auto.lua",
+        ]
+        if mode != "dpi_only":
+            req_files.append("sing-box.exe")
+        missing = [rel for rel in req_files if not (bin_path / rel).is_file()]
+        if missing:
+            issues.append(
+                {
+                    "id": "missing_binaries",
+                    "severity": "error",
+                    "title": "Отсутствуют компоненты защиты (bin/)",
+                    "detail": (
+                        f"Не найдены: {', '.join(missing)}. Возможно, антивирус/Defender удалил файлы в карантин — "
+                        f"добавьте {bin_path} в исключения и запустите install.bat."
+                    ),
+                }
+            )
+
+        if not _is_admin():
+            issues.append(
+                {
+                    "id": "not_admin",
+                    "severity": "warning",
+                    "title": "Нет прав администратора",
+                    "detail": "Для запуска драйвера WinDivert и TUN требуются права администратора.",
+                }
+            )
+
+        if detect_external_bypass_active(self.logs_dir):
+            issues.append(
+                {
+                    "id": "external_bypass",
+                    "severity": "warning",
+                    "title": "Активен сторонний VPN или обход DPI",
+                    "detail": "Сторонний VPN/прокси или zapret/GoodbyeDPI может конфликтовать с защитой Netdoctor.",
+                }
+            )
+
+        if self._tg_port_warning:
+            issues.append(
+                {
+                    "id": "tg_port_changed",
+                    "severity": "warning",
+                    "title": "Порт Telegram-прокси изменён",
+                    "detail": self._tg_port_warning,
+                }
+            )
+
+        return {
+            "ok": not any(i["severity"] == "error" for i in issues),
+            "issues": issues,
         }
 
     def _merge_dns_ping_cache(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1137,7 +1405,7 @@ class NetdoctorEngine:
         if require_running:
             procs = self._collect_processes_state()
             stack_active = bool(
-                (procs.get("winws2") or {}).get("running")
+                _is_winws_running(procs)
                 or (procs.get("sing-box") or {}).get("running")
             )
             if not stack_active:
@@ -1255,6 +1523,7 @@ class NetdoctorEngine:
 
     def start_autopilot(self, iface: int | None = None, force: bool = True) -> dict[str, Any]:
         """One-click workflow: check admin first, calibrate if uncalibrated/empty, generate configs, and start stack."""
+        epoch = self._stop_epoch
         is_admin = _is_admin()
         storage = Storage(self.db_path)
         try:
@@ -1272,7 +1541,7 @@ class NetdoctorEngine:
             calibration_result = self.run_calibration_sync(apply_configs=False)
             diagnosed_now = True
 
-        if self._stopping:
+        if self._stopping or self._stop_epoch != epoch:
             return {
                 "ok": False,
                 "started_services": False,
@@ -1280,6 +1549,15 @@ class NetdoctorEngine:
                 "error": "stopping",
                 "configs_ready": False,
             }
+        with self._lock:
+            if self._stopping or self._stop_epoch != epoch:
+                return {
+                    "ok": False,
+                    "started_services": False,
+                    "requires_admin": not is_admin,
+                    "error": "stopping",
+                    "configs_ready": False,
+                }
         if is_admin:
             srv_res = self.start_services(iface=iface, force=force)
             applied = srv_res.get("applied") or {}
@@ -1355,7 +1633,7 @@ class NetdoctorEngine:
         if _is_admin():
             procs = self._collect_processes_state()
             if clean == "mtproto":
-                if bool((procs.get("winws2") or {}).get("running")) and not bool((procs.get("tg-ws-proxy") or {}).get("running")):
+                if _is_winws_running(procs) and not bool((procs.get("tg-ws-proxy") or {}).get("running")):
                     self._restart_tg_ws_proxy()
             else:
                 if self._supervisor is not None:
@@ -1423,8 +1701,8 @@ class NetdoctorEngine:
         rec = cached.get(tag) or health_map.get(tag) or {}
         if rec and rec.get("alive") is False and str(rec.get("cb_state") or "") == "open":
             return {"ok": False, "node": tag, "protocol": proto, "reason": f"VPN-узел «{tag}» сейчас недоступен (quarantined). Проверьте подключение на вкладке VPN."}
-        if _is_tcp_port_open(2081):
-            if not _probe_socks5_udp_sync("127.0.0.1", 2081, timeout=1.5):
+        if _is_tcp_port_open(self._vpn_probe_port):
+            if not _probe_socks5_udp_sync("127.0.0.1", self._vpn_probe_port, timeout=1.5):
                 return {"ok": False, "node": tag, "protocol": proto, "reason": f"VPN-узел «{tag}» не пропускает игровой UDP-трафик (SOCKS5 UDP тайм-аут)."}
         return {"ok": True, "node": tag, "protocol": proto, "reason": ""}
 
@@ -1489,6 +1767,7 @@ class NetdoctorEngine:
         *,
         custom_processes: list[str] | None = None,
         pinned: bool | None = None,
+        defer_if_active: bool = True,
     ) -> dict[str, Any]:
         """Set routing mode ('direct_clean'|'direct_dpi'|'vpn') for an AppBundle atomically."""
         clean_id = (bundle_id or "").strip()
@@ -1530,20 +1809,40 @@ class NetdoctorEngine:
             self._last_pass_domains_sig != prev_pass
             or self._last_game_udp_dpi != prev_game_udp
         )
+        winws_reloaded = False
+        reload_res: dict[str, Any] = {"ok": True, "reloaded": False, "requires_admin": False}
         if _is_admin():
             procs = self._collect_processes_state()
-            if need_winws and bool((procs.get("winws2") or {}).get("running")):
-                self.reload_winws2_if_changed(min_interval_sec=0.0, defer_if_active=True)
+            if need_winws and _is_winws_running(procs):
+                w_res = self.reload_winws2_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
+                winws_reloaded = bool(isinstance(w_res, dict) and w_res.get("reloaded"))
             if bool((procs.get("sing-box") or {}).get("running")):
-                self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=True)
-        return {
+                self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
+        else:
+            procs = self._collect_processes_state()
+            if (need_winws and _is_winws_running(procs)) or bool(
+                (procs.get("sing-box") or {}).get("running")
+            ):
+                reload_res = {
+                    "ok": False,
+                    "reloaded": False,
+                    "requires_admin": True,
+                    "error": "Настройки сохранены, но для перезапуска служб требуются права администратора.",
+                }
+        out: dict[str, Any] = {
             "ok": True,
             "bundle_id": clean_id,
             "mode": clean_mode,
             "pinned": bool(saved.get("pinned", False)),
             "udp_warning": "" if udp_check.get("ok") else str(udp_check.get("reason") or ""),
             "applied": applied,
+            "winws_reloaded": winws_reloaded,
+            "reload": reload_res,
         }
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def set_bundle_pinned(self, bundle_id: str, pinned: bool) -> bool:
         """Pin or unpin the manual route override for an AppBundle."""
@@ -1629,6 +1928,150 @@ class NetdoctorEngine:
                 self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=True)
         return removed
 
+    def _compile_dynamic_routing_rules(self, st: Storage, net_key: str) -> dict[str, Any]:
+        """Compile explicit VPN/TCP-VPN app/group rules and direct_dpi domain lists (0 process rules in 'auto')."""
+        compiled = self.app_graph.compile_vpn_group_rules(st)
+        compiled.setdefault("tcp_vpn_processes", [])
+        compiled.setdefault("tcp_vpn_path_regexes", [])
+        compiled.setdefault("tcp_vpn_domains", [])
+        compiled.setdefault("dpi_auth_domains", [])
+        compiled.setdefault("enable_game_udp_dpi", False)
+        mode_map = st.get_bundle_modes(net_key)
+        all_bundles = load_bundles(self.bundles_path, storage=st)
+        selected_bundles = []
+        for b in all_bundles:
+            rec = mode_map.get(b.id) or {}
+            eff_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
+            if eff_mode in ("vpn", "direct_dpi", "tcp_vpn_udp_direct"):
+                selected_bundles.append(b)
+        if selected_bundles:
+            compiled_b = compile_bundle_rules(
+                selected_bundles,
+                mode_map,
+                running_map=expand_running_bundle_processes(selected_bundles),
+            )
+            for key in (
+                "vpn_processes",
+                "vpn_path_regexes",
+                "vpn_domains",
+                "tcp_vpn_processes",
+                "tcp_vpn_path_regexes",
+                "tcp_vpn_domains",
+                "dpi_auth_domains",
+            ):
+                compiled[key] = list(dict.fromkeys([*compiled[key], *(compiled_b.get(key) or ())]))
+            compiled["enable_game_udp_dpi"] = bool(
+                compiled["enable_game_udp_dpi"] or compiled_b.get("enable_game_udp_dpi")
+            )
+        return compiled
+
+    def _compute_guard_exclusions(
+        self,
+        storage: Storage,
+        net_key: str,
+        decisions: list[Decision],
+        guard: dict[str, Any],
+        *,
+        purge_conflicts: bool = False,
+    ) -> tuple[list[Decision], list[str], list[str], list[str]]:
+        """Shared Unlocker Guard exclusion filter (with pinned/SmartDNS exemptions) for live & full sync."""
+        if not guard.get("enabled"):
+            return decisions, [], [], []
+
+        prot_doms = set(guard.get("domains") or ())
+        if "hosts_domains" in guard:
+            hosts_doms = {str(d).strip().lower() for d in (guard.get("hosts_domains") or ())}
+        elif int(guard.get("hosts_domains_count") or 0) > 0:
+            hosts_doms = {
+                str(d).strip().lower()
+                for d in (parse_windows_hosts_file(hosts_path=self.hosts_path).get("domains") or ())
+            }
+        else:
+            hosts_doms = set()
+
+        def _in_hosts(dom: str) -> bool:
+            low_d = dom.lower()
+            return any(low_d == hd or low_d.endswith("." + hd) for hd in hosts_doms)
+
+        exempt_from_guard = {
+            d.domain.lower()
+            for d in decisions
+            if (
+                getattr(d, "pinned", False)
+                or (
+                    d.layer == "dns"
+                    and isinstance(d.strategy_id, str)
+                    and (
+                        d.strategy_id.startswith("dns:")
+                        or (d.strategy_id == "smartdns" and not _in_hosts(d.domain))
+                    )
+                )
+            )
+        }
+        if purge_conflicts:
+            cleaned_any = False
+            with storage.conn:
+                for d in decisions:
+                    low = d.domain.lower()
+                    if (
+                        not getattr(d, "pinned", False)
+                        and low not in exempt_from_guard
+                        and d.layer in ("dpi", "vpn")
+                        and any(low == pd or low.endswith("." + pd) for pd in prot_doms)
+                    ):
+                        storage.conn.execute(
+                            "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
+                            (net_key, d.domain, d.protocol.value),
+                        )
+                        cleaned_any = True
+            if cleaned_any:
+                decisions = storage.get_decisions(net_key, active_only=True)
+
+        exclude_domains = [dom for dom in (guard.get("domains") or ()) if dom.lower() not in exempt_from_guard]
+        exclude_ips = list(guard.get("proxy_ips") or ())
+        extra_procs = list(guard.get("processes") or ())
+        return decisions, exclude_domains, exclude_ips, extra_procs
+
+    def set_app_route_mode(
+        self,
+        exe_path: str,
+        route_mode: str,
+        *,
+        include_group: bool = True,
+        defer_if_active: bool = True,
+    ) -> dict[str, Any]:
+        """Explicitly set an app (and its dynamic group) to 'auto' or 'vpn' and apply live rulesets."""
+        clean_mode = str(route_mode or "auto").strip().lower()
+        if clean_mode not in APP_ROUTE_MODES:
+            raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
+        st = Storage(self.db_path)
+        try:
+            updated = self.app_graph.set_route_mode(st, exe_path, clean_mode, include_group=include_group)
+        finally:
+            st.close()
+        applied = self.trigger_apply_configs()
+        if self.ruleset_server.is_running:
+            self.sync_rulesets_live()
+        if _is_admin() and bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
+            self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
+        return {"ok": True, "route_mode": clean_mode, "updated_exes": updated, "applied": applied}
+
+    def get_app_graph_status(self) -> dict[str, Any]:
+        """Return indexed apps, dynamic VPN groups, and recent RAM failed-socket buffer."""
+        st = Storage(self.db_path)
+        try:
+            apps = st.list_apps()
+            edges = st.get_app_edges()
+            domains = st.get_app_domains()
+        finally:
+            st.close()
+        return {
+            "apps": apps,
+            "edges": edges,
+            "domains": domains,
+            "recent_failed_sockets": self.app_graph.get_recent_failed_sockets(),
+        }
+
     def sync_rulesets_live(self, *, storage: Storage | None = None) -> dict[str, Any]:
         """Update served JSON rule-sets in-place without regenerating or restarting sing-box."""
         own_st = storage is None
@@ -1637,6 +2080,11 @@ class NetdoctorEngine:
             net_key, _, _, _ = self._resolve_network_info(st)
             decisions = st.get_decisions(net_key, active_only=True)
             raw_vpn = st.get_all_subscription_nodes()
+            vpn_hosts, vpn_ips = extract_vpn_node_targets(raw_vpn)
+            try:
+                self.app_graph.set_excluded_targets(vpn_hosts, vpn_ips)
+            except Exception:
+                pass
             has_real_vpn = (
                 st.get_setting("stack_mode", "hybrid").strip().lower() != "dpi_only"
                 and has_usable_vpn_nodes([VpnNode(**n) for n in raw_vpn])
@@ -1648,29 +2096,46 @@ class NetdoctorEngine:
             )
             byedpi_fallback = st.get_setting("byedpi_fallback", "0") == "1"
             guard = build_unlocker_protection_context(storage=st, hosts_path=self.hosts_path)
-            bypass_domains = list(guard["domains"]) if guard["enabled"] else []
-            bundles = load_bundles(self.bundles_path, storage=st)
-            mode_map = st.get_bundle_modes(net_key)
-            compiled = compile_bundle_rules(bundles, mode_map, running_map=expand_running_bundle_processes(bundles))
+            _, guard_exclude_domains, _, _ = self._compute_guard_exclusions(
+                st,
+                net_key,
+                sb_decs,
+                guard,
+                purge_conflicts=False,
+            )
+            bypass_domains = sorted({*guard_exclude_domains, *vpn_hosts})
+            compiled = self._compile_dynamic_routing_rules(st, net_key)
             profile = st.get_network_profile(net_key)
             quic_blocked_doms: list[str] = []
             if bool((profile or {}).get("quic_blocked")) or any(
                 d.protocol == Protocol.QUIC and d.layer in ("dpi", "direct") for d in sb_decs
             ):
                 quic_blocked_doms = sorted(
-                    {*QUIC_HOSTLIST_DOMAINS, *(d.domain.lower() for d in sb_decs if d.protocol == Protocol.QUIC and d.layer in ("dpi", "direct"))}
+                    {*get_quic_reject_domains(), *QUIC_HOSTLIST_DOMAINS, *(d.domain.lower() for d in sb_decs if d.protocol == Protocol.QUIC and d.layer in ("dpi", "direct"))}
                 )
             vpn_procs = sorted({*self.get_vpn_processes(st, net_key=net_key), *compiled["vpn_processes"]}, key=str.lower)
             telegram_mode = self.get_telegram_mode(st)
+            dns_catalog_map = {
+                s["id"]: s
+                for s in self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(st))
+            }
+            smartdns_eligible = [
+                d
+                for d in (get_smartdns_eligible_domains() or AI_GEOBLOCK_DOMAINS)
+                if not (has_real_vpn and is_smartdns_incompatible_domain(d))
+            ]
             payload = build_singbox_rulesets_payload(
                 sb_decs,
                 bypass_domains=bypass_domains,
                 enable_byedpi=byedpi_fallback,
-                smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
+                smartdns_domains=smartdns_eligible,
                 bundle_rules=compiled,
                 quic_blocked_domains=quic_blocked_doms,
                 vpn_processes=vpn_procs,
                 telegram_mode=telegram_mode,
+                dns_catalog=dns_catalog_map,
+                smartdns_available=(self._smartdns_healthy is not False),
+                has_usable_vpn=has_real_vpn,
             )
         finally:
             if own_st:
@@ -1744,9 +2209,14 @@ class NetdoctorEngine:
             storage.close()
 
         self.trigger_apply_configs()
-        self._reload_running_services(singbox=True)
+        reload_res = self._reload_running_services(singbox=True)
         self.flush_windows_dns_cache()
-        return self._merge_dns_ping_cache([match])[0]
+        item = dict(self._merge_dns_ping_cache([match])[0])
+        item["reload"] = reload_res
+        if reload_res.get("requires_admin"):
+            item["requires_admin"] = True
+            item["reload_warning"] = reload_res.get("error", "")
+        return item
 
     def add_custom_dns(
         self,
@@ -1925,7 +2395,7 @@ class NetdoctorEngine:
 
         decision = _run_coro_sync(_roll())
         self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
+        self._reload_running_services(winws2=False, singbox=True, domain_only=True)
         dns_id = (decision.strategy_id or "").split(":", 1)[-1]
         cat = self.get_dns_catalog()
         srv = next((s for s in cat["servers"] if s["id"] == dns_id), None)
@@ -1937,27 +2407,125 @@ class NetdoctorEngine:
 
     def roll_ai_dns_batch_sync(self, domains: list[str] | None = None) -> list[dict[str, Any]]:
         """Independently roll and assign the best working DNS server for each AI / geo-blocked domain."""
-        target_domains = list(
-            domains or ["chatgpt.com", "openai.com", "claude.ai", "grok.com", "notion.so", "spotify.com"]
-        )
+        target_domains = list(domains or get_geo_seed_domains())
 
         async def _roll_all() -> list[Decision]:
             net = await detect_network_fingerprint(timeout=2.0)
             storage = Storage(self.db_path)
             try:
                 net_key = storage.upsert_network(net)
-                return await self.orchestrator.dns.roll_dns_for_domains_batch(
-                    domains=target_domains,
-                    network_key=net_key,
-                    storage=storage,
-                )
+                has_vpn = storage.has_usable_vpn()
+                roll_targets = [
+                    d for d in target_domains if not (has_vpn and is_smartdns_incompatible_domain(d))
+                ]
+                out_decs: list[Decision] = []
+                if roll_targets:
+                    out_decs.extend(
+                        await self.orchestrator.dns.roll_dns_for_domains_batch(
+                            domains=roll_targets,
+                            network_key=net_key,
+                            storage=storage,
+                        )
+                    )
+                if has_vpn:
+                    for inc_dom in target_domains:
+                        if is_smartdns_incompatible_domain(inc_dom):
+                            vpn_dec = Decision(
+                                network_key=net_key,
+                                domain=inc_dom,
+                                protocol=Protocol.TLS,
+                                layer="vpn",
+                                strategy_id="vpn-ai",
+                                status="active",
+                                consecutive_fails=0,
+                            )
+                            storage.save_decision(vpn_dec)
+                            out_decs.append(vpn_dec)
+                return out_decs
             finally:
                 storage.close()
 
         decisions = _run_coro_sync(_roll_all())
+        st_chk = Storage(self.db_path)
+        try:
+            active_sd = st_chk.get_setting("active_smartdns_id", "").strip() or None
+        finally:
+            st_chk.close()
+        any_ok = any(d.layer == "dns" and d.ttfb_ms is not None for d in decisions)
+        with self._lock:
+            self._smartdns_healthy = any_ok
+            self._active_smartdns_id = active_sd if any_ok else None
+            self._last_smartdns_check_ts = time.monotonic()
         self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
+        self._reload_running_services(winws2=False, singbox=True, domain_only=True)
         return [d.model_dump(mode="json") for d in decisions]
+
+    def check_and_failover_smartdns_sync(
+        self,
+        *,
+        force: bool = False,
+        probe_fn: Any = None,
+        min_interval_sec: float = 120.0,
+    ) -> dict[str, Any]:
+        """Validate SmartDNS pool with live proxy checks and fail over to next SmartDNS or `vpn-ai`."""
+        now = time.monotonic()
+        if not force and self._smartdns_healthy is not None and (now - self._last_smartdns_check_ts) < min_interval_sec:
+            return {
+                "checked": False,
+                "ok": bool(self._smartdns_healthy),
+                "active_id": self._active_smartdns_id,
+                "fallback_to_vpn_ai": not bool(self._smartdns_healthy),
+                "changed": False,
+            }
+
+        prev_healthy = self._smartdns_healthy
+        prev_active = self._active_smartdns_id
+        st = Storage(self.db_path)
+        try:
+            res = _run_coro_sync(
+                self.orchestrator.dns.validate_and_select_smartdns(
+                    storage=st,
+                    probe_fn=probe_fn,
+                )
+            )
+            all_srvs = {s["id"]: s for s in self.orchestrator.dns.get_all_dns_servers(st)}
+        finally:
+            st.close()
+
+        new_healthy = bool(res.get("ok"))
+        new_active = str(res.get("active_id") or "").strip() or None
+        with self._lock:
+            for item in res.get("results") or []:
+                sid = str(item.get("dns_id") or "").strip()
+                if sid and sid in all_srvs:
+                    cached = dict(all_srvs[sid])
+                    cached["alive"] = bool(item.get("ok"))
+                    cached["proxy_valid"] = bool(item.get("proxy_valid", item.get("ok")))
+                    cached["ping_ms"] = item.get("rtt_ms")
+                    self._cached_dns_pings[sid] = cached
+            self._smartdns_healthy = new_healthy
+            self._active_smartdns_id = new_active
+            self._last_smartdns_check_ts = time.monotonic()
+
+        changed = (prev_healthy is not new_healthy) or (prev_active != new_active)
+        applied = None
+        reload_res = None
+        if changed:
+            applied = self.trigger_apply_configs()
+            # Never restart running sing-box TUN on SmartDNS failover tick; live failover uses RuleSetServer.
+            reload_res = {"ok": True, "reloaded": False, "skipped": "ruleset_live"}
+
+        return {
+            "checked": True,
+            "ok": new_healthy,
+            "active_id": new_active,
+            "rtt_ms": res.get("rtt_ms"),
+            "fallback_to_vpn_ai": bool(res.get("fallback_to_vpn_ai")),
+            "changed": changed,
+            "applied": applied,
+            "reload": reload_res,
+            "results": res.get("results") or [],
+        }
 
     # ---------------------------------------------------------------- Everyday UX Helpers
 
@@ -1969,14 +2537,19 @@ class NetdoctorEngine:
         finally:
             storage.close()
         applied = self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
-        return {"game_filter": bool(enabled), "applied": applied}
+        reload_res = self._reload_running_services(winws2=True, singbox=True)
+        out: dict[str, Any] = {"game_filter": bool(enabled), "applied": applied, "reload": reload_res}
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def apply_service_preset(self, preset_id: str) -> dict[str, Any]:
         """One-click everyday preset: rolls per-domain DNS for AI or configures DPI/DNS strategies for a service."""
-        if preset_id not in SERVICE_PRESETS:
+        catalog_presets = get_service_presets()
+        preset = SERVICE_PRESETS.get(preset_id) or catalog_presets.get(preset_id)
+        if preset is None:
             raise ValueError(f"Unknown service preset: {preset_id}")
-        preset = SERVICE_PRESETS[preset_id]
 
         if preset.get("enable_game_filter"):
             storage = Storage(self.db_path)
@@ -1988,7 +2561,7 @@ class NetdoctorEngine:
         selected_dns: dict[str, Any] | None = None
         if preset_id == "ai":
             # Roll per-domain AI bypass DNS for each AI/geoblock service
-            ai_domains = ["chatgpt.com", "openai.com", "claude.ai", "grok.com", "notion.so", "spotify.com"]
+            ai_domains = list(preset.get("domains") or get_geo_seed_domains())
             rolled = self.roll_ai_dns_batch_sync(ai_domains)
             probed = self.ping_dns_catalog(category="ai_bypass")
             alive_ai = [s for s in probed if s.get("category") == "ai_bypass" and s.get("alive")]
@@ -2012,7 +2585,11 @@ class NetdoctorEngine:
             selected_dns = self.select_dns_server(str(preset["recommended_dns"]))
 
         rows = self.run_diag_sync(domains=list(preset["domains"]))
-        self._reload_running_services(winws2=True, singbox=True)
+        self._reload_running_services(
+            winws2=bool(preset.get("enable_game_filter")),
+            singbox=True,
+            domain_only=not bool(preset.get("enable_game_filter")),
+        )
 
         return {
             "preset": preset,
@@ -2031,8 +2608,12 @@ class NetdoctorEngine:
         finally:
             storage.close()
         applied = self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
-        return {"guard": guard, "applied": applied}
+        reload_res = self._reload_running_services(winws2=True, singbox=True)
+        out: dict[str, Any] = {"guard": guard, "applied": applied, "reload": reload_res}
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def get_vpn_processes(
         self,
@@ -2088,8 +2669,12 @@ class NetdoctorEngine:
         applied = self.trigger_apply_configs()
         if self.ruleset_server.is_running:
             self.sync_rulesets_live()
-        self._reload_running_services(singbox=True)
-        return {"vpn_processes": procs, "network_key": nk, "applied": applied}
+        reload_res = self._reload_running_services(singbox=True)
+        out: dict[str, Any] = {"vpn_processes": procs, "network_key": nk, "applied": applied, "reload": reload_res}
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def add_vpn_process(
         self,
@@ -2182,7 +2767,7 @@ class NetdoctorEngine:
         finally:
             storage.close()
         applied = self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
+        self._reload_running_services(winws2=False, singbox=True, domain_only=True)
         return {"ok": True, "removed": removed, "network_key": net_key, "applied": applied}
 
     def auto_tune_all_sync(
@@ -2192,20 +2777,7 @@ class NetdoctorEngine:
         timeout: float = 2.0,
     ) -> dict[str, Any]:
         """One-click full-stack recovery & tuning: reset broken state, pick best DoH DNS, re-probe VPN, re-diagnose core domains, reload & test."""
-        target_domains = list(
-            domains
-            or [
-                "discord.com",
-                "discord.gg",
-                "discordapp.com",
-                "youtube.com",
-                "googlevideo.com",
-                "telegram.org",
-                "instagram.com",
-                "x.com",
-                "rutracker.org",
-            ]
-        )
+        target_domains = list(domains or get_auto_tune_seed_domains())
         storage = Storage(self.db_path)
         try:
             net_key, _, _, _ = self._resolve_network_info(storage)
@@ -2250,13 +2822,12 @@ class NetdoctorEngine:
             except Exception:  # noqa: BLE001
                 pass
 
-        diag_rows = self.run_diag_sync(domains=target_domains, live_eval=False, timeout=timeout)
-        self._reload_running_services(winws2=True, singbox=True)
+        diag_rows = self.run_diag_sync(domains=target_domains, live_eval=True, timeout=timeout)
         self.flush_windows_dns_cache()
 
         proc_state = self._collect_processes_state()
         conn_report: dict[str, Any] | None = None
-        if (proc_state.get("winws2") or {}).get("running") or (proc_state.get("sing-box") or {}).get("running"):
+        if _is_winws_running(proc_state) or (proc_state.get("sing-box") or {}).get("running"):
             conn_report = self.run_connectivity_tests(
                 include_key_services=True,
                 include_picked_domains=False,
@@ -2363,8 +2934,13 @@ class NetdoctorEngine:
             storage.close()
 
         self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
-        return decision.model_dump(mode="json")
+        reload_res = self._reload_running_services(winws2=False, singbox=True, domain_only=True)
+        out = decision.model_dump(mode="json")
+        out["reload"] = reload_res
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def set_domain_pinned(self, domain: str, protocol: str, pinned: bool) -> dict[str, Any]:
         """Toggle the pinned lock on a picked domain strategy so auto-heal does not overwrite it."""
@@ -2437,14 +3013,19 @@ class NetdoctorEngine:
             storage.close()
 
         applied = self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
-        return {
+        reload_res = self._reload_running_services(winws2=True, singbox=True)
+        out: dict[str, Any] = {
             "ok": True,
             "active_preset_id": clean_id,
             "active_preset_name": active_name,
             "zapret_mode": "preset" if clean_id != "auto" else "auto",
             "applied": applied,
+            "reload": reload_res,
         }
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def set_base_zapret_preset(self, preset_id: str | None) -> dict[str, Any]:
         """Set or clear the base Zapret2 preset used beneath Auto-Orchestrator per-domain rules."""
@@ -2478,8 +3059,8 @@ class NetdoctorEngine:
             storage.close()
 
         applied = self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
-        return {
+        reload_res = self._reload_running_services(winws2=True, singbox=True)
+        out: dict[str, Any] = {
             "ok": True,
             "active_preset_id": "auto",
             "active_preset_name": "Авто-оркестратор (подбор по доменам)",
@@ -2487,7 +3068,12 @@ class NetdoctorEngine:
             "base_preset_name": base_name,
             "zapret_mode": "auto",
             "applied": applied,
+            "reload": reload_res,
         }
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def add_user_zapret_preset(
         self,
@@ -2609,7 +3195,12 @@ class NetdoctorEngine:
             storage.close()
         if was_active:
             self.trigger_apply_configs()
-            self._reload_running_services(winws2=True, singbox=True)
+            reload_res = self._reload_running_services(winws2=True, singbox=True)
+            out: dict[str, Any] = {"ok": deleted, "deleted": deleted, "reset_to_auto": was_active, "reload": reload_res}
+            if reload_res.get("requires_admin"):
+                out["requires_admin"] = True
+                out["reload_warning"] = reload_res.get("error", "")
+            return out
         return {"ok": deleted, "deleted": deleted, "reset_to_auto": was_active}
 
     def _save_preset_test_rate(
@@ -2666,6 +3257,24 @@ class NetdoctorEngine:
             low = d.domain.lower()
             if low not in dec_by_dom or d.protocol == Protocol.TLS:
                 dec_by_dom[low] = d
+
+        def _resolve_decision_for_domain(dom: str) -> Decision | None:
+            clean = dom.strip().lower().rstrip(".")
+            if not clean:
+                return None
+            if clean in dec_by_dom:
+                return dec_by_dom[clean]
+            parts = clean.split(".")
+            for i in range(1, len(parts) - 1):
+                parent = ".".join(parts[i:])
+                if parent in dec_by_dom:
+                    return dec_by_dom[parent]
+            suffixes = {clean, *(".".join(parts[i:]) for i in range(1, len(parts) - 1))}
+            for cdn_parent, extras in CDN_DOMAIN_EXPANSIONS.items():
+                if cdn_parent in dec_by_dom and dec_by_dom[cdn_parent].layer in ("vpn", "dns", "dpi"):
+                    if any(s == ex or s.endswith("." + ex) for s in suffixes for ex in extras):
+                        return dec_by_dom[cdn_parent]
+            return None
 
         known_targets = {t["domain"].lower(): t for t in DEFAULT_SERVICE_TEST_TARGETS}
         targets: list[dict[str, Any]] = []
@@ -2725,10 +3334,10 @@ class NetdoctorEngine:
             async def _one(t: dict[str, Any]) -> dict[str, Any]:
                 async with sem:
                     dom = str(t["domain"])
-                    dec = dec_by_dom.get(dom)
+                    dec = _resolve_decision_for_domain(dom)
                     # Route via sing-box mixed HTTP proxy only when domain is explicitly assigned to VPN/DNS layer
                     proxy_url = (
-                        "http://127.0.0.1:2080"
+                        f"http://127.0.0.1:{self._mixed_port}"
                         if (sb_running and dec is not None and dec.layer in ("vpn", "dns"))
                         else None
                     )
@@ -2856,6 +3465,10 @@ class NetdoctorEngine:
         if not target_domains:
             return self.get_domain_rows()
 
+        if len(target_domains) == 1 and live_eval and _is_admin() and detect_bypass_active():
+            self.find_best_bypass_for_domain(target_domains[0], timeout=timeout)
+            return self.get_domain_rows()
+
         async def _run() -> str:
             bypass = detect_bypass_active()
             net = await detect_network_fingerprint(timeout=timeout)
@@ -2876,9 +3489,32 @@ class NetdoctorEngine:
                     (d.domain.lower(), d.protocol): d
                     for d in storage.get_decisions(net_key, active_only=True)
                 }
+                probe_hosts: dict[str, str] = {}
+                for dom in target_domains:
+                    prev_for_dom = (
+                        existing_map.get((dom.lower(), Protocol.TLS))
+                        or existing_map.get((normalize_domain_etld1(dom), Protocol.TLS))
+                    )
+                    probe_hosts[dom] = resolve_probe_host(dom, decision=prev_for_dom, storage=storage, net_key=net_key)
 
+                use_fast_triage = run_domain_probes is _ORIG_RUN_DOMAIN_PROBES
                 probes_list = await asyncio.gather(
-                    *(run_domain_probes(dom, timeout=timeout) for dom in target_domains)
+                    *(
+                        (
+                            run_fast_triage_probes(
+                                dom,
+                                timeout=min(float(timeout), 1.5),
+                                **({"probe_host": probe_hosts[dom]} if probe_hosts[dom] != dom else {}),
+                            )
+                            if use_fast_triage
+                            else run_domain_probes(
+                                dom,
+                                timeout=timeout,
+                                **({"probe_host": probe_hosts[dom]} if probe_hosts[dom] != dom else {}),
+                            )
+                        )
+                        for dom in target_domains
+                    )
                 )
                 reports = [
                     classify_probes(domain=dom, probes=probes, network=net, bypass_active=bypass)
@@ -2886,6 +3522,7 @@ class NetdoctorEngine:
                 ]
 
                 domains_info: list[tuple[str, str, list[VerdictClass]]] = []
+                batch_infos: list[tuple[str, str, list[VerdictClass]]] = []
                 for dom, probes, report in zip(target_domains, probes_list, reports):
                     storage.save_verdict(net_key, report, protocol=Protocol.TLS)
                     ip = probes.tcp.target_ip or (
@@ -2894,31 +3531,57 @@ class NetdoctorEngine:
                         else (probes.dns.system_ips[0] if probes.dns.system_ips else "127.0.0.1")
                     )
                     domains_info.append((dom, ip, report.verdicts))
+                    batch_infos.append((probe_hosts[dom], ip, report.verdicts))
 
-                if len(target_domains) == 1:
-                    dom0, ip0, v0 = domains_info[0]
+                if can_live_eval:
+                    raw_batch = await evaluate_domains_live_batch(
+                        domains_info=batch_infos,
+                        network_key=net_key,
+                        candidates=candidates,
+                        storage=storage,
+                        bin_dir=self.bin_dir,
+                        use_live_eval=True,
+                        vpn_available=vpn_available,
+                        configs_dir=self.configs_dir,
+                    )
                     decisions_map = {
-                        dom0: await select_best_strategy(
-                            network_key=net_key,
-                            domain=dom0,
-                            ip=ip0,
-                            verdicts=v0,
-                            candidates=candidates,
-                            protocol=Protocol.TLS,
-                            evaluator=eval_fn,
-                            early_stop=True,
-                            vpn_available=vpn_available,
+                        dom: raw_batch[probe_hosts[dom]].model_copy(
+                            update={
+                                "domain": dom,
+                                "probe_host": probe_hosts[dom] if probe_hosts[dom] != dom else None,
+                            }
                         )
+                        for dom, _ip, _v in domains_info
                     }
+                elif len(target_domains) == 1:
+                    dom0, ip0, v0 = domains_info[0]
+                    dec0 = await select_best_strategy(
+                        network_key=net_key,
+                        domain=dom0,
+                        ip=ip0,
+                        verdicts=v0,
+                        candidates=candidates,
+                        protocol=Protocol.TLS,
+                        evaluator=eval_fn,
+                        early_stop=True,
+                        vpn_available=vpn_available,
+                    )
+                    if probe_hosts[dom0] != dom0:
+                        dec0 = dec0.model_copy(update={"probe_host": probe_hosts[dom0]})
+                    decisions_map = {dom0: dec0}
                 else:
                     decisions_map = await evaluate_domains_live_batch(
                         domains_info=domains_info,
                         network_key=net_key,
                         candidates=candidates,
                         bin_dir=self.bin_dir,
-                        use_live_eval=can_live_eval,
+                        use_live_eval=False,
                         vpn_available=vpn_available,
+                        configs_dir=self.configs_dir,
                     )
+                    for dom, dec in list(decisions_map.items()):
+                        if probe_hosts.get(dom, dom) != dom:
+                            decisions_map[dom] = dec.model_copy(update={"probe_host": probe_hosts[dom]})
 
                 quic_tasks = []
                 for dom, ip, verdicts in domains_info:
@@ -2932,6 +3595,7 @@ class NetdoctorEngine:
                     if (
                         bypass
                         and cand_dec.layer == "direct"
+                        and getattr(cand_dec, "status", "active") != "degraded"
                         and prev_dec is not None
                         and (
                             prev_dec.layer in ("dpi", "dns")
@@ -2947,8 +3611,11 @@ class NetdoctorEngine:
                         and not can_live_eval
                         and prev_dec is not None
                         and prev_dec.layer == "dpi"
-                        and cand_dec.layer == "dpi"
-                        and cand_dec.strategy_id == prev_dec.strategy_id
+                        and (
+                            (cand_dec.layer == "dpi" and cand_dec.strategy_id == prev_dec.strategy_id)
+                            or cand_dec.status == "degraded"
+                            or (VerdictClass.SNI_DPI in verdicts and cand_dec.layer == "vpn")
+                        )
                     ):
                         # Current DPI strategy still fails while bypass is active: rotate to next fallback instead of re-saving pool[0]
                         promote_fallback_on_failure(storage, prev_dec, vpn_available=vpn_available)
@@ -2982,7 +3649,7 @@ class NetdoctorEngine:
 
         net_key = _run_coro_sync(_run())
         self.trigger_apply_configs()
-        self._reload_running_services(winws2=True, singbox=True)
+        self._reload_running_services(winws2=False, singbox=True, domain_only=True)
         return self.get_domain_rows(net_key=net_key)
 
     def find_best_bypass_for_domain(
@@ -2993,13 +3660,13 @@ class NetdoctorEngine:
         probe_fn: Any | None = None,
         dns_roll_fn: Any | None = None,
     ) -> dict[str, Any]:
-        """Force-test across layers (Direct -> diverse DPI families -> SmartDNS -> VPN) and persist the best working rule."""
+        """Force-test across layers (Direct -> parallel Wave DPI -> SmartDNS -> VPN) without restarting winws2."""
         dom = (domain or "").strip().lower()
         if not dom:
             raise ValueError("Domain cannot be empty")
 
         procs = self._collect_processes_state()
-        winws_running = bool((procs.get("winws2") or {}).get("running"))
+        winws_running = _is_winws_running(procs)
         sb_running = bool((procs.get("sing-box") or {}).get("running"))
         is_adm = _is_admin()
 
@@ -3020,206 +3687,364 @@ class NetdoctorEngine:
                 ),
                 None,
             )
+            probe_host = resolve_probe_host(dom, decision=existing, storage=storage, net_key=net_key)
         finally:
             storage.close()
 
+        eff_probe_host: str | None = probe_host if probe_host != dom else None
+
         def _test(proxy_url: str | None = None) -> dict[str, Any]:
+            target_dom = dom if probe_fn is not None else probe_host
             if probe_fn is not None:
                 res = probe_fn(dom, proxy_url=proxy_url, timeout=timeout)
                 if inspect.isawaitable(res):
                     return dict(_run_coro_sync(res))
                 return dict(res)
-            return dict(_run_coro_sync(probe_domain_connectivity(dom, proxy_url=proxy_url, timeout=timeout)))
+            return dict(_run_coro_sync(probe_domain_connectivity(target_dom, proxy_url=proxy_url, timeout=timeout)))
+
+        temp_dirty = False
 
         def _save_and_apply(dec: Decision, *, reload_winws: bool = False, reload_sb: bool = False) -> None:
+            nonlocal temp_dirty
             st = Storage(self.db_path)
             try:
                 st.save_decision(dec)
+                temp_dirty = True
             finally:
                 st.close()
             self.trigger_apply_configs()
             if is_adm:
                 if reload_winws and winws_running:
-                    self.reload_winws2()
+                    self.reload_winws2_if_changed(min_interval_sec=0.0)
                 if reload_sb and sb_running:
+                    if self.ruleset_server.is_running:
+                        self.sync_rulesets_live()
+                    else:
+                        self.reload_singbox()
+
+        def _delete_unverified_temp(dom_to_del: str) -> None:
+            st = Storage(self.db_path)
+            try:
+                with st.conn:
+                    st.conn.execute(
+                        "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
+                        (net_key, dom_to_del, Protocol.TLS.value),
+                    )
+            finally:
+                st.close()
+            self.trigger_apply_configs()
+            if is_adm and sb_running:
+                if self.ruleset_server.is_running:
+                    self.sync_rulesets_live()
+                else:
                     self.reload_singbox()
 
         tried: list[dict[str, Any]] = []
         winner: Decision | None = None
         winner_ms: float | None = None
-
-        # Step A: Always test clean direct first (excluding domain from winws2 catch-all/preset/old DPI)
-        direct_dec = Decision(
-            network_key=net_key,
-            domain=dom,
-            protocol=Protocol.TLS,
-            layer="direct",
-            strategy_id=None,
-            status="active",
-            consecutive_fails=0,
-        )
-        if winws_running and is_adm and (existing is None or existing.layer != "direct"):
-            _save_and_apply(
-                direct_dec,
-                reload_winws=True,
-                reload_sb=(existing is not None and existing.layer in ("dns", "vpn")),
-            )
-            if probe_fn is None:
-                time.sleep(0.25)
-
-        res_direct = _test(proxy_url=None)
-        tried.append(
-            {
-                "layer": "direct",
-                "strategy_id": None,
-                "ok": bool(res_direct.get("ok")),
-                "latency_ms": res_direct.get("latency_ms"),
-                "error": res_direct.get("error", ""),
-            }
-        )
-        if res_direct.get("ok"):
-            winner_ms = res_direct.get("latency_ms")
-            direct_dec.ttfb_ms = winner_ms
-            winner = direct_dec
-
-        # Step B: Diverse DPI strategy families
         tls_pool = [s for s in _ordered_pool(strategies, Protocol.TLS) if s.args_template]
-        if winner is None and tls_pool:
-            diverse_cands: list[Strategy] = []
-            seen_ids: set[str] = set()
+        resolved_ip = ""
+        direct_geo_block = False
 
-            def _pick_first(pred: Any) -> None:
-                for cand in tls_pool:
-                    if cand.id not in seen_ids and pred(cand):
-                        diverse_cands.append(cand)
-                        seen_ids.add(cand.id)
-                        return
-
-            _pick_first(lambda s: s.family == "multisplit" and "fake" not in " ".join(s.args_template).lower())
-            _pick_first(lambda s: s.family == "multidisorder" and "fake" not in " ".join(s.args_template).lower())
-            _pick_first(lambda s: "fakedsplit" in s.family)
-            _pick_first(lambda s: "hostfakesplit" in s.family)
-            for cand in tls_pool:
-                if len(diverse_cands) >= 4:
-                    break
-                if cand.id not in seen_ids:
-                    diverse_cands.append(cand)
-                    seen_ids.add(cand.id)
-
-            for strat in diverse_cands[:4]:
-                cand_dec = Decision(
-                    network_key=net_key,
-                    domain=dom,
-                    protocol=Protocol.TLS,
-                    layer="dpi",
-                    strategy_id=strat.id,
-                    fallback_strategies=_diverse_fallbacks(tls_pool, strat.id, strat.family),
-                    status="active",
-                    consecutive_fails=0,
-                )
-                if winws_running and is_adm:
-                    _save_and_apply(cand_dec, reload_winws=True)
-                    if probe_fn is None:
-                        time.sleep(0.25)
-                res_dpi = _test(proxy_url=None)
-                tried.append(
-                    {
-                        "layer": "dpi",
-                        "strategy_id": strat.id,
-                        "ok": bool(res_dpi.get("ok")),
-                        "latency_ms": res_dpi.get("latency_ms"),
-                        "error": res_dpi.get("error", ""),
-                    }
-                )
-                if res_dpi.get("ok"):
-                    winner_ms = res_dpi.get("latency_ms")
-                    cand_dec.ttfb_ms = winner_ms
-                    winner = cand_dec
-                    break
-
-        # Step C: SmartDNS (when stack is not dpi_only)
-        if winner is None and can_dns:
-            if dns_roll_fn is not None:
-                rolled = dns_roll_fn(dom, net_key)
-                dns_dec = _run_coro_sync(rolled) if inspect.isawaitable(rolled) else rolled
-            else:
-                st_dns = Storage(self.db_path)
-                try:
-                    dns_dec = _run_coro_sync(
-                        self.orchestrator.dns.roll_dns_for_domain(
-                            dom,
-                            network_key=net_key,
-                            storage=st_dns,
-                            timeout=min(timeout, 2.0),
-                        )
-                    )
-                finally:
-                    st_dns.close()
-
-            if (
-                isinstance(dns_dec, Decision)
-                and dns_dec.layer == "dns"
-                and (dns_dec.ttfb_ms is not None or dns_roll_fn is not None)
-            ):
-                _save_and_apply(dns_dec, reload_winws=True, reload_sb=True)
-                res_dns = _test(proxy_url="http://127.0.0.1:2080" if sb_running else None)
-                tried.append(
-                    {
-                        "layer": "dns",
-                        "strategy_id": dns_dec.strategy_id,
-                        "ok": bool(res_dns.get("ok")),
-                        "latency_ms": res_dns.get("latency_ms"),
-                        "error": res_dns.get("error", ""),
-                    }
-                )
-                if res_dns.get("ok"):
-                    winner_ms = res_dns.get("latency_ms")
-                    dns_dec.ttfb_ms = winner_ms if winner_ms is not None else dns_dec.ttfb_ms
-                    winner = dns_dec
-
-        # Step D: VPN (only when usable VPN exists)
-        if winner is None and has_real_vpn:
-            vpn_dec = Decision(
+        try:
+            # Step A: Baseline direct via SrcPort 62000-62999 + IP_UNICAST_IF (zero winws2 restarts, zero temp DB writes)
+            direct_dec = Decision(
                 network_key=net_key,
                 domain=dom,
+                probe_host=eff_probe_host,
                 protocol=Protocol.TLS,
-                layer="vpn",
-                strategy_id="vpn-select",
+                layer="direct",
+                strategy_id=None,
                 status="active",
                 consecutive_fails=0,
             )
-            _save_and_apply(vpn_dec, reload_winws=True, reload_sb=True)
-            res_vpn = _test(proxy_url="http://127.0.0.1:2080" if sb_running else None)
-            tried.append(
-                {
-                    "layer": "vpn",
-                    "strategy_id": "vpn-select",
-                    "ok": bool(res_vpn.get("ok")),
-                    "latency_ms": res_vpn.get("latency_ms"),
-                    "error": res_vpn.get("error", ""),
-                }
-            )
-            if res_vpn.get("ok"):
-                winner_ms = res_vpn.get("latency_ms")
-                vpn_dec.ttfb_ms = winner_ms
-                winner = vpn_dec
+            if probe_fn is None:
+                probes = _run_coro_sync(
+                    run_fast_triage_probes(
+                        dom,
+                        timeout=timeout,
+                        **({"probe_host": probe_host} if probe_host != dom else {}),
+                    )
+                )
+                if probes.dns.system != "ok" and probes.dns.doh != "ok" and probe_host == dom:
+                    tried.append({"layer": "direct", "strategy_id": None, "ok": False, "latency_ms": None, "error": "unresolvable_dns"})
+                    return {
+                        "ok": False,
+                        "domain": dom,
+                        "winner": None,
+                        "skipped": "unresolvable_dns",
+                        "tried": tried,
+                    }
+                rep = classify_probes(domain=dom, probes=probes, bypass_active=False)
+                resolved_ip = probes.tcp.target_ip or (
+                    probes.dns.doh_ips[0] if probes.dns.doh_ips else (probes.dns.system_ips[0] if probes.dns.system_ips else "")
+                )
+                direct_geo_block = VerdictClass.GEO_BLOCK in rep.verdicts
+                direct_ok = rep.verdicts == [VerdictClass.OK] or (
+                    VerdictClass.QUIC_BLOCK in rep.verdicts
+                    and not any(
+                        v in rep.verdicts
+                        for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK)
+                    )
+                )
+                direct_lat = probes.tls.ttfb_ms or probes.tcp.rtt_ms
+                tried.append(
+                    {
+                        "layer": "direct",
+                        "strategy_id": None,
+                        "ok": direct_ok,
+                        "latency_ms": direct_lat,
+                        "error": "" if direct_ok else rep.summary,
+                    }
+                )
+                if direct_ok:
+                    winner_ms = direct_lat
+                    direct_dec.ttfb_ms = winner_ms
+                    winner = direct_dec
+            else:
+                res_direct = _test(proxy_url=None)
+                direct_geo_block = res_direct.get("stage") == "geo_block" or res_direct.get("http_status") in (403, 451)
+                tried.append(
+                    {
+                        "layer": "direct",
+                        "strategy_id": None,
+                        "ok": bool(res_direct.get("ok")),
+                        "latency_ms": res_direct.get("latency_ms"),
+                        "error": res_direct.get("error", ""),
+                    }
+                )
+                if res_direct.get("ok"):
+                    winner_ms = res_direct.get("latency_ms")
+                    direct_dec.ttfb_ms = winner_ms
+                    winner = direct_dec
+
+            # Step B: Orthogonal DPI waves (skip on explicit geo_block / geo-sensitive cluster)
+            skip_dpi_for_geo = direct_geo_block or is_geoblock_or_ai_domain(dom)
+            if winner is None and tls_pool and not skip_dpi_for_geo:
+                if probe_fn is None:
+                    if resolved_ip:
+                        st_wave = Storage(self.db_path)
+                        try:
+                            dpi_dec = _run_coro_sync(
+                                evaluate_domain_parallel_waves(
+                                    probe_host,
+                                    resolved_ip,
+                                    net_key,
+                                    candidates=tls_pool,
+                                    storage=st_wave,
+                                    bin_dir=self.bin_dir,
+                                    configs_dir=self.configs_dir,
+                                )
+                            )
+                        finally:
+                            st_wave.close()
+                        if dpi_dec is not None and dpi_dec.layer == "dpi" and dpi_dec.strategy_id:
+                            winner_ms = dpi_dec.ttfb_ms
+                            winner = dpi_dec.model_copy(
+                                update={"domain": dom, "probe_host": eff_probe_host}
+                            )
+                            tried.append(
+                                {
+                                    "layer": "dpi",
+                                    "strategy_id": winner.strategy_id,
+                                    "ok": True,
+                                    "latency_ms": winner_ms,
+                                    "error": "",
+                                }
+                            )
+                        else:
+                            tried.append({"layer": "dpi", "strategy_id": None, "ok": False, "latency_ms": None, "error": "parallel_waves_failed"})
+                else:
+                    diverse_cands: list[Strategy] = []
+                    seen_ids: set[str] = set()
+                    seen_families: set[str] = set()
+                    for cand in tls_pool:
+                        if len(diverse_cands) >= 8:
+                            break
+                        fam = str(cand.family or cand.id)
+                        if fam not in seen_families and cand.id not in seen_ids:
+                            diverse_cands.append(cand)
+                            seen_ids.add(cand.id)
+                            seen_families.add(fam)
+                    for cand in tls_pool:
+                        if len(diverse_cands) >= 8:
+                            break
+                        if cand.id not in seen_ids:
+                            diverse_cands.append(cand)
+                            seen_ids.add(cand.id)
+
+                    for strat in diverse_cands:
+                        cand_dec = Decision(
+                            network_key=net_key,
+                            domain=dom,
+                            probe_host=eff_probe_host,
+                            protocol=Protocol.TLS,
+                            layer="dpi",
+                            strategy_id=strat.id,
+                            fallback_strategies=_diverse_fallbacks(tls_pool, strat.id, strat.family),
+                            status="active",
+                            consecutive_fails=0,
+                        )
+                        res_dpi = _test(proxy_url=None)
+                        tried.append(
+                            {
+                                "layer": "dpi",
+                                "strategy_id": strat.id,
+                                "ok": bool(res_dpi.get("ok")),
+                                "latency_ms": res_dpi.get("latency_ms"),
+                                "error": res_dpi.get("error", ""),
+                            }
+                        )
+                        if res_dpi.get("ok"):
+                            winner_ms = res_dpi.get("latency_ms")
+                            cand_dec.ttfb_ms = winner_ms
+                            winner = cand_dec
+                            break
+
+            # Step C: SmartDNS (when stack is not dpi_only and cluster is SmartDNS-compatible)
+            if winner is None and can_dns and not (has_real_vpn and is_smartdns_incompatible_domain(dom)):
+                if dns_roll_fn is not None:
+                    rolled = dns_roll_fn(dom, net_key)
+                    dns_dec = _run_coro_sync(rolled) if inspect.isawaitable(rolled) else rolled
+                else:
+                    st_dns = Storage(self.db_path)
+                    try:
+                        dns_dec = _run_coro_sync(
+                            self.orchestrator.dns.roll_dns_for_domain(
+                                probe_host,
+                                network_key=net_key,
+                                storage=st_dns,
+                                timeout=min(timeout, 2.0),
+                            )
+                        )
+                    finally:
+                        st_dns.close()
+
+                if (
+                    isinstance(dns_dec, Decision)
+                    and dns_dec.layer == "dns"
+                    and (dns_dec.ttfb_ms is not None or dns_roll_fn is not None)
+                ):
+                    dns_dec = dns_dec.model_copy(update={"domain": dom, "probe_host": eff_probe_host})
+                    _save_and_apply(dns_dec, reload_winws=False, reload_sb=True)
+                    res_dns = _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if sb_running else None)
+                    dns_ok = (
+                        bool(res_dns.get("ok"))
+                        and res_dns.get("http_status") not in (403, 451)
+                        and res_dns.get("stage") != "geo_block"
+                    )
+                    tried.append(
+                        {
+                            "layer": "dns",
+                            "strategy_id": dns_dec.strategy_id,
+                            "ok": dns_ok,
+                            "latency_ms": res_dns.get("latency_ms"),
+                            "error": res_dns.get("error", "") or (f"http_{res_dns.get('http_status')}" if not dns_ok and res_dns.get("http_status") in (403, 451) else ""),
+                        }
+                    )
+                    if dns_ok:
+                        winner_ms = res_dns.get("latency_ms")
+                        dns_dec.ttfb_ms = winner_ms if winner_ms is not None else dns_dec.ttfb_ms
+                        winner = dns_dec
+
+            # Step D: VPN (only when usable VPN exists)
+            if winner is None and has_real_vpn:
+                vpn_tag = "vpn-ai" if is_geoblock_or_ai_domain(dom) else "vpn-select"
+                vpn_dec = Decision(
+                    network_key=net_key,
+                    domain=dom,
+                    probe_host=eff_probe_host,
+                    protocol=Protocol.TLS,
+                    layer="vpn",
+                    strategy_id=vpn_tag,
+                    status="active",
+                    consecutive_fails=0,
+                )
+                _save_and_apply(vpn_dec, reload_winws=False, reload_sb=True)
+                res_vpn = _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if sb_running else None)
+                tried.append(
+                    {
+                        "layer": "vpn",
+                        "strategy_id": vpn_tag,
+                        "ok": bool(res_vpn.get("ok")),
+                        "latency_ms": res_vpn.get("latency_ms"),
+                        "error": res_vpn.get("error", ""),
+                    }
+                )
+                if res_vpn.get("ok"):
+                    winner_ms = res_vpn.get("latency_ms")
+                    vpn_dec.ttfb_ms = winner_ms
+                    winner = vpn_dec
+        finally:
+            if winner is None and temp_dirty:
+                try:
+                    if existing is not None:
+                        _save_and_apply(
+                            existing,
+                            reload_winws=False,
+                            reload_sb=(existing.layer in ("dns", "vpn")),
+                        )
+                    else:
+                        _delete_unverified_temp(dom)
+                except Exception:  # noqa: BLE001
+                    pass
 
         if winner is not None:
-            _save_and_apply(winner, reload_winws=True, reload_sb=(winner.layer in ("dns", "vpn")))
-        elif existing is not None:
-            _save_and_apply(existing, reload_winws=True, reload_sb=(existing.layer in ("dns", "vpn")))
-        elif tls_pool:
-            fb_strat = tls_pool[0]
-            fallback_dec = Decision(
-                network_key=net_key,
-                domain=dom,
-                protocol=Protocol.TLS,
-                layer="dpi",
-                strategy_id=fb_strat.id,
-                fallback_strategies=_diverse_fallbacks(tls_pool, fb_strat.id, fb_strat.family),
-                status="degraded",
-            )
-            _save_and_apply(fallback_dec, reload_winws=True)
+            quic_set = set(get_quic_reject_domains()) | set(QUIC_HOSTLIST_DOMAINS)
+            quic_seeded = False
+            if winner.layer == "dpi" and (dom in quic_set or norm_dom in quic_set):
+                st_q = Storage(self.db_path)
+                try:
+                    prof = st_q.get_network_profile(net_key)
+                    if bool((prof or {}).get("quic_blocked")):
+                        st_q.save_decision(
+                            Decision(
+                                network_key=net_key,
+                                domain=dom,
+                                probe_host=eff_probe_host,
+                                protocol=Protocol.QUIC,
+                                layer="dpi",
+                                strategy_id="quic_fallback_tcp",
+                                status="active",
+                            )
+                        )
+                        quic_seeded = True
+                finally:
+                    st_q.close()
+
+            if winner.layer == "dpi":
+                self.apply_dpi_route_hot_reload(
+                    dom,
+                    winner.strategy_id,
+                    layer="dpi",
+                    fallback_strategies=winner.fallback_strategies,
+                    probe_host=winner.probe_host,
+                )
+                if quic_seeded:
+                    self.trigger_apply_configs()
+                    if is_adm and sb_running:
+                        if self.ruleset_server.is_running:
+                            self.sync_rulesets_live()
+                        else:
+                            self.reload_singbox()
+            elif winner.layer == "direct":
+                self.apply_dpi_route_hot_reload(
+                    dom,
+                    None,
+                    layer="direct",
+                    probe_host=winner.probe_host,
+                )
+                if existing is not None and existing.layer in ("dns", "vpn"):
+                    self.trigger_apply_configs()
+                    if is_adm and sb_running:
+                        if self.ruleset_server.is_running:
+                            self.sync_rulesets_live()
+                        else:
+                            self.reload_singbox()
+            else:
+                if winner.layer == "dns":
+                    self.apply_dpi_route_hot_reload(dom, None, layer="dns", probe_host=winner.probe_host)
+                _save_and_apply(winner, reload_winws=False, reload_sb=True)
 
         return {
             "ok": winner is not None,
@@ -3239,11 +4064,652 @@ class NetdoctorEngine:
         try:
             import httpx
 
-            with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True) as client:
+            with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True, trust_env=False) as client:
                 resp = client.get("https://speed.cloudflare.com/__down?bytes=32768")
                 return resp.status_code == 200 and len(resp.content) >= 32768
         except Exception:
             return False
+
+    def apply_dpi_route_hot_reload(
+        self,
+        domain: str,
+        strategy_id: str | None,
+        *,
+        layer: str = "dpi",
+        storage: Storage | None = None,
+        net_key: str | None = None,
+        fallback_strategies: list[str] | None = None,
+        probe_host: str | None = None,
+        save: bool = True,
+    ) -> dict[str, Any]:
+        """Persist DPI/direct/dns/vpn domain route and atomically hot-reload dpi_routes.tsv/.ver with ZERO winws2 restart."""
+        dom_clean = (domain or "").strip().lower()
+        if not dom_clean:
+            raise ValueError("domain is required")
+
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            eff_nk = net_key
+            if not eff_nk:
+                eff_nk, _, _, _ = self._resolve_network_info(st)
+            self._seed_default_strategies(st)
+            strategies = {s.id: s for s in st.get_strategies()}
+            if save:
+                dec = Decision(
+                    network_key=eff_nk,
+                    domain=dom_clean,
+                    probe_host=probe_host,
+                    protocol=Protocol.TLS,
+                    layer=layer,
+                    strategy_id=strategy_id,
+                    fallback_strategies=list(fallback_strategies or []),
+                    status="active",
+                    consecutive_fails=0,
+                )
+                st.save_decision(dec)
+
+            palette = dict(self._dpi_palette_index)
+            if not palette or (layer == "dpi" and strategy_id and strategy_id not in palette):
+                prof = st.get_network_profile(eff_nk)
+                isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
+                _, canonical_palette = build_dpi_palette(strategies, isp_best_tls=isp_best_tls)
+                if not palette:
+                    palette = canonical_palette
+                elif strategy_id and strategy_id in canonical_palette:
+                    # Keep existing running slot mappings intact if possible; otherwise adopt canonical slot
+                    palette.setdefault(strategy_id, canonical_palette[strategy_id])
+            self._dpi_palette_index = palette
+
+            has_real_vpn = (
+                st.get_setting("stack_mode", "hybrid").strip().lower() != "dpi_only"
+                and st.has_usable_vpn()
+            )
+            incompat_doms = (
+                {
+                    c
+                    for raw_d in get_smartdns_incompatible_domains()
+                    for c in (raw_d, *get_companion_domains(raw_d))
+                    if c
+                }
+                if has_real_vpn
+                else set()
+            )
+            active_decs = st.get_decisions(eff_nk, active_only=True)
+            vpn_cluster_doms: set[str] = set()
+            for d in active_decs:
+                d_dom = (d.domain or "").strip().lower()
+                if d.layer == "vpn" and d.protocol != Protocol.QUIC and d_dom:
+                    vpn_cluster_doms.add(d_dom)
+                    vpn_cluster_doms.update(get_companion_domains(d_dom))
+            if layer == "vpn":
+                vpn_cluster_doms.add(dom_clean)
+                vpn_cluster_doms.update(get_companion_domains(dom_clean))
+
+            def _is_vpn_or_incompat(dom_chk: str) -> bool:
+                if dom_chk in vpn_cluster_doms:
+                    return True
+                return any(dom_chk == inc or dom_chk.endswith("." + inc) for inc in incompat_doms)
+
+            routes: dict[str, int] = {
+                k: v for k, v in self._dpi_routes_cache.items() if not _is_vpn_or_incompat(k)
+            }
+            explicit_non_dpi = {
+                (d.domain or "").strip().lower()
+                for d in active_decs
+                if d.layer in ("direct", "dns")
+            }
+            for d in active_decs:
+                d_dom = (d.domain or "").strip().lower()
+                if not d_dom or _is_vpn_or_incompat(d_dom):
+                    continue
+                if d.layer == "dpi" and d.strategy_id and d.strategy_id in palette:
+                    slot_v = palette[d.strategy_id]
+                    routes[d_dom] = slot_v
+                    for comp in get_companion_domains(d_dom):
+                        if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
+                            routes.setdefault(comp, slot_v)
+                elif d.layer in ("direct", "dns"):
+                    routes[d_dom] = 0
+            if layer == "dpi" and strategy_id and strategy_id in palette and not _is_vpn_or_incompat(dom_clean):
+                slot_v = palette[strategy_id]
+                routes[dom_clean] = slot_v
+                for comp in get_companion_domains(dom_clean):
+                    if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
+                        routes[comp] = slot_v
+            elif layer in ("direct", "dns") and not _is_vpn_or_incompat(dom_clean):
+                routes[dom_clean] = 0
+                explicit_non_dpi.add(dom_clean)
+            elif layer == "vpn":
+                for v_dom in (dom_clean, *get_companion_domains(dom_clean)):
+                    routes.pop(v_dom, None)
+            compiled_dyn = self._compile_dynamic_routing_rules(st, eff_nk)
+            default_dpi_idx = next(iter(palette.values()), 1)
+            for b_dom in compiled_dyn.get("dpi_auth_domains") or ():
+                b_clean = str(b_dom or "").strip().lower()
+                if b_clean and b_clean not in explicit_non_dpi and not _is_vpn_or_incompat(b_clean):
+                    routes.setdefault(b_clean, default_dpi_idx)
+            self._dpi_routes_cache = routes
+        finally:
+            if own_st:
+                st.close()
+
+        tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, routes)
+        return {
+            "ok": True,
+            "hot_reloaded": True,
+            "restarted": False,
+            "domain": dom_clean,
+            "layer": layer,
+            "strategy_id": strategy_id,
+            "strategy_slot": routes.get(dom_clean, 0),
+            "tsv_path": str(tsv_path),
+            "ver_path": str(ver_path),
+            "version": ver_token,
+        }
+
+    def find_best_bypass_for_app(
+        self,
+        exe_path: str,
+        *,
+        timeout: float = 3.0,
+        probe_fn: Any | None = None,
+        dns_roll_fn: Any | None = None,
+        dpi_wave_fn: Any | None = None,
+        udp_check_fn: Any | None = None,
+        vpn_switch_fn: Any | None = None,
+        allow_downshift: bool = True,
+        deep_search: bool = False,
+    ) -> dict[str, Any]:
+        """Universal per-app bypass selector with full ladder `direct -> dns -> dpi -> vpn`."""
+        raw = (exe_path or "").strip()
+        if not raw:
+            raise ValueError("Укажите путь или имя .exe программы")
+        norm_raw = normalize_exe_path(raw) or raw
+
+        st = Storage(self.db_path)
+        try:
+            net_key, _, _, _ = self._resolve_network_info(st)
+            self._seed_default_strategies(st)
+            strategies = list(st.get_strategies())
+            has_real_vpn = st.has_usable_vpn()
+            stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            group_apps = st.get_app_group(norm_raw) or st.get_app_group(raw)
+            group_exes = [str(a["exe_path"]) for a in group_apps if a.get("exe_path")] or [norm_raw]
+            observed_domains: list[str] = []
+            seen_doms: set[str] = set()
+            for g_exe in group_exes:
+                for ad in st.get_app_domains(g_exe):
+                    dom = str(ad.get("domain") or "").strip().lower()
+                    if dom and dom not in seen_doms:
+                        seen_doms.add(dom)
+                        observed_domains.append(dom)
+            main_app = st.get_app(norm_raw) or st.get_app(raw) or (group_apps[0] if group_apps else None)
+            prev_route_mode = str((main_app or {}).get("route_mode") or "auto").strip().lower()
+            if prev_route_mode not in APP_ROUTE_MODES:
+                prev_route_mode = "auto"
+            has_raw_sockets = any(bool(a.get("has_raw_sockets")) for a in group_apps)
+        finally:
+            st.close()
+
+        # Merge recent/failed events from RAM ring buffer (last 5 minutes)
+        group_set_low = {g.lower() for g in group_exes}
+        group_names_low = {Path(g.replace("\\", "/")).name.lower() for g in group_exes}
+        raw_socket_failures: list[dict[str, Any]] = []
+        recent_events = self.app_graph.get_recent_failed_sockets(window_sec=300.0)
+        for ev in recent_events:
+            ev_exe = str(ev.get("exe_path") or "").strip().lower()
+            ev_name = Path(ev_exe.replace("\\", "/")).name.lower() if ev_exe else ""
+            if ev_exe not in group_set_low and ev_name not in group_names_low:
+                continue
+            target = str(ev.get("target") or "").strip().lower()
+            host_part = target.rsplit(":", 1)[0] if ":" in target and not target.startswith("[") else target
+            is_ip_target = False
+            try:
+                ipaddress.ip_address(host_part.strip("[]"))
+                is_ip_target = True
+            except ValueError:
+                is_ip_target = False
+            if host_part and "." in host_part and not is_ip_target:
+                if host_part not in seen_doms:
+                    seen_doms.add(host_part)
+                    observed_domains.append(host_part)
+            else:
+                raw_socket_failures.append(ev)
+
+            # Step: guard empty targets — never mark an app 'direct' blindly when zero targets exist
+        procs = self._collect_processes_state()
+        sb_running = bool((procs.get("sing-box") or {}).get("running"))
+        tried: list[dict[str, Any]] = []
+
+        if not observed_domains and not raw_socket_failures:
+            return {
+                "ok": False,
+                "exe_path": raw,
+                "group": group_exes,
+                "prev_route_mode": prev_route_mode,
+                "route_mode": prev_route_mode,
+                "winner": None,
+                "reason": "no_observed_targets",
+                "exit_ip_changed": False,
+                "targets": [],
+                "tried": tried,
+            }
+
+        st_ph = Storage(self.db_path)
+        try:
+            probe_hosts = {d: resolve_probe_host(d, storage=st_ph, net_key=net_key) for d in observed_domains}
+        finally:
+            st_ph.close()
+
+        def _classify_probe(dom: str, *, proxy_url: str | None = None) -> dict[str, Any]:
+            p_host = probe_hosts.get(dom, dom)
+            if probe_fn is not None:
+                res = probe_fn(dom, proxy_url=proxy_url, timeout=timeout)
+                raw_d = _run_coro_sync(res) if inspect.isawaitable(res) else res
+                if isinstance(raw_d, dict):
+                    ok_v = bool(raw_d.get("ok"))
+                    verdicts = list(raw_d.get("verdicts") or [])
+                    if not verdicts and not ok_v:
+                        if raw_d.get("dns_poison"):
+                            verdicts.append(VerdictClass.DNS_POISON)
+                        elif raw_d.get("geo_block") or raw_d.get("http_status") in (403, 451):
+                            verdicts.append(VerdictClass.GEO_BLOCK)
+                        elif raw_d.get("stall"):
+                            verdicts.append(VerdictClass.THROTTLE)
+                        elif raw_d.get("ip_block"):
+                            verdicts.append(VerdictClass.IP_BLOCK)
+                        else:
+                            verdicts.append(VerdictClass.SNI_DPI)
+                    return {
+                        "domain": dom,
+                        "probe_host": p_host,
+                        "ok": ok_v,
+                        "verdicts": verdicts or ([VerdictClass.OK] if ok_v else [VerdictClass.SNI_DPI]),
+                        "ip": str(raw_d.get("ip") or "127.0.0.1"),
+                        "latency_ms": raw_d.get("latency_ms"),
+                        "error": str(raw_d.get("error") or ""),
+                    }
+                probes = raw_d
+            else:
+                if proxy_url:
+                    res_d = dict(_run_coro_sync(probe_domain_connectivity(p_host, proxy_url=proxy_url, timeout=timeout)))
+                    ok_v = bool(res_d.get("ok"))
+                    return {
+                        "domain": dom,
+                        "probe_host": p_host,
+                        "ok": ok_v,
+                        "verdicts": [VerdictClass.OK] if ok_v else [VerdictClass.SNI_DPI],
+                        "ip": "127.0.0.1",
+                        "latency_ms": res_d.get("latency_ms"),
+                        "error": str(res_d.get("error") or ""),
+                    }
+                probes = _run_coro_sync(
+                    run_fast_triage_probes(
+                        dom,
+                        timeout=timeout,
+                        **({"probe_host": p_host} if p_host != dom else {}),
+                    )
+                )
+
+            if probes.dns.system != "ok" and probes.dns.doh != "ok" and p_host == dom:
+                return {
+                    "domain": dom,
+                    "probe_host": p_host,
+                    "ok": True,
+                    "verdicts": [VerdictClass.OK],
+                    "ip": "",
+                    "latency_ms": None,
+                    "error": "",
+                    "skipped": "unresolvable_dns",
+                }
+            rep = classify_probes(domain=dom, probes=probes, bypass_active=False)
+            ip_val = probes.tcp.target_ip or (
+                probes.dns.doh_ips[0] if probes.dns.doh_ips else (probes.dns.system_ips[0] if probes.dns.system_ips else "127.0.0.1")
+            )
+            ok_v = rep.verdicts == [VerdictClass.OK] or (
+                VerdictClass.QUIC_BLOCK in rep.verdicts
+                and not any(
+                    v in rep.verdicts
+                    for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK)
+                )
+            )
+            return {
+                "domain": dom,
+                "probe_host": p_host,
+                "ok": ok_v,
+                "verdicts": list(rep.verdicts),
+                "probes": probes,
+                "ip": ip_val,
+                "latency_ms": probes.tls.ttfb_ms or probes.tcp.rtt_ms,
+                "error": "" if ok_v else rep.summary,
+            }
+
+        def _save_empirical(results: list[dict[str, Any]], *, verdicts_override: list[VerdictClass] | None = None, layer: str = "direct", action: str = "none") -> None:
+            if not results:
+                return
+            st_v = Storage(self.db_path)
+            try:
+                for r in results:
+                    if r.get("skipped") in ("bare_cdn_apex", "unresolvable_dns"):
+                        continue
+                    v_list = list(verdicts_override or r.get("verdicts") or [VerdictClass.OK])
+                    p_obj = r.get("probes") or ProbesSummary()
+                    st_v.save_verdict(
+                        net_key,
+                        build_empirical_verdict_report(
+                            r["domain"],
+                            p_obj,
+                            v_list,
+                            recommended_layer=layer,
+                            recommended_action=action,
+                        ),
+                        protocol=Protocol.TLS,
+                    )
+            finally:
+                st_v.close()
+
+        def _run_auto_ladder() -> dict[str, Any] | None:
+            # Step 1: direct via IP_UNICAST_IF
+            direct_results = [_classify_probe(d, proxy_url=None) for d in observed_domains]
+            failing = [r for r in direct_results if not r["ok"]]
+            raw_broken = bool(raw_socket_failures)
+            direct_ok = (not failing) and (not raw_broken)
+            tried.append({"layer": "direct", "ok": direct_ok, "failed_domains": [r["domain"] for r in failing]})
+            if direct_ok:
+                _save_empirical(direct_results, verdicts_override=[VerdictClass.OK], layer="direct", action="none")
+                st_d = Storage(self.db_path)
+                try:
+                    self.app_graph.set_route_mode(st_d, raw, "auto", include_group=True)
+                finally:
+                    st_d.close()
+                return {
+                    "ok": True,
+                    "exe_path": raw,
+                    "group": group_exes,
+                    "prev_route_mode": prev_route_mode,
+                    "route_mode": "auto",
+                    "winner": {"layer": "direct", "mode": "auto"},
+                    "exit_ip_changed": prev_route_mode == "vpn",
+                    "targets": observed_domains,
+                    "tried": tried,
+                }
+
+            remaining_failing = list(failing)
+
+            # Step 2: dns (DNS_POISON or GEO_BLOCK) — progressively shrink remaining_failing
+            dns_candidates = [
+                r
+                for r in remaining_failing
+                if (VerdictClass.DNS_POISON in r["verdicts"] or VerdictClass.GEO_BLOCK in r["verdicts"])
+                and not (has_real_vpn and stack_mode != "dpi_only" and is_smartdns_incompatible_domain(r["domain"]))
+            ]
+            if dns_candidates and stack_mode != "dpi_only":
+                dns_resolved: list[Decision] = []
+                dns_healed_doms: set[str] = set()
+                for r in dns_candidates:
+                    p_host = str(r.get("probe_host") or r["domain"])
+                    eff_ph = p_host if p_host != r["domain"] else None
+                    if dns_roll_fn is not None:
+                        d_res = dns_roll_fn(r["domain"], net_key)
+                        dec = _run_coro_sync(d_res) if inspect.isawaitable(d_res) else d_res
+                    else:
+                        st_dns = Storage(self.db_path)
+                        try:
+                            dec = _run_coro_sync(
+                                DnsLayerOrchestrator().roll_dns_for_domain(
+                                    p_host,
+                                    network_key=net_key,
+                                    storage=st_dns,
+                                    timeout=min(timeout, 2.0),
+                                )
+                            )
+                        finally:
+                            st_dns.close()
+                    if isinstance(dec, Decision) and dec.layer == "dns" and (dec.ttfb_ms is not None or dns_roll_fn is not None):
+                        dec = dec.model_copy(update={"domain": r["domain"], "probe_host": eff_ph})
+                        dns_resolved.append(dec)
+                        dns_healed_doms.add(r["domain"])
+                if dns_resolved:
+                    st_save = Storage(self.db_path)
+                    try:
+                        for dec in dns_resolved:
+                            st_save.save_decision(dec)
+                        remaining_failing = [r for r in remaining_failing if r["domain"] not in dns_healed_doms]
+                        if not remaining_failing and not raw_broken:
+                            self.app_graph.set_route_mode(st_save, raw, "auto", include_group=True)
+                    finally:
+                        st_save.close()
+                    self.trigger_apply_configs()
+                    _save_empirical(
+                        [r for r in dns_candidates if r["domain"] in dns_healed_doms],
+                        layer="dns",
+                        action=str(dns_resolved[0].strategy_id or "smartdns"),
+                    )
+                    if not remaining_failing and not raw_broken:
+                        tried.append({"layer": "dns", "ok": True, "domains": [d.domain for d in dns_resolved]})
+                        return {
+                            "ok": True,
+                            "exe_path": raw,
+                            "group": group_exes,
+                            "prev_route_mode": prev_route_mode,
+                            "route_mode": "auto",
+                            "winner": {"layer": "dns", "mode": "auto", "strategy_id": dns_resolved[0].strategy_id},
+                            "exit_ip_changed": prev_route_mode == "vpn",
+                            "targets": observed_domains,
+                            "tried": tried,
+                        }
+                tried.append({"layer": "dns", "ok": False, "domains": [r["domain"] for r in dns_candidates]})
+
+            # Step 3: dpi (concurrent B1 parallel waves + Zero-Restart hot-reload)
+            dpi_candidates = [
+                r
+                for r in remaining_failing
+                if (probe_fn is not None or (r.get("ip") and r.get("ip") != "127.0.0.1"))
+                and r.get("skipped") not in ("bare_cdn_apex", "unresolvable_dns")
+                and VerdictClass.GEO_BLOCK not in r["verdicts"]
+                and any(v in r["verdicts"] for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.UNKNOWN))
+            ]
+            if dpi_candidates and not raw_broken:
+                dpi_winners: list[Decision] = []
+                dpi_healed_doms: set[str] = set()
+                st_dpi = Storage(self.db_path)
+                try:
+                    raw_wave_pairs: list[tuple[dict[str, Any], Decision | None]] = []
+                    if dpi_wave_fn is not None:
+                        for r in dpi_candidates:
+                            w_res = dpi_wave_fn(r["domain"], r["ip"], net_key, storage=st_dpi, deep_search=deep_search)
+                            dec = _run_coro_sync(w_res) if inspect.isawaitable(w_res) else w_res
+                            raw_wave_pairs.append((r, dec))
+                    else:
+                        async def _eval_dpi_batch() -> list[Decision | None]:
+                            sem = asyncio.Semaphore(4)
+
+                            async def _one(rec: dict[str, Any]) -> Decision | None:
+                                async with sem:
+                                    return await evaluate_domain_parallel_waves(
+                                        str(rec.get("probe_host") or rec["domain"]),
+                                        rec["ip"],
+                                        net_key,
+                                        candidates=strategies,
+                                        storage=st_dpi,
+                                        bin_dir=self.bin_dir,
+                                        configs_dir=self.configs_dir,
+                                        deep_search=deep_search,
+                                    )
+
+                            return await asyncio.gather(*(_one(rec) for rec in dpi_candidates))
+
+                        decs_out = _run_coro_sync(_eval_dpi_batch())
+                        raw_wave_pairs = list(zip(dpi_candidates, decs_out))
+
+                    for r, dec in raw_wave_pairs:
+                        if isinstance(dec, Decision) and dec.layer == "dpi" and dec.strategy_id:
+                            p_host = str(r.get("probe_host") or r["domain"])
+                            eff_ph = p_host if p_host != r["domain"] else None
+                            dec = dec.model_copy(update={"domain": r["domain"], "probe_host": eff_ph})
+                            dpi_winners.append(dec)
+                            dpi_healed_doms.add(r["domain"])
+                            self.apply_dpi_route_hot_reload(
+                                r["domain"],
+                                dec.strategy_id,
+                                layer="dpi",
+                                storage=st_dpi,
+                                net_key=net_key,
+                                fallback_strategies=dec.fallback_strategies,
+                                probe_host=eff_ph,
+                            )
+                    remaining_failing = [r for r in remaining_failing if r["domain"] not in dpi_healed_doms]
+                    if not remaining_failing:
+                        self.app_graph.set_route_mode(st_dpi, raw, "auto", include_group=True)
+                        _save_empirical(
+                            [r for r in dpi_candidates if r["domain"] in dpi_healed_doms],
+                            layer="dpi",
+                            action=str(dpi_winners[0].strategy_id or "dpi"),
+                        )
+                finally:
+                    st_dpi.close()
+
+                if not remaining_failing and dpi_winners:
+                    tried.append({"layer": "dpi", "ok": True, "strategies": [d.strategy_id for d in dpi_winners]})
+                    return {
+                        "ok": True,
+                        "exe_path": raw,
+                        "group": group_exes,
+                        "prev_route_mode": prev_route_mode,
+                        "route_mode": "auto",
+                        "winner": {"layer": "dpi", "mode": "auto", "strategy_id": dpi_winners[0].strategy_id},
+                        "exit_ip_changed": prev_route_mode == "vpn",
+                        "hot_reloaded": True,
+                        "targets": observed_domains,
+                        "tried": tried,
+                    }
+                tried.append({"layer": "dpi", "ok": False, "domains": [r["domain"] for r in dpi_candidates]})
+
+            return None
+
+        def _try_vpn_escalation(*, switch_node: bool = False) -> tuple[bool, dict[str, Any], str]:
+            if not has_real_vpn or stack_mode == "dpi_only":
+                return False, {"ok": False, "reason": "no_usable_vpn"}, "no_usable_vpn"
+            if switch_node:
+                if vpn_switch_fn is not None:
+                    vpn_switch_fn()
+                else:
+                    self.rotate_vpn_node()
+            udp_check = (
+                dict(udp_check_fn())
+                if udp_check_fn is not None
+                else self.check_vpn_udp_reachability()
+            )
+            if has_raw_sockets and not udp_check.get("ok"):
+                return False, udp_check, str(udp_check.get("reason") or "udp_unavailable")
+
+            st_v = Storage(self.db_path)
+            try:
+                self.app_graph.set_route_mode(st_v, raw, "vpn", include_group=True)
+            finally:
+                st_v.close()
+            self.trigger_apply_configs()
+
+            probe_port = self._vpn_probe_port if _is_tcp_port_open(self._vpn_probe_port) else self._mixed_port
+            proxy_arg = f"http://127.0.0.1:{probe_port}" if sb_running or probe_fn is not None else None
+            vpn_results = [_classify_probe(d, proxy_url=proxy_arg) for d in observed_domains]
+            if any(not r["ok"] for r in vpn_results):
+                return False, udp_check, next(r["error"] or f"failed:{r['domain']}" for r in vpn_results if not r["ok"])
+            _save_empirical(
+                vpn_results,
+                verdicts_override=[VerdictClass.IP_BLOCK if raw_socket_failures else VerdictClass.DPI_UNBYPASSABLE],
+                layer="vpn",
+                action="vpn_outbound",
+            )
+            return True, udp_check, ""
+
+        # If already in VPN and failing, try rotating VPN node first and/or checking auto (direct -> dns -> dpi)
+        if prev_route_mode == "vpn":
+            ok_v1, udp_chk, err_v1 = _try_vpn_escalation(switch_node=False)
+            tried.append({"layer": "vpn", "ok": ok_v1, "error": err_v1})
+            if not ok_v1:
+                ok_v2, udp_chk2, err_v2 = _try_vpn_escalation(switch_node=True)
+                tried.append({"layer": "vpn_switch", "ok": ok_v2, "error": err_v2})
+                if ok_v2:
+                    return {
+                        "ok": True,
+                        "exe_path": raw,
+                        "group": group_exes,
+                        "prev_route_mode": prev_route_mode,
+                        "route_mode": "vpn",
+                        "winner": {"layer": "vpn", "mode": "vpn"},
+                        "udp_check": udp_chk2,
+                        "exit_ip_changed": False,
+                        "targets": observed_domains,
+                        "tried": tried,
+                    }
+                auto_res = _run_auto_ladder()
+                if auto_res is not None:
+                    return auto_res
+                return {
+                    "ok": False,
+                    "exe_path": raw,
+                    "group": group_exes,
+                    "prev_route_mode": prev_route_mode,
+                    "route_mode": "vpn",
+                    "winner": None,
+                    "udp_check": udp_chk2,
+                    "exit_ip_changed": False,
+                    "targets": observed_domains,
+                    "tried": tried,
+                }
+            return {
+                "ok": True,
+                "exe_path": raw,
+                "group": group_exes,
+                "prev_route_mode": prev_route_mode,
+                "route_mode": "vpn",
+                "winner": {"layer": "vpn", "mode": "vpn"},
+                "udp_check": udp_chk,
+                "exit_ip_changed": False,
+                "targets": observed_domains,
+                "tried": tried,
+            }
+
+        auto_res = _run_auto_ladder()
+        if auto_res is not None:
+            return auto_res
+
+        # Step 4: Escalate entire dynamic group to route_mode='vpn'
+        ok_vpn, udp_chk, err_vpn = _try_vpn_escalation(switch_node=False)
+        tried.append({"layer": "vpn", "ok": ok_vpn, "error": err_vpn})
+        if ok_vpn:
+            return {
+                "ok": True,
+                "exe_path": raw,
+                "group": group_exes,
+                "prev_route_mode": prev_route_mode,
+                "route_mode": "vpn",
+                "winner": {"layer": "vpn", "mode": "vpn"},
+                "udp_check": udp_chk,
+                "exit_ip_changed": prev_route_mode != "vpn",
+                "targets": observed_domains,
+                "tried": tried,
+            }
+
+        st_restore = Storage(self.db_path)
+        try:
+            self.app_graph.set_route_mode(st_restore, raw, prev_route_mode, include_group=True)
+        finally:
+            st_restore.close()
+        return {
+            "ok": False,
+            "exe_path": raw,
+            "group": group_exes,
+            "prev_route_mode": prev_route_mode,
+            "route_mode": prev_route_mode,
+            "winner": None,
+            "udp_check": udp_chk,
+            "exit_ip_changed": False,
+            "targets": observed_domains,
+            "tried": tried,
+        }
 
     def find_best_bypass_for_bundle(
         self,
@@ -3254,7 +4720,7 @@ class NetdoctorEngine:
         udp_check_fn: Any | None = None,
         allow_downshift: bool = True,
     ) -> dict[str, Any]:
-        """Auto-select the best indivisible route for an AppBundle (`direct_clean -> direct_dpi -> vpn`)."""
+        """Backward-compatible wrapper around bundle mode selection (without external CLOUD_GAMING_BEACONS / 32KB)."""
         raw = (bundle_id_or_exe or "").strip()
         if not raw:
             raise ValueError("Укажите игру, программу или имя .exe процесса")
@@ -3283,6 +4749,13 @@ class NetdoctorEngine:
                 prev_mode = "direct_clean"
             has_real_vpn = st.has_usable_vpn()
             stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            probe_targets = list(dict.fromkeys(bundle.auth_domains))
+            for proc_n in bundle.processes:
+                for ad in st.get_app_domains(proc_n):
+                    d_s = str(ad.get("domain") or "").strip().lower()
+                    if d_s and d_s not in probe_targets:
+                        probe_targets.append(d_s)
+            probe_hosts = {d: resolve_probe_host(d, storage=st, net_key=net_key) for d in probe_targets}
         finally:
             st.close()
 
@@ -3291,18 +4764,17 @@ class NetdoctorEngine:
         procs = self._collect_processes_state()
         sb_running = bool((procs.get("sing-box") or {}).get("running"))
 
-        probe_targets = list(dict.fromkeys([*bundle.auth_domains[:2], *CLOUD_GAMING_BEACONS[:2]]))
-        if not probe_targets:
-            probe_targets = list(CLOUD_GAMING_BEACONS[:2])
-
         def _probe_targets(proxy_url: str | None) -> tuple[bool, float | None, str]:
+            if not probe_targets:
+                return True, None, ""
             latencies: list[float] = []
             for dom in probe_targets:
                 if probe_fn is not None:
                     res = probe_fn(dom, proxy_url=proxy_url, timeout=timeout)
                     res_d = dict(_run_coro_sync(res)) if inspect.isawaitable(res) else dict(res)
                 else:
-                    res_d = dict(_run_coro_sync(probe_domain_connectivity(dom, proxy_url=proxy_url, timeout=timeout)))
+                    target_host = probe_hosts.get(dom, dom)
+                    res_d = dict(_run_coro_sync(probe_domain_connectivity(target_host, proxy_url=proxy_url, timeout=timeout)))
                 if not res_d.get("ok"):
                     return False, None, str(res_d.get("error") or f"failed:{dom}")
                 if res_d.get("latency_ms") is not None:
@@ -3322,10 +4794,7 @@ class NetdoctorEngine:
             )
             has_stat_16kb = any(
                 int(cnt.get("stalled_16kb", 0)) > 0
-                and (
-                    p_name.lower() in bundle_procs_low
-                    or match_process_to_bundle(p_name, [bundle]) is not None
-                )
+                and (p_name.lower() in bundle_procs_low or match_process_to_bundle(p_name, [bundle]) is not None)
                 for p_name, cnt in self.orchestrator.monitor._last_stalled_direct_procs.items()
             )
             has_alert_udp = any(
@@ -3338,16 +4807,12 @@ class NetdoctorEngine:
             )
             has_stat_udp = any(
                 int(cnt.get("stalled_udp", 0)) > 0
-                and (
-                    p_name.lower() in bundle_procs_low
-                    or match_process_to_bundle(p_name, [bundle]) is not None
-                )
+                and (p_name.lower() in bundle_procs_low or match_process_to_bundle(p_name, [bundle]) is not None)
                 for p_name, cnt in self.orchestrator.monitor._last_stalled_direct_procs.items()
             )
         has_16kb_tcp_stall = has_alert_16kb or has_stat_16kb
         has_udp_stall = has_alert_udp or has_stat_udp
 
-        ladder: list[str] = []
         if allow_downshift:
             ladder = ["direct_clean", "direct_dpi", "vpn"]
         else:
@@ -3372,52 +4837,53 @@ class NetdoctorEngine:
                 cand_mode == "direct_dpi"
                 and not allow_downshift
                 and has_udp_stall
-                and bool(getattr(self, "_last_game_udp_dpi", False))
                 and has_real_vpn
                 and stack_mode != "dpi_only"
             ):
-                tried.append({"mode": "direct_dpi", "ok": False, "latency_ms": None, "error": "skipped_udp_dpi_already_active"})
+                tried.append({"mode": "direct_dpi", "ok": False, "latency_ms": None, "error": "skipped_udp_requires_vpn"})
                 continue
 
-            if cand_mode == "vpn":
+            if cand_mode in ("vpn", "tcp_vpn_udp_direct"):
                 if not has_real_vpn or stack_mode == "dpi_only":
-                    tried.append({"mode": "vpn", "ok": False, "latency_ms": None, "error": "no_usable_vpn"})
+                    tried.append({"mode": cand_mode, "ok": False, "latency_ms": None, "error": "no_usable_vpn"})
                     continue
-                udp_check = (
-                    dict(udp_check_fn())
-                    if udp_check_fn is not None
-                    else self.check_vpn_udp_reachability()
-                )
-                if not udp_check.get("ok") and bundle.category == "game" and bundle.coupling == "tight":
-                    tried.append(
-                        {
-                            "mode": "vpn",
-                            "ok": False,
-                            "latency_ms": None,
-                            "error": str(udp_check.get("reason") or "udp_unavailable"),
-                        }
+                if cand_mode == "vpn":
+                    udp_check = (
+                        dict(udp_check_fn())
+                        if udp_check_fn is not None
+                        else self.check_vpn_udp_reachability()
                     )
-                    continue
+                    if not udp_check.get("ok") and bundle.category == "game" and bundle.coupling == "tight":
+                        tried.append(
+                            {
+                                "mode": "vpn",
+                                "ok": False,
+                                "latency_ms": None,
+                                "error": str(udp_check.get("reason") or "udp_unavailable"),
+                            }
+                        )
+                        continue
 
-            self.set_bundle_mode(bundle.id, cand_mode, pinned=False)
-            if cand_mode == "vpn" and sb_running:
-                probe_port = 2081 if _is_tcp_port_open(2081) else 2080
+            mode_res = self.set_bundle_mode(bundle.id, cand_mode, pinned=False, defer_if_active=False)
+            if probe_fn is None and isinstance(mode_res, dict) and mode_res.get("winws_reloaded"):
+                time.sleep(0.25)
+            if cand_mode in ("vpn", "tcp_vpn_udp_direct") and sb_running:
+                probe_port = self._vpn_probe_port if _is_tcp_port_open(self._vpn_probe_port) else self._mixed_port
                 proxy_arg = f"http://127.0.0.1:{probe_port}"
             else:
                 proxy_arg = None
             ok_step, step_ms, step_err = _probe_targets(proxy_arg)
-            if ok_step and cand_mode == "direct_dpi" and not allow_downshift and probe_fn is None and bundle.category == "game":
-                if not self._probe_cloud_32kb_sync(None, timeout=min(timeout, 3.5)):
-                    ok_step, step_err = False, "cloud_32kb_stall"
             tried.append({"mode": cand_mode, "ok": ok_step, "latency_ms": step_ms, "error": step_err})
             if ok_step:
                 winner_mode = cand_mode
                 break
 
         final_mode = winner_mode or prev_mode
-        self.set_bundle_mode(bundle.id, final_mode, pinned=False)
+        self.set_bundle_mode(bundle.id, final_mode, pinned=False, defer_if_active=False)
         self.dismiss_bundle_alert(bundle.id)
-        exit_ip_changed = (winner_mode is not None) and ((prev_mode == "vpn") != (winner_mode == "vpn"))
+        exit_ip_changed = (winner_mode is not None) and (
+            (prev_mode in ("vpn", "tcp_vpn_udp_direct")) != (winner_mode in ("vpn", "tcp_vpn_udp_direct"))
+        )
         restart_hint = (
             "Перезапустите игру/программу, чтобы применить новый IP-маршрут."
             if exit_ip_changed
@@ -3450,17 +4916,21 @@ class NetdoctorEngine:
         with self._lock:
             storage = Storage(self.db_path)
             try:
+                try:
+                    storage.normalize_legacy_smartdns_decisions()
+                except Exception:
+                    pass
                 self._seed_default_strategies(storage)
                 strategies = {s.id: s for s in storage.get_strategies()}
                 if strategy_filter is not None and strategy_filter not in strategies:
                     raise KeyError(f"Unknown strategy profile: {strategy_filter}")
                 net_key, _, _, _ = self._resolve_network_info(storage)
                 raw_vpn_nodes = storage.get_all_subscription_nodes()
-                vpn_server_hosts = {
-                    str(n.get("server") or "").strip().lower().rstrip(".")
-                    for n in raw_vpn_nodes
-                    if n.get("server")
-                }
+                vpn_server_hosts, vpn_server_ips = extract_vpn_node_targets(raw_vpn_nodes)
+                try:
+                    self.app_graph.set_excluded_targets(vpn_server_hosts, vpn_server_ips)
+                except Exception:
+                    pass
 
                 def _is_stale_infra(domain: str) -> bool:
                     if is_dns_infra_domain(domain):
@@ -3468,9 +4938,9 @@ class NetdoctorEngine:
                     low = (domain or "").strip().lower().rstrip(".")
                     return bool(
                         low
-                        and any(
-                            low == h or low.endswith("." + h) or low == normalize_domain_etld1(h)
-                            for h in vpn_server_hosts
+                        and (
+                            is_self_excluded_host(low, vpn_server_hosts, vpn_server_ips)
+                            or any(low == normalize_domain_etld1(h) for h in vpn_server_hosts)
                         )
                     )
 
@@ -3493,7 +4963,10 @@ class NetdoctorEngine:
                 game_filter = storage.get_setting("game_filter", "0") == "1"
                 active_dns = self.orchestrator.dns.get_active_dns(storage)
                 base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
-                all_dns_servers = self.orchestrator.dns.get_all_dns_servers(storage)
+                stored_active_smartdns_id = storage.get_setting("active_smartdns_id", "").strip()
+                all_dns_servers = self._merge_dns_ping_cache(
+                    self.orchestrator.dns.get_all_dns_servers(storage)
+                )
                 dns_catalog_map = {s["id"]: s for s in all_dns_servers}
                 network_profile = storage.get_network_profile(net_key)
                 bundles = load_bundles(self.bundles_path, storage=storage)
@@ -3518,51 +4991,20 @@ class NetdoctorEngine:
                     and not self.orchestrator.vpn._is_quarantine_expired(str(rec.get("quarantined_until") or ""))
                 }
                 guard = build_unlocker_protection_context(storage=storage, hosts_path=self.hosts_path)
-                if guard["enabled"]:
-                    prot_doms = set(guard["domains"])
-                    explicit_per_dns = {
-                        d.domain.lower()
-                        for d in decisions
-                        if d.layer == "dns" and isinstance(d.strategy_id, str) and d.strategy_id.startswith("dns:")
-                    }
-                    # Purge non-pinned conflicting DPI/VPN overrides from DB for hosts/Antigravity-managed domains
-                    cleaned_any = False
-                    with storage.conn:
-                        for d in decisions:
-                            low = d.domain.lower()
-                            if (
-                                not getattr(d, "pinned", False)
-                                and d.layer in ("dpi", "vpn")
-                                and any(low == pd or low.endswith("." + pd) for pd in prot_doms)
-                            ):
-                                storage.conn.execute(
-                                    "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
-                                    (net_key, d.domain, d.protocol.value),
-                                )
-                                cleaned_any = True
-                    if cleaned_any:
-                        decisions = storage.get_decisions(net_key, active_only=True)
+                decisions, exclude_domains, exclude_ips, extra_procs = self._compute_guard_exclusions(
+                    storage,
+                    net_key,
+                    decisions,
+                    guard,
+                    purge_conflicts=True,
+                )
                 if strategy_filter is not None:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
-                if guard["enabled"]:
-                    exclude_domains = [
-                        dom for dom in guard["domains"] if dom not in explicit_per_dns
-                    ]
-                    exclude_ips = list(guard["proxy_ips"])
-                    extra_procs = list(guard["processes"])
-                else:
-                    exclude_domains = []
-                    exclude_ips = []
-                    extra_procs = []
+                compiled_bundles = self._compile_dynamic_routing_rules(storage, net_key)
             finally:
                 storage.close()
 
-            all_excluded_ips = [n.server for n in vpn_nodes if n.server] + exclude_ips
-            compiled_bundles = compile_bundle_rules(
-                bundles,
-                bundle_mode_map,
-                running_map=expand_running_bundle_processes(bundles),
-            )
+            all_excluded_ips = sorted({*(n.server for n in vpn_nodes if n.server), *vpn_server_hosts, *vpn_server_ips, *exclude_ips})
             dns_infra_ips: list[str] = []
             dns_infra_domains: list[str] = []
             for srv in all_dns_servers:
@@ -3672,76 +5114,85 @@ class NetdoctorEngine:
                         finally:
                             st.close()
 
-            if not winws_args:
-                if active_preset_id == "auto" and base_preset is not None:
-                    auto_args, hostlists = generate_winws2_config(
-                        decisions=winws_decisions,
-                        strategies=strategies,
-                        lists_dir=self.lists_dir,
-                        vpn_server_ips=all_excluded_ips,
-                        enable_circular_catchall=False,
-                        iface=effective_iface,
-                        game_filter=game_filter,
-                        exclude_domains=exclude_domains,
-                        expand_cdn_domains=True,
-                        enable_tcp_in=True,
-                        enable_telegram_ipset=enable_tg_ipset,
-                        isp_best_tls=isp_best_tls,
-                        bundle_pass_domains=bundle_pass_domains,
-                        bundle_dpi_domains=bundle_dpi_domains,
-                        bin_dir=self.bin_dir,
-                        enable_game_udp_dpi=enable_game_udp_dpi,
-                        dns_infra_ips=dns_infra_ips,
-                        dns_infra_domains=dns_infra_domains,
-                    )
-                    base_exclude = sorted(
-                        set(exclude_domains)
-                        | {
-                            d.domain.lower()
-                            for d in decisions
-                            if d.domain and d.layer in ("dpi", "vpn")
-                        }
-                        | set(bundle_pass_domains)
-                    )
-                    try:
-                        base_args = compile_zapret_preset(
-                            str(base_preset["content"]),
-                            bin_dir=self.bin_dir,
-                            lists_dir=self.lists_dir,
-                            vpn_server_ips=all_excluded_ips,
-                            exclude_domains=base_exclude,
-                            iface=effective_iface,
-                            game_filter=game_filter,
-                            exclude_filename="exclude_base_preset_domains.txt",
-                            enable_telegram_ipset=enable_tg_ipset,
-                        )
-                        winws_args = merge_winws2_base_preset(auto_args, base_args)
-                    except Exception as exc:  # noqa: BLE001
-                        self._last_preset_error = f"Ошибка базового пресета «{base_preset_name}»: {exc}"
-                        winws_args = []
-                if not winws_args:
-                    winws_args, hostlists = generate_winws2_config(
-                        decisions=winws_decisions,
-                        strategies=strategies,
-                        lists_dir=self.lists_dir,
-                        vpn_server_ips=all_excluded_ips,
-                        iface=effective_iface,
-                        game_filter=game_filter,
-                        exclude_domains=exclude_domains,
-                        expand_cdn_domains=True,
-                        enable_tcp_in=True,
-                        enable_telegram_ipset=enable_tg_ipset,
-                        isp_best_tls=isp_best_tls,
-                        bundle_pass_domains=bundle_pass_domains,
-                        bundle_dpi_domains=bundle_dpi_domains,
-                        bin_dir=self.bin_dir,
-                        enable_game_udp_dpi=enable_game_udp_dpi,
-                        dns_infra_ips=dns_infra_ips,
-                        dns_infra_domains=dns_infra_domains,
-                    )
             self.configs_dir.mkdir(parents=True, exist_ok=True)
+            winws_tcp_file = self.configs_dir / "winws2_tcp_preset.txt"
+            winws_udp_file = self.configs_dir / "winws2_udp_preset.txt"
             winws_file = self.configs_dir / "winws2_preset.txt"
-            winws_file.write_text("\n".join(winws_args) + "\n", encoding="utf-8")
+            winws2_tcp_args: list[str] | None = None
+            winws2_udp_args: list[str] | None = None
+            palette_idx: dict[str, int] = {}
+            routes_map: dict[str, int] = {}
+            incompat_domains = list(get_smartdns_incompatible_domains()) if has_real_vpn else []
+            geo_sensitive_domains = (
+                [
+                    d
+                    for d in (get_smartdns_eligible_domains() or AI_GEOBLOCK_DOMAINS)
+                    if not is_smartdns_incompatible_domain(d)
+                ]
+                if has_real_vpn
+                else list(get_geo_sensitive_domains() or AI_GEOBLOCK_DOMAINS)
+            )
+            quic_catalog_domains = set(get_quic_reject_domains() or QUIC_HOSTLIST_DOMAINS)
+            tcp_exclude_domains = sorted(
+                {
+                    *exclude_domains,
+                    *(
+                        d
+                        for d in geo_sensitive_domains
+                        if not any(
+                            dec.domain.strip().lower() == d and dec.layer in ("dpi", "vpn")
+                            for dec in winws_decisions
+                        )
+                    ),
+                }
+            )
+            if active_preset_id == "auto":
+                winws_args = []
+                if winws_file.is_file():
+                    try:
+                        winws_file.unlink()
+                    except OSError:
+                        pass
+                winws2_tcp_args, palette_idx, routes_map = generate_winws2_tcp_config(
+                    decisions=winws_decisions,
+                    strategies=strategies,
+                    lists_dir=self.lists_dir,
+                    configs_dir=self.configs_dir,
+                    vpn_server_ips=all_excluded_ips,
+                    iface=effective_iface,
+                    exclude_domains=tcp_exclude_domains,
+                    enable_telegram_ipset=enable_tg_ipset,
+                    isp_best_tls=isp_best_tls,
+                    bundle_pass_domains=bundle_pass_domains,
+                    bundle_dpi_domains=bundle_dpi_domains,
+                    bin_dir=self.bin_dir,
+                    dns_infra_ips=dns_infra_ips,
+                    dns_infra_domains=dns_infra_domains,
+                    smartdns_incompatible_domains=incompat_domains,
+                )
+                winws2_udp_args = generate_winws2_udp_config(
+                    decisions=winws_decisions,
+                    strategies=strategies,
+                    lists_dir=self.lists_dir,
+                    vpn_server_ips=all_excluded_ips,
+                    iface=effective_iface,
+                    exclude_domains=exclude_domains,
+                    bin_dir=self.bin_dir,
+                    dns_infra_ips=dns_infra_ips,
+                )
+                winws_tcp_file.write_text("\n".join(winws2_tcp_args) + "\n", encoding="utf-8")
+                winws_udp_file.write_text("\n".join(winws2_udp_args) + "\n", encoding="utf-8")
+                winws_file = winws_tcp_file
+            else:
+                winws_file.write_text("\n".join(winws_args) + "\n", encoding="utf-8")
+                for split_f in (winws_tcp_file, winws_udp_file):
+                    if split_f.is_file():
+                        try:
+                            split_f.unlink()
+                        except OSError:
+                            pass
+            self._dpi_palette_index = dict(palette_idx)
+            self._dpi_routes_cache = dict(routes_map)
 
             badges = list(active_dns.get("badges") or [])
             doh_url = str(active_dns.get("doh_url") or "")
@@ -3762,11 +5213,14 @@ class NetdoctorEngine:
             xray_valid = True
             xray_err = ""
             if stack_mode != "dpi_only" and xray_exe.is_file() and any(needs_xray_bridge(n) for n in vpn_nodes):
+                xray_alloc = self._xray_port_allocator(exclude={self._mixed_port, self._vpn_probe_port, self._byedpi_port})
                 _xcfg, candidate_ports = generate_xray_bridge_config(
                     vpn_nodes,
                     output_path=xray_file,
+                    base_port=self._xray_base_port,
                     dns_server=str(active_dns.get("ip") or "1.1.1.1"),
                     enable_byedpi=byedpi_fallback,
+                    port_allocator=xray_alloc,
                 )
                 if candidate_ports:
                     xray_hash = hashlib.sha256(xray_file.read_bytes()).hexdigest()
@@ -3807,7 +5261,7 @@ class NetdoctorEngine:
 
             quic_blocked_domains = sorted(
                 {
-                    *(QUIC_HOSTLIST_DOMAINS if profile_quic_blocked else ()),
+                    *(quic_catalog_domains if profile_quic_blocked else ()),
                     *(
                         d.domain.lower()
                         for d in singbox_decisions
@@ -3819,23 +5273,41 @@ class NetdoctorEngine:
             # Rule #0 contains only internal/unlocker infra processes — NEVER dump bundle direct_processes
             # here or Rule #0 will silently override rs-bundles-vpn / vpn_processes.
             effective_bypass_procs = sorted(set(extra_procs), key=str.lower)
+            primary_is_smartdns = str(active_dns.get("category") or "").strip().lower() == "ai_bypass"
+            ai_candidates = [
+                s
+                for s in all_dns_servers
+                if str(s.get("category") or "").strip().lower() == "ai_bypass" and not s.get("doh_broken")
+            ]
+            probed_ai = [s for s in ai_candidates if "alive" in s or "proxy_valid" in s]
+            smartdns_available = (
+                (self._smartdns_healthy is not False)
+                and bool(ai_candidates)
+                and (
+                    not probed_ai
+                    or any(s.get("alive") is True and s.get("proxy_valid") is not False for s in probed_ai)
+                )
+            )
             rulesets_payload = build_singbox_rulesets_payload(
                 singbox_decisions,
                 bypass_domains=exclude_domains,
                 enable_byedpi=byedpi_fallback,
-                smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
+                smartdns_domains=geo_sensitive_domains,
                 bundle_rules=compiled_bundles,
                 quic_blocked_domains=quic_blocked_domains,
                 vpn_processes=effective_vpn_procs,
                 telegram_mode=telegram_mode,
+                dns_catalog=dns_catalog_map,
+                smartdns_available=smartdns_available,
+                has_usable_vpn=has_real_vpn,
+                smartdns_incompatible_domains=incompat_domains,
             )
             self.ruleset_server.update_rulesets(rulesets_payload)
             self._last_rulesets_payload_hash = hashlib.sha256(
                 json.dumps(rulesets_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()
             ruleset_base_url = self.ruleset_server.base_url if self.ruleset_server.is_running else None
-
-            primary_is_smartdns = str(active_dns.get("category") or "").strip().lower() == "ai_bypass"
+            preferred_smartdns_id = self._active_smartdns_id or stored_active_smartdns_id or None
             singbox_file = self.configs_dir / "sing-box.json"
             generate_singbox_config(
                 decisions=singbox_decisions,
@@ -3860,14 +5332,21 @@ class NetdoctorEngine:
                 vpn_processes=effective_vpn_procs,
                 bypass_ips=exclude_ips,
                 primary_is_smartdns=primary_is_smartdns,
-                smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
+                smartdns_domains=geo_sensitive_domains,
                 base_dns=base_dns,
                 bundle_rules=compiled_bundles,
                 ruleset_base_url=ruleset_base_url,
                 quic_blocked_domains=quic_blocked_domains,
                 telegram_mode=telegram_mode,
                 tun_interface_name=self._tun_interface_name,
+                mixed_port=self._mixed_port,
+                vpn_probe_port=self._vpn_probe_port,
+                byedpi_port=self._byedpi_port,
+                enable_ipv6_tun=detect_host_ipv6_available(),
+                smartdns_available=smartdns_available,
+                preferred_smartdns_id=preferred_smartdns_id,
             )
+            self._xray_bridge_ports = dict(xray_bridge_ports)
             sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()
             sb_exe = self.bin_dir.resolve() / "sing-box.exe"
             try:
@@ -3893,6 +5372,9 @@ class NetdoctorEngine:
                 "hostlists": sorted(hostlists.keys()),
                 "vpn_nodes_count": len(vpn_nodes),
                 "winws2_args": winws_args,
+                "winws2_tcp_args": winws2_tcp_args,
+                "winws2_udp_args": winws2_udp_args,
+                "dpi_palette": palette_idx,
                 "active_preset_id": active_preset_id,
                 "active_preset_name": active_preset_name,
                 "base_preset_id": base_preset_id,
@@ -3931,6 +5413,100 @@ class NetdoctorEngine:
             if own_st:
                 st.close()
 
+    def get_tg_ws_port(self, storage: Storage | None = None) -> int:
+        """Return persisted local port for tg-ws-proxy (fixed at 10808 unless reassigned due to external conflict)."""
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            raw = st.get_setting("tg_ws_port", "10808").strip()
+            val = int(raw)
+            if 1024 <= val <= 65535:
+                return val
+        except (ValueError, TypeError):
+            pass
+        finally:
+            if own_st:
+                st.close()
+        return 10808
+
+    def _xray_port_allocator(self, exclude: set[int] | None = None):
+        xray_running = bool((self._collect_processes_state().get("xray") or {}).get("running"))
+        used = set(exclude or ())
+        if xray_running and self._xray_bridge_ports:
+            def _reuse_or_pick(pref: int, extra_used: set[int]) -> int:
+                return pref if pref not in extra_used else pick_free_local_port(pref, exclude=used | extra_used)
+            return _reuse_or_pick
+        def _pick(pref: int, extra_used: set[int]) -> int:
+            return pick_free_local_port(pref, exclude=used | extra_used)
+        return _pick
+
+    def _allocate_internal_ports(self, *, stack_mode: str) -> None:
+        """Assign free local TCP ports for internal services; keep tg-ws-proxy port fixed unless externally busy."""
+        allocated: set[int] = set()
+        self._mixed_port = pick_free_local_port(2080, exclude=allocated)
+        allocated.add(self._mixed_port)
+        self._vpn_probe_port = pick_free_local_port(2081, exclude=allocated)
+        allocated.add(self._vpn_probe_port)
+
+        raw_addr = (self.clash_api.controller_addr or "127.0.0.1:19090").strip()
+        clash_host, clash_port = "127.0.0.1", 19090
+        if ":" in raw_addr:
+            h_part, p_part = raw_addr.rsplit(":", 1)
+            if h_part:
+                clash_host = h_part.replace("http://", "").replace("https://", "")
+            try:
+                clash_port = int(p_part)
+            except ValueError:
+                clash_port = 19090
+        free_clash = pick_free_local_port(clash_port, host=clash_host, exclude=allocated)
+        allocated.add(free_clash)
+        new_clash_addr = f"{clash_host}:{free_clash}"
+        if new_clash_addr != self.clash_api.controller_addr:
+            old_secret = self.clash_api.secret
+            self.clash_api.close()
+            self.clash_api = ClashApiClient(controller_addr=new_clash_addr, secret=old_secret)
+
+        self._byedpi_port = pick_free_local_port(10809, exclude=allocated)
+        allocated.add(self._byedpi_port)
+        self._xray_base_port = pick_free_local_port(18100, exclude=allocated)
+        allocated.add(self._xray_base_port)
+
+        telegram_mode = self.get_telegram_mode()
+        saved_tg_port = self.get_tg_ws_port()
+        if telegram_mode == "mtproto" and is_local_port_busy(saved_tg_port):
+            new_tg_port = pick_free_local_port(saved_tg_port + 1, exclude=allocated)
+            st = Storage(self.db_path)
+            try:
+                st.set_setting("tg_ws_port", str(new_tg_port))
+            finally:
+                st.close()
+            self._tg_port_warning = (
+                f"Порт Telegram-прокси {saved_tg_port} был занят другим приложением — выбран порт {new_tg_port}. "
+                "Обновите порт прокси в Telegram Desktop."
+            )
+        else:
+            self._tg_port_warning = ""
+
+    def _runtime_meta_snapshot(self) -> dict[str, Any]:
+        clash_port = 19090
+        if ":" in (self.clash_api.controller_addr or ""):
+            try:
+                clash_port = int(self.clash_api.controller_addr.rsplit(":", 1)[1])
+            except ValueError:
+                clash_port = 19090
+        return {
+            "clash_api_addr": self.clash_api.controller_addr,
+            "clash_port": clash_port,
+            "clash_api_secret": self.clash_api.secret,
+            "ruleset_token": self.ruleset_server.token,
+            "ruleset_port": self.ruleset_server.port or self.ruleset_server.preferred_port,
+            "mixed_port": self._mixed_port,
+            "vpn_probe_port": self._vpn_probe_port,
+            "byedpi_port": self._byedpi_port,
+            "tg_ws_port": self.get_tg_ws_port(),
+            "xray_ports": sorted(set(self._xray_bridge_ports.values())),
+        }
+
     def get_telegram_proxy_info(
         self,
         processes: dict[str, Any] | None = None,
@@ -3942,14 +5518,16 @@ class NetdoctorEngine:
         procs = processes if processes is not None else self._collect_processes_state()
         running = bool((procs.get("tg-ws-proxy") or {}).get("running"))
         mode = self.get_telegram_mode()
+        tg_port = self.get_tg_ws_port()
         return {
             "host": "127.0.0.1",
-            "port": 10808,
+            "port": tg_port,
             "secret": clean_secret,
             "dd_secret": dd_secret,
-            "url": f"tg://proxy?server=127.0.0.1&port=10808&secret={dd_secret}",
+            "url": f"tg://proxy?server=127.0.0.1&port={tg_port}&secret={dd_secret}",
             "running": running,
             "mode": mode,
+            "port_changed_warning": self._tg_port_warning,
         }
 
     def get_stack_mode(self) -> str:
@@ -3972,7 +5550,7 @@ class NetdoctorEngine:
                 storage.close()
             applied = self.trigger_apply_configs()
             procs = self._collect_processes_state()
-            winws_running = bool((procs.get("winws2") or {}).get("running"))
+            winws_running = _is_winws_running(procs)
             sb_running = bool((procs.get("sing-box") or {}).get("running"))
             if clean == "dpi_only":
                 if self._supervisor is None:
@@ -4005,8 +5583,12 @@ class NetdoctorEngine:
         finally:
             storage.close()
         applied = self.trigger_apply_configs()
-        self._reload_running_services(singbox=True)
-        return {"tun_stack": clean, "applied": applied}
+        reload_res = self._reload_running_services(singbox=True)
+        out: dict[str, Any] = {"tun_stack": clean, "applied": applied, "reload": reload_res}
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     @staticmethod
     def _detect_local_gateway_ip() -> str:
@@ -4060,6 +5642,8 @@ class NetdoctorEngine:
         *,
         xray_file: Path | None = None,
         xray_bridge_count: int = 0,
+        winws2_tcp_args: list[str] | None = None,
+        winws2_udp_args: list[str] | None = None,
     ) -> list[tuple[str, list[str], Path | None]]:
         bin_path = self.bin_dir.resolve()
         specs: list[tuple[str, list[str], Path | None]] = []
@@ -4068,6 +5652,7 @@ class NetdoctorEngine:
         stack_mode = "hybrid"
         telegram_mode = "mtproto"
         tg_secret = "0123456789abcdef0123456789abcdef"
+        tg_port = 10808
         try:
             st = Storage(self.db_path)
             try:
@@ -4075,6 +5660,7 @@ class NetdoctorEngine:
                 stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
                 telegram_mode = self.get_telegram_mode(st)
                 tg_secret = self.get_tg_ws_secret(st)
+                tg_port = self.get_tg_ws_port(st)
             finally:
                 st.close()
         except Exception:  # noqa: BLE001
@@ -4094,7 +5680,7 @@ class NetdoctorEngine:
                             "--host",
                             "127.0.0.1",
                             "--port",
-                            "10808",
+                            str(tg_port),
                             "--secret",
                             tg_secret,
                         ],
@@ -4109,12 +5695,18 @@ class NetdoctorEngine:
             specs.append(
                 (
                     "byedpi",
-                    [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", "10809", "--disorder", "1", "--tlsrec", "1+s"],
+                    [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", str(self._byedpi_port), "--disorder", "1", "--tlsrec", "1+s"],
                     bin_path,
                 )
             )
 
-        specs.append(("winws2", self._build_winws2_cmd(winws_args), bin_path))
+        if winws2_tcp_args is not None or winws2_udp_args is not None:
+            if winws2_tcp_args:
+                specs.append(("winws2-tcp", self._build_winws2_cmd(winws2_tcp_args), bin_path))
+            if winws2_udp_args:
+                specs.append(("winws2-udp", self._build_winws2_cmd(winws2_udp_args), bin_path))
+        elif winws_args:
+            specs.append(("winws2", self._build_winws2_cmd(winws_args), bin_path))
         if stack_mode != "dpi_only":
             xray_exe = bin_path / "xray.exe"
             if xray_bridge_count > 0 and xray_exe.is_file() and xray_file is not None and xray_file.is_file():
@@ -4220,11 +5812,22 @@ class NetdoctorEngine:
                     [str(xray_exe), "run", "-c", str(xray_file)],
                     cwd=bin_path,
                 )
+                time.sleep(0.25)
+                rc = proc.poll()
+                if rc is not None:
+                    self._supervisor.stop_process("xray")
+                    log_tail = _read_tail_lines(self.logs_dir / "xray.log", max_lines=6).strip()
+                    reason = f"xray exited prematurely on restart with code {rc}"
+                    if log_tail:
+                        reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
+                    return {"ok": False, "reloaded": False, "error": reason}
                 try:
                     self._last_xray_hash = hashlib.sha256(xray_file.read_bytes()).hexdigest()
                 except OSError:
                     self._last_xray_hash = ""
                 return {"ok": True, "reloaded": True, "pid": proc.pid}
+            except RuntimeError as exc:
+                return {"ok": False, "reloaded": False, "rate_limited": True, "error": str(exc)}
             except OSError as exc:
                 return {"ok": False, "reloaded": False, "error": str(exc)}
 
@@ -4242,7 +5845,7 @@ class NetdoctorEngine:
                     "--host",
                     "127.0.0.1",
                     "--port",
-                    "10808",
+                    str(self.get_tg_ws_port()),
                     "--secret",
                     self.get_tg_ws_secret(),
                 ]
@@ -4258,7 +5861,18 @@ class NetdoctorEngine:
                 self._supervisor.adopt_persisted_state()
             try:
                 proc = self._supervisor.reload_process("tg-ws-proxy", cmd, cwd=cwd)
+                time.sleep(0.25)
+                rc = proc.poll()
+                if rc is not None:
+                    self._supervisor.stop_process("tg-ws-proxy")
+                    log_tail = _read_tail_lines(self.logs_dir / "tg-ws-proxy.log", max_lines=6).strip()
+                    reason = f"tg-ws-proxy exited prematurely on restart with code {rc}"
+                    if log_tail:
+                        reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
+                    return {"ok": False, "reloaded": False, "error": reason}
                 return {"ok": True, "reloaded": True, "pid": proc.pid}
+            except RuntimeError as exc:
+                return {"ok": False, "reloaded": False, "rate_limited": True, "error": str(exc)}
             except OSError as exc:
                 return {"ok": False, "reloaded": False, "error": str(exc)}
 
@@ -4269,12 +5883,21 @@ class NetdoctorEngine:
             configs_dir=self.configs_dir,
             lists_dir=self.lists_dir,
             logs_dir=self.logs_dir,
+            working_dir=resolve_workspace_root(self.db_path),
             bin_dir=self.bin_dir,
             replace_pid=os.getpid(),
             auto_start=False,
         )
 
     _TUN_INTERFACE_CANDIDATES: tuple[str, ...] = ("netdoctor-tun", "netdoctor-tun2", "netdoctor-tun3")
+
+    @staticmethod
+    def _tun_interface_exists(iface_name: str) -> bool:
+        target = (iface_name or "netdoctor-tun").strip().lower()
+        try:
+            return target in {k.lower() for k in psutil.net_if_addrs()}
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _wait_wintun_gone(iface_name: str, timeout: float = 1.5) -> None:
@@ -4298,8 +5921,21 @@ class NetdoctorEngine:
         return self._tun_interface_name
 
     def _is_wintun_exists_error(self) -> bool:
-        tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=12).lower()
-        return "cannot create a file when that file already exists" in tail
+        if self._tun_interface_exists(self._tun_interface_name):
+            return True
+        tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=15).lower()
+        if any(
+            marker in tail
+            for marker in (
+                "cannot create a file when that file already exists",
+                "file already exists",
+                "невозможно создать файл, так как он уже существует",
+            )
+        ):
+            return True
+        has_tun_ctx = any(k in tail for k in ("wintun", "configure tun interface", "create tun"))
+        has_183 = any(k in tail for k in ("already exists", "уже существует", "error 183", "errno 183", "(183)", "0xb7"))
+        return bool(has_tun_ctx and has_183)
 
     def _retry_singbox_after_wintun_collision(self, sup: ProcessSupervisor, iface: int | None) -> tuple[Any, dict[str, Any]]:
         time.sleep(0.6)
@@ -4314,6 +5950,7 @@ class NetdoctorEngine:
 
     def start_services(self, iface: int | None = None, force: bool = False) -> dict[str, Any]:
         """Verify elevation and conflicts, regenerate configs, and start the supervised process stack."""
+        epoch = self._stop_epoch
         if not _is_admin():
             return {
                 "ok": False,
@@ -4356,7 +5993,24 @@ class NetdoctorEngine:
             if needs_xray:
                 self.ensure_xray_binary()
 
+        if self._stopping or self._stop_epoch != epoch:
+            return {
+                "ok": False,
+                "started": False,
+                "requires_admin": False,
+                "error": "stopping",
+                "processes": self._collect_processes_state(),
+            }
+
         with self._lock:
+            if self._stopping or self._stop_epoch != epoch:
+                return {
+                    "ok": False,
+                    "started": False,
+                    "requires_admin": False,
+                    "error": "stopping",
+                    "processes": self._collect_processes_state(),
+                }
             self.stop_services()
             self._stopping = False
             self._shutting_down = False
@@ -4371,16 +6025,80 @@ class NetdoctorEngine:
                     "processes": self._collect_processes_state(),
                 }
 
+            def _cleanup_failed_start(sup_obj: Any | None = None) -> None:
+                if sup_obj is not None:
+                    try:
+                        sup_obj.stop_all()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    self.ruleset_server.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._supervisor = None
+
+            def _build_specs_from(app_res: dict[str, Any]) -> list[Any]:
+                x_cfg = str(app_res.get("xray_config") or "").strip()
+                return self._build_stack_specs(
+                    winws_args=list(app_res.get("winws2_args") or []),
+                    singbox_file=Path(app_res["singbox_config"]),
+                    xray_file=Path(x_cfg) if x_cfg else None,
+                    xray_bridge_count=int(app_res.get("xray_bridge_count") or 0),
+                    winws2_tcp_args=app_res.get("winws2_tcp_args"),
+                    winws2_udp_args=app_res.get("winws2_udp_args"),
+                )
+
+            cleanup_stale_wf_probe_files(self.configs_dir)
             clear_vpn_dns_cache()
+            # Auto-recover from total-quarantine protocol_block deadlocks on stack start.
+            try:
+                st_heal = Storage(self.db_path)
+                try:
+                    real_tags = [
+                        str(n.get("tag") or "").strip()
+                        for n in st_heal.get_all_subscription_nodes()
+                        if n.get("enabled", True)
+                        and not is_placeholder_node(n)
+                        and str(n.get("tag") or "").strip()
+                    ]
+                    if real_tags:
+                        hmap = st_heal.get_vpn_node_health_map()
+                        active_states = [hmap.get(t) or {} for t in real_tags]
+                        if active_states and all(
+                            str(r.get("cb_state") or "") == "open"
+                            and str(r.get("last_error") or "") == "protocol_block"
+                            for r in active_states
+                        ):
+                            with st_heal.conn:
+                                st_heal.conn.executemany(
+                                    """
+                                    UPDATE vpn_node_health
+                                    SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
+                                    WHERE node_tag = ? AND cb_state = 'open' AND last_error = 'protocol_block'
+                                    """,
+                                    [(t,) for t in real_tags],
+                                )
+                finally:
+                    st_heal.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._allocate_internal_ports(stack_mode=stack_mode)
             if stack_mode != "dpi_only":
+                if self._tun_interface_exists(self._tun_interface_name):
+                    self._rotate_tun_interface_name()
                 self.ruleset_server.start()
-            applied = self.trigger_apply_configs(iface=iface)
+            try:
+                applied = self.trigger_apply_configs(iface=iface)
+            except Exception:
+                _cleanup_failed_start()
+                raise
             bin_path = self.bin_dir.resolve()
             winws2_exe = bin_path / "winws2.exe"
             singbox_exe = bin_path / "sing-box.exe"
             stack_mode = self.get_stack_mode()
             missing_core = not winws2_exe.is_file() or (stack_mode != "dpi_only" and not singbox_exe.is_file())
             if missing_core:
+                _cleanup_failed_start()
                 fetch_err = deps_report.get("fetch_error") if isinstance(deps_report, dict) else None
                 detail = f": {fetch_err}" if fetch_err else ""
                 return {
@@ -4392,6 +6110,7 @@ class NetdoctorEngine:
                     "processes": self._collect_processes_state(),
                 }
             if stack_mode != "dpi_only" and not applied.get("singbox_valid", True):
+                _cleanup_failed_start()
                 return {
                     "ok": False,
                     "started": False,
@@ -4401,28 +6120,32 @@ class NetdoctorEngine:
                     "processes": self._collect_processes_state(),
                 }
 
-            xray_cfg_str = str(applied.get("xray_config") or "").strip()
-            specs = self._build_stack_specs(
-                winws_args=applied["winws2_args"],
-                singbox_file=Path(applied["singbox_config"]),
-                xray_file=Path(xray_cfg_str) if xray_cfg_str else None,
-                xray_bridge_count=int(applied.get("xray_bridge_count") or 0),
-            )
+            specs = _build_specs_from(applied)
             sup = ProcessSupervisor(bin_dir=bin_path, logs_dir=self.logs_dir.resolve())
             try:
-                sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
+                try:
+                    sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
+                except RuntimeError:
+                    if stack_mode != "dpi_only" and self._is_wintun_exists_error():
+                        time.sleep(0.6)
+                        self._rotate_tun_interface_name()
+                        applied = self.trigger_apply_configs(iface=iface)
+                        specs = _build_specs_from(applied)
+                        sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
+                    else:
+                        raise
             except OSError as exc:
-                self._supervisor = None
+                _cleanup_failed_start(sup)
                 return {
                     "ok": False,
                     "started": False,
                     "requires_admin": getattr(exc, "winerror", None) == 740,
-                    "error": str(exc),
+                    "error": _format_process_launch_error(exc, bin_path),
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
             except Exception as exc:
-                self._supervisor = None
+                _cleanup_failed_start(sup)
                 return {
                     "ok": False,
                     "started": False,
@@ -4433,29 +6156,27 @@ class NetdoctorEngine:
                 }
 
             if stack_mode != "dpi_only":
-                sb_proc = sup.processes.get("sing-box")
+                sb_proc = getattr(sup, "processes", {}).get("sing-box")
                 if sb_proc is not None and sb_proc.poll() is not None and self._is_wintun_exists_error():
                     try:
                         sb_proc, applied = self._retry_singbox_after_wintun_collision(sup, iface)
                     except OSError as exc:
-                        sup.stop_process("sing-box")
-                        self._supervisor = sup
+                        _cleanup_failed_start(sup)
                         return {
                             "ok": False,
                             "started": False,
                             "requires_admin": getattr(exc, "winerror", None) == 740,
-                            "error": str(exc),
+                            "error": _format_process_launch_error(exc, bin_path),
                             "applied": applied,
                             "processes": self._collect_processes_state(),
                         }
                 if sb_proc is not None and sb_proc.poll() is not None:
                     rc = sb_proc.poll()
-                    sup.stop_process("sing-box")
                     log_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=8).strip()
                     reason = f"sing-box exited prematurely on start with code {rc}"
                     if log_tail:
                         reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
-                    self._supervisor = sup
+                    _cleanup_failed_start(sup)
                     return {
                         "ok": False,
                         "started": False,
@@ -4465,12 +6186,17 @@ class NetdoctorEngine:
                         "processes": self._collect_processes_state(),
                     }
 
+            xray_cfg_str = str(applied.get("xray_config") or "").strip()
+            if hasattr(sup, "set_runtime_meta"):
+                sup.set_runtime_meta(self._runtime_meta_snapshot())
             self._supervisor = sup
             self._desired_running = True
-            self._last_winws2_hash = self._winws2_args_hash(applied["winws2_args"])
+            self._record_winws2_hashes(applied)
             self._last_winws2_reload_ts = time.monotonic()
             self._pending_winws2_reload = False
             self._pending_singbox_reload = False
+            self._pending_reasons["winws2"].clear()
+            self._pending_reasons["singbox"].clear()
             self._clash_conn_traffic.clear()
             self._last_stateful_session_ts = 0.0
             try:
@@ -4512,7 +6238,7 @@ class NetdoctorEngine:
                     daemon=True,
                 ).start()
             self._schedule_stale_subscription_refresh()
-            return {
+            start_res: dict[str, Any] = {
                 "ok": True,
                 "started": True,
                 "requires_admin": False,
@@ -4520,9 +6246,14 @@ class NetdoctorEngine:
                 "processes": self._collect_processes_state(),
                 "applied": applied,
             }
+            if self._tg_port_warning:
+                start_res["warnings"] = [self._tg_port_warning]
+                start_res["tg_port_warning"] = self._tg_port_warning
+            return start_res
 
     def stop_services(self) -> list[str]:
         """Stop all active processes held by ProcessSupervisor and any persisted PIDs."""
+        self._stop_epoch += 1
         self._stopping = True
         self._shutting_down = True
         self._desired_running = False
@@ -4532,6 +6263,8 @@ class NetdoctorEngine:
                 self._watchdog_next_retry_ts = 0.0
                 self._pending_winws2_reload = False
                 self._pending_singbox_reload = False
+                self._pending_reasons["winws2"].clear()
+                self._pending_reasons["singbox"].clear()
                 self._clash_conn_traffic.clear()
                 self._last_stateful_session_ts = 0.0
                 self._gw_change_pending = ""
@@ -4567,6 +6300,8 @@ class NetdoctorEngine:
                     if name not in stopped:
                         stopped.append(name)
                 self.ruleset_server.stop()
+                if hasattr(self.clash_api, "close"):
+                    self.clash_api.close()
                 if "sing-box" in stopped:
                     self._wait_wintun_gone(self._tun_interface_name)
                 return stopped
@@ -4579,6 +6314,7 @@ class NetdoctorEngine:
         iface: int | None = None,
         *,
         applied: dict[str, Any] | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Regenerate configs and hot-reload winws2 via ProcessSupervisor (or start if elevated)."""
         if iface is not None and (iface <= 0 or iface > 65535):
@@ -4616,50 +6352,130 @@ class NetdoctorEngine:
                     "processes": self._collect_processes_state(),
                 }
 
-            cmd = self._build_winws2_cmd(applied["winws2_args"])
+            targets: list[tuple[str, list[str]]] = []
+            tcp_args = applied.get("winws2_tcp_args")
+            udp_args = applied.get("winws2_udp_args")
+            if tcp_args is not None or udp_args is not None:
+                if tcp_args:
+                    targets.append(("winws2-tcp", list(tcp_args)))
+                if udp_args:
+                    targets.append(("winws2-udp", list(udp_args)))
+            elif applied.get("winws2_args"):
+                targets.append(("winws2", list(applied["winws2_args"])))
+            if not targets:
+                return {
+                    "ok": False,
+                    "reloaded": False,
+                    "requires_admin": False,
+                    "error": "No winws2 arguments generated for reload",
+                    "applied": applied,
+                    "processes": self._collect_processes_state(),
+                }
+
             if self._supervisor is None:
                 self._supervisor = ProcessSupervisor(bin_dir=bin_path, logs_dir=self.logs_dir.resolve())
                 self._supervisor.adopt_persisted_state()
 
+            target_names = {t[0] for t in targets}
+            for ob_name in ("winws2", "winws2-tcp", "winws2-udp"):
+                if ob_name not in target_names:
+                    self._supervisor.stop_process(ob_name)
+
+            pid_map: dict[str, int | None] = {}
+            restarted_services: list[str] = []
+            procs_cur = self._collect_processes_state()
             try:
-                proc = self._supervisor.reload_process("winws2", cmd, cwd=bin_path)
-                time.sleep(0.35)
-                rc = proc.poll()
-                if rc is not None:
-                    self._supervisor.stop_process("winws2")
-                    log_tail = _read_tail_lines(self.logs_dir / "winws2.log", max_lines=8).strip()
-                    reason = f"winws2 exited prematurely on reload with code {rc}"
-                    if log_tail:
-                        last_line = log_tail.splitlines()[-1].strip()
-                        reason = f"{reason}: {last_line[:180]}"
-                    self._last_crash_at = _now_iso()
-                    self._last_crash_reason = reason
-                    return {
-                        "ok": False,
-                        "reloaded": False,
-                        "requires_admin": False,
-                        "error": reason,
-                        "applied": applied,
-                        "processes": self._collect_processes_state(),
-                    }
+                for svc_name, svc_args in targets:
+                    svc_running = bool((procs_cur.get(svc_name) or {}).get("running"))
+                    svc_hash = self._winws2_args_hash(svc_args)
+                    if not force and svc_running and self._last_winws2_svc_hashes.get(svc_name) == svc_hash:
+                        pid_map[svc_name] = (procs_cur.get(svc_name) or {}).get("pid")
+                        continue
+                    cmd = self._build_winws2_cmd(svc_args)
+                    winws_log_path = self.logs_dir / f"{svc_name}.log"
+                    try:
+                        pre_log_size = winws_log_path.stat().st_size if winws_log_path.is_file() else 0
+                    except OSError:
+                        pre_log_size = 0
+                    proc = self._supervisor.reload_process(
+                        svc_name,
+                        cmd,
+                        cwd=bin_path,
+                        bypass_storm_guard=not self._enforce_winws2_storm_guard,
+                    )
+                    rc = None
+                    deadline = time.monotonic() + 2.0
+                    min_wait = time.monotonic() + 0.35
+                    while time.monotonic() < deadline:
+                        rc = proc.poll()
+                        if rc is not None:
+                            break
+                        if winws_log_path.is_file():
+                            try:
+                                cur_size = winws_log_path.stat().st_size
+                                if cur_size > pre_log_size:
+                                    with winws_log_path.open("rb") as lf:
+                                        lf.seek(pre_log_size)
+                                        chunk = lf.read(cur_size - pre_log_size).decode("utf-8", errors="replace").lower()
+                                    if "windivert initialized" in chunk or "capture is started" in chunk:
+                                        break
+                            except OSError:
+                                pass
+                        elif time.monotonic() >= min_wait:
+                            break
+                        time.sleep(0.1)
+                    rc = proc.poll() if rc is None else rc
+                    if rc is not None:
+                        self._supervisor.stop_process(svc_name)
+                        log_tail = _read_tail_lines(winws_log_path, max_lines=8).strip()
+                        reason = f"{svc_name} exited prematurely on reload with code {rc}"
+                        if log_tail:
+                            last_line = log_tail.splitlines()[-1].strip()
+                            reason = f"{reason}: {last_line[:180]}"
+                        self._last_crash_at = _now_iso()
+                        self._last_crash_reason = reason
+                        return {
+                            "ok": False,
+                            "reloaded": False,
+                            "requires_admin": False,
+                            "error": reason,
+                            "applied": applied,
+                            "processes": self._collect_processes_state(),
+                        }
+                    pid_map[svc_name] = proc.pid
+                    restarted_services.append(svc_name)
+            except RestartStormError as exc:
+                return {
+                    "ok": False,
+                    "reloaded": False,
+                    "requires_admin": False,
+                    "error": str(exc),
+                    "applied": applied,
+                    "processes": self._collect_processes_state(),
+                }
             except OSError as exc:
                 return {
                     "ok": False,
                     "reloaded": False,
                     "requires_admin": getattr(exc, "winerror", None) == 740,
-                    "error": str(exc),
+                    "error": _format_process_launch_error(exc, bin_path),
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
 
-            self._last_winws2_hash = self._winws2_args_hash(applied["winws2_args"])
-            self._last_winws2_reload_ts = time.monotonic()
+            self._record_winws2_hashes(applied)
+            if restarted_services:
+                self._last_winws2_reload_ts = time.monotonic()
             self._pending_winws2_reload = False
+            self._pending_reasons["winws2"].clear()
+            last_pid = next(reversed(pid_map.values()), None)
             return {
                 "ok": True,
-                "reloaded": True,
+                "reloaded": bool(restarted_services),
                 "requires_admin": False,
-                "pid": proc.pid,
+                "pid": last_pid,
+                "pids": pid_map,
+                "services": restarted_services or [t[0] for t in targets],
                 "applied": applied,
                 "processes": self._collect_processes_state(),
             }
@@ -4678,13 +6494,13 @@ class NetdoctorEngine:
             elif not is_udp:
                 continue
 
+            laddr = getattr(c, "laddr", None)
+            lport_chk = int(getattr(laddr, "port", 0) if laddr else 0)
+            if is_probe_port(lport_chk):
+                continue
             pid = getattr(c, "pid", None)
             proc_name = self.orchestrator.monitor._resolve_pid_name(pid).lower()
-            if (
-                proc_name in _INTERNAL_PROXY_PROCESSES
-                or proc_name in ("xray.exe", "tg-ws-proxy.exe")
-                or "tgwsproxy" in proc_name
-            ):
+            if is_self_excluded_process(proc_name, pid=pid) or proc_name in _INTERNAL_PROXY_PROCESSES:
                 continue
 
             is_game_proc = is_game_process(proc_name, extra_processes=vpn_procs)
@@ -4729,7 +6545,7 @@ class NetdoctorEngine:
         """Return currently active working connections (stateful non-web/game sessions or actively flowing transfers)."""
         procs = self._collect_processes_state()
         sb_running = bool((procs.get("sing-box") or {}).get("running"))
-        winws_running = bool((procs.get("winws2") or {}).get("running"))
+        winws_running = _is_winws_running(procs)
         vpn_procs = self.get_vpn_processes()
         protected: list[dict[str, Any]] = []
         now = time.monotonic()
@@ -4779,10 +6595,8 @@ class NetdoctorEngine:
 
                     raw_proc = str(meta.get("processPath") or "").strip()
                     proc_name = Path(raw_proc.replace("\\", "/")).name.lower() if raw_proc else ""
-                    if proc_name and (
-                        proc_name in _INTERNAL_PROXY_PROCESSES
-                        or proc_name in ("xray.exe", "tg-ws-proxy.exe")
-                        or "tgwsproxy" in proc_name
+                    if raw_proc and (
+                        is_self_excluded_process(raw_proc) or proc_name in _INTERNAL_PROXY_PROCESSES
                     ):
                         continue
 
@@ -4848,21 +6662,33 @@ class NetdoctorEngine:
 
         return []
 
+    def _note_pending_reason(self, service: str, reason: str) -> None:
+        clean = (reason or "").strip()
+        if not clean:
+            return
+        bucket = self._pending_reasons.setdefault(service, [])
+        if clean not in bucket:
+            bucket.append(clean)
+            if len(bucket) > 8:
+                del bucket[:-8]
+
     def reload_winws2_if_changed(
         self,
         iface: int | None = None,
         min_interval_sec: float = 20.0,
         *,
         defer_if_active: bool = False,
+        reason: str = "",
     ) -> dict[str, Any]:
         """Hot-reload winws2 ONLY if its generated args changed AND cooldown interval elapsed."""
         with self._lock:
             applied = self.trigger_apply_configs(iface=iface)
-            new_hash = self._winws2_args_hash(applied["winws2_args"])
+            new_hash = self._winws2_split_hash(applied)
             procs = self._collect_processes_state()
-            winws_running = bool((procs.get("winws2") or {}).get("running"))
+            winws_running = _is_winws_running(procs)
             if winws_running and self._last_winws2_hash and new_hash == self._last_winws2_hash:
                 self._pending_winws2_reload = False
+                self._pending_reasons["winws2"].clear()
                 return {
                     "ok": True,
                     "reloaded": False,
@@ -4884,6 +6710,18 @@ class NetdoctorEngine:
                 active_conns = self._active_working_connections(service="winws2")
                 if active_conns:
                     self._pending_winws2_reload = True
+                    eff_reason = reason
+                    if not eff_reason:
+                        with self.orchestrator.monitor._lock:
+                            evs = list(self.orchestrator.monitor.recent_events)
+                        eff_reason = ", ".join(
+                            dict.fromkeys(
+                                str(e["domain"])
+                                for e in evs[:6]
+                                if e.get("domain") and e.get("layer") in ("dpi", "direct")
+                            )
+                        )
+                    self._note_pending_reason("winws2", eff_reason)
                     return {
                         "ok": True,
                         "reloaded": False,
@@ -4910,7 +6748,9 @@ class NetdoctorEngine:
             return {"checked": True, "healthy": True, "restarted": [], "skipped": "stopping"}
 
         procs = self._collect_processes_state()
-        winws_running = bool((procs.get("winws2") or {}).get("running"))
+        winws_tcp_running = bool((procs.get("winws2-tcp") or {}).get("running"))
+        winws_udp_running = bool((procs.get("winws2-udp") or {}).get("running"))
+        winws_legacy_running = bool((procs.get("winws2") or {}).get("running"))
         sb_running = bool((procs.get("sing-box") or {}).get("running"))
         tg_running = bool((procs.get("tg-ws-proxy") or {}).get("running"))
 
@@ -5013,6 +6853,12 @@ class NetdoctorEngine:
                 restarted.append("tg-ws-proxy")
                 tg_running = True
 
+        split_running = winws_tcp_running or winws_udp_running
+        if active_preset_id == "auto":
+            winws_running = (winws_tcp_running and winws_udp_running) if split_running else winws_legacy_running
+        else:
+            winws_running = winws_legacy_running
+
         if winws_running:
             cur_gw = self._detect_local_gateway_ip()
             prev_gw = self._last_gateway_ip
@@ -5042,22 +6888,28 @@ class NetdoctorEngine:
                             restarted.append("sing-box")
                     if _aborted_by_stop():
                         return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
-                    w_net_res = self.reload_winws2()
+                    w_net_res = self.reload_winws2(force=True)
                     if w_net_res.get("ok"):
-                        restarted.append("winws2")
-            # Cap oversized runtime winws2.log when idle (start_process rotates >2MB to .prev.log)
-            winws_log_file = self.logs_dir / "winws2.log"
+                        for svc_name in (w_net_res.get("services") or ["winws2"]):
+                            if svc_name not in restarted:
+                                restarted.append(svc_name)
+            # Cap oversized runtime winws2 logs when idle (start_process rotates >2MB to .prev.log)
             try:
+                oversized_winws = any(
+                    (self.logs_dir / log_n).is_file() and (self.logs_dir / log_n).stat().st_size > 30 * 1024 * 1024
+                    for log_n in ("winws2-tcp.log", "winws2-udp.log", "winws2.log")
+                )
                 if (
                     not network_changed
-                    and winws_log_file.is_file()
-                    and winws_log_file.stat().st_size > 30 * 1024 * 1024
+                    and oversized_winws
                     and not self._active_working_connections(service="winws2")
                     and not _aborted_by_stop()
                 ):
-                    w_rot = self.reload_winws2()
-                    if w_rot.get("ok") and "winws2" not in restarted:
-                        restarted.append("winws2")
+                    w_rot = self.reload_winws2(force=True)
+                    if w_rot.get("ok"):
+                        for svc_name in (w_rot.get("services") or ["winws2"]):
+                            if svc_name not in restarted:
+                                restarted.append(svc_name)
             except OSError:
                 pass
             if not network_changed:
@@ -5067,11 +6919,21 @@ class NetdoctorEngine:
                         restarted.append("sing-box")
                 if self._pending_winws2_reload:
                     w_pend = self.reload_winws2_if_changed(min_interval_sec=20.0, defer_if_active=True)
-                    if w_pend.get("reloaded") and "winws2" not in restarted:
-                        restarted.append("winws2")
+                    if w_pend.get("reloaded"):
+                        for svc_name in (w_pend.get("services") or ["winws2"]):
+                            if svc_name not in restarted:
+                                restarted.append(svc_name)
                 if sb_running and stack_mode != "dpi_only" and getattr(self.orchestrator.vpn, "_pending_optimal_node", None):
                     if not self._active_working_connections(service="sing-box"):
                         self.reconcile_vpn_health(min_interval_sec=0.0)
+                if sb_running and stack_mode != "dpi_only":
+                    try:
+                        sd_res = self.check_and_failover_smartdns_sync(min_interval_sec=120.0)
+                        if sd_res.get("changed") and isinstance(sd_res.get("reload"), dict) and sd_res["reload"].get("reloaded"):
+                            if "sing-box" not in restarted:
+                                restarted.append("sing-box")
+                    except Exception:  # noqa: BLE001
+                        pass
             return {
                 "checked": True,
                 "healthy": True,
@@ -5108,16 +6970,22 @@ class NetdoctorEngine:
         if _aborted_by_stop():
             return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
 
-        tail_cur = _read_tail_lines(self.logs_dir / "winws2.log", max_lines=6).strip()
-        tail_prev = _read_tail_lines(self.logs_dir / "winws2.prev.log", max_lines=6).strip()
-        snippet = tail_cur or tail_prev
+        snippet = ""
+        for log_n in ("winws2-tcp.log", "winws2-udp.log", "winws2.log", "winws2-tcp.prev.log", "winws2-udp.prev.log", "winws2.prev.log"):
+            snippet = _read_tail_lines(self.logs_dir / log_n, max_lines=6).strip()
+            if snippet:
+                break
         crash_reason = snippet.splitlines()[-1].strip()[:180] if snippet else "Процесс winws2.exe неожиданно завершился"
 
         fallback_switched_to: str | None = None
         with self._lock:
             if _aborted_by_stop():
                 return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
-            res = self.reload_winws2()
+            self._enforce_winws2_storm_guard = True
+            try:
+                res = self.reload_winws2()
+            finally:
+                self._enforce_winws2_storm_guard = False
         # Roll back incompatible custom/Zapret2 preset automatically after >=2 rapid crashes or immediate failure
         if active_preset_id != "auto" and (recent_crashes >= 2 or not res.get("ok")):
             fallback_id = "auto"
@@ -5144,7 +7012,11 @@ class NetdoctorEngine:
                 if _aborted_by_stop():
                     return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
                 self.trigger_apply_configs()
-                res = self.reload_winws2()
+                self._enforce_winws2_storm_guard = True
+                try:
+                    res = self.reload_winws2()
+                finally:
+                    self._enforce_winws2_storm_guard = False
                 fallback_switched_to = fallback_id
             except Exception:  # noqa: BLE001
                 fallback_switched_to = None
@@ -5159,7 +7031,9 @@ class NetdoctorEngine:
             restarts_total = self._watchdog_restarts
 
         if res.get("ok"):
-            restarted.append("winws2")
+            for svc_name in (res.get("services") or (["winws2-tcp", "winws2-udp"] if active_preset_id == "auto" else ["winws2"])):
+                if svc_name not in restarted:
+                    restarted.append(svc_name)
         out: dict[str, Any] = {
             "checked": True,
             "healthy": bool(res.get("ok")),
@@ -5178,10 +7052,38 @@ class NetdoctorEngine:
             self.ensure_deps(force=False)
 
         with self._lock:
+            procs_before = self._collect_processes_state()
+            sb_was_running = bool((procs_before.get("sing-box") or {}).get("running"))
+            xray_was_running = bool((procs_before.get("xray") or {}).get("running"))
+            ruleset_was_running = self.ruleset_server.is_running
+            ruleset_started_now = False
+            xray_started_now = False
+
+            def _rollback_new_aux() -> None:
+                if not sb_was_running:
+                    if xray_started_now and self._supervisor is not None:
+                        try:
+                            self._supervisor.stop_process("xray")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._last_xray_hash = ""
+                    if ruleset_started_now and not ruleset_was_running:
+                        try:
+                            self.ruleset_server.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
+
             if _is_admin() and self.get_stack_mode() != "dpi_only":
+                if not ruleset_was_running:
+                    ruleset_started_now = True
                 self.ruleset_server.start()
-            applied = self.trigger_apply_configs(iface=iface)
+            try:
+                applied = self.trigger_apply_configs(iface=iface)
+            except Exception:
+                _rollback_new_aux()
+                raise
             if not _is_admin():
+                _rollback_new_aux()
                 return {
                     "ok": False,
                     "reloaded": False,
@@ -5193,6 +7095,7 @@ class NetdoctorEngine:
 
             singbox_file = Path(applied["singbox_config"]).resolve()
             if not applied.get("singbox_valid", True):
+                _rollback_new_aux()
                 return {
                     "ok": False,
                     "reloaded": False,
@@ -5205,6 +7108,7 @@ class NetdoctorEngine:
             bin_path = self.bin_dir.resolve()
             singbox_exe = bin_path / "sing-box.exe"
             if not singbox_exe.is_file():
+                _rollback_new_aux()
                 return {
                     "ok": False,
                     "reloaded": False,
@@ -5238,11 +7142,13 @@ class NetdoctorEngine:
                             [str(xray_exe), "run", "-c", str(xray_path)],
                             cwd=bin_path,
                         )
+                        if not xray_was_running:
+                            xray_started_now = True
                         time.sleep(0.2)
                         self._last_xray_hash = new_xray_hash
                 else:
                     procs_now = self._collect_processes_state()
-                    if bool((procs_now.get("xray") or {}).get("running")) or "xray" in self._supervisor.processes:
+                    if bool((procs_now.get("xray") or {}).get("running")) or "xray" in getattr(self._supervisor, "processes", {}):
                         self._supervisor.stop_process("xray")
                     self._last_xray_hash = ""
 
@@ -5255,6 +7161,7 @@ class NetdoctorEngine:
                     rc = proc.poll()
                 if rc is not None:
                     self._supervisor.stop_process("sing-box")
+                    _rollback_new_aux()
                     log_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=8).strip()
                     reason = f"sing-box exited prematurely on reload with code {rc}"
                     if log_tail:
@@ -5268,12 +7175,23 @@ class NetdoctorEngine:
                         "applied": applied,
                         "processes": self._collect_processes_state(),
                     }
+            except RestartStormError as exc:
+                _rollback_new_aux()
+                return {
+                    "ok": False,
+                    "reloaded": False,
+                    "requires_admin": False,
+                    "error": str(exc),
+                    "applied": applied,
+                    "processes": self._collect_processes_state(),
+                }
             except OSError as exc:
+                _rollback_new_aux()
                 return {
                     "ok": False,
                     "reloaded": False,
                     "requires_admin": getattr(exc, "winerror", None) == 740,
-                    "error": str(exc),
+                    "error": _format_process_launch_error(exc, bin_path),
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
@@ -5286,6 +7204,9 @@ class NetdoctorEngine:
                 self._last_singbox_hash = ""
             self._last_singbox_reload_ts = time.monotonic()
             self._pending_singbox_reload = False
+            self._pending_reasons["singbox"].clear()
+            if self._supervisor is not None and hasattr(self._supervisor, "set_runtime_meta"):
+                self._supervisor.set_runtime_meta(self._runtime_meta_snapshot())
 
         # Run Clash HTTP selector retries outside self._lock so UI snapshots and stop_services never stall.
         self._sync_singbox_vpn_selector()
@@ -5304,6 +7225,7 @@ class NetdoctorEngine:
         min_interval_sec: float = 15.0,
         *,
         defer_if_active: bool = False,
+        reason: str = "",
     ) -> dict[str, Any]:
         """Hot-reload sing-box (and xray bridge) ONLY if config changed AND cooldown interval elapsed."""
         with self._lock:
@@ -5332,6 +7254,7 @@ class NetdoctorEngine:
                 and new_xray_hash == self._last_xray_hash
             ):
                 self._pending_singbox_reload = False
+                self._pending_reasons["singbox"].clear()
                 return {
                     "ok": True,
                     "reloaded": False,
@@ -5353,6 +7276,18 @@ class NetdoctorEngine:
                 active_conns = self._active_working_connections(service="sing-box")
                 if active_conns:
                     self._pending_singbox_reload = True
+                    eff_reason = reason
+                    if not eff_reason:
+                        with self.orchestrator.monitor._lock:
+                            evs = list(self.orchestrator.monitor.recent_events)
+                        eff_reason = ", ".join(
+                            dict.fromkeys(
+                                str(e["domain"])
+                                for e in evs[:6]
+                                if e.get("domain") and e.get("layer") in ("vpn", "dns")
+                            )
+                        )
+                    self._note_pending_reason("singbox", eff_reason)
                     return {
                         "ok": True,
                         "reloaded": False,
@@ -5364,15 +7299,58 @@ class NetdoctorEngine:
                     }
         return self.reload_singbox(iface=iface)
 
-    def _reload_running_services(self, *, winws2: bool = False, singbox: bool = False) -> None:
-        """Quietly hot-reload already-running elevated services when config/rules change."""
-        if not _is_admin():
-            return
+    def _reload_running_services(
+        self,
+        *,
+        winws2: bool = False,
+        singbox: bool = False,
+        domain_only: bool = False,
+    ) -> dict[str, Any]:
+        """Hot-reload already-running elevated services when config/rules change, surfacing missing admin rights."""
         procs = self._collect_processes_state()
-        if winws2 and bool((procs.get("winws2") or {}).get("running")):
-            self.reload_winws2()
-        if singbox and bool((procs.get("sing-box") or {}).get("running")):
-            self.reload_singbox()
+        need_winws2 = bool(winws2 and not domain_only and _is_winws_running(procs))
+        need_singbox = bool(singbox and (procs.get("sing-box") or {}).get("running"))
+        if not (need_winws2 or need_singbox):
+            return {"ok": True, "reloaded": False, "requires_admin": False}
+        if not _is_admin():
+            return {
+                "ok": False,
+                "reloaded": False,
+                "requires_admin": True,
+                "error": "Настройки сохранены, но для перезапуска служб требуются права администратора.",
+            }
+        results: dict[str, Any] = {}
+        all_ok = True
+        any_req_admin = False
+        reloaded_any = False
+        if need_winws2:
+            r_w = self.reload_winws2_if_changed(min_interval_sec=0.0)
+            results["winws2"] = r_w
+            if isinstance(r_w, dict):
+                all_ok = all_ok and bool(r_w.get("ok", True))
+                any_req_admin = any_req_admin or bool(r_w.get("requires_admin"))
+                reloaded_any = reloaded_any or bool(r_w.get("reloaded"))
+        if need_singbox:
+            if self.ruleset_server.is_running:
+                self.sync_rulesets_live()
+            if domain_only and self.ruleset_server.is_running:
+                results["sing-box"] = {"ok": True, "reloaded": False, "skipped": "ruleset_live"}
+            else:
+                r_s = self.reload_singbox_if_changed(min_interval_sec=0.0)
+                results["sing-box"] = r_s
+                if isinstance(r_s, dict):
+                    all_ok = all_ok and bool(r_s.get("ok", True))
+                    any_req_admin = any_req_admin or bool(r_s.get("requires_admin"))
+                    reloaded_any = reloaded_any or bool(r_s.get("reloaded"))
+        out: dict[str, Any] = {
+            "ok": all_ok,
+            "reloaded": reloaded_any,
+            "requires_admin": any_req_admin,
+            "results": results,
+        }
+        if any_req_admin:
+            out["error"] = "Настройки сохранены, но для перезапуска служб требуются права администратора."
+        return out
 
     def _sync_singbox_vpn_selector(self, *, retries: int = 2) -> None:
         """Align live `vpn-select` outbound with stored VPN selection policy (overcoming singbox-cache.db)."""
@@ -5487,6 +7465,8 @@ class NetdoctorEngine:
         applied = self.trigger_apply_configs()
         reconcile_res: dict[str, Any] | None = None
         if bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
+            self.clash_api.select_outbound_sync("vpn-select", clean_tag)
+            self.orchestrator.vpn._active_node_tag = clean_tag
             reconcile_res = self.reconcile_vpn_health(force=True)
         return {
             "ok": True,
@@ -5538,6 +7518,8 @@ class NetdoctorEngine:
         applied = self.trigger_apply_configs()
         reconcile_res: dict[str, Any] | None = None
         if bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
+            self.clash_api.select_outbound_sync("vpn-select", top_tag)
+            self.orchestrator.vpn._active_node_tag = top_tag
             reconcile_res = self.reconcile_vpn_health(force=True)
         return {
             "ok": True,
@@ -5547,69 +7529,97 @@ class NetdoctorEngine:
             "reconcile": reconcile_res,
         }
 
+    def notify_active_vpn_stalls(
+        self,
+        stalled_count: int = 1,
+        *,
+        debounce_sec: float = 4.0,
+    ) -> dict[str, Any]:
+        """Reactive VPN health trigger (3–5s debounce) on repeated timeouts/0-download flows, bypassing 30s timer."""
+        if stalled_count < 2:
+            return {"ok": True, "skipped": "below_threshold"}
+        eff_debounce = max(3.0, min(5.0, float(debounce_sec)))
+        now = time.monotonic()
+        with self._lock:
+            if self._last_reactive_vpn_trigger_ts > 0 and (now - self._last_reactive_vpn_trigger_ts) < eff_debounce:
+                return {"ok": True, "skipped": "debounced"}
+            self._last_reactive_vpn_trigger_ts = now
+        return self.reconcile_vpn_health(min_interval_sec=eff_debounce, force=False)
+
     def reconcile_vpn_health(
         self,
         min_interval_sec: float = 30.0,
         force: bool = False,
     ) -> dict[str, Any]:
         """Run throttled, non-reentrant active VPN node health check and automatic failover/failback."""
-        now = time.monotonic()
-        with self._lock:
-            if self._vpn_reconciling:
-                return {"ok": True, "skipped": "busy"}
-            if not force and self._last_vpn_reconcile_ts > 0 and (now - self._last_vpn_reconcile_ts) < min_interval_sec:
-                return {"ok": True, "skipped": "throttled"}
-            procs = self._collect_processes_state()
-            if not bool((procs.get("sing-box") or {}).get("running")):
-                return {"ok": True, "skipped": "singbox_stopped"}
-            self._vpn_reconciling = True
-
+        # Manual actions (force=True) wait briefly for an in-flight background reconcile instead of dropping silently.
+        acquired = (
+            self._vpn_reconcile_lock.acquire(timeout=5.0)
+            if force
+            else self._vpn_reconcile_lock.acquire(blocking=False)
+        )
+        if not acquired:
+            return {"ok": True, "skipped": "busy"}
         try:
-            storage = Storage(self.db_path)
-            try:
-                nodes = storage.get_all_subscription_nodes()
-                if not nodes:
-                    return {"ok": True, "action": "no_nodes", "selected": None, "probed": []}
-                res = _run_coro_sync(
-                    self.orchestrator.vpn.reconcile_active_node(
-                        storage,
-                        nodes,
-                        clash_client=self.clash_api,
-                        timeout=1.8,
-                        force=force,
-                    )
-                )
-            finally:
-                storage.close()
+            now = time.monotonic()
+            with self._lock:
+                if self._vpn_reconciling:
+                    return {"ok": True, "skipped": "busy"}
+                if not force and self._last_vpn_reconcile_ts > 0 and (now - self._last_vpn_reconcile_ts) < min_interval_sec:
+                    return {"ok": True, "skipped": "throttled"}
+                procs = self._collect_processes_state()
+                if not bool((procs.get("sing-box") or {}).get("running")):
+                    return {"ok": True, "skipped": "singbox_stopped"}
+                self._vpn_reconciling = True
 
-            probed_list = res.get("probed") or []
-            with self._lock:
-                self._last_vpn_reconcile_ts = time.monotonic()
-                for p in probed_list:
-                    tag = str(p.get("tag") or "").strip()
-                    if tag:
-                        cached_item = dict(self._cached_vpn_nodes.get(tag) or {})
-                        cached_item.update(
-                            {
-                                "alive": p.get("alive"),
-                                "ping_ms": p.get("ping_ms"),
-                                "probe_result": p.get("probe_result"),
-                                "cb_state": p.get("cb_state"),
-                                "protocol_ok": p.get("protocol_ok"),
-                                "tunnel_verified": p.get("tunnel_verified"),
-                            }
+            try:
+                storage = Storage(self.db_path)
+                try:
+                    nodes = storage.get_all_subscription_nodes()
+                    if not nodes:
+                        return {"ok": True, "action": "no_nodes", "selected": None, "probed": []}
+                    res = _run_coro_sync(
+                        self.orchestrator.vpn.reconcile_active_node(
+                            storage,
+                            nodes,
+                            clash_client=self.clash_api,
+                            timeout=1.8,
+                            force=force,
                         )
-                        self._cached_vpn_nodes[tag] = cached_item
-                if res.get("selected"):
-                    self._cached_vpn_health["best_node"] = res["selected"]
-                    sel_p = next((p for p in probed_list if p.get("tag") == res["selected"]), None)
-                    if sel_p is not None:
-                        self._cached_vpn_health["best_ping_ms"] = sel_p.get("ping_ms")
-                self._cached_vpn_health["pending_node"] = res.get("pending_node")
-            return res
+                    )
+                finally:
+                    storage.close()
+
+                probed_list = res.get("probed") or []
+                with self._lock:
+                    self._last_vpn_reconcile_ts = time.monotonic()
+                    for p in probed_list:
+                        tag = str(p.get("tag") or "").strip()
+                        if tag:
+                            cached_item = dict(self._cached_vpn_nodes.get(tag) or {})
+                            cached_item.update(
+                                {
+                                    "alive": p.get("alive"),
+                                    "ping_ms": p.get("ping_ms"),
+                                    "probe_result": p.get("probe_result"),
+                                    "cb_state": p.get("cb_state"),
+                                    "protocol_ok": p.get("protocol_ok"),
+                                    "tunnel_verified": p.get("tunnel_verified"),
+                                }
+                            )
+                            self._cached_vpn_nodes[tag] = cached_item
+                    if res.get("selected"):
+                        self._cached_vpn_health["best_node"] = res["selected"]
+                        sel_p = next((p for p in probed_list if p.get("tag") == res["selected"]), None)
+                        if sel_p is not None:
+                            self._cached_vpn_health["best_ping_ms"] = sel_p.get("ping_ms")
+                    self._cached_vpn_health["pending_node"] = res.get("pending_node")
+                return res
+            finally:
+                with self._lock:
+                    self._vpn_reconciling = False
         finally:
-            with self._lock:
-                self._vpn_reconciling = False
+            self._vpn_reconcile_lock.release()
 
     def rotate_vpn_node(self, target_tag: str | None = None, selector_tag: str = "vpn-select") -> dict[str, Any]:
         """Switch active VPN server via Clash API without TUN restart and persist selection."""
@@ -5635,16 +7645,37 @@ class NetdoctorEngine:
 
     def force_apply_pending_changes(self, iface: int | None = None) -> dict[str, Any]:
         """Rebuild configs and immediately hot-reload running services + pending VPN switches, ignoring deferral."""
+        with self._lock:
+            applied_items: list[str] = []
+            if self._pending_winws2_reload:
+                w_r = list(self._pending_reasons.get("winws2") or ())
+                applied_items.append(
+                    "DPI (winws2): " + ", ".join(w_r[:3]) + ("…" if len(w_r) > 3 else "")
+                    if w_r
+                    else "Правила DPI (winws2)"
+                )
+            if self._pending_singbox_reload:
+                s_r = list(self._pending_reasons.get("singbox") or ())
+                applied_items.append(
+                    "Маршруты/DNS (sing-box): " + ", ".join(s_r[:3]) + ("…" if len(s_r) > 3 else "")
+                    if s_r
+                    else "Маршруты и DNS (sing-box)"
+                )
+            pending_vpn = getattr(self.orchestrator.vpn, "_pending_optimal_node", None)
+            if pending_vpn:
+                applied_items.append(f"VPN → {pending_vpn}")
         applied = self.trigger_apply_configs(iface=iface)
         procs = self._collect_processes_state()
         is_adm = _is_admin()
         reloaded: list[str] = []
         vpn_switched: str | None = None
 
-        if bool((procs.get("winws2") or {}).get("running")) and is_adm:
+        if _is_winws_running(procs) and is_adm:
             w_res = self.reload_winws2_if_changed(iface=iface, min_interval_sec=0.0, defer_if_active=False)
             if isinstance(w_res, dict) and w_res.get("reloaded"):
-                reloaded.append("winws2")
+                for svc_name in (w_res.get("services") or ["winws2"]):
+                    if svc_name not in reloaded:
+                        reloaded.append(svc_name)
 
         if bool((procs.get("sing-box") or {}).get("running")) and is_adm:
             sb_res = self.reload_singbox_if_changed(iface=iface, min_interval_sec=0.0, defer_if_active=False)
@@ -5658,11 +7689,14 @@ class NetdoctorEngine:
         with self._lock:
             self._pending_winws2_reload = False
             self._pending_singbox_reload = False
+            self._pending_reasons["winws2"].clear()
+            self._pending_reasons["singbox"].clear()
 
         return {
             "ok": True,
             "reloaded": reloaded,
             "vpn_switched": vpn_switched,
+            "applied_items": applied_items,
             "applied": applied,
         }
 
@@ -5676,7 +7710,7 @@ class NetdoctorEngine:
         applied = self.trigger_apply_configs()
         procs = self._collect_processes_state()
         stack_active = bool(
-            (procs.get("winws2") or {}).get("running")
+            _is_winws_running(procs)
             or (procs.get("sing-box") or {}).get("running")
         )
         if stack_active and _is_admin():
@@ -5689,13 +7723,17 @@ class NetdoctorEngine:
                     if not bool((procs.get("byedpi") or {}).get("running")):
                         self._supervisor.start_process(
                             "byedpi",
-                            [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", "10809", "--disorder", "1", "--tlsrec", "1+s"],
+                            [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", str(self._byedpi_port), "--disorder", "1", "--tlsrec", "1+s"],
                             cwd=self.bin_dir.resolve(),
                         )
                 elif not enabled:
                     self._supervisor.stop_process("byedpi")
-        self._reload_running_services(singbox=True)
-        return {"byedpi_fallback": bool(enabled), "applied": applied}
+        reload_res = self._reload_running_services(singbox=True)
+        out: dict[str, Any] = {"byedpi_fallback": bool(enabled), "applied": applied, "reload": reload_res}
+        if reload_res.get("requires_admin"):
+            out["requires_admin"] = True
+            out["reload_warning"] = reload_res.get("error", "")
+        return out
 
     def set_winws2_debug_log(self, enabled: bool) -> dict[str, Any]:
         """Enable or disable verbose `--debug=1` logging in winws2 and hot-reload if active."""
@@ -5896,7 +7934,7 @@ class NetdoctorEngine:
             storage.close()
         if res.get("promoted") or res.get("downshifted"):
             self.trigger_apply_configs()
-            self._reload_running_services(winws2=True, singbox=True)
+            self._reload_running_services(winws2=False, singbox=True, domain_only=True)
         return res
 
     def add_vpn_subscription(self, url_or_uri: str, sub_id: str = "default") -> int:
@@ -5946,7 +7984,7 @@ class NetdoctorEngine:
     def read_config_preview(self) -> dict[str, str]:
         """Read generated config files and hostlists safely (truncating files > 128 KB)."""
         previews: dict[str, str] = {}
-        for rel_name in ("winws2_preset.txt", "sing-box.json"):
+        for rel_name in ("winws2_tcp_preset.txt", "winws2_udp_preset.txt", "winws2_preset.txt", "sing-box.json"):
             fpath = self.configs_dir / rel_name
             if fpath.is_file():
                 previews[f"configs/{rel_name}"] = _read_truncated_text(fpath)

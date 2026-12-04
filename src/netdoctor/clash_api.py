@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import urllib.parse
 from typing import Any
@@ -37,6 +38,7 @@ class ClashApiClient:
                     base_url=self.base_url,
                     headers=self._headers,
                     timeout=self.timeout,
+                    trust_env=False,
                 )
             return self._sync_client
 
@@ -67,7 +69,10 @@ class ClashApiClient:
         if not isinstance(data, dict):
             return {}
         inner = data.get("proxies")
-        return inner if isinstance(inner, dict) else data
+        # Avoid unwrapping a single proxy entry literally named "proxies"
+        if isinstance(inner, dict) and not any(k in inner for k in ("type", "now", "all")):
+            return inner
+        return data
 
     @staticmethod
     def resolve_active_proxy(
@@ -115,7 +120,9 @@ class ClashApiClient:
 
         if resp.status_code == 200 and isinstance(payload, dict) and payload.get("delay") is not None:
             try:
-                return {"ok": True, "delay_ms": float(payload["delay"]), "error": None}
+                val = float(payload["delay"])
+                if math.isfinite(val) and val > 0:
+                    return {"ok": True, "delay_ms": val, "error": None, "controller_error": False}
             except (TypeError, ValueError):
                 pass
 
@@ -126,7 +133,7 @@ class ClashApiClient:
             err_msg = str(payload["error"])
         else:
             err_msg = resp.text.strip() or f"HTTP {resp.status_code}"
-        return {"ok": False, "delay_ms": None, "error": err_msg}
+        return {"ok": False, "delay_ms": None, "error": err_msg, "controller_error": False}
 
     def _delay_timeout(self, timeout_ms: int) -> float:
         return max(self.timeout, (max(int(timeout_ms), 100) / 1000.0) + 1.5)
@@ -142,6 +149,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=self.timeout,
+                trust_env=False,
             ) as client:
                 resp = await client.get("/proxies")
                 return self.unwrap_proxies(self._parse_json_dict(resp))
@@ -161,6 +169,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=req_timeout,
+                trust_env=False,
             ) as client:
                 resp = await client.get(
                     f"/proxies/{self._quote(tag)}/delay",
@@ -168,7 +177,17 @@ class ClashApiClient:
                 )
                 return self._parse_delay_response(resp)
         except Exception as exc:
-            return {"ok": False, "delay_ms": None, "error": str(exc)}
+            is_ctrl_err = isinstance(
+                exc,
+                (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    httpx.RemoteProtocolError,
+                    httpx.ReadError,
+                    httpx.CloseError,
+                ),
+            )
+            return {"ok": False, "delay_ms": None, "error": str(exc), "controller_error": is_ctrl_err}
 
     async def select_outbound(self, selector_tag: str, target_tag: str) -> bool:
         """Select `target_tag` inside a Clash selector outbound (`PUT /proxies/{selector}`)."""
@@ -177,6 +196,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=self.timeout,
+                trust_env=False,
             ) as client:
                 resp = await client.put(
                     f"/proxies/{self._quote(selector_tag)}",
@@ -193,6 +213,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=self.timeout,
+                trust_env=False,
             ) as client:
                 resp = await client.get("/connections")
                 return self._parse_json_dict(resp)
@@ -207,6 +228,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=self.timeout,
+                trust_env=False,
             ) as client:
                 resp = await client.get("/connections")
                 data = self._parse_json_dict(resp)
@@ -242,6 +264,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=self.timeout,
+                trust_env=False,
             )
         return self._sync_client
 
@@ -271,18 +294,18 @@ class ClashApiClient:
         closed = 0
         try:
             with self._sync_lock:
-                client = self._get_sync_client_unlocked()
-                resp = client.get("/connections")
-                data = self._parse_json_dict(resp)
-                for conn in data.get("connections") or []:
-                    if not isinstance(conn, dict):
-                        continue
-                    chains = conn.get("chains") or []
-                    conn_id = conn.get("id")
-                    if conn_id and node_tag in chains:
-                        del_resp = client.delete(f"/connections/{self._quote(str(conn_id))}")
-                        if 200 <= del_resp.status_code < 300:
-                            closed += 1
+                resp = self._get_sync_client_unlocked().get("/connections")
+            data = self._parse_json_dict(resp)
+            conn_ids = [
+                str(conn["id"])
+                for conn in (data.get("connections") or [])
+                if isinstance(conn, dict) and conn.get("id") and node_tag in (conn.get("chains") or [])
+            ]
+            for conn_id in conn_ids:
+                with self._sync_lock:
+                    del_resp = self._get_sync_client_unlocked().delete(f"/connections/{self._quote(conn_id)}")
+                if 200 <= del_resp.status_code < 300:
+                    closed += 1
         except Exception:
             return closed
         return closed

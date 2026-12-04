@@ -213,14 +213,15 @@ def test_gui_backend_pin_domain_strategy_and_regenerate_configs(tmp_path: Path) 
     assert rows[("discord.com", "tls")]["strategy_id"] == "tls_hostfakesplit_google"
     assert rows[("discord.com", "tls")]["status"] == "active"
 
-    preset_file = configs_dir / "winws2_preset.txt"
+    tcp_preset = configs_dir / "winws2_tcp_preset.txt"
+    udp_preset = configs_dir / "winws2_udp_preset.txt"
     singbox_file = configs_dir / "sing-box.json"
-    hostlist_file = lists_dir / "tls_hostfakesplit_google.txt"
-    assert preset_file.is_file()
+    routes_tsv = configs_dir / "dpi_routes.tsv"
+    assert tcp_preset.is_file() and udp_preset.is_file()
     assert singbox_file.is_file()
-    assert hostlist_file.is_file()
-    assert "discord.com" in hostlist_file.read_text(encoding="utf-8").splitlines()
-    assert "tls_hostfakesplit_google.txt" in preset_file.read_text(encoding="utf-8")
+    assert routes_tsv.is_file()
+    assert "discord.com\t" in routes_tsv.read_text(encoding="utf-8")
+    assert "netdoctor_router" in tcp_preset.read_text(encoding="utf-8")
 
     # Pin a new domain directly to VPN and confirm sing-box routing updates
     vpn_pinned = backend.pin_domain_strategy(
@@ -252,7 +253,8 @@ def test_gui_backend_read_config_preview_and_read_logs_tail(tmp_path: Path) -> N
     )
 
     applied = backend.trigger_apply_configs()
-    assert Path(applied["winws2_preset"]).is_file()
+    assert (configs_dir / "winws2_tcp_preset.txt").is_file()
+    assert (configs_dir / "winws2_udp_preset.txt").is_file()
     assert Path(applied["singbox_config"]).is_file()
 
     # Add a huge hostlist (> 128 KB) to verify safe preview truncation
@@ -262,7 +264,8 @@ def test_gui_backend_read_config_preview_and_read_logs_tail(tmp_path: Path) -> N
     huge_file.write_bytes(huge_content)
 
     previews = backend.read_config_preview()
-    assert "configs/winws2_preset.txt" in previews
+    assert "configs/winws2_tcp_preset.txt" in previews
+    assert "configs/winws2_udp_preset.txt" in previews
     assert "configs/sing-box.json" in previews
     assert "lists/exclude_vpn_ips.txt" in previews
     assert "lists/huge_domains.txt" in previews
@@ -278,7 +281,7 @@ def test_gui_backend_read_config_preview_and_read_logs_tail(tmp_path: Path) -> N
     (logs_dir / "sing-box.log").write_text("sb-1\nsb-2\n", encoding="utf-8")
 
     tails = backend.read_logs_tail(max_lines=5)
-    assert set(tails.keys()) == {"winws2.log", "sing-box.log", "tg-ws-proxy.log"}
+    assert {"winws2-tcp.log", "winws2-udp.log", "winws2.log", "sing-box.log", "tg-ws-proxy.log"}.issubset(set(tails.keys()))
     assert tails["winws2.log"].splitlines() == [f"winws-line-{i}" for i in range(115, 120)]
     assert tails["sing-box.log"].splitlines() == ["sb-1", "sb-2"]
     assert tails["tg-ws-proxy.log"] == ""
@@ -350,7 +353,8 @@ def test_gui_backend_catalog_diag_sync_and_uac_guards(tmp_path: Path, monkeypatc
         ("example.org", "tls"),
         ("example.org", "quic"),
     }
-    assert (tmp_path / "configs" / "winws2_preset.txt").is_file()
+    assert (tmp_path / "configs" / "winws2_tcp_preset.txt").is_file()
+    assert (tmp_path / "configs" / "winws2_udp_preset.txt").is_file()
     assert (tmp_path / "configs" / "sing-box.json").is_file()
 
 

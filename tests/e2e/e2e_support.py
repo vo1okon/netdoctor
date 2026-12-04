@@ -26,13 +26,19 @@ BYPASS_PROCESS_NAMES = {
     "winws2.exe",
     "sing-box.exe",
     "ciadpi.exe",
+    "xray.exe",
 }
 
 TUN_ADAPTER_KEYWORDS = (
     "happ-xray",
     "happ tunnel",
     "netdoctor-tun",
+    "sing-tun",
     "wintun",
+    "tap-windows",
+    "openvpn",
+    "tailscale",
+    "zerotier",
     "xray",
     "amnezia",
     "wireguard",

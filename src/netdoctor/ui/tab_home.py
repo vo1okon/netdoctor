@@ -109,7 +109,7 @@ def build_home_tab(app: Any) -> None:
     alert_body = app._home_alert_frame.body
     alert_btns = tk.Frame(alert_body, bg=WARN_BG)
     alert_btns.pack(side="right", padx=8, pady=4)
-    app.make_button(
+    app._home_alert_dns_btn = app.make_button(
         alert_btns,
         "Включить рабочий DNS",
         lambda: app.on_select_dns("comss_dns"),
@@ -117,7 +117,8 @@ def build_home_tab(app: Any) -> None:
         font=FONT_MICRO,
         padx=8,
         pady=2,
-    ).pack(side="right")
+    )
+    app._home_alert_dns_btn.pack(side="right")
     app._home_alert_lbl = tk.Label(
         alert_body,
         text="",

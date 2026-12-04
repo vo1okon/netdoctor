@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ from typing import Any
 import httpx
 
 from netdoctor import __version__
+from netdoctor.paths import resolve_workspace_root
 from netdoctor.storage import Storage
 from netdoctor.supervisor import _download_bytes, _safe_extract_file, _safe_rel_path
 
@@ -29,7 +31,8 @@ DEFAULT_CHECK_TTL_SEC = 12 * 3600
 UPDATE_CACHE_SETTING_KEY = "update_check_cache"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-_SEMVER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-.](.+))?$")
+_SEMVER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:[-.](.+))?$")
+_PROJECT_TOP_DIRS: frozenset[str] = frozenset({"src", "presets", "lists", "configs", "tests"})
 _ALLOWED_PORTABLE_ROOT_FILES: frozenset[str] = frozenset(
     {
         "pyproject.toml",
@@ -54,7 +57,10 @@ def resolve_repo_root(repo_root: Path | None = None) -> Path:
     """Return explicit repo_root or the netdoctor repository/project root."""
     if repo_root is not None:
         return Path(repo_root).resolve()
-    return Path(__file__).resolve().parents[2]
+    cand = Path(__file__).resolve().parents[2]
+    if (cand / "pyproject.toml").is_file() or (cand / "configs").is_dir():
+        return cand
+    return resolve_workspace_root()
 
 
 def parse_semver(raw: str) -> tuple[int, int, int, int, str]:
@@ -62,14 +68,21 @@ def parse_semver(raw: str) -> tuple[int, int, int, int, str]:
     cleaned = str(raw or "").strip()
     if cleaned[:1].lower() == "v":
         cleaned = cleaned[1:].strip()
+    # Ignore SemVer +build metadata when comparing versions
+    cleaned = cleaned.split("+", 1)[0].strip()
     match = _SEMVER_RE.match(cleaned)
     if not match:
         return (0, 0, 0, 0, "")
     major = int(match.group(1))
     minor = int(match.group(2) or 0)
     patch = int(match.group(3) or 0)
-    pre = (match.group(4) or "").strip()
-    return (major, minor, patch, 0 if pre else 1, pre)
+    fourth = int(match.group(4) or 0)
+    pre = (match.group(5) or "").strip()
+    # Pack 4th numeric segment and pre-release flag into slot 3 while keeping 3-part finals as (M, m, p, 1, "")
+    release_rank = fourth * 2 + (0 if pre else 1)
+    # Zero-pad digit runs so numeric pre-release identifiers compare numerically (e.g. rc10 > rc2)
+    pre_key = re.sub(r"\d+", lambda m: str(int(m.group(0))).zfill(20), pre.lower()) if pre else ""
+    return (major, minor, patch, release_rank, pre_key)
 
 
 def is_newer_version(latest: str, current: str) -> bool:
@@ -183,10 +196,7 @@ async def check_for_updates(
             },
         )
         if resp.status_code == 404:
-            result = {**base_result, "ok": True}
-            if storage is not None:
-                storage.set_setting(UPDATE_CACHE_SETTING_KEY, json.dumps(result, ensure_ascii=False))
-            return result
+            return {**base_result, "ok": True}
         if not resp.is_success:
             return {**base_result, "error": f"GitHub API HTTP {resp.status_code}"}
 
@@ -217,18 +227,24 @@ async def check_for_updates(
     try:
         if client is not None:
             return await _fetch(client)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as own_client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as own_client:
             return await _fetch(own_client)
     except Exception as exc:  # noqa: BLE001
         return {**base_result, "error": str(exc)}
 
 
 def _run_cmd(cmd: list[str], *, cwd: Path, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         cmd,
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
         stdin=subprocess.DEVNULL,
         timeout=timeout,
         creationflags=_NO_WINDOW,
@@ -258,7 +274,8 @@ def _build_pip_install_cmd(*, no_deps: bool = False) -> list[str]:
 
 def _is_locked_exe_pip_error(err_text: str) -> bool:
     low = (err_text or "").lower()
-    return "winerror 32" in low and ("netdoctor-gui.exe" in low or "netdoctor.exe" in low)
+    is_lock_err = "winerror 32" in low or "winerror 5" in low or "access is denied" in low
+    return is_lock_err and ("netdoctor-gui.exe" in low or "netdoctor.exe" in low)
 
 
 _EXTRAS_PACKAGES: dict[str, tuple[str, ...]] = {
@@ -437,6 +454,19 @@ async def apply_app_update(
     mode = detect_install_mode(root)
 
     if mode == "git":
+        old_sha = ""
+        old_commit = ""
+        pulled = False
+
+        def _rollback_git() -> None:
+            target = old_sha or old_commit
+            if not target:
+                return
+            try:
+                _run_cmd(["git", "reset", "--hard", target], cwd=root, timeout=30.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
         try:
             status_proc = _run_cmd(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, timeout=15.0)
             if status_proc.returncode != 0:
@@ -448,6 +478,8 @@ async def apply_app_update(
                     "error": "В репозитории есть незакоммиченные изменения. Сохраните или отмените их перед автообновлением.",
                 }
 
+            head_full = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root, timeout=15.0)
+            old_sha = head_full.stdout.strip() if head_full.returncode == 0 else ""
             head_before = _run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=root, timeout=15.0)
             old_commit = head_before.stdout.strip() if head_before.returncode == 0 else ""
 
@@ -458,6 +490,7 @@ async def apply_app_update(
             pull_proc = _run_cmd(["git", "pull", "--ff-only"], cwd=root, timeout=60.0)
             if pull_proc.returncode != 0:
                 return {"ok": False, "mode": "git", "error": f"git pull failed: {_cmd_err(pull_proc)}"}
+            pulled = True
 
             head_after = _run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=root, timeout=15.0)
             new_commit = head_after.stdout.strip() if head_after.returncode == 0 else ""
@@ -474,11 +507,15 @@ async def apply_app_update(
             pip_cmd = _build_pip_install_cmd(no_deps=not pyproject_changed)
             pip_proc = _run_pip_install(pip_cmd, cwd=root, timeout=max(timeout, 120.0))
             if pip_proc.returncode != 0:
+                _rollback_git()
                 return {"ok": False, "mode": "git", "error": f"pip install failed: {_cmd_err(pip_proc)}"}
             deps_ok, py_installed, deps_err = ensure_python_deps(root, timeout=max(timeout, 120.0))
             if not deps_ok:
+                _rollback_git()
                 return {"ok": False, "mode": "git", "error": f"pip deps failed: {deps_err}"}
         except (OSError, subprocess.SubprocessError) as exc:
+            if pulled:
+                _rollback_git()
             return {"ok": False, "mode": "git", "error": str(exc)}
 
         bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)
@@ -517,21 +554,48 @@ async def apply_app_update(
             "error": "Не указана доверенная ссылка на ZIP-архив релиза.",
         }
 
+    backups: dict[Path, bytes | None] = {}
+
+    def _restore_backups() -> None:
+        for target, old_bytes in backups.items():
+            try:
+                if old_bytes is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(old_bytes)
+            except OSError:
+                pass
+
     try:
         archive_bytes = await _download_bytes(url, timeout=timeout, client=client, max_bytes=100 * 1024 * 1024)
-        staged: list[tuple[Path, bytes]] = []
+        staged: list[tuple[PurePosixPath, bytes]] = []
         with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
+            file_infos = [info for info in zf.infolist() if not info.is_dir()]
+            # Auto-detect whether archive wraps project files in a single non-project root folder
+            top_dirs: set[str] = set()
+            all_in_subdir = bool(file_infos)
+            for info in file_infos:
+                parts = [p for p in info.filename.replace("\\", "/").split("/") if p]
+                if len(parts) < 2:
+                    all_in_subdir = False
+                    break
+                top_dirs.add(parts[0])
+            strip_root = all_in_subdir and len(top_dirs) == 1 and next(iter(top_dirs)) not in _PROJECT_TOP_DIRS
+
+            for info in file_infos:
                 if info.file_size > 50 * 1024 * 1024:
                     raise ValueError(f"Archive entry exceeds 50 MB limit: {info.filename}")
-                rel = _safe_rel_path(info.filename, strip_root=True)
+                rel = _safe_rel_path(info.filename, strip_root=strip_root)
                 if rel is None or not _is_allowed_portable_relpath(rel):
                     continue
                 staged.append((rel, zf.read(info.filename)))
         updated_files = 0
+        root_resolved = root.resolve()
         for rel, data in staged:
+            target = (root_resolved / rel.as_posix()).resolve()
+            if target.is_relative_to(root_resolved) and target not in backups:
+                backups[target] = target.read_bytes() if target.is_file() else None
             _safe_extract_file(root, rel, data)
             updated_files += 1
         if updated_files == 0:
@@ -542,11 +606,14 @@ async def apply_app_update(
             }
         pip_proc = _run_pip_install(_build_pip_install_cmd(), cwd=root, timeout=max(timeout, 120.0))
         if pip_proc.returncode != 0:
+            _restore_backups()
             return {"ok": False, "mode": "portable", "error": f"pip install failed: {_cmd_err(pip_proc)}"}
         deps_ok, py_installed, deps_err = ensure_python_deps(root, timeout=max(timeout, 120.0))
         if not deps_ok:
+            _restore_backups()
             return {"ok": False, "mode": "portable", "error": f"pip deps failed: {deps_err}"}
     except Exception as exc:  # noqa: BLE001
+        _restore_backups()
         return {"ok": False, "mode": "portable", "error": str(exc)}
 
     bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)

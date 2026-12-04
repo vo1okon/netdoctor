@@ -158,6 +158,8 @@ def test_winws2_v2_circular_pass_discord_lock_and_game_cloud(tmp_path: Path) -> 
         Decision(network_key="AS1:home:default", domain="youtube.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_alt1_199_fake_fakedsplit"),
         Decision(network_key="AS1:home:default", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_alt1_199_fake_fakedsplit"),
     ]
+    (tmp_path / "lists" / "zapret2").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "lists" / "zapret2" / "ipset-amazon.txt").write_text("54.0.0.0/8\n", encoding="utf-8")
     args, _ = generate_winws2_config(
         decisions=decs,
         strategies=strategies,
@@ -182,9 +184,9 @@ def test_winws2_v2_circular_pass_discord_lock_and_game_cloud(tmp_path: Path) -> 
     assert "--filter-udp=19294-19344,50000-50100" in discord_slice
     assert "--filter-udp=1024-65535" not in discord_slice
 
-    # Separate Game Cloud UDP profile exists with 1024-65535 & game_active:repeats=4
-    assert "--filter-udp=1024-65535" in args
-    assert "game_active:repeats=4" in joined
+    # H1: global UDP 1024-65535 and cloud UDP ipsets are completely removed from winws2
+    assert "--filter-udp=1024-65535" not in args
+    assert "1024-65535" not in next(a for a in args if a.startswith("--wf-udp-out="))
 
     # pass_domains.txt & dns infra use --lua-desync=pass
     pass_file = tmp_path / "lists" / "pass_domains.txt"
@@ -247,9 +249,10 @@ def test_storage_db_v2_to_v3_migration_and_etld1(tmp_path: Path) -> None:
     st = Storage(db_file)
     try:
         ver = st.conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == CURRENT_DB_VERSION == 3
+        assert ver == CURRENT_DB_VERSION
+        assert CURRENT_DB_VERSION >= 4
         tables = {r[0] for r in st.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {"network_profiles", "bundle_modes"} <= tables
+        assert {"network_profiles", "bundle_modes", "apps", "app_edges", "app_domains"} <= tables
         assert st.conn.execute("SELECT isp FROM networks WHERE network_key='AS1:home:default'").fetchone()[0] == "Test"
 
         st.save_network_profile("AS1:home:default", base_dns_id="quad9", best_tls_strategy="tls_alt1_199_fake_fakedsplit", quic_blocked=True)
@@ -358,6 +361,11 @@ def test_orchestrator_16kb_stall_cdn_guard_and_bundle_alert(tmp_path: Path, monk
     monkeypatch.setattr(eng.clash_api, "get_connections_sync", mock_clash.get_connections_sync)
     st = Storage(eng.db_path)
     try:
+        # H5: first scan populates byte snapshot baseline; second scan >= 1.5s later with frozen download + upload delta detects 16KB_STALL
+        mon.scan_active_connections(storage=st, logs_dir=tmp_path / "logs", net_key="AS1:home:default", clash_client=mock_clash)
+        for k, snap in list(mon._conn_byte_snapshots.items()):
+            mon._conn_byte_snapshots[k] = (snap[0], snap[1], snap[2] - 2.0)
+        mock_clash.get_connections_sync.return_value["connections"][0]["upload"] = 600
         conns = mon.scan_active_connections(storage=st, logs_dir=tmp_path / "logs", net_key="AS1:home:default", clash_client=mock_clash)
     finally:
         st.close()
@@ -454,6 +462,15 @@ def test_gui_progressive_disclosure_and_cleanliness(tmp_path: Path, monkeypatch:
             )[1],
         )
 
+        monkeypatch.setattr(
+            eng,
+            "find_best_bypass_for_app",
+            lambda exe, **_kw: (
+                calls.append(("app", exe)),
+                {"ok": True, "process": exe, "mode": "direct_dpi", "domains": []},
+            )[1],
+        )
+
         app.set_home_fix_kind("domain")
         app.home_fix_domain_var.set("rutracker.org")
         app.on_home_fix_target()
@@ -463,7 +480,7 @@ def test_gui_progressive_disclosure_and_cleanliness(tmp_path: Path, monkeypatch:
         app.set_home_fix_kind("bundle")
         app.home_fix_bundle_var.set("upc.exe")
         app.on_home_fix_target()
-        assert ("bundle", "upc.exe") in calls
+        assert ("app", "upc.exe") in calls
         assert "DPI" in app.home_fix_result_lbl.cget("text")
 
         # Expert mode: 7 tabs + Bundles live inside Monitor subview
@@ -636,7 +653,7 @@ def test_find_best_bypass_for_bundle_and_xray_dns_fix(tmp_path: Path, monkeypatc
         modes_after = st_c.get_bundle_modes(nk)
         assert modes_after["ubisoft"]["mode"] == "vpn"
         assert modes_after["ubisoft"]["pinned"] is True
-        assert modes_after["discord"]["mode"] == "direct_dpi"
+        assert modes_after["discord"]["mode"] == "direct_clean"
     finally:
         st_c.close()
 
@@ -712,14 +729,15 @@ def test_telegram_two_layer_mode_winws2_singbox_and_settings_ui(tmp_path: Path, 
         bin_dir=tmp_path / "bin",
         ruleset_port=0,
     )
-    # Verify engine defaults to mtproto & writes no --ipset=ipset-telegram.txt
+    # Verify engine defaults to mtproto & writes no --ipset=ipset-telegram.txt in split winws2-tcp preset
     eng.trigger_apply_configs()
-    w2_mt = (tmp_path / "configs" / "winws2_preset.txt").read_text(encoding="utf-8")
+    w2_mt = (tmp_path / "configs" / "winws2_tcp_preset.txt").read_text(encoding="utf-8")
     assert "--ipset=" + (tmp_path / "lists" / "ipset-telegram.txt").resolve().as_posix() not in w2_mt
 
     eng.set_telegram_mode("transparent")
-    w2_tr = (tmp_path / "configs" / "winws2_preset.txt").read_text(encoding="utf-8")
-    assert "ipset-telegram.txt" in w2_tr
+    w2_tr = (tmp_path / "configs" / "winws2_tcp_preset.txt").read_text(encoding="utf-8")
+    ipset_lines = [line.split("=", 1)[1] for line in w2_tr.splitlines() if line.startswith("--ipset=")]
+    assert any(Path(p).resolve().name == "ipset-telegram.txt" for p in ipset_lines)
     assert "--ipset=" in w2_tr
 
     try:

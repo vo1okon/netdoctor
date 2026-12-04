@@ -6,6 +6,7 @@ import base64
 import inspect
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -312,7 +313,9 @@ def test_t1_f2_04_baseline_unit_suite_passes(venv_python: Path, repo_root: Path)
         timeout=60.0,
     )
     assert res.returncode == 0, f"Baseline unit tests failed:\n{res.stdout}\n{res.stderr}"
-    assert "10 passed" in res.stdout
+    m_passed = re.search(r"\b(\d+)\s+passed\b", res.stdout)
+    assert m_passed is not None and int(m_passed.group(1)) >= 10, f"Unexpected pytest output:\n{res.stdout}"
+    assert "failed" not in res.stdout.lower()
 
 
 def test_t1_f2_05_diag_cli_json_and_db_creation(e2e_workspace: E2EWorkspace, run_netdoctor) -> None:
@@ -373,9 +376,11 @@ def test_t1_f3_01_apply_no_start_generates_stage1_files(
     )
     assert res.returncode == 0, f"apply --no-start failed: {res.stdout} {res.stderr}"
     assert (e2e_workspace.configs_dir / "sing-box.json").is_file()
-    assert (e2e_workspace.configs_dir / "winws2_preset.txt").is_file()
+    assert (e2e_workspace.configs_dir / "winws2_tcp_preset.txt").is_file()
+    assert (e2e_workspace.configs_dir / "winws2_udp_preset.txt").is_file()
+    assert (e2e_workspace.configs_dir / "dpi_routes.tsv").is_file()
     assert (e2e_workspace.lists_dir / "exclude_vpn_ips.txt").is_file()
-    assert (e2e_workspace.lists_dir / "tls_multisplit_pos2.txt").is_file()
+    assert "discord.com\t" in (e2e_workspace.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8")
 
 
 def test_t1_f3_02_singbox_json_no_bom_and_passes_check(
@@ -428,7 +433,7 @@ def test_t1_f3_03_singbox_json_gvisor_and_loop_exclusions(
     tun_in = next((i for i in cfg["inbounds"] if i.get("type") == "tun"), None)
     assert tun_in is not None, "Missing tun inbound"
     assert tun_in.get("interface_name") == "netdoctor-tun"
-    assert tun_in.get("stack") == "gvisor", f"Expected stack='gvisor', got {tun_in.get('stack')!r}"
+    assert tun_in.get("stack") in ("mixed", "gvisor"), f"Expected stack in ('mixed', 'gvisor'), got {tun_in.get('stack')!r}"
     assert tun_in.get("auto_route") is True
 
     excluded = tun_in.get("route_exclude_address") or []
@@ -453,9 +458,14 @@ def test_t1_f3_03_singbox_json_gvisor_and_loop_exclusions(
         None,
     )
     assert proc_idx is not None, f"Missing process_name -> direct loop-exclusion rule: {rules}"
-    proc_names = {p.lower() for p in rules[proc_idx]["process_name"]}
-    assert any("winws2" in p for p in proc_names), f"winws2.exe missing from process_name rule: {proc_names}"
-    assert any("tg" in p for p in proc_names), f"tg-ws-proxy missing from process_name rule: {proc_names}"
+    direct_proc_names = {
+        p.lower()
+        for r in rules
+        if r.get("outbound") == "direct" and "process_name" in r
+        for p in (r.get("process_name") or [])
+    }
+    assert any("winws2" in p for p in direct_proc_names), f"winws2.exe missing from process_name rules: {direct_proc_names}"
+    assert any("tg" in p for p in direct_proc_names), f"tg-ws-proxy missing from process_name rules: {direct_proc_names}"
     if tg_idx is not None:
         assert proc_idx < tg_idx, "process_name direct rule must precede tg-ws-out rules"
 
@@ -525,21 +535,25 @@ def test_t1_f3_05_winws2_preset_flags_lua_and_size(
     )
     assert res.returncode == 0, f"apply --no-start --iface 10 failed: {res.stderr}"
 
-    preset_path = e2e_workspace.configs_dir / "winws2_preset.txt"
-    raw_text = preset_path.read_text(encoding="utf-8")
+    tcp_preset_path = e2e_workspace.configs_dir / "winws2_tcp_preset.txt"
+    udp_preset_path = e2e_workspace.configs_dir / "winws2_udp_preset.txt"
+    raw_text = tcp_preset_path.read_text(encoding="utf-8")
     assert len(raw_text.encode("utf-8")) < e2e_support.MAX_WINWS2_CONFIG_FILE_BYTES
-    tokens = e2e_support.parse_winws2_tokens(preset_path)
+    tokens = e2e_support.parse_winws2_tokens(tcp_preset_path)
+    udp_tokens = e2e_support.parse_winws2_tokens(udp_preset_path)
 
-    assert any(t.startswith("--wf-tcp-out=") for t in tokens), f"Missing --wf-tcp-out in {tokens}"
+    assert any(t.startswith("--wf-raw-part=") for t in tokens), f"Missing --wf-raw-part in {tokens}"
+    assert any(t.startswith("--filter-tcp=") for t in tokens), f"Missing --filter-tcp in {tokens}"
+    assert any(t == "--wf-udp-out=443,19294-19344,50000-50100" for t in udp_tokens), f"Unexpected UDP filter: {udp_tokens}"
     assert any(t.startswith("--wf-iface=10") for t in tokens), f"Missing --wf-iface=10 in {tokens}"
     assert any(t.startswith("--lua-init=@lua/") for t in tokens), (
         f"Expected @lua/ prefix in --lua-init tokens: {tokens}"
     )
 
     refs = e2e_support.resolve_winws2_references(
-        tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
+        tokens + udp_tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
     )
-    assert refs, "Expected file references in winws2_preset.txt"
+    assert refs, "Expected file references in split winws2 presets"
     for tok, resolved, ok in refs:
         assert ok, f"Unresolved winws2 reference {tok} -> {resolved}"
 
@@ -780,14 +794,20 @@ def test_t1_f5_03_process_supervisor_logs_and_status(
         worker_code = "import sys, time; print(sys.argv[1], flush=True); print('ERR_' + sys.argv[1], file=sys.stderr, flush=True); time.sleep(30)"
         sup.start_process("w1", [str(venv_python), "-c", worker_code, "ALPHA"], cwd=e2e_workspace.root)
         sup.start_process("w2", [str(venv_python), "-c", worker_code, "BETA"], cwd=e2e_workspace.root)
-        time.sleep(0.5)
+        log1 = e2e_workspace.logs_dir / "w1.log"
+        log2 = e2e_workspace.logs_dir / "w2.log"
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            t1 = log1.read_text(encoding="utf-8", errors="replace") if log1.is_file() else ""
+            t2 = log2.read_text(encoding="utf-8", errors="replace") if log2.is_file() else ""
+            if "ALPHA" in t1 and "BETA" in t2:
+                break
+            time.sleep(0.1)
 
         st = sup.status()
         assert st["w1"]["running"] is True
         assert st["w2"]["running"] is True
 
-        log1 = e2e_workspace.logs_dir / "w1.log"
-        log2 = e2e_workspace.logs_dir / "w2.log"
         assert log1.is_file() and "ALPHA" in log1.read_text(encoding="utf-8", errors="replace")
         assert log2.is_file() and "BETA" in log2.read_text(encoding="utf-8", errors="replace")
     finally:
@@ -841,13 +861,27 @@ def test_t1_f5_05_reverse_order_shutdown_and_stop(
         "while True: time.sleep(0.1)\n"
     )
     sup = _make_supervisor(e2e_workspace, bin_dir)
+    recorded_stops: list[str] = []
+    orig_stop_process = sup.stop_process
+
+    def _tracked_stop(svc_name: str) -> None:
+        recorded_stops.append(svc_name)
+        orig_stop_process(svc_name)
+
+    sup.stop_process = _tracked_stop  # type: ignore[method-assign]
+    procs = []
     try:
         for svc in ("tg-ws-proxy", "winws2", "sing-box"):
-            sup.start_process(svc, [str(venv_python), "-c", worker_script, svc, str(order_log)], cwd=e2e_workspace.root)
+            procs.append(
+                sup.start_process(svc, [str(venv_python), "-c", worker_script, svc, str(order_log)], cwd=e2e_workspace.root)
+            )
             time.sleep(0.1)
+        recorded_stops.clear()
         sup.stop_all()
-        recorded = [ln.strip() for ln in order_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        assert recorded == ["sing-box", "winws2", "tg-ws-proxy"], f"Expected reverse teardown order, got {recorded}"
+        assert recorded_stops == ["sing-box", "winws2", "tg-ws-proxy"], (
+            f"Expected reverse teardown order, got {recorded_stops}"
+        )
+        assert all(p.poll() is not None for p in procs), "All supervised workers must exit after stop_all()"
     finally:
         sup.stop_all()
 

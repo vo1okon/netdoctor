@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import ipaddress
 import json
 import re
+import socket
 import urllib.parse
 import zlib
 from typing import Any
@@ -253,11 +254,25 @@ def _make_vpn_node(
 
 
 def _pad_b64(data: str) -> str:
-    data = data.strip().replace("-", "+").replace("_", "/")
+    data = re.sub(r"\s+", "", data).replace("-", "+").replace("_", "/")
     missing = len(data) % 4
     if missing:
         data += "=" * (4 - missing)
     return data
+
+
+def _dedup_tag(tag: str, seen_tags: set[str], suffix_hint: int | str) -> str:
+    """Return a guaranteed-unique tag and record it in seen_tags."""
+    if tag not in seen_tags:
+        seen_tags.add(tag)
+        return tag
+    candidate = f"{tag}-{suffix_hint}"
+    counter = 2
+    while candidate in seen_tags:
+        candidate = f"{tag}-{suffix_hint}-{counter}"
+        counter += 1
+    seen_tags.add(candidate)
+    return candidate
 
 
 def _parse_alpn(raw_alpn: Any) -> list[str]:
@@ -586,21 +601,35 @@ def decode_amnezia_vpn_uri(uri: str) -> list[VpnNode]:
                     pass
             if not isinstance(awg_cfg, dict):
                 awg_cfg = {}
-            port = int(awg_cfg.get("port") or 51820)
+            port = _parse_int_opt(awg_cfg.get("port")) or 51820
+            raw_client_ips = awg_cfg.get("client_ip") or awg_cfg.get("client_address") or "10.8.1.2/32"
+            if isinstance(raw_client_ips, list):
+                ip_parts = [str(x).strip() for x in raw_client_ips if str(x).strip()]
+            else:
+                ip_parts = [x.strip() for x in str(raw_client_ips).split(",") if x.strip()]
+            local_addrs = [
+                (ip if "/" in ip else (f"{ip}/128" if ":" in ip else f"{ip}/32"))
+                for ip in ip_parts
+            ] or ["10.8.1.2/32"]
             # Extract AmneziaWG obfuscation parameters (Jc, Jmin, Jmax, S1, S2, H1-H4)
             outbound: dict[str, Any] = {
                 "type": "wireguard",
                 "tag": tag,
                 "server": host_name,
                 "server_port": port,
-                "local_address": ["10.8.1.2/32"],
+                "local_address": local_addrs,
                 "private_key": awg_cfg.get("client_priv_key", ""),
                 "peer_public_key": awg_cfg.get("server_pub_key", ""),
-                "mtu": int(awg_cfg.get("mtu") or 1280),
+                "mtu": _parse_int_opt(awg_cfg.get("mtu")) or 1280,
             }
+            psk = str(awg_cfg.get("psk_key") or awg_cfg.get("pre_shared_key") or "").strip()
+            if psk:
+                outbound["pre_shared_key"] = psk
             for param in ("Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4"):
-                if param in awg_cfg:
-                    outbound[param.lower()] = int(awg_cfg[param])
+                raw_val = awg_cfg.get(param) if param in awg_cfg else awg_cfg.get(param.lower())
+                iv = _parse_int_opt(raw_val)
+                if iv is not None:
+                    outbound[param.lower()] = iv
             nodes.append(
                 _make_vpn_node(
                     tag=tag,
@@ -623,7 +652,7 @@ def decode_amnezia_vpn_uri(uri: str) -> list[VpnNode]:
             if extracted:
                 nodes.extend(extracted)
             else:
-                port = int(xray_cfg.get("port") or 443)
+                port = _parse_int_opt(xray_cfg.get("port")) or 443
                 outbound = {
                     "type": "vless",
                     "tag": tag,
@@ -644,7 +673,7 @@ def decode_amnezia_vpn_uri(uri: str) -> list[VpnNode]:
 
     if not nodes and host_name:
         # Generic fallback if container structure is minimal
-        port = int(cfg.get("port") or 51820)
+        port = _parse_int_opt(cfg.get("port")) or 51820
         tag = f"amnezia-{description}"
         nodes.append(
             _make_vpn_node(
@@ -1008,8 +1037,9 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                 "private_key": str(p.get("private-key") or ""),
                 "peer_public_key": str(p.get("public-key") or ""),
             }
-            if p.get("mtu"):
-                outbound["mtu"] = int(p["mtu"])
+            mtu_val = _parse_int_opt(p.get("mtu"))
+            if mtu_val is not None:
+                outbound["mtu"] = mtu_val
             if p.get("reserved"):
                 outbound["reserved"] = p["reserved"]
             for ak, av in awg_opts.items():
@@ -1038,10 +1068,8 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
 
         if outbound is None:
             continue
-        if tag in seen_tags:
-            tag = f"{tag}-{idx}"
-            outbound["tag"] = tag
-        seen_tags.add(tag)
+        tag = _dedup_tag(tag, seen_tags, idx)
+        outbound["tag"] = tag
         nodes.append(
             _make_vpn_node(
                 tag=tag,
@@ -1066,11 +1094,20 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return amnezia_nodes[0] if amnezia_nodes else None
 
     if uri.startswith("vmess://"):
-        raw = base64.b64decode(_pad_b64(uri[len("vmess://") :])).decode("utf-8", errors="replace")
+        body = uri[len("vmess://") :]
+        frag = ""
+        if "#" in body:
+            body, raw_frag = body.split("#", 1)
+            frag = urllib.parse.unquote(raw_frag).strip()
+        if "?" in body:
+            body = body.split("?", 1)[0]
+        raw = base64.b64decode(_pad_b64(body)).decode("utf-8", errors="replace")
         data = json.loads(raw)
-        server = str(data.get("add") or "")
-        port = int(data.get("port") or 443)
-        tag = str(data.get("ps") or f"vmess-{index}")
+        server = str(data.get("add") or "").strip()
+        if not server:
+            return None
+        port = _parse_int_opt(data.get("port")) or 443
+        tag = str(data.get("ps") or "").strip() or frag or f"vmess-{index}"
         outbound: dict[str, Any] = {
             "type": "vmess",
             "tag": tag,
@@ -1078,7 +1115,7 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
             "server_port": port,
             "uuid": str(data.get("id") or ""),
             "security": str(data.get("scy") or "auto"),
-            "alter_id": int(data.get("aid") or 0),
+            "alter_id": _parse_int_opt(data.get("aid")) or 0,
         }
         tls_flag = str(data.get("tls") or "").strip().lower()
         if tls_flag in ("tls", "1", "true"):
@@ -1131,15 +1168,31 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
     raw_frag = urllib.parse.unquote(parsed.fragment).strip() if parsed.fragment else ""
     tag = raw_frag or f"{scheme}-{index}"
     server = parsed.hostname or ""
-    port = parsed.port or 443
+    raw_port: int | None = None
+    authority_port_spec = ""
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        # Handle authority port ranges like hy2://pass@host:20000-30000 without crashing urlsplit.port
+        hostport = parsed.netloc.rsplit("@", 1)[-1]
+        if hostport.startswith("["):
+            end_br = hostport.find("]")
+            if end_br != -1:
+                authority_port_spec = hostport[end_br + 1 :].lstrip(":").strip()
+        elif ":" in hostport:
+            authority_port_spec = hostport.rsplit(":", 1)[1].strip()
+    port = raw_port or 443
     user = urllib.parse.unquote(parsed.username or "")
     password_part = urllib.parse.unquote(parsed.password or "")
+    full_secret = f"{user}:{password_part}" if password_part else user
     allow_insecure = _is_truthy_flag(qs.get("allowInsecure", ["0"])[0]) or _is_truthy_flag(
         qs.get("insecure", ["0"])[0]
     )
     alpn_list = _parse_alpn(qs.get("alpn", [""])[0])
 
     if scheme == "vless":
+        if not server:
+            return None
         outbound = {
             "type": "vless",
             "tag": tag,
@@ -1174,6 +1227,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="vless", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme == "trojan":
+        if not server:
+            return None
         security = qs.get("security", ["tls"])[0].lower()
         pbk = qs.get("pbk", [""])[0] if security == "reality" else ""
         sid = qs.get("sid", [""])[0] if security == "reality" else ""
@@ -1183,7 +1238,7 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
             "tag": tag,
             "server": server,
             "server_port": port,
-            "password": user,
+            "password": full_secret,
             "tls": _build_tls_obj(
                 server,
                 sni=qs.get("sni", [server])[0] or server,
@@ -1204,6 +1259,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="trojan", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme in ("hy2", "hysteria2"):
+        if not server:
+            return None
         tls_obj = {
             "enabled": True,
             "server_name": qs.get("sni", [server])[0] or server,
@@ -1216,15 +1273,29 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
             "tag": tag,
             "server": server,
             "server_port": port,
-            "password": user,
+            "password": full_secret,
             "tls": tls_obj,
         }
-        mport = qs.get("mport", [""])[0].strip()
+        mport = qs.get("mport", [""])[0].strip() or authority_port_spec
         if mport:
-            ports_list = [p.strip().replace("-", ":") for p in mport.split(",") if p.strip()]
+            ports_list: list[str] = []
+            for p_item in mport.split(","):
+                p_clean = p_item.strip()
+                if not p_clean:
+                    continue
+                if "-" in p_clean:
+                    ports_list.append(p_clean.replace("-", ":", 1))
+                elif ":" in p_clean:
+                    ports_list.append(p_clean)
+                elif p_clean.isdigit():
+                    ports_list.append(f"{p_clean}:{p_clean}")
             if ports_list:
                 outbound.pop("server_port", None)
                 outbound["server_ports"] = ports_list
+                if raw_port is None:
+                    first_p = _parse_int_opt(ports_list[0].split(":", 1)[0])
+                    if first_p:
+                        port = first_p
         hop_interval = qs.get("hop_interval", qs.get("hopInterval", [""]))[0].strip()
         if hop_interval:
             outbound["hop_interval"] = hop_interval
@@ -1241,9 +1312,11 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="hysteria2", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme in ("hy", "hysteria"):
+        if not server:
+            return None
         up_mbps = _parse_int_opt(qs.get("upmbps", [""])[0]) or 50
         down_mbps = _parse_int_opt(qs.get("downmbps", [""])[0]) or 100
-        auth_str = qs.get("auth", [user])[0]
+        auth_str = qs.get("auth", [full_secret])[0]
         sni = qs.get("peer", qs.get("sni", [server]))[0] or server
         outbound = {
             "type": "hysteria",
@@ -1263,22 +1336,21 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
     if scheme == "ss":
         method = "chacha20-ietf-poly1305"
         password = user
-        if password_part:
-            method = user
-            password = password_part
-        elif not server and parsed.netloc:
+        if not user and not password_part and "@" not in parsed.netloc and parsed.netloc:
             try:
                 decoded_netloc = base64.b64decode(_pad_b64(parsed.netloc)).decode("utf-8")
                 if "@" in decoded_netloc:
                     userinfo, hostport = decoded_netloc.rsplit("@", 1)
                     if ":" in userinfo:
                         method, password = userinfo.split(":", 1)
-                    if ":" in hostport:
-                        host_part, port_part = hostport.rsplit(":", 1)
-                        server = host_part.strip("[]")
-                        port = int(port_part)
+                    server, port = _parse_host_port(hostport, 443)
+                else:
+                    server = ""
             except Exception:
-                pass
+                server = ""
+        elif password_part:
+            method = user
+            password = password_part
         elif ":" not in user and user:
             try:
                 decoded_user = base64.b64decode(_pad_b64(user)).decode("utf-8")
@@ -1288,6 +1360,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                 pass
         elif ":" in user:
             method, password = user.split(":", 1)
+        if not server:
+            return None
         outbound = {
             "type": "shadowsocks",
             "tag": tag,
@@ -1307,6 +1381,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="shadowsocks", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme == "tuic":
+        if not server:
+            return None
         outbound = {
             "type": "tuic",
             "tag": tag,
@@ -1333,12 +1409,14 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="tuic", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme == "anytls":
+        if not server:
+            return None
         outbound = {
             "type": "anytls",
             "tag": tag,
             "server": server,
             "server_port": port,
-            "password": user,
+            "password": full_secret,
             "tls": _build_tls_obj(
                 server,
                 sni=qs.get("sni", [server])[0] or server,
@@ -1357,18 +1435,19 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="anytls", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme == "shadowtls":
-        password = user
+        password = full_secret
         version = _parse_int_opt(qs.get("version", qs.get("v", ["3"]))[0]) or 3
         sni = qs.get("sni", qs.get("host", [server]))[0] or server
-        if not server and parsed.netloc:
+        if not user and not password_part and "@" not in parsed.netloc and parsed.netloc:
             try:
                 decoded_b64 = base64.b64decode(_pad_b64(parsed.netloc.split("?", 1)[0])).decode("utf-8")
                 st_data = json.loads(decoded_b64)
-                server = str(st_data.get("server") or st_data.get("host") or "")
-                port = int(st_data.get("port") or 443)
-                password = str(st_data.get("password") or password)
-                version = int(st_data.get("version") or version)
-                sni = str(st_data.get("sni") or server)
+                if isinstance(st_data, dict):
+                    server = str(st_data.get("server") or st_data.get("host") or "").strip()
+                    port = _parse_int_opt(st_data.get("port")) or 443
+                    password = str(st_data.get("password") or password)
+                    version = _parse_int_opt(st_data.get("version")) or version
+                    sni = str(st_data.get("sni") or server)
             except Exception:
                 pass
         if not server:
@@ -1391,6 +1470,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="shadowtls", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme in ("naive+https", "naive+quic"):
+        if not server:
+            return None
         outbound = {
             "type": "naive",
             "tag": tag,
@@ -1404,12 +1485,20 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                 allow_insecure=allow_insecure,
             ),
         }
+        if scheme == "naive+quic":
+            outbound["quic"] = True
         return _make_vpn_node(tag=tag, protocol="naive", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme in ("wireguard", "wg", "awg"):
-        wg_port = parsed.port or 51820
+        if not server:
+            return None
+        wg_port = raw_port or 51820
         priv_key = user
-        addrs = [a.strip() for a in qs.get("address", ["10.0.0.2/32"])[0].split(",") if a.strip()]
+        raw_addrs = [a.strip() for a in qs.get("address", ["10.0.0.2/32"])[0].split(",") if a.strip()]
+        addrs = [
+            (a if "/" in a else (f"{a}/128" if ":" in a else f"{a}/32"))
+            for a in raw_addrs
+        ]
         pub_key = qs.get("publickey", qs.get("public_key", [""]))[0].strip()
         awg_params: dict[str, int] = {}
         for ak in ("jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"):
@@ -1442,17 +1531,10 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol=proto, server=server, server_port=wg_port, raw_outbound=outbound)
 
     if scheme in ("socks", "socks5", "socks4", "socks4a"):
-        socks_port = parsed.port or 1080
+        socks_port = raw_port or 1080
         socks_user = user
         socks_pass = password_part
-        if socks_user and not socks_pass and ":" not in socks_user:
-            try:
-                dec = base64.b64decode(_pad_b64(socks_user)).decode("utf-8")
-                if ":" in dec:
-                    socks_user, socks_pass = dec.split(":", 1)
-            except Exception:
-                pass
-        elif not server and parsed.netloc:
+        if not user and not password_part and "@" not in parsed.netloc and parsed.netloc:
             try:
                 dec = base64.b64decode(_pad_b64(parsed.netloc)).decode("utf-8")
                 if "@" in dec:
@@ -1460,6 +1542,13 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                     if ":" in up:
                         socks_user, socks_pass = up.split(":", 1)
                     server, socks_port = _parse_host_port(hp, 1080)
+            except Exception:
+                pass
+        elif socks_user and not socks_pass and ":" not in socks_user:
+            try:
+                dec = base64.b64decode(_pad_b64(socks_user)).decode("utf-8")
+                if ":" in dec:
+                    socks_user, socks_pass = dec.split(":", 1)
             except Exception:
                 pass
         if not server:
@@ -1479,7 +1568,9 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="socks", server=server, server_port=socks_port, raw_outbound=outbound)
 
     if scheme in ("http", "https"):
-        http_port = parsed.port or (443 if scheme == "https" else 8080)
+        if not server:
+            return None
+        http_port = raw_port or (443 if scheme == "https" else 8080)
         outbound = {
             "type": "http",
             "tag": tag,
@@ -1499,7 +1590,9 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         return _make_vpn_node(tag=tag, protocol="http", server=server, server_port=http_port, raw_outbound=outbound)
 
     if scheme == "ssh":
-        ssh_port = parsed.port or 22
+        if not server:
+            return None
+        ssh_port = raw_port or 22
         outbound = {
             "type": "ssh",
             "tag": tag,
@@ -1523,23 +1616,17 @@ def _append_deduped_xray_nodes(
     suffix_hint: int | str,
 ) -> None:
     """Assign subscription_id and deduplicate tags when appending Xray-extracted nodes."""
-    for j, n in enumerate(extracted):
+    for n in extracted:
         n.subscription_id = subscription_id
-        tag = n.tag
-        if tag in seen_tags:
-            candidate = f"{tag}-{suffix_hint}"
-            if candidate in seen_tags:
-                candidate = f"{tag}-{suffix_hint}-{j}"
-            tag = candidate
+        tag = _dedup_tag(n.tag, seen_tags, suffix_hint)
         n.tag = tag
         n.raw_outbound["tag"] = tag
-        seen_tags.add(tag)
         nodes.append(n)
 
 
 def parse_subscription_payload(payload: str, subscription_id: str = "default") -> list[VpnNode]:
     """Parse subscription text (raw URI lines, base64 URI list, WireGuard/AWG .conf, Clash YAML, Amnezia vpn://, Sing-box JSON, or Xray JSON)."""
-    text = payload.strip()
+    text = payload.lstrip("\ufeff").strip()
     if not text:
         return []
 
@@ -1571,13 +1658,10 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
                     if ob_type in ("direct", "block", "dns", "selector", "urltest", ""):
                         continue
                     server = str(ob.get("server") or "")
-                    port = int(ob.get("server_port") or 443)
-                    tag = str(ob.get("tag") or f"{ob_type}-{idx}")
+                    port = _parse_int_opt(ob.get("server_port")) or 443
+                    tag = _dedup_tag(str(ob.get("tag") or f"{ob_type}-{idx}"), seen_json_tags, idx)
                     ob_copy = dict(ob)
-                    if tag in seen_json_tags:
-                        tag = f"{tag}-{idx}"
                     ob_copy["tag"] = tag
-                    seen_json_tags.add(tag)
                     nodes.append(
                         _make_vpn_node(
                             tag=tag,
@@ -1595,12 +1679,9 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
                     if ep_type not in ("wireguard", "tailscale"):
                         continue
                     if ep_type == "tailscale":
-                        tag = str(ep.get("tag") or f"tailscale-ep-{idx}")
+                        tag = _dedup_tag(str(ep.get("tag") or f"tailscale-ep-{idx}"), seen_json_tags, idx)
                         ep_copy = dict(ep)
-                        if tag in seen_json_tags:
-                            tag = f"{tag}-{idx}"
                         ep_copy["tag"] = tag
-                        seen_json_tags.add(tag)
                         nodes.append(
                             _make_vpn_node(
                                 tag=tag,
@@ -1615,13 +1696,10 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
                     peers = ep.get("peers") or []
                     first_peer = peers[0] if isinstance(peers, list) and peers and isinstance(peers[0], dict) else {}
                     server = str(first_peer.get("address") or ep.get("server") or "")
-                    port = int(first_peer.get("port") or ep.get("server_port") or 51820)
-                    tag = str(ep.get("tag") or f"wireguard-ep-{idx}")
+                    port = _parse_int_opt(first_peer.get("port") or ep.get("server_port")) or 51820
+                    tag = _dedup_tag(str(ep.get("tag") or f"wireguard-ep-{idx}"), seen_json_tags, idx)
                     ep_copy = dict(ep)
-                    if tag in seen_json_tags:
-                        tag = f"{tag}-{idx}"
                     ep_copy["tag"] = tag
-                    seen_json_tags.add(tag)
                     nodes.append(
                         _make_vpn_node(
                             tag=tag,
@@ -1689,7 +1767,7 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
     )
     if not any(text.lower().startswith(p) for p in known_prefixes):
         try:
-            decoded = base64.b64decode(_pad_b64(text)).decode("utf-8", errors="replace")
+            decoded = base64.b64decode(_pad_b64(text)).decode("utf-8", errors="replace").lstrip("\ufeff")
             if any(p in decoded.lower() for p in known_prefixes):
                 text = decoded
         except Exception:
@@ -1712,10 +1790,8 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
             continue
         for n in decoded_nodes:
             n.subscription_id = subscription_id
-            if n.tag in seen_tags:
-                n.tag = f"{n.tag}-{idx}"
-                n.raw_outbound["tag"] = n.tag
-            seen_tags.add(n.tag)
+            n.tag = _dedup_tag(n.tag, seen_tags, idx)
+            n.raw_outbound["tag"] = n.tag
             nodes.append(n)
     return nodes
 
@@ -1738,9 +1814,50 @@ def _unwrap_subscription_deeplink(raw_input: str) -> str:
     return val
 
 
+def _is_non_public_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str.strip().strip("[]"))
+    except ValueError:
+        return False
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _validate_remote_subscription_url(url: str, *, resolve_dns: bool = True) -> None:
+    """Reject SSRF targets (private, loopback, link-local, localhost) on remote subscription fetches/redirects."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Unsupported subscription scheme: {parsed.scheme}")
+    host = (parsed.hostname or "").strip().lower().strip("[]").rstrip(".")
+    if not host:
+        raise ValueError("Empty subscription host")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError(f"Blocked local subscription target: {host}")
+    if _is_non_public_ip(host):
+        raise ValueError(f"Blocked non-public subscription IP: {host}")
+    if resolve_dns:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return
+        for _fam, _tp, _pr, _cn, sockaddr in infos:
+            ip_part = str(sockaddr[0]).split("%", 1)[0]
+            if _is_non_public_ip(ip_part):
+                raise ValueError(f"Blocked non-public subscription target IP {ip_part} for {host}")
+
+
 async def fetch_subscription(url_or_uri: str, subscription_id: str = "default", timeout: float = 10.0) -> list[VpnNode]:
     """Fetch a remote subscription URL (preferring native Sing-box JSON, falling back to Happ/Clash) or parse an inline URI/config."""
     url_or_uri = _unwrap_subscription_deeplink(url_or_uri)
+    if "\n" in url_or_uri or "\r" in url_or_uri:
+        return parse_subscription_payload(url_or_uri, subscription_id=subscription_id)
 
     # HTTP/HTTPS proxy credentials URI (e.g. http://user:pass@host:port) must be parsed locally, not fetched
     is_http_url = url_or_uri.lower().startswith(("http://", "https://"))
@@ -1750,8 +1867,21 @@ async def fetch_subscription(url_or_uri: str, subscription_id: str = "default", 
             return parse_subscription_payload(url_or_uri, subscription_id=subscription_id)
 
     if is_http_url:
+        _validate_remote_subscription_url(url_or_uri, resolve_dns=False)
         last_resp: httpx.Response | None = None
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        client_ref: list[httpx.AsyncClient] = []
+
+        async def _guard_request(request: httpx.Request) -> None:
+            is_mock = bool(client_ref and isinstance(getattr(client_ref[0], "_transport", None), httpx.MockTransport))
+            _validate_remote_subscription_url(str(request.url), resolve_dns=not is_mock)
+
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            trust_env=False,
+            event_hooks={"request": [_guard_request]},
+        ) as client:
+            client_ref.append(client)
             for user_agent in _SUBSCRIPTION_USER_AGENTS:
                 resp = await client.get(
                     url_or_uri,

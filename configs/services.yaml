@@ -1,0 +1,279 @@
+# Declarative service clusters and multi-tenant cloud hosts (Single Source of Truth)
+shared_cloud_hosts:
+  - storage.googleapis.com
+  - googleapis.com
+  - googleusercontent.com
+  - cloudfront.net
+  - amazonaws.com
+  - akamaiedge.net
+  - akamaized.net
+  - fastly.net
+  - azureedge.net
+  - edgekey.net
+  - edgesuite.net
+  - workers.dev
+  - pages.dev
+  - r2.dev
+  - github.io
+  - netlify.app
+  - vercel.app
+
+clusters:
+  - id: discord
+    title: "🎮 Discord + Голос"
+    preset_group: discord
+    enable_game_filter: true
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: true
+    domains:
+      - discord.com
+    companion_domains:
+      - discord.gg
+      - discordapp.com
+      - discord.media
+      - discordapp.net
+      - discordcdn.com
+      - discordstatus.com
+      - discord.co
+      - dis.gd
+      - discord-attachments-uploads-prd.storage.googleapis.com
+    default_probe_hosts:
+      discordapp.net: media.discordapp.net
+      discordapp.com: cdn.discordapp.com
+
+  - id: youtube
+    title: "▶ YouTube 4K"
+    preset_group: youtube
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: true
+    domains:
+      - youtube.com
+    companion_domains:
+      - googlevideo.com
+      - ytimg.com
+      - i.ytimg.com
+      - youtu.be
+      - yt.be
+      - ggpht.com
+      - yt3.ggpht.com
+      - yt4.ggpht.com
+      - youtubei.googleapis.com
+      - youtube.googleapis.com
+      - youtube-nocookie.com
+      - yt3.googleusercontent.com
+      - lh3.googleusercontent.com
+      - jnn-pa.googleapis.com
+      - gvt1.com
+      - youtubekids.com
+      - wide-youtube.l.google.com
+    default_probe_hosts:
+      ytimg.com: i.ytimg.com
+      ggpht.com: yt3.ggpht.com
+
+  - id: telegram
+    title: "✈ Telegram"
+    preset_group: telegram
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: false
+    domains:
+      - telegram.org
+    companion_domains:
+      - t.me
+      - telegram.me
+      - telegram.dog
+      - telesco.pe
+      - tdesktop.com
+      - telegram-cdn.org
+      - web.telegram.org
+      - api.telegram.org
+      - telegram.space
+      - tg.dev
+      - telegramusercontent.com
+
+  - id: instagram
+    title: "📸 Instagram & X"
+    preset_group: social
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: true
+    domains:
+      - instagram.com
+    companion_domains:
+      - cdninstagram.com
+      - ig.me
+
+  - id: facebook
+    title: "Facebook"
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: true
+    domains:
+      - facebook.com
+    companion_domains:
+      - fbcdn.net
+      - fb.com
+
+  - id: x
+    title: "📸 Instagram & X"
+    preset_group: social
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: false
+    domains:
+      - x.com
+    companion_domains:
+      - twimg.com
+      - twitter.com
+
+  - id: ai_openai
+    title: "🤖 ChatGPT / Claude / ИИ"
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: comss_dns
+    geo_sensitive: true
+    quic_reject: true
+    domains:
+      - chatgpt.com
+      - openai.com
+    companion_domains:
+      - oaistatic.com
+      - oaiusercontent.com
+      - auth.openai.com
+      - ab.chatgpt.com
+      - sora.com
+      - chatgpt.livekit.cloud
+
+  - id: ai_anthropic
+    title: "🤖 ChatGPT / Claude / ИИ"
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: comss_dns
+    geo_sensitive: true
+    quic_reject: true
+    domains:
+      - claude.ai
+      - claude.com
+      - anthropic.com
+    companion_domains:
+      - claudeusercontent.com
+
+  - id: ai_google
+    title: "🤖 ChatGPT / Claude / ИИ"
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: true
+    smartdns_incompatible: true
+    quic_reject: true
+    domains:
+      - gemini.google.com
+      - aistudio.google.com
+      - generativelanguage.googleapis.com
+      - alkalimakersuite-pa.clients6.google.com
+    companion_domains:
+      - clients6.google.com
+      - ai.google.dev
+      - gemini.google
+      - deepmind.com
+      - deepmind.google
+      - labs.google
+      - labs.google.com
+      - notebook.google
+      - notebook.google.com
+      - notebooklm.google.com
+
+  - id: ai_xai
+    title: "🤖 ChatGPT / Claude / ИИ"
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: comss_dns
+    geo_sensitive: true
+    quic_reject: true
+    domains:
+      - grok.com
+      - x.ai
+    companion_domains: []
+
+  - id: ai_other
+    title: "🤖 ChatGPT / Claude / ИИ"
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: comss_dns
+    geo_sensitive: true
+    quic_reject: true
+    domains:
+      - perplexity.ai
+      - copilot.microsoft.com
+      - deepl.com
+    companion_domains: []
+
+  - id: geo_productivity
+    title: "Productivity Geo"
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: true
+    quic_reject: false
+    domains:
+      - notion.so
+      - canva.com
+    companion_domains: []
+
+  - id: geo_gaming_auth
+    title: "Microsoft / Mojang Auth"
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: true
+    quic_reject: false
+    domains:
+      - login.live.com
+      - login.microsoftonline.com
+      - account.live.com
+      - xboxlive.com
+      - minecraftservices.com
+      - mojang.com
+    companion_domains: []
+
+  - id: spotify
+    title: "🎵 Spotify & Twitch"
+    preset_group: music
+    enable_game_filter: false
+    recommended_dns: comss_dns
+    geo_sensitive: true
+    quic_reject: false
+    domains:
+      - spotify.com
+    companion_domains:
+      - scdn.co
+
+  - id: twitch
+    title: "🎵 Spotify & Twitch"
+    preset_group: music
+    enable_game_filter: false
+    recommended_dns: comss_dns
+    geo_sensitive: false
+    quic_reject: false
+    domains:
+      - twitch.tv
+    companion_domains: []
+
+  - id: rutracker
+    title: "RuTracker"
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: false
+    domains:
+      - rutracker.org
+    companion_domains: []

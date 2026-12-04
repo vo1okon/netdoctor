@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from netdoctor.classifier import is_bare_cdn_apex
 from netdoctor.models import Decision, NetworkFingerprint, Protocol, Strategy
 from netdoctor.probes import detect_network_fingerprint, probe_dns, probe_tcp, probe_tls
 from netdoctor.selector import DEFAULT_STRATEGIES, _ordered_pool
@@ -44,6 +45,10 @@ def promote_fallback_on_failure(
     if decision.fallback_strategies:
         next_strat = decision.fallback_strategies.pop(0)
         decision.strategy_id = next_strat
+        decision.status = "active"
+    elif decision.protocol == Protocol.QUIC:
+        decision.layer = "dpi"
+        decision.strategy_id = "quic_fallback_tcp"
         decision.status = "active"
     elif vpn_available:
         decision.layer = "vpn"
@@ -189,6 +194,7 @@ async def _default_canary_probe(
     layer: str = "dpi",
     vpn_proxy_url: str | None = None,
     protocol: Protocol = Protocol.TLS,
+    strategy_id: str | None = None,
 ) -> bool:
     if layer == "vpn":
         proxy_url = vpn_proxy_url
@@ -200,19 +206,22 @@ async def _default_canary_probe(
                 local_check = await probe_tcp("127.0.0.1", port=2080, timeout=min(timeout, 0.4))
                 if local_check.result == "ok":
                     proxy_url = "http://127.0.0.1:2080"
-        if proxy_url:
-            try:
-                async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout, follow_redirects=True) as client:
-                    resp = await client.get(f"https://{domain}/")
-                    return resp.status_code < 500
-            except Exception:
-                return False
+        if not proxy_url:
+            # Skip VPN canary when local sing-box proxy ports are stopped to avoid false demotion
+            return True
+        try:
+            async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout, follow_redirects=True, trust_env=False) as client:
+                resp = await client.get(f"https://{domain}/")
+                return resp.status_code < 500
+        except Exception:
+            return False
 
     dns_res = await probe_dns(domain, timeout=timeout)
     ip = dns_res.doh_ips[0] if dns_res.doh_ips else (dns_res.system_ips[0] if dns_res.system_ips else None)
     if not ip:
-        return False
-    if protocol == Protocol.QUIC:
+        # Bare CDN apexes without root A/AAAA must not trigger VPN escalation
+        return is_bare_cdn_apex(domain)
+    if protocol == Protocol.QUIC and strategy_id != "quic_fallback_tcp":
         from netdoctor.probes import probe_quic
 
         q_res = await probe_quic(ip, sni=domain, port=443, timeout=timeout)
@@ -249,7 +258,10 @@ async def run_canary_cycle(
 
     target_filter = {d.lower() for d in domains} if domains else None
     to_check = [
-        d for d in active if target_filter is None or d.domain.lower() in target_filter
+        d
+        for d in active
+        if not getattr(d, "pinned", False)
+        and (target_filter is None or d.domain.lower() in target_filter)
     ]
 
     checked: list[str] = [d.domain for d in to_check]
@@ -265,6 +277,7 @@ async def run_canary_cycle(
             layer=dec.layer,
             vpn_proxy_url=vpn_proxy_url,
             protocol=dec.protocol,
+            strategy_id=dec.strategy_id,
         )
 
     sem = asyncio.Semaphore(6)

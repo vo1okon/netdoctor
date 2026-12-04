@@ -66,7 +66,9 @@ def _wait_tcp_open(port: int, timeout: float = 5.0) -> bool:
 
 
 def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(tmp_path: Path) -> None:
-    assert "pythonw.exe" in DEFAULT_BYPASS_PROCESSES
+    assert "tg-ws-proxy.exe" in DEFAULT_BYPASS_PROCESSES
+    assert "pythonw.exe" not in DEFAULT_BYPASS_PROCESSES
+    assert "python.exe" not in DEFAULT_BYPASS_PROCESSES
 
     vpn_nodes = [
         VpnNode(
@@ -105,12 +107,16 @@ def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(t
     out_tags = {o["tag"] for o in cfg["outbounds"]}
     assert "tg-ws-out" not in out_tags
     proc_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "direct" and "process_name" in r)
-    vpn_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select")
+    vpn_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select" and "domain_suffix" in r)
     vpn_ai_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-ai")
     byedpi_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "byedpi-out")
 
     assert rules[proc_idx]["inbound"] == ["tun-in"]
-    assert "pythonw.exe" in rules[proc_idx]["process_name"]
+    assert any(
+        "tg-ws-proxy.exe" in (r.get("process_name") or [])
+        for r in rules
+        if r.get("outbound") == "direct" and "process_name" in r
+    )
     assert proc_idx < vpn_idx
     assert proc_idx < vpn_ai_idx
     assert proc_idx < byedpi_idx
@@ -387,12 +393,15 @@ def test_watchdog_idle_stopping_guards_and_auto_heal_reloads_singbox(
     monkeypatch.setattr(backend, "reload_winws2_if_changed", lambda **_kw: (winws_reloads.append("winws2"), {"ok": True})[1])
     monkeypatch.setattr(backend, "reload_singbox_if_changed", lambda **_kw: (sb_reloads.append("sing-box"), {"ok": True})[1])
 
-    out = asyncio.run(
-        mon.auto_heal_connections(backend=backend, max_domains_per_tick=1)
-    )
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    # H5: confirmed failure with no existing decision heals immediately on first tick
+    out = asyncio.run(mon.auto_heal_connections(backend=backend, max_domains_per_tick=1))
     assert out["healed"] and out["healed"][0]["layer"] == "vpn"
     assert sb_reloads == ["sing-box"]
-    assert winws_reloads == ["winws2"]
+    assert winws_reloads == []
 
 
 def test_supervisor_reload_and_stop_under_pythonw_no_monotonic_systemerror(tmp_path: Path) -> None:
@@ -518,7 +527,7 @@ async def test_selector_never_picks_vpn_when_vpn_unavailable(
         evaluator=always_fail,
         vpn_available=False,
     )
-    assert dec_ip.layer == "dpi" and dec_ip.strategy_id is not None
+    assert dec_ip.layer == "direct" and dec_ip.strategy_id is None and dec_ip.status == "degraded"
 
     dec_sni = await select_best_strategy(
         network_key="AS12389:home:default",
@@ -529,7 +538,7 @@ async def test_selector_never_picks_vpn_when_vpn_unavailable(
         evaluator=always_fail,
         vpn_available=False,
     )
-    assert dec_sni.layer == "dpi" and dec_sni.strategy_id is not None
+    assert dec_sni.layer == "direct" and dec_sni.strategy_id is None and dec_sni.status == "degraded"
 
     dec_proto = await select_best_strategy(
         network_key="AS12389:home:default",
@@ -579,8 +588,12 @@ async def test_selector_never_picks_vpn_when_vpn_unavailable(
         use_live_eval=True,
         vpn_available=False,
     )
-    assert batch["ipblock.example"].layer == "dpi"
-    assert batch["snidpi.example"].layer == "dpi"
+    assert batch["ipblock.example"].layer == "direct"
+    assert batch["ipblock.example"].strategy_id is None
+    assert batch["ipblock.example"].status == "degraded"
+    assert batch["snidpi.example"].layer == "direct"
+    assert batch["snidpi.example"].strategy_id is None
+    assert batch["snidpi.example"].status == "degraded"
 
 
 @pytest.mark.asyncio
@@ -654,10 +667,11 @@ def test_gui_backend_diag_and_apply_never_route_unpinned_vpn_without_active_vpn(
         ),
     )
 
-    # 1. No VPN subscription at all -> run_diag_sync picks DPI, never VPN
+    # 1. No VPN subscription at all -> run_diag_sync never picks VPN or silent pool[0] without live eval
     rows_no_vpn = backend.run_diag_sync(domains=["blocked.example"], live_eval=False, timeout=1.0)
     assert len(rows_no_vpn) == 1
-    assert rows_no_vpn[0]["layer"] == "dpi"
+    assert rows_no_vpn[0]["layer"] == "direct"
+    assert rows_no_vpn[0]["status"] == "degraded"
     assert rows_no_vpn[0]["strategy_id"] != "vpn-select"
 
     # 2. Real VPN configured, but stack_mode == "dpi_only" -> still picks DPI, never VPN
@@ -704,7 +718,9 @@ def test_gui_backend_diag_and_apply_never_route_unpinned_vpn_without_active_vpn(
         st.close()
 
     rows_dpi_only = backend.run_diag_sync(domains=["blocked2.example"], live_eval=False, timeout=1.0)
-    assert rows_dpi_only[0]["layer"] == "dpi"
+    assert rows_dpi_only[0]["layer"] == "direct"
+    assert rows_dpi_only[0]["status"] == "degraded"
+    assert rows_dpi_only[0]["strategy_id"] != "vpn-select"
 
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     vpn_rules = [r for r in sb_cfg["route"]["rules"] if r.get("outbound") == "vpn-select"]
@@ -712,8 +728,7 @@ def test_gui_backend_diag_and_apply_never_route_unpinned_vpn_without_active_vpn(
     assert "stale-auto.example" not in vpn_suffixes
     assert "explicit-pin.example" in vpn_suffixes
 
-    winws_text = (tmp_path / "configs" / "winws2_preset.txt").read_text(encoding="utf-8")
-    assert "stale-auto.example" in winws_text or any(
-        "stale-auto.example" in p.read_text(encoding="utf-8")
-        for p in (tmp_path / "lists").glob("tls_*.txt")
-    )
+    tcp_preset = (tmp_path / "configs" / "winws2_tcp_preset.txt").read_text(encoding="utf-8")
+    routes_tsv = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
+    assert "netdoctor_router" in tcp_preset
+    assert "stale-auto.example\t" in routes_tsv and "stale-auto.example\t0" not in routes_tsv

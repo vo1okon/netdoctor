@@ -210,10 +210,15 @@ async def test_realtime_monitor_scans_and_auto_heals(
     monkeypatch.setattr(orch_mod, "detect_network_fingerprint", fake_net)
     monkeypatch.setattr(orch_mod, "run_domain_probes", fake_probes)
 
-    heal_res = await backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2)
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    heal_res = await mon.auto_heal_connections(backend, max_domains_per_tick=2)
     assert len(heal_res["healed"]) == 1
     assert heal_res["healed"][0]["domain"] == "youtube.com"
-    assert heal_res["healed"][0]["layer"] == "dpi"
+    assert heal_res["healed"][0]["layer"] == "vpn"
     assert heal_res["events"]
 
     # After healing, youtube.com decision exists in DB and live scan marks it protected
@@ -221,7 +226,7 @@ async def test_realtime_monitor_scans_and_auto_heals(
     try:
         dec = [d for d in st.get_decisions(net_key) if d.domain == "youtube.com"]
         assert len(dec) == 1
-        assert dec[0].layer == "dpi"
+        assert dec[0].layer == "vpn"
     finally:
         st.close()
 
@@ -263,7 +268,8 @@ def test_gui_backend_autopilot_and_orchestrator_summary(
     assert res["configs_ready"] is True
     assert res["requires_admin"] is True
     assert res["started_services"] is False
-    assert (tmp_path / "configs" / "winws2_preset.txt").is_file()
+    assert (tmp_path / "configs" / "winws2_tcp_preset.txt").is_file()
+    assert (tmp_path / "configs" / "winws2_udp_preset.txt").is_file()
     assert (tmp_path / "configs" / "sing-box.json").is_file()
     assert set(res["orchestrators"].keys()) == {"dns", "dpi", "vpn", "realtime"}
 
@@ -375,11 +381,12 @@ def test_builtin_36_dns_catalog_custom_dns_game_filter_and_presets(
     assert best_ai["id"] == "zapret_dns"
     assert best_ai["ping_ms"] == 11.0
 
-    # Game filter toggle injects 1024-65535 into winws2_preset.txt
+    # Game filter toggle keeps strict UDP ports in winws2_udp_preset.txt (no 1024-65535)
     gf = backend.set_game_filter(True)
     assert gf["game_filter"] is True
-    preset_txt = (tmp_path / "configs" / "winws2_preset.txt").read_text(encoding="utf-8")
-    assert "1024-65535" in preset_txt
+    udp_preset_txt = (tmp_path / "configs" / "winws2_udp_preset.txt").read_text(encoding="utf-8")
+    assert "443,19294-19344,50000-50100" in udp_preset_txt
+    assert "1024-65535" not in udp_preset_txt
 
     # AI Service Preset sets AI bypass DNS and runs diag for chatgpt/openai/claude
     async def fake_net(timeout: float = 2.5) -> NetworkFingerprint:
@@ -447,9 +454,9 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     try:
         async def fake_probe(domain: str, srv: dict[str, Any]) -> dict[str, Any]:
             winners = {
-                "chatgpt.com": ("astracat", 18.0),
+                "chatgpt.com": ("malw_link", 18.0),
                 "claude.ai": ("bezmezhau", 21.0),
-                "grok.com": ("geohide", 19.5),
+                "grok.com": ("geohide_eu", 19.5),
             }
             win_id, rtt = winners[domain]
             if srv["id"] == win_id:
@@ -462,17 +469,7 @@ def test_per_domain_dns_rolling_and_singbox_rules(
                     "resolved_ips": ["203.0.113.10"],
                     "rtt_ms": rtt,
                     "is_proxy_ip": True,
-                }
-            if srv["id"] == "zapret_dns":
-                return {
-                    "dns_id": srv["id"],
-                    "name": srv["name"],
-                    "ip": srv["ip"],
-                    "category": srv.get("category"),
-                    "ok": True,
-                    "resolved_ips": ["203.0.113.11"],
-                    "rtt_ms": 95.0,
-                    "is_proxy_ip": True,
+                    "proxy_valid": True,
                 }
             return {
                 "dns_id": srv["id"],
@@ -483,6 +480,7 @@ def test_per_domain_dns_rolling_and_singbox_rules(
                 "resolved_ips": [],
                 "rtt_ms": None,
                 "is_proxy_ip": False,
+                "proxy_valid": False,
             }
 
         decisions = asyncio.run(
@@ -495,10 +493,10 @@ def test_per_domain_dns_rolling_and_singbox_rules(
         )
         by_dom = {d.domain: d for d in decisions}
         assert by_dom["chatgpt.com"].layer == "dns"
-        assert by_dom["chatgpt.com"].strategy_id == "dns:astracat"
-        assert "dns:zapret_dns" in by_dom["chatgpt.com"].fallback_strategies
-        assert by_dom["claude.ai"].strategy_id == "dns:bezmezhau"
-        assert by_dom["grok.com"].strategy_id == "dns:geohide"
+        assert by_dom["chatgpt.com"].strategy_id == "smartdns"
+        assert by_dom["claude.ai"].strategy_id == "smartdns"
+        assert by_dom["grok.com"].strategy_id == "smartdns"
+        assert st.get_setting("active_smartdns_id") in ("malw_link", "bezmezhau", "geohide_eu")
     finally:
         st.close()
 
@@ -513,24 +511,18 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     backend.trigger_apply_configs()
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     server_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
-    # Global default kept intact
+    # Global default kept intact and all SmartDNS domains route via unified dns-smartdns
     assert server_by_tag["dns-doh"]["server"] == "1.1.1.1"
-    # Per-domain DNS entries generated cleanly (AstraCat=UDP, Bezmezhau/GeoHide=HTTPS DoH)
-    assert server_by_tag["dns-astracat"]["server"] == "135.186.217.200"
-    assert server_by_tag["dns-astracat"]["type"] == "udp"
-    assert server_by_tag["dns-bezmezhau"]["server"] == "143.20.64.55"
-    assert server_by_tag["dns-bezmezhau"]["type"] == "https"
-    assert server_by_tag["dns-geohide"]["server"] == "193.233.112.67"
+    assert "dns-smartdns" in server_by_tag
+    assert "dns-malw_link" not in server_by_tag
+    assert "dns-bezmezhau" not in server_by_tag
 
-    rule_by_server = {r["server"]: r["domain_suffix"] for r in sb_cfg["dns"]["rules"]}
-    assert rule_by_server["dns-astracat"] == ["chatgpt.com"]
-    assert rule_by_server["dns-bezmezhau"] == ["claude.ai"]
-    assert rule_by_server["dns-geohide"] == ["grok.com"]
+    smart_rule = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns")
+    assert "chatgpt.com" in smart_rule["domain_suffix"]
+    assert "claude.ai" in smart_rule["domain_suffix"]
+    assert "grok.com" in smart_rule["domain_suffix"]
 
     cat = backend.get_dns_catalog()
-    by_id = {s["id"]: s for s in cat["servers"]}
-    assert by_id["astracat"]["assigned_domains"] == ["chatgpt.com"]
-    assert by_id["bezmezhau"]["assigned_domains"] == ["claude.ai"]
 
     try:
         app = NetdoctorGuiApp(backend=backend, auto_start=False)
@@ -614,16 +606,15 @@ def test_antigravity_unlocker_and_hosts_guard_protection(
     assert "161.104.89.59" in excluded_ips
     assert "172.66.0.227" not in excluded_ips
 
-    # Exclude hostlist prevents circular catch-all from touching unlocker & Antigravity domains
-    excluded_doms_txt = (tmp_path / "lists" / "exclude_unlocker_domains.txt").read_text(encoding="utf-8")
-    excluded_doms_lines = {ln.strip().lower() for ln in excluded_doms_txt.splitlines() if ln.strip() and not ln.startswith("#")}
-    assert "ai.google.dev" in excluded_doms_lines
-    assert "daily-cloudcode-pa.googleapis.com" in excluded_doms_lines
-    assert "openrouter.ai" in excluded_doms_lines
-    assert "x.com" not in excluded_doms_lines
+    # dpi_routes.tsv keeps excluded/unlocker domains at strategy 0, preventing circular catch-all
+    routes_tsv = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
+    assert "ai.google.dev\t0" in routes_tsv
+    assert "daily-cloudcode-pa.googleapis.com\t0" in routes_tsv
+    assert "openrouter.ai\t0" in routes_tsv
+    assert "x.com\t0" not in routes_tsv
 
-    preset_txt = (tmp_path / "configs" / "winws2_preset.txt").read_text(encoding="utf-8")
-    assert "--hostlist-exclude=" in preset_txt
+    tcp_preset_txt = (tmp_path / "configs" / "winws2_tcp_preset.txt").read_text(encoding="utf-8")
+    assert "netdoctor_router" in tcp_preset_txt
 
     # sing-box resolves hosts domains via dns-local and sends Antigravity.exe + xray.exe direct
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
@@ -660,7 +651,7 @@ def test_antigravity_unlocker_and_hosts_guard_protection(
     # Custom exclusions API works end-to-end
     custom_res = backend.set_unlocker_exclusions("MyCustomApp.exe, custom-unlocker.local, 203.0.113.200", enabled=True)
     assert "203.0.113.200" in (tmp_path / "lists" / "exclude_vpn_ips.txt").read_text(encoding="utf-8")
-    assert "custom-unlocker.local" in (tmp_path / "lists" / "exclude_unlocker_domains.txt").read_text(encoding="utf-8")
+    assert "custom-unlocker.local\t0" in (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
     assert "MyCustomApp.exe" in custom_res["guard"]["protected_processes"]
 
 
@@ -800,12 +791,14 @@ def test_vpn_rotation_clash_api_circuit_breaker_and_wireguard_endpoints(tmp_path
             valid, err = validate_singbox_config("bin", sb_path)
             assert valid is True, f"sing-box check failed: {err}"
 
-        # Circuit Breaker transitions closed -> open on 2 fails, and Sticky Hysteresis resists jitter
+        # Circuit Breaker transitions closed -> open on 3 fails (1-2 fails are soft penalties), and Sticky Hysteresis resists jitter
         vpn_orch = VpnLayerOrchestrator()
         r1 = vpn_orch.record_node_result(st, all_nodes[0], ok=False, protocol_ok=False, error="protocol_block")
         assert r1["cb_state"] == "closed"
         r2 = vpn_orch.record_node_result(st, all_nodes[0], ok=False, protocol_ok=False, error="protocol_block")
-        assert r2["cb_state"] == "open" and r2["quarantined_until"]
+        assert r2["cb_state"] == "closed"
+        r3 = vpn_orch.record_node_result(st, all_nodes[0], ok=False, protocol_ok=False, error="protocol_block")
+        assert r3["cb_state"] == "open" and r3["quarantined_until"]
 
         assert vpn_orch.should_switch_active_node(
             {"tag": "a", "alive": True, "cb_state": "closed", "ping_ms": 180},
@@ -1039,7 +1032,7 @@ def test_youtube_cdn_ag_dns_protection_and_doh_probe_fix(tmp_path: Path, monkeyp
     assert yt_expected.issubset(set(yt_aliases))
 
     import dns.asyncresolver
-    from netdoctor.models import DnsProbeResult, TcpProbeResult
+    from netdoctor.models import DnsProbeResult, StallProbeResult, TcpProbeResult
 
     async def fake_probe_dns(domain: str, doh_url: str | None = None, timeout: float = 1.8) -> DnsProbeResult:
         if doh_url and "dns.comss.one" in doh_url:
@@ -1062,9 +1055,13 @@ def test_youtube_cdn_ag_dns_protection_and_doh_probe_fix(tmp_path: Path, monkeyp
     async def fake_tls_ok(ip: str, port: int, sni: str, verify: bool = False, timeout: float = 2.0) -> tuple[str, float | None]:
         return "ok", 18.0
 
+    async def fake_probe_stall(*args: Any, **kwargs: Any) -> StallProbeResult:
+        return StallProbeResult(result="ok", bytes_read=512, http_status=200)
+
     monkeypatch.setattr(orch_mod, "probe_dns", fake_probe_dns)
     monkeypatch.setattr(orch_mod, "probe_tcp", fake_probe_tcp)
     monkeypatch.setattr(orch_mod, "_single_tls_handshake", fake_tls_ok)
+    monkeypatch.setattr(orch_mod, "probe_stall", fake_probe_stall)
     monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", fake_udp_resolve)
 
     orch = DnsLayerOrchestrator()
@@ -1339,14 +1336,19 @@ def test_clash_synthesis_stalled_singbox_log_failures_and_unknown_domain_auto_he
     )
     monkeypatch.setattr(heal_backend.orchestrator.monitor, "_resolve_pid_name", lambda pid: "browser.exe")
 
-    res1 = asyncio.run(heal_backend.orchestrator.monitor.auto_heal_connections(heal_backend, max_domains_per_tick=5))
+    h_mon = heal_backend.orchestrator.monitor
+    fake_now = [1000.0]
+    h_mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(h_mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    res1 = asyncio.run(h_mon.auto_heal_connections(heal_backend, max_domains_per_tick=5))
     assert set(probed_domains) == {"blocked-outside.example"}
     healed_by_dom = {h["domain"]: h for h in res1["healed"]}
-    assert healed_by_dom["blocked-outside.example"]["layer"] == "dpi"
+    assert healed_by_dom["blocked-outside.example"]["layer"] == "vpn"
 
     res1_conns = {c["domain"]: c for c in res1["connections"]}
     assert res1_conns["ok-outside.example"]["health"] == "direct"
-    assert res1_conns["blocked-outside.example"]["layer"] == "dpi"
+    assert res1_conns["blocked-outside.example"]["layer"] == "vpn"
 
     # Once the healed socket connects cleanly (ESTABLISHED), it shows as protected and tick 2 does NOT re-probe
     heal_conns[1].status = "ESTABLISHED"
@@ -1364,7 +1366,7 @@ def test_comss_dns_ip_ai_preset_and_singbox_doh_sni_resolution() -> None:
     from netdoctor.orchestrators import SERVICE_PRESETS
 
     comss = next(s for s in BUILTIN_DNS_CATALOG if s["id"] == "comss_dns")
-    assert comss["ip"] == "141.133.184.24"
+    assert comss["ip"] == "91.107.124.176"
     assert comss["doh_url"] == "https://dns.comss.one/dns-query"
     assert SERVICE_PRESETS["ai"]["recommended_dns"] == "comss_dns"
 
@@ -1380,15 +1382,15 @@ def test_comss_dns_ip_ai_preset_and_singbox_doh_sni_resolution() -> None:
     ]
     cfg_by_ip = generate_singbox_config(
         decisions=decs,
-        doh_server="141.133.184.24",
+        doh_server="91.107.124.176",
         dns_type="https",
         doh_path="/dns-query",
     )
     servers_ip = {s["tag"]: s for s in cfg_by_ip["dns"]["servers"]}
-    assert servers_ip["dns-doh"]["server"] == "141.133.184.24"
+    assert servers_ip["dns-doh"]["server"] == "91.107.124.176"
     assert servers_ip["dns-doh"]["tls"] == {"enabled": True, "server_name": "dns.comss.one"}
-    assert servers_ip["dns-comss_dns"]["server"] == "141.133.184.24"
-    assert servers_ip["dns-comss_dns"]["tls"] == {"enabled": True, "server_name": "dns.comss.one"}
+    assert "dns-smartdns" in servers_ip
+    assert "dns-comss_dns" not in servers_ip
 
     cfg_by_host = generate_singbox_config(
         decisions=[],
@@ -1396,7 +1398,7 @@ def test_comss_dns_ip_ai_preset_and_singbox_doh_sni_resolution() -> None:
         dns_type="https",
     )
     primary = cfg_by_host["dns"]["servers"][0]
-    assert primary["server"] == "141.133.184.24"
+    assert primary["server"] == "91.107.124.176"
     assert primary["tls"] == {"enabled": True, "server_name": "dns.comss.one"}
 
 
@@ -1411,7 +1413,7 @@ def test_singbox_doh_sni_edge_cases() -> None:
         extra_dns_servers_sni=False,
     )
     primary = cfg_url["dns"]["servers"][0]
-    assert primary["server"] == "141.133.184.24"
+    assert primary["server"] == "91.107.124.176"
     assert primary["server_port"] == 8443
     assert primary["tls"] == {"enabled": True, "server_name": "dns.comss.one"}
 
@@ -1518,7 +1520,12 @@ def test_auto_heal_self_probe_guard_and_singbox_log_edge_cases(
     )
     monkeypatch.setattr(backend.orchestrator.monitor, "_resolve_pid_name", lambda pid: "Discord.exe")
 
-    res_ok = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    res_ok = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert res_ok["healed"] == []
     st = Storage(db_path)
     try:
@@ -1528,10 +1535,14 @@ def test_auto_heal_self_probe_guard_and_singbox_log_edge_cases(
     finally:
         st.close()
 
-    # 3. When bypass=True and probe genuinely fails despite active DPI rule, fallback is promoted
-    backend.orchestrator.monitor.cooldown_until.clear()
+    # 3. When bypass=True and probe genuinely fails despite active DPI rule, fallback is promoted after 2 strikes
+    mon.cooldown_until.clear()
     probe_mode["ok"] = False
-    res_fb = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
+    res_fb1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    assert res_fb1["healed"] == []
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
+    res_fb = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert len(res_fb["healed"]) == 1
     assert res_fb["healed"][0]["strategy_id"] == "tls_multisplit_pos2"
     st = Storage(db_path)
@@ -1684,14 +1695,23 @@ def test_auto_heal_no_vpn_uses_smart_dns_for_login_live(tmp_path: Path, monkeypa
     monkeypatch.setattr(backend, "reload_winws2_if_changed", lambda **kw: {"ok": True, "reloaded": False})
     monkeypatch.setattr(backend, "reload_singbox_if_changed", lambda **kw: {"ok": True, "reloaded": True})
 
-    # Tick 1: assigns SmartDNS instead of useless DPI for IP-blocked login.live.com without VPN
-    res1 = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    # H5: brand-new login.live.com without VPN immediately assigns SmartDNS on first tick
+    res1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert res1["healed"] and res1["healed"][0]["layer"] == "dns"
     assert res1["healed"][0]["strategy_id"] == "dns:xbox_dns"
 
-    # Tick 2 (after cooldown expires): promotes DNS fallback instead of wiping DNS rule back to DPI
-    backend.orchestrator.monitor.cooldown_until.clear()
-    res2 = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
+    # Promotes DNS fallback after 2 strikes instead of wiping DNS rule back to DPI
+    mon.cooldown_until.clear()
+    fake_now[0] += 30.0
+    asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
+    res2 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert res2["healed"] and res2["healed"][0]["layer"] == "dns"
     assert res2["healed"][0]["strategy_id"] == "dns:comss_dns"
 
@@ -1770,12 +1790,12 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
     import dns.asyncresolver
     import netdoctor.orchestrators as orch_mod
     from netdoctor.config_gen import generate_winws2_config
-    from netdoctor.models import DnsProbeResult, TcpProbeResult
+    from netdoctor.models import DnsProbeResult, StallProbeResult, TcpProbeResult
 
     async def fake_probe_dns(domain: str, doh_url: str = "https://1.1.1.1/dns-query", timeout: float = 3.0, **_kw: Any) -> DnsProbeResult:
         if "comss.one" in doh_url:
             return DnsProbeResult(system="ok", doh="ok", system_ips=["20.190.159.10"], doh_ips=["176.12.72.184"])
-        if "176.99.11.77" in doh_url:
+        if "malw.link" in doh_url:
             return DnsProbeResult(system="ok", doh="timeout", system_ips=["20.190.159.10"], doh_ips=[])
         return DnsProbeResult(system="ok", doh="timeout", system_ips=["20.190.159.10"], doh_ips=[])
 
@@ -1785,9 +1805,9 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
                 self.address = addr
 
         ns = getattr(self, "nameservers", []) or []
-        if "176.99.11.77" in ns:
+        if "143.20.64.55" in ns:
             return [_Ans("40.126.53.10")]
-        if "141.133.184.24" in ns:
+        if "91.107.124.176" in ns:
             return [_Ans("176.12.72.184")]
         raise TimeoutError("no udp")
 
@@ -1799,15 +1819,19 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
             return "ok", 200.0
         return "reset", None
 
+    async def fake_stall(*a: Any, **kw: Any) -> StallProbeResult:
+        return StallProbeResult(result="ok", bytes_read=4096, http_status=200, eof_clean=True, geo_block_detected=False)
+
     monkeypatch.setattr(orch_mod, "probe_dns", fake_probe_dns)
     monkeypatch.setattr(orch_mod, "probe_tcp", fake_probe_tcp)
     monkeypatch.setattr(orch_mod, "_single_tls_handshake", fake_tls)
+    monkeypatch.setattr(orch_mod, "probe_stall", fake_stall)
     monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", fake_udp_resolve)
 
     orch = DnsLayerOrchestrator()
     dec = asyncio.run(orch.roll_dns_for_domain("login.live.com", "AS12389:home:default"))
     assert dec.layer == "dns"
-    assert dec.strategy_id == "dns:comss_dns"
+    assert dec.strategy_id == "smartdns"
 
     lists_dir = tmp_path / "lists"
     args, _ = generate_winws2_config(
@@ -2037,6 +2061,11 @@ def test_diverse_fallbacks_pick_different_families(tmp_path: Path) -> None:
         Strategy(id="disorder_1", family="multidisorder", protocol=Protocol.TLS, tier=2, args_template=["--lua-desync=multidisorder:pos=1,midsld"]),
     ]
 
+    async def _pass_eval(dom: str, ip: str, strat: Strategy) -> Any:
+        from netdoctor.selector import CandidateEvaluation
+
+        return CandidateEvaluation(strat, success_rate=1.0, throughput_kbps=4000.0, ttfb_ms=25.0)
+
     dec = asyncio.run(
         select_best_strategy(
             network_key="AS12389:home:default",
@@ -2044,7 +2073,7 @@ def test_diverse_fallbacks_pick_different_families(tmp_path: Path) -> None:
             ip="130.254.91.66",
             verdicts=[VerdictClass.SNI_DPI],
             candidates=cands,
-            evaluator=None,
+            evaluator=_pass_eval,
             early_stop=True,
         )
     )
@@ -2240,27 +2269,16 @@ def test_find_best_bypass_tests_clean_direct_excluding_winws2(
     ) -> dict[str, Any]:
         assert proxy_url is None
         reloaded_before_probe.append(len(reloaded))
-        st_check = Storage(db_path)
-        try:
-            cur = next(
-                (
-                    d
-                    for d in st_check.get_decisions(net_key, active_only=False)
-                    if d.domain == "account.ubisoft.com" and d.protocol == Protocol.TLS
-                ),
-                None,
-            )
-        finally:
-            st_check.close()
-        if cur is not None and cur.layer == "direct":
-            return {"ok": True, "latency_ms": 35.0}
-        return {"ok": False, "error": "reset"}
+        return {"ok": True, "latency_ms": 35.0}
 
     res = backend.find_best_bypass_for_domain("account.ubisoft.com", probe_fn=fake_probe)
     assert res["ok"] is True
     assert res["winner"]["layer"] == "direct"
-    assert reloaded_before_probe == [1]
+    assert reloaded == []
+    assert reloaded_before_probe == [0]
     assert all(t["layer"] == "direct" for t in res["tried"])
+    routes_tsv = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
+    assert "account.ubisoft.com\t0" in routes_tsv
 
 
 def test_winws2_args_hash_changes_when_hostlist_file_changes(tmp_path: Path) -> None:
@@ -2354,9 +2372,13 @@ def test_auto_heal_tests_clean_direct_first_for_new_and_broken_dpi_domains(
 
     monkeypatch.setattr(orch_mod, "run_domain_probes", fake_probes)
 
-    # Scenario A: New unblocked domain broken by winws2 catch-all/base preset is excluded first and kept direct
+    # Scenario A: Strike #1 does NOT mutate DB or restart winws2; Strike #2 (15-180s) escalates via Zero-Restart
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
     monkeypatch.setattr(
-        backend.orchestrator.monitor,
+        mon,
         "scan_active_connections",
         lambda *_args, **_kw: [
             {
@@ -2369,25 +2391,15 @@ def test_auto_heal_tests_clean_direct_first_for_new_and_broken_dpi_domains(
             }
         ],
     )
-    res_a = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
-    assert len(res_a["healed"]) == 1
-    assert res_a["healed"][0]["domain"] == "account.ubisoft.com"
-    assert res_a["healed"][0]["layer"] == "direct"
-    assert len(reloads) >= 1
-    st_a = Storage(db_path)
-    try:
-        dec_a = next(
-            d for d in st_a.get_decisions(net_key, active_only=False) if d.domain == "account.ubisoft.com"
-        )
-        assert dec_a.layer == "direct"
-    finally:
-        st_a.close()
+    res_a1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    assert res_a1["healed"] == []
+    assert reloads == []
 
-    # Scenario B: Existing broken DPI rule tests clean direct before rotating DPI/VPN fallbacks
+    # Scenario B: Existing broken DPI rule tests clean direct before rotating DPI/VPN fallbacks after 2 strikes
     reloads.clear()
-    backend.orchestrator.monitor.cooldown_until.clear()
+    mon.cooldown_until.clear()
     monkeypatch.setattr(
-        backend.orchestrator.monitor,
+        mon,
         "scan_active_connections",
         lambda *_args, **_kw: [
             {
@@ -2400,7 +2412,11 @@ def test_auto_heal_tests_clean_direct_first_for_new_and_broken_dpi_domains(
             }
         ],
     )
-    res_b = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
+    res_b1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    assert res_b1["healed"] == []
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
+    res_b = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert len(res_b["healed"]) == 1
     assert res_b["healed"][0]["domain"] == "ubisoftconnect.com"
     assert res_b["healed"][0]["layer"] == "direct"

@@ -275,7 +275,7 @@ def test_config_generators_winws2_and_singbox(tmp_path: Path) -> None:
     )
     assert "tls_multisplit_pos2.txt" in hostlists
     assert hostlists["tls_multisplit_pos2.txt"] == ["discord.com"]
-    assert any("circular:fails=2" in a for a in winws_args)
+    assert any("circular:fails=1" in a for a in winws_args)
 
     sb_cfg = generate_singbox_config(
         decisions=decisions,

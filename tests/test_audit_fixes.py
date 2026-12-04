@@ -96,10 +96,13 @@ def test_siege_bundle_never_in_rule0_and_vpn_order_and_sanitize(tmp_path: Path) 
         assert "beservice.exe" not in rule0_procs
 
         rs_vpn_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-bundles-vpn"])
-        vpn_proc_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select" and r.get("process_name"))
-        rs_direct_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-bundles-direct"])
-        assert rs_vpn_idx < rs_direct_idx
-        assert vpn_proc_idx < rs_direct_idx
+        vpn_proc_idx = next(
+            i
+            for i, r in enumerate(rules)
+            if r.get("outbound") == "vpn-select" and r.get("process_name") and not r.get("ip_cidr")
+        )
+        assert not any(r.get("rule_set") == ["rs-bundles-direct"] for r in rules)
+        assert rs_vpn_idx < vpn_proc_idx
 
         # Switching ubisoft bundle away from vpn strips its processes from vpn_processes AND hot-updates RuleSetServer
         eng.set_bundle_mode("ubisoft", "direct_dpi")
@@ -165,22 +168,17 @@ def test_winws2_base_exclude_dpi_auth_domains_and_base_preset_merge(tmp_path: Pa
         st.close()
 
     applied = eng.trigger_apply_configs()
-    args = applied["winws2_args"]
-    joined = "\n".join(args)
-
-    base_excl = (eng.lists_dir / "exclude_base_preset_domains.txt").read_text(encoding="utf-8").splitlines()
-    assert "blocked.example" in base_excl
-    assert "vpn.example" in base_excl
-    assert "ubi.com" not in base_excl
-    assert "public-ubiservices.ubi.com" not in base_excl
-
-    pass_txt = (eng.lists_dir / "pass_domains.txt").read_text(encoding="utf-8").splitlines()
-    assert "ubisoft.com" not in pass_txt
-
-    wf_tcp_line = next(a for a in args if a.startswith("--wf-tcp-out="))
-    assert "1024-65535" in wf_tcp_line
-    assert "game_active:repeats=4" not in joined
-    assert "game_active:repeats=12" in joined
+    assert applied["winws2_args"] == []
+    tcp_args = applied["winws2_tcp_args"]
+    udp_args = applied["winws2_udp_args"]
+    assert any(a.startswith("--wf-raw-part=") for a in tcp_args)
+    assert any(a.startswith("--filter-tcp=") for a in tcp_args)
+    assert "--wf-udp-out=443,19294-19344,50000-50100" in udp_args
+    routes_tsv = (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8")
+    assert "blocked.example\t" in routes_tsv
+    assert "blocked.example\t0" not in routes_tsv
+    assert "ubi.com\t0" in routes_tsv
+    assert "vpn.example\t0" not in routes_tsv
 
 
 def test_blobs_and_tiered_selector_compromise(tmp_path: Path) -> None:
@@ -414,7 +412,7 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
             tun_interface_name="netdoctor-tun2",
         )
         assert any(s["tag"] == "dns-smartdns" for s in sb_cfg["dns"]["servers"])
-        assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns"} in sb_cfg["dns"]["rules"]
+        assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
         assert any(r.get("rule_set") == ["rs-vpn"] for r in sb_cfg["dns"]["rules"])
         tun_ib = next(ib for ib in sb_cfg["inbounds"] if ib.get("tag") == "tun-in")
         assert tun_ib["interface_name"] == "netdoctor-tun2"
@@ -457,8 +455,8 @@ def test_calibration_clean_ubisoft_mojang_pass_guard_and_cryptography_dep(tmp_pa
             )
         )
         modes = st.get_bundle_modes(res["network_key"])
-        assert modes["ubisoft"]["mode"] == "direct_clean"
-        assert modes["discord"]["mode"] == "direct_dpi"
+        assert "ubisoft" not in modes
+        assert "discord" not in modes
     finally:
         st.close()
 
@@ -539,6 +537,12 @@ def test_nonweb_tcp_16kb_stall_detection_and_vpn_escalation(tmp_path: Path, monk
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: False)
 
+    # H5: 2-tick delta 16KB_STALL (first tick records baseline; second tick >= 1.5s later with unchanged download + upload delta detects stall)
+    asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
+    for k, snap in list(eng.orchestrator.monitor._conn_byte_snapshots.items()):
+        eng.orchestrator.monitor._conn_byte_snapshots[k] = (snap[0], snap[1], snap[2] - 2.0)
+    mock_clash.get_connections_sync.return_value["connections"][0]["upload"] = 1850
+    mock_clash.get_connections_sync.return_value["connections"][1]["upload"] = 1850
     res_heal = asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
     conns = res_heal["connections"]
     assert conns and all(c["socket_status"] == "16KB_STALL" and c["health"] == "needs_fix" for c in conns)
@@ -596,11 +600,12 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
     import netdoctor.orchestrators as orch_mod
     from datetime import datetime, timezone
 
-    # 1. generate_winws2_config includes --payload=all & :payload=all + fake_zero64 for Cloud Game UDP DPI
+    # 1. generate_winws2_config includes Game Cloud UDP (--payload=all, no ip_ttl=6/badsum) & omits blind TCP 1024-65535
     lists_dir = tmp_path / "standalone_lists"
     (lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
     (lists_dir / "zapret2" / "ipset-amazon.txt").write_text("54.115.0.0/16\n", encoding="utf-8")
     (lists_dir / "zapret2" / "ipset-ovh.txt").write_text("51.89.0.0/16\n", encoding="utf-8")
+    (lists_dir / "zapret2" / "ipset-cloudflare1.txt").write_text("172.64.0.0/13\n", encoding="utf-8")
     args, _ = generate_winws2_config(
         decisions=[],
         strategies={s.id: s for s in DEFAULT_STRATEGIES},
@@ -608,19 +613,16 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
         enable_game_udp_dpi=True,
     )
     joined = "\n".join(args)
-    assert "--filter-udp=1024-65535" in args
-    assert "ipset-amazon.txt" in joined
-    assert "ipset-ovh.txt" in joined
-    assert "--payload=all" in args
-    assert "--lua-desync=fake:blob=game_active:repeats=4:payload=all" in args
-    assert "--lua-desync=fake:blob=fake_zero64:repeats=6:payload=all" in args
-    assert any(tok.startswith("--blob=fake_zero64:") for tok in args)
+    assert "--filter-udp=1024-65535" not in args
+    assert "--filter-tcp=1024-65535" not in args
+    assert "1024-65535" not in next(a for a in args if a.startswith("--wf-tcp-out="))
+    assert "1024-65535" not in next(a for a in args if a.startswith("--wf-udp-out="))
+    assert "ipset-amazon.txt" not in joined
+    assert "ip_ttl=6" not in joined
+    assert "badsum" not in joined
 
-    # 2. trigger_apply_configs auto-enables Cloud Game UDP DPI on TSPU ISP even when game_filter=0 & bundles=direct_clean
+    # 2. trigger_apply_configs uses split winws2-tcp + winws2-udp without global UDP 1024-65535
     eng = _make_engine(tmp_path)
-    (eng.lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
-    (eng.lists_dir / "zapret2" / "ipset-amazon.txt").write_text("54.115.0.0/16\n", encoding="utf-8")
-    (eng.lists_dir / "zapret2" / "ipset-ovh.txt").write_text("51.89.0.0/16\n", encoding="utf-8")
     st = Storage(eng.db_path)
     try:
         nk = eng._resolve_network_info(st)[0]
@@ -639,13 +641,10 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
         st.close()
 
     applied = eng.trigger_apply_configs()
-    app_joined = "\n".join(applied["winws2_args"])
-    assert "--filter-udp=1024-65535" in applied["winws2_args"]
-    assert "ipset-amazon.txt" in app_joined
-    assert "--lua-desync=fake:blob=game_active:repeats=4:payload=all" in app_joined
-    assert eng._last_game_udp_dpi is True
-    pass_lines = (eng.lists_dir / "pass_domains.txt").read_text(encoding="utf-8").splitlines()
-    assert "ubisoft.com" in pass_lines
+    assert applied["winws2_args"] == []
+    assert "--wf-udp-out=443,19294-19344,50000-50100" in applied["winws2_udp_args"]
+    assert "1024-65535" not in "\n".join(applied["winws2_udp_args"])
+    assert "discord.com\t" in (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8")
 
     # 3. Healthy lobby/QoS UDP flow must NOT mask active blackholed match-server UDP flow in Clash
     old_start = datetime(2020, 1, 1, tzinfo=timezone.utc).isoformat()
@@ -708,4 +707,184 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
     assert esc["ok"] is True
     assert esc["mode"] == "vpn"
     assert "direct_dpi" not in seen_modes
+
+
+def test_domain_picker_orthogonal_families_no_degraded_poison_and_pending_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eng = _make_engine(tmp_path)
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"winws2": {"running": False}, "sing-box": {"running": False}})
+
+    # 1. find_best_bypass_for_domain probes >4 orthogonal families and skips saving broken degraded rules when all fail
+    seen_strats: list[str] = []
+
+    def _probe_5th_dpi_wins(_dom: str, *, proxy_url: str | None = None, timeout: float = 3.0) -> dict[str, object]:
+        if len(seen_strats) < 5:
+            seen_strats.append("fail")
+            return {"ok": False, "error": "reset"}
+        seen_strats.append("win")
+        return {"ok": True, "latency_ms": 25.0}
+
+    res_win = eng.find_best_bypass_for_domain("youtube.com", probe_fn=_probe_5th_dpi_wins)
+    assert res_win["ok"] is True
+    assert res_win["winner"]["layer"] == "dpi"
+    dpi_tried = [t for t in res_win["tried"] if t["layer"] == "dpi"]
+    assert len(dpi_tried) == 5
+
+    res_fail = eng.find_best_bypass_for_domain(
+        "unblocked-none.example",
+        probe_fn=lambda _d, *, proxy_url=None, timeout=3.0: {"ok": False, "error": "blocked"},
+    )
+    assert res_fail["ok"] is False
+    st_chk = Storage(eng.db_path)
+    try:
+        nk = eng._resolve_network_info(st_chk)[0]
+        leftover = [d for d in st_chk.get_decisions(nk, active_only=False) if d.domain == "unblocked-none.example"]
+        assert leftover == []
+    finally:
+        st_chk.close()
+
+    # 2. pending_changes exposes human-readable items & summary for "Применить"
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"winws2": {"running": True}, "sing-box": {"running": True}})
+    monkeypatch.setattr(eng, "_active_working_connections", lambda service="all": [{"process": "RainbowSix.exe"}])
+    with eng._lock:
+        eng._last_winws2_hash = "old-hash"
+        eng._last_winws2_reload_ts = 0.0
+    st2 = Storage(eng.db_path)
+    try:
+        nk = eng._resolve_network_info(st2)[0]
+        st2.save_decision(
+            Decision(
+                network_key=nk,
+                domain="youtube.com",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_alt12_1104_sferum_seqovl",
+            )
+        )
+    finally:
+        st2.close()
+    w_def = eng.reload_winws2_if_changed(min_interval_sec=0.0, defer_if_active=True, reason="youtube.com")
+    assert w_def.get("deferred") is True
+    snap = eng.get_status_snapshot()
+    pc = snap["pending_changes"]
+    pcd = snap["pending_changes_details"]
+    assert pc["count"] >= 1
+    assert "youtube.com" in pcd["summary"]
+    assert any("youtube.com" in item for item in pcd["items"])
+
+
+def test_outage_fixes_winws2_mtime_ipv4_tun_bundles_clash_error_and_conn_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+    import netdoctor.orchestrators as orch_mod
+    from netdoctor.models import TcpProbeResult
+
+    # 1. Identical generate_winws2_config call preserves pass_domains.txt & exclude_vpn_ips.txt mtimes
+    lists_dir = tmp_path / "lists_mtime"
+    strats = {s.id: s for s in DEFAULT_STRATEGIES}
+    generate_winws2_config(
+        decisions=[],
+        strategies=strats,
+        lists_dir=lists_dir,
+        exclude_domains=["example.com"],
+        vpn_server_ips=["198.51.100.10"],
+    )
+    pass_f = lists_dir / "pass_domains.txt"
+    ex_f = lists_dir / "exclude_vpn_ips.txt"
+    old_ns = time.time_ns() - 10_000_000_000
+    os.utime(pass_f, ns=(old_ns, old_ns))
+    os.utime(ex_f, ns=(old_ns, old_ns))
+    generate_winws2_config(
+        decisions=[],
+        strategies=strats,
+        lists_dir=lists_dir,
+        exclude_domains=["example.com"],
+        vpn_server_ips=["198.51.100.10"],
+    )
+    assert pass_f.stat().st_mtime_ns == old_ns
+    assert ex_f.stat().st_mtime_ns == old_ns
+
+    # 2. generate_singbox_config(enable_ipv6_tun=False) omits IPv6 TUN address & route excludes and validates
+    sb_path = tmp_path / "sb_v4_only.json"
+    sb_cfg = generate_singbox_config(decisions=[], vpn_nodes=[], output_path=sb_path, enable_ipv6_tun=False)
+    tun_in = next(ib for ib in sb_cfg["inbounds"] if ib["tag"] == "tun-in")
+    assert tun_in["address"] == ["172.19.0.1/30"]
+    assert "::1/128" not in tun_in["route_exclude_address"]
+    assert "fc00::/7" not in tun_in["route_exclude_address"]
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
+
+    # 3. minecraft bundle includes Modrinth App.exe
+    bundles_data = yaml.safe_load(Path("configs/bundles.yaml").read_text(encoding="utf-8"))
+    mc_bundle = next(b for b in bundles_data["bundles"] if b["id"] == "minecraft")
+    assert "Modrinth App.exe" in mc_bundle["processes"]
+
+    # 4. Clash controller unavailability & fake <3ms local TUN SYN-ACK never quarantine nodes as protocol_block
+    vpn_orch = VpnLayerOrchestrator()
+    st_vpn = Storage(tmp_path / "vpn_guard.db")
+    try:
+        nodes = [
+            {"tag": "Node1", "protocol": "vless", "server": "198.51.100.10", "server_port": 443, "enabled": True},
+        ]
+        st_vpn.save_subscription("default", "https://sub.example.test/list", nodes)
+        fake_clash = MagicMock(spec=ClashApiClient)
+
+        async def _proxies():
+            return {"Node1": {"type": "VLESS"}, "vpn-select": {"now": "Node1"}}
+
+        async def _ctrl_fail(_tag: str, **_kw: Any) -> dict[str, Any]:
+            return {"ok": False, "delay_ms": None, "error": "All connection attempts failed", "controller_error": True}
+
+        fake_clash.get_proxies = _proxies
+        fake_clash.get_connections = lambda: asyncio.sleep(0, result={"connections": []})
+        fake_clash.measure_node_delay = _ctrl_fail
+
+        res1 = asyncio.run(vpn_orch.probe_vpn_nodes(nodes, clash_client=fake_clash, storage=st_vpn))
+        assert res1[0]["probe_result"] == "clash_unavailable"
+        assert res1[0]["protocol_ok"] is True
+        assert res1[0]["cb_state"] == "closed"
+        assert st_vpn.get_vpn_node_health_map() == {}
+
+        async def _timeout_fail(_tag: str, **_kw: Any) -> dict[str, Any]:
+            return {"ok": False, "delay_ms": None, "error": "Timeout", "controller_error": False}
+
+        async def _tun_local_synack(ip: str, port: int = 443, timeout: float = 1.0) -> TcpProbeResult:
+            return TcpProbeResult(result="ok", rtt_ms=0.4, target_ip=ip)
+
+        fake_clash.measure_node_delay = _timeout_fail
+        monkeypatch.setattr(orch_mod, "probe_tcp", _tun_local_synack)
+        res2 = asyncio.run(vpn_orch.probe_vpn_nodes(nodes, clash_client=fake_clash, storage=st_vpn))
+        assert res2[0]["probe_result"] != "protocol_block"
+        assert res2[0]["protocol_ok"] is True
+    finally:
+        st_vpn.close()
+
+    # 5. run_connectivity_tests routes api.telegram.org & i.ytimg.com through proxy when parent domains use VPN
+    eng = _make_engine(tmp_path)
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"winws2": {"running": True}, "sing-box": {"running": True}})
+    st_conn = Storage(eng.db_path)
+    try:
+        nk = eng._resolve_network_info(st_conn)[0]
+        st_conn.save_decision(Decision(network_key=nk, domain="telegram.org", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"))
+        st_conn.save_decision(Decision(network_key=nk, domain="youtube.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"))
+    finally:
+        st_conn.close()
+
+    seen_proxies: dict[str, str | None] = {}
+
+    async def _fake_probe(dom: str, *, url: str = "", service_group: str = "", proxy_url: str | None = None, timeout: float = 3.5, min_bytes: int = 0) -> dict[str, Any]:
+        seen_proxies[dom] = proxy_url
+        return {"domain": dom, "ok": True, "status_code": 200, "latency_ms": 20.0, "stage": "https", "error": ""}
+
+    report = eng.run_connectivity_tests(include_key_services=True, probe_fn=_fake_probe)
+    assert report["passed"] == report["total"]
+    assert seen_proxies["api.telegram.org"] == f"http://127.0.0.1:{eng._mixed_port}"
+    assert seen_proxies["i.ytimg.com"] == f"http://127.0.0.1:{eng._mixed_port}"
+
+
 

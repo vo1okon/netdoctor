@@ -243,7 +243,10 @@ async def test_selector_quic_block_does_not_false_positive_tls_and_expanded_cata
     assert tls_dec.layer == "direct"
     assert tls_dec.strategy_id is None
 
-    # QUIC protocol itself still gets a QUIC strategy when QUIC_BLOCK is reported
+    # QUIC protocol itself still gets a QUIC strategy when QUIC_BLOCK is verified by evaluator
+    import asyncio
+    from netdoctor.selector import CandidateEvaluation
+
     quic_dec = await select_best_strategy(
         network_key="AS12389:home:test",
         domain="youtube.com",
@@ -251,6 +254,10 @@ async def test_selector_quic_block_does_not_false_positive_tls_and_expanded_cata
         verdicts=[VerdictClass.QUIC_BLOCK],
         candidates=DEFAULT_STRATEGIES,
         protocol=Protocol.QUIC,
+        evaluator=lambda _d, _ip, s: asyncio.sleep(
+            0, result=CandidateEvaluation(s, success_rate=1.0, throughput_kbps=3000.0, ttfb_ms=20.0)
+        ),
+        early_stop=True,
     )
     assert quic_dec.layer == "dpi"
     assert quic_dec.strategy_id is not None
@@ -386,9 +393,9 @@ def test_connectivity_tests_success_rate_and_preset_scoring(tmp_path: Path) -> N
 
     report = backend.run_connectivity_tests(include_key_services=True, probe_fn=fake_probe)
     assert report["ok"] is True
-    assert report["total"] == 7
+    assert report["total"] == 9
     assert report["passed"] == 5
-    assert report["success_rate"] == pytest.approx(71.4, abs=0.2)
+    assert report["success_rate"] == pytest.approx(55.6, abs=0.2)
 
     summary = report["summary"]
     assert summary["by_service"]["youtube"]["ok"] is True
@@ -408,7 +415,7 @@ def test_connectivity_tests_success_rate_and_preset_scoring(tmp_path: Path) -> N
     # Active preset received the scored success_rate
     presets_info = backend.get_zapret_presets()
     saved_p = next(p for p in presets_info["presets"] if p["id"] == pid)
-    assert saved_p["success_rate"] == pytest.approx(71.4, abs=0.2)
+    assert saved_p["success_rate"] == pytest.approx(55.6, abs=0.2)
 
 
 def test_winws2_watchdog_auto_restart_backoff_and_reload_dedup(
@@ -429,7 +436,8 @@ def test_winws2_watchdog_auto_restart_backoff_and_reload_dedup(
 
     monkeypatch.setattr("netdoctor.gui_backend._is_admin", lambda: True)
     state = {
-        "winws2": {"running": False, "pid": None, "status": "stopped"},
+        "winws2-tcp": {"running": False, "pid": None, "status": "stopped"},
+        "winws2-udp": {"running": False, "pid": None, "status": "stopped"},
         "sing-box": {"running": True, "pid": 9999, "status": "running"},
         "tg-ws-proxy": {"running": True, "pid": 9998, "status": "running"},
     }
@@ -439,17 +447,19 @@ def test_winws2_watchdog_auto_restart_backoff_and_reload_dedup(
 
     def fake_reload(iface: int | None = None) -> dict[str, Any]:
         reloads.append(1)
-        state["winws2"] = {"running": True, "pid": 4321, "status": "running"}
-        backend._last_winws2_hash = backend._winws2_args_hash(backend.trigger_apply_configs()["winws2_args"])
+        state["winws2-tcp"] = {"running": True, "pid": 4321, "status": "running"}
+        state["winws2-udp"] = {"running": True, "pid": 4322, "status": "running"}
+        applied_now = backend.trigger_apply_configs()
+        backend._last_winws2_hash = backend._winws2_split_hash(applied_now)
         backend._last_winws2_reload_ts = time.monotonic()
-        return {"ok": True, "reloaded": True, "pid": 4321}
+        return {"ok": True, "reloaded": True, "pid": 4321, "services": ["winws2-tcp", "winws2-udp"]}
 
     monkeypatch.setattr(backend, "reload_winws2", fake_reload)
 
-    # Watchdog detects dead winws2 while sing-box is running -> restarts it!
+    # Watchdog detects dead winws2-tcp/winws2-udp while sing-box is running -> restarts them!
     res1 = backend.ensure_services_healthy(max_restarts_window=3, window_sec=300.0)
     assert res1["healthy"] is True
-    assert res1["restarted"] == ["winws2"]
+    assert res1["restarted"] == ["winws2-tcp", "winws2-udp"]
     assert "WinDivert error 577" in res1["crash_reason"]
     assert res1["restarts_count"] == 1
     assert len(reloads) == 1
@@ -467,7 +477,7 @@ def test_winws2_watchdog_auto_restart_backoff_and_reload_dedup(
     assert len(reloads) == 1
 
     # Repeated immediate crash triggers backoff; exceeding max_restarts_window caps restarts
-    state["winws2"] = {"running": False, "pid": None, "status": "stopped"}
+    state["winws2-tcp"] = {"running": False, "pid": None, "status": "stopped"}
     res_backoff = backend.ensure_services_healthy(max_restarts_window=3, window_sec=300.0)
     assert res_backoff.get("backoff") is True
     assert len(reloads) == 1
@@ -976,7 +986,7 @@ def test_physical_egress_iface_auto_bound_in_hybrid_mode_and_skipped_in_dpi_only
     # Hybrid mode (auto orchestrator) -> auto-binds --wf-iface=10
     applied_auto = backend.trigger_apply_configs()
     assert applied_auto["winws2_iface"] == 10
-    assert "--wf-iface=10" in applied_auto["winws2_args"]
+    assert "--wf-iface=10" in applied_auto["winws2_tcp_args"]
     assert backend._detect_local_gateway_ip() == "10:192.168.50.1"
 
     # Hybrid mode (fixed Zapret2 preset) -> auto-binds --wf-iface=10
@@ -1283,9 +1293,22 @@ async def test_select_best_strategy_skips_redundant_probes_without_live_evaluato
         evaluator=None,
     )
     assert probe_calls == 0
-    assert dec.layer == "dpi"
-    assert dec.strategy_id == "tls_alt1_199_fake_fakedsplit"
-    assert len(dec.fallback_strategies) == 2
+    assert dec.layer == "vpn"
+    assert dec.strategy_id == "vpn-select"
+
+    dec_no_vpn = await select_best_strategy(
+        network_key="AS12389:home:test",
+        domain="discord.com",
+        ip="162.159.135.232",
+        verdicts=[VerdictClass.SNI_DPI],
+        candidates=DEFAULT_STRATEGIES,
+        protocol=Protocol.TLS,
+        evaluator=None,
+        vpn_available=False,
+    )
+    assert dec_no_vpn.layer == "direct"
+    assert dec_no_vpn.strategy_id is None
+    assert dec_no_vpn.status == "degraded"
 
 
 @pytest.mark.asyncio
@@ -1416,6 +1439,17 @@ async def test_auto_heal_single_apply_parallel_probes_and_exponential_cooldown(
                 consecutive_fails=1,
             )
         )
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="fail2.example",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_alt1_199_fake_fakedsplit",
+                fallback_strategies=["tls_multisplit_pos2"],
+                consecutive_fails=0,
+            )
+        )
     finally:
         st.close()
 
@@ -1490,14 +1524,23 @@ async def test_auto_heal_single_apply_parallel_probes_and_exponential_cooldown(
     monkeypatch.setattr(backend, "trigger_apply_configs", counting_apply)
     monkeypatch.setattr(backend, "reload_winws2", lambda iface=None, applied=None: {"ok": True, "reloaded": True})
 
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    res_s1 = await mon.auto_heal_connections(backend, max_domains_per_tick=2)
+    assert res_s1["healed"] == []
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
     t_before = time.monotonic()
-    res = await backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2)
+    res = await mon.auto_heal_connections(backend, max_domains_per_tick=2)
     assert len(res["healed"]) == 2
     assert inflight["max"] == 2
-    assert 1 <= apply_calls <= 3  # pre-probe direct exclusions for new/broken-DPI domains + final apply
+    assert apply_calls <= 3  # Zero-Restart hot-reload avoids winws2 full-config apply
     # Exponential cooldown: fail1 had consecutive_fails=1 -> 2*12s=24s cooldown, fail2 had 0 -> 12s cooldown
-    cd1 = backend.orchestrator.monitor.cooldown_until["fail1.example"] - t_before
-    cd2 = backend.orchestrator.monitor.cooldown_until["fail2.example"] - t_before
+    cd1 = mon.cooldown_until["fail1.example"] - t_before
+    cd2 = mon.cooldown_until["fail2.example"] - t_before
     assert cd1 > cd2 + 8.0
 
     # Tick with no eligible candidates (on cooldown) skips second scan_active_connections
@@ -1996,30 +2039,14 @@ def test_base_zapret_preset_merges_with_auto_orchestrator_decisions(tmp_path: Pa
     assert res["active_preset_id"] == "auto"
     assert res["base_preset_id"] == preset_id
 
-    args = res["applied"]["winws2_args"]
-    # DB per-domain hostlist profile must precede the base preset profiles (separated by --new)
-    custom_hostlist_idx = next(
-        i
-        for i, tok in enumerate(args)
-        if tok.startswith("--hostlist=")
-        and "custom-site" not in tok
-        and "exclude_unlocker" not in tok
-        and "exclude_base_preset" not in tok
-    )
-    base_excl_tok_idx = next(
-        i
-        for i, tok in enumerate(args)
-        if tok.startswith(("--hostlist=", "--hostlist-exclude=")) and "exclude_base_preset_domains.txt" in tok
-    )
-    base_desync_idx = next(i for i, tok in enumerate(args) if tok == "--lua-desync=multisplit:pos=1")
-    assert custom_hostlist_idx < base_excl_tok_idx <= base_desync_idx
-
-    unlocker_path = lists_dir / "exclude_unlocker_domains.txt"
-    unlocker_excl = unlocker_path.read_text(encoding="utf-8").splitlines() if unlocker_path.is_file() else []
-    assert "custom-site.example" not in unlocker_excl
-    base_excl = (lists_dir / "exclude_base_preset_domains.txt").read_text(encoding="utf-8").splitlines()
-    assert "custom-site.example" in base_excl
-    assert "vpn-site.example" in base_excl
+    assert res["applied"]["winws2_args"] == []
+    routes_tsv = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
+    assert "custom-site.example\t" in routes_tsv
+    assert "custom-site.example\t0" not in routes_tsv
+    tcp_args = res["applied"]["winws2_tcp_args"]
+    assert any("netdoctor_router" in tok for tok in tcp_args)
+    # A1 invariant: winws2 never drops pinned layer=vpn domains from circular DPI fallback
+    assert "vpn-site.example\t0" not in routes_tsv
 
 
 def test_merge_winws2_base_preset_orders_vpn_pass_first_and_strips_game_filter(tmp_path: Path) -> None:

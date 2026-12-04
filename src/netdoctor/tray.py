@@ -397,7 +397,7 @@ def terminate_pid_gracefully(pid: int, timeout: float = 2.5) -> bool:
     try:
         proc = psutil.Process(pid)
         pname = (proc.name() or "").strip().lower()
-        if pname not in {"python.exe", "pythonw.exe", "py.exe", "netdoctor.exe", "python3.exe"}:
+        if pname not in {"python.exe", "pythonw.exe", "py.exe", "netdoctor.exe", "netdoctor-gui.exe", "python3.exe"}:
             logger.warning("Refusing to terminate PID %d with unexpected process name %r", pid, pname)
             return False
         proc.terminate()
@@ -1110,11 +1110,14 @@ class NetdoctorTrayIcon:
             if api is None:
                 return
             nid = self._build_nid(hwnd, flags=NIF_TIP)
-            api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        # Invoke Explorer RPC outside self._lock to prevent GUI/Explorer deadlocks
+        api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def set_icon_state(self, state: str) -> None:
         """Update the tray badge icon color ('green'/'active', 'blue'/'idle', 'amber'/'warning')."""
         rgb = ICON_STATE_COLORS.get(state.lower().strip(), ICON_STATE_COLORS["blue"])
+        old_hicon = 0
+        old_owns = False
         with self._lock:
             self._icon_color = rgb
             hwnd = self._hwnd
@@ -1131,9 +1134,9 @@ class NetdoctorTrayIcon:
             self._hicon = new_hicon
             self._owns_icon = new_owns
             nid = self._build_nid(hwnd, flags=NIF_ICON)
-            api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
-            if old_hicon and old_owns:
-                api.user32.DestroyIcon(old_hicon)
+        api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        if old_hicon and old_owns:
+            api.user32.DestroyIcon(old_hicon)
 
     def show_balloon(
         self,
@@ -1153,11 +1156,11 @@ class NetdoctorTrayIcon:
             if api is None:
                 return
             nid = self._build_nid(hwnd, flags=NIF_INFO)
-            nid.szInfoTitle = (title or "")[:63]
-            nid.szInfo = (msg or "")[:255]
-            nid.uTimeout = max(1000, int(timeout_ms))
-            nid.dwInfoFlags = int(info_flags)
-            api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        nid.szInfoTitle = (title or "")[:63]
+        nid.szInfo = (msg or "")[:255]
+        nid.uTimeout = max(1000, int(timeout_ms))
+        nid.dwInfoFlags = int(info_flags)
+        api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def notify_bundle_issue(
         self,

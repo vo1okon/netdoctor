@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from netdoctor.core.services import get_default_probe_host, is_shared_cloud_host
+from netdoctor.self_exclusion import is_barrier_process, is_generic_install_root
 from netdoctor.models import (
     Decision,
     DiagnosticReport,
@@ -24,7 +26,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 3
+CURRENT_DB_VERSION = 8
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -111,7 +113,7 @@ _PRESERVED_AUTH_SUBDOMAINS: frozenset[str] = frozenset(
 
 
 def normalize_domain_etld1(domain: str) -> str:
-    """Normalize a hostname to eTLD+1 while preserving functional API/CDN/auth subdomains and IP/rDNS tokens."""
+    """Normalize a hostname to eTLD+1 while preserving shared cloud hosts, functional API/CDN/auth subdomains, and IP/rDNS tokens."""
     clean = (domain or "").strip().lower().strip(".")
     if not clean or "." not in clean:
         return clean
@@ -121,6 +123,8 @@ def normalize_domain_etld1(domain: str) -> str:
     except ValueError:
         pass
     if any(clean.endswith(sfx) for sfx in _SKIP_ETLD_SUFFIXES):
+        return clean
+    if is_shared_cloud_host(clean):
         return clean
     for preserved in _PRESERVED_FUNCTIONAL_DOMAINS:
         if clean == preserved or clean.endswith("." + preserved):
@@ -135,15 +139,48 @@ def normalize_domain_etld1(domain: str) -> str:
         return ".".join(parts)
     return tail2
 
-_INITIALIZED_DB_SIGNATURES: dict[str, tuple[int, int, int]] = {}
+
+def resolve_probe_host(
+    domain: str,
+    *,
+    decision: Decision | None = None,
+    storage: "Storage | None" = None,
+    net_key: str | None = None,
+) -> str:
+    """Return a concrete probing hostname for `domain`, keeping routing key and probe host separate."""
+    clean = (domain or "").strip().lower().strip(".")
+    if not clean:
+        return ""
+    if clean != normalize_domain_etld1(clean):
+        return clean
+    if decision is not None:
+        d_probe = (getattr(decision, "probe_host", None) or "").strip().lower().strip(".")
+        if d_probe:
+            return d_probe
+    if storage is not None and net_key:
+        try:
+            for d in storage.get_decisions(net_key, active_only=False):
+                if d.domain.strip().lower() == clean and getattr(d, "probe_host", None):
+                    p_host = str(d.probe_host).strip().lower().strip(".")
+                    if p_host:
+                        return p_host
+        except Exception:
+            pass
+    default_probe = get_default_probe_host(clean)
+    if default_probe:
+        return default_probe
+    return clean
+
+_INITIALIZED_DB_SIGNATURES: dict[str, tuple[int, int, int, int, int]] = {}
 _INIT_DB_LOCK = threading.Lock()
 
 
 class Storage:
     def __init__(self, db_path: str | Path = "netdoctor.db") -> None:
         self.db_path = Path(db_path)
+        self._lock = threading.RLock()
         is_memory = str(db_path) == ":memory:"
-        pre_sig: tuple[int, int, int] | None = None
+        pre_sig: tuple[int, int, int, int, int] | None = None
         resolved_key = ""
         if not is_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,214 +188,226 @@ class Storage:
             try:
                 st = self.db_path.stat()
                 if st.st_size > 0:
-                    pre_sig = (int(st.st_dev), int(st.st_ino), int(st.st_ctime_ns))
+                    pre_sig = (
+                        int(st.st_dev),
+                        int(st.st_ino),
+                        int(st.st_ctime_ns),
+                        int(st.st_mtime_ns),
+                        int(st.st_size),
+                    )
             except OSError:
                 pre_sig = None
 
         self.conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.execute("PRAGMA busy_timeout=10000")
-            if is_memory:
-                self._init_schema()
-            elif resolved_key:
-                with _INIT_DB_LOCK:
-                    need_init = pre_sig is None or _INITIALIZED_DB_SIGNATURES.get(resolved_key) != pre_sig
-                    if need_init:
-                        try:
-                            self.conn.execute("PRAGMA journal_mode=WAL")
-                        except (OSError, sqlite3.OperationalError):
-                            pass
-                        self._init_schema()
-                        try:
-                            st_after = self.db_path.stat()
-                            if st_after.st_size > 0:
-                                if len(_INITIALIZED_DB_SIGNATURES) > 64:
-                                    _INITIALIZED_DB_SIGNATURES.clear()
-                                _INITIALIZED_DB_SIGNATURES[resolved_key] = (
-                                    int(st_after.st_dev),
-                                    int(st_after.st_ino),
-                                    int(st_after.st_ctime_ns),
-                                )
-                        except OSError:
-                            pass
+            with self._lock:
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self.conn.execute("PRAGMA busy_timeout=10000")
+                if is_memory:
+                    self._init_schema()
+                elif resolved_key:
+                    with _INIT_DB_LOCK:
+                        need_init = pre_sig is None or _INITIALIZED_DB_SIGNATURES.get(resolved_key) != pre_sig
+                        if need_init:
+                            try:
+                                self.conn.execute("PRAGMA journal_mode=WAL")
+                            except (OSError, sqlite3.OperationalError):
+                                pass
+                            self._init_schema()
+                            try:
+                                st_after = self.db_path.stat()
+                                if st_after.st_size > 0:
+                                    if len(_INITIALIZED_DB_SIGNATURES) > 64:
+                                        _INITIALIZED_DB_SIGNATURES.clear()
+                                    _INITIALIZED_DB_SIGNATURES[resolved_key] = (
+                                        int(st_after.st_dev),
+                                        int(st_after.st_ino),
+                                        int(st_after.st_ctime_ns),
+                                        int(st_after.st_mtime_ns),
+                                        int(st_after.st_size),
+                                    )
+                            except OSError:
+                                pass
         except Exception:
             self.conn.close()
             raise
 
     def get_schema_version(self) -> int:
         """Return the SQLite `PRAGMA user_version` schema version."""
-        row = self.conn.execute("PRAGMA user_version").fetchone()
-        return int(row[0]) if row else 0
+        with self._lock:
+            row = self.conn.execute("PRAGMA user_version").fetchone()
+            return int(row[0]) if row else 0
 
     def _init_schema(self) -> None:
-        ver = self.get_schema_version()
-        if ver < 1:
-            self.conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS networks (
-                    network_key TEXT PRIMARY KEY,
-                    asn INTEGER NOT NULL,
-                    kind TEXT NOT NULL,
-                    isp TEXT DEFAULT '',
-                    gateway_mac TEXT DEFAULT '',
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL
-                );
+        with self._lock:
+            ver = self.get_schema_version()
+            if ver < 1:
+                self.conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS networks (
+                        network_key TEXT PRIMARY KEY,
+                        asn INTEGER NOT NULL,
+                        kind TEXT NOT NULL,
+                        isp TEXT DEFAULT '',
+                        gateway_mac TEXT DEFAULT '',
+                        first_seen TEXT NOT NULL,
+                        last_seen TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS verdicts (
-                    network_key TEXT NOT NULL,
-                    domain TEXT NOT NULL,
-                    protocol TEXT NOT NULL,
-                    verdicts_json TEXT NOT NULL,
-                    probes_json TEXT NOT NULL,
-                    recommended_json TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    bypass_active INTEGER NOT NULL DEFAULT 0,
-                    checked_at TEXT NOT NULL,
-                    ttl_sec INTEGER NOT NULL,
-                    PRIMARY KEY (network_key, domain, protocol)
-                );
+                    CREATE TABLE IF NOT EXISTS verdicts (
+                        network_key TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        protocol TEXT NOT NULL,
+                        verdicts_json TEXT NOT NULL,
+                        probes_json TEXT NOT NULL,
+                        recommended_json TEXT NOT NULL,
+                        confidence REAL NOT NULL,
+                        bypass_active INTEGER NOT NULL DEFAULT 0,
+                        checked_at TEXT NOT NULL,
+                        ttl_sec INTEGER NOT NULL,
+                        PRIMARY KEY (network_key, domain, protocol)
+                    );
 
-                CREATE TABLE IF NOT EXISTS decisions (
-                    network_key TEXT NOT NULL,
-                    domain TEXT NOT NULL,
-                    protocol TEXT NOT NULL,
-                    layer TEXT NOT NULL,
-                    strategy_id TEXT,
-                    fallback_json TEXT NOT NULL DEFAULT '[]',
-                    ttfb_ms REAL,
-                    throughput_kbps REAL,
-                    consecutive_fails INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL,
-                    ttl_sec INTEGER NOT NULL DEFAULT 21600,
-                    PRIMARY KEY (network_key, domain, protocol)
-                );
+                    CREATE TABLE IF NOT EXISTS decisions (
+                        network_key TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        protocol TEXT NOT NULL,
+                        layer TEXT NOT NULL,
+                        strategy_id TEXT,
+                        probe_host TEXT NOT NULL DEFAULT '',
+                        fallback_json TEXT NOT NULL DEFAULT '[]',
+                        ttfb_ms REAL,
+                        throughput_kbps REAL,
+                        consecutive_fails INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL,
+                        ttl_sec INTEGER NOT NULL DEFAULT 21600,
+                        PRIMARY KEY (network_key, domain, protocol)
+                    );
 
-                CREATE TABLE IF NOT EXISTS strategies (
-                    id TEXT PRIMARY KEY,
-                    family TEXT NOT NULL,
-                    protocol TEXT NOT NULL,
-                    tier INTEGER NOT NULL,
-                    args_json TEXT NOT NULL,
-                    description TEXT DEFAULT ''
-                );
+                    CREATE TABLE IF NOT EXISTS strategies (
+                        id TEXT PRIMARY KEY,
+                        family TEXT NOT NULL,
+                        protocol TEXT NOT NULL,
+                        tier INTEGER NOT NULL,
+                        args_json TEXT NOT NULL,
+                        description TEXT DEFAULT ''
+                    );
 
-                CREATE TABLE IF NOT EXISTS subscriptions (
-                    id TEXT PRIMARY KEY,
-                    url_or_uri TEXT NOT NULL,
-                    nodes_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS subscriptions (
+                        id TEXT PRIMARY KEY,
+                        url_or_uri TEXT NOT NULL,
+                        nodes_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS custom_dns (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    ip TEXT NOT NULL,
-                    doh_url TEXT DEFAULT '',
-                    description TEXT DEFAULT '',
-                    category TEXT DEFAULT 'custom',
-                    badges_json TEXT DEFAULT '["DoH"]',
-                    created_at TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS custom_dns (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        ip TEXT NOT NULL,
+                        doh_url TEXT DEFAULT '',
+                        description TEXT DEFAULT '',
+                        category TEXT DEFAULT 'custom',
+                        badges_json TEXT DEFAULT '["DoH"]',
+                        created_at TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS vpn_node_health (
-                    node_tag TEXT PRIMARY KEY,
-                    subscription_id TEXT NOT NULL DEFAULT 'default',
-                    cb_state TEXT NOT NULL DEFAULT 'closed',
-                    consecutive_fails INTEGER NOT NULL DEFAULT 0,
-                    quarantined_until TEXT DEFAULT '',
-                    ewma_rtt_ms REAL,
-                    protocol_ok INTEGER NOT NULL DEFAULT 1,
-                    egress_ip TEXT DEFAULT '',
-                    egress_country TEXT DEFAULT '',
-                    target_caps_json TEXT DEFAULT '{}',
-                    last_error TEXT DEFAULT '',
-                    last_checked_at TEXT NOT NULL DEFAULT ''
-                );
+                    CREATE TABLE IF NOT EXISTS vpn_node_health (
+                        node_tag TEXT PRIMARY KEY,
+                        subscription_id TEXT NOT NULL DEFAULT 'default',
+                        cb_state TEXT NOT NULL DEFAULT 'closed',
+                        consecutive_fails INTEGER NOT NULL DEFAULT 0,
+                        quarantined_until TEXT DEFAULT '',
+                        ewma_rtt_ms REAL,
+                        protocol_ok INTEGER NOT NULL DEFAULT 1,
+                        egress_ip TEXT DEFAULT '',
+                        egress_country TEXT DEFAULT '',
+                        target_caps_json TEXT DEFAULT '{}',
+                        last_error TEXT DEFAULT '',
+                        last_checked_at TEXT NOT NULL DEFAULT ''
+                    );
 
-                CREATE TABLE IF NOT EXISTS domain_tests (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    network_key TEXT NOT NULL,
-                    domain TEXT NOT NULL,
-                    service_group TEXT NOT NULL DEFAULT '',
-                    preset_id TEXT NOT NULL DEFAULT '',
-                    strategy_id TEXT NOT NULL DEFAULT '',
-                    ok INTEGER NOT NULL,
-                    status_code INTEGER,
-                    latency_ms REAL,
-                    stage TEXT NOT NULL DEFAULT 'https',
-                    error TEXT NOT NULL DEFAULT '',
-                    tested_at TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS domain_tests (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        network_key TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        service_group TEXT NOT NULL DEFAULT '',
+                        preset_id TEXT NOT NULL DEFAULT '',
+                        strategy_id TEXT NOT NULL DEFAULT '',
+                        ok INTEGER NOT NULL,
+                        status_code INTEGER,
+                        latency_ms REAL,
+                        stage TEXT NOT NULL DEFAULT 'https',
+                        error TEXT NOT NULL DEFAULT '',
+                        tested_at TEXT NOT NULL
+                    );
 
-                CREATE INDEX IF NOT EXISTS idx_domain_tests_net_dom
-                    ON domain_tests (network_key, domain, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_domain_tests_net_dom
+                        ON domain_tests (network_key, domain, id DESC);
 
-                CREATE TABLE IF NOT EXISTS zapret_presets (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    description TEXT NOT NULL DEFAULT '',
-                    content TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'user',
-                    is_working INTEGER NOT NULL DEFAULT 1,
-                    success_rate REAL,
-                    last_tested_at TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-            with self.conn:
-                self.conn.execute("PRAGMA user_version = 1")
-            ver = 1
+                    CREATE TABLE IF NOT EXISTS zapret_presets (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        content TEXT NOT NULL,
+                        source TEXT NOT NULL DEFAULT 'user',
+                        is_working INTEGER NOT NULL DEFAULT 1,
+                        success_rate REAL,
+                        last_tested_at TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 1")
+                ver = 1
 
-        if ver < 2:
-            with self.conn:
-                dec_cols = {
-                    str(r["name"])
-                    for r in self.conn.execute("PRAGMA table_info(decisions)").fetchall()
-                }
-                if "pinned" not in dec_cols:
-                    self.conn.execute("ALTER TABLE decisions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
-                self.conn.execute("PRAGMA user_version = 2")
-            ver = 2
+            if ver < 2:
+                with self.conn:
+                    dec_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(decisions)").fetchall()
+                    }
+                    if "pinned" not in dec_cols:
+                        self.conn.execute("ALTER TABLE decisions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+                    self.conn.execute("PRAGMA user_version = 2")
+                ver = 2
 
-        if ver < 3:
-            self.conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS network_profiles (
-                    network_key TEXT PRIMARY KEY,
-                    base_dns_id TEXT NOT NULL DEFAULT '',
-                    best_tls_strategy TEXT NOT NULL DEFAULT '',
-                    quic_blocked INTEGER NOT NULL DEFAULT 0,
-                    calibrated_at TEXT NOT NULL DEFAULT '',
-                    meta_json TEXT NOT NULL DEFAULT '{}'
-                );
+            if ver < 3:
+                self.conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS network_profiles (
+                        network_key TEXT PRIMARY KEY,
+                        base_dns_id TEXT NOT NULL DEFAULT '',
+                        best_tls_strategy TEXT NOT NULL DEFAULT '',
+                        quic_blocked INTEGER NOT NULL DEFAULT 0,
+                        calibrated_at TEXT NOT NULL DEFAULT '',
+                        meta_json TEXT NOT NULL DEFAULT '{}'
+                    );
 
-                CREATE TABLE IF NOT EXISTS bundle_modes (
-                    network_key TEXT NOT NULL,
-                    bundle_id TEXT NOT NULL,
-                    mode TEXT NOT NULL DEFAULT 'direct_clean',
-                    custom_processes_json TEXT NOT NULL DEFAULT '[]',
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY (network_key, bundle_id)
-                );
-                """
-            )
-            with self.conn:
-                self.conn.execute("PRAGMA user_version = 3")
-            ver = 3
-        else:
+                    CREATE TABLE IF NOT EXISTS bundle_modes (
+                        network_key TEXT NOT NULL,
+                        bundle_id TEXT NOT NULL,
+                        mode TEXT NOT NULL DEFAULT 'direct_clean',
+                        custom_processes_json TEXT NOT NULL DEFAULT '[]',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (network_key, bundle_id)
+                    );
+                    """
+                )
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 3")
+                ver = 3
+
             bm_cols = {
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(bundle_modes)").fetchall()
@@ -367,86 +416,224 @@ class Storage:
                 with self.conn:
                     self.conn.execute("ALTER TABLE bundle_modes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
 
+            if ver < 4:
+                self.conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS apps (
+                        exe_path TEXT PRIMARY KEY,
+                        install_root TEXT NOT NULL DEFAULT '',
+                        publisher TEXT NOT NULL DEFAULT '',
+                        mtime INTEGER NOT NULL DEFAULT 0,
+                        size INTEGER NOT NULL DEFAULT 0,
+                        has_raw_sockets INTEGER NOT NULL DEFAULT 0,
+                        route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'vpn', 'tcp_vpn_udp_direct')),
+                        last_seen TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root);
+                    CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher);
+                    CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode);
+
+                    CREATE TABLE IF NOT EXISTS app_edges (
+                        src_exe TEXT NOT NULL,
+                        dst_exe TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK (kind IN ('parent', 'publisher', 'shared_domain')),
+                        last_seen TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (src_exe, dst_exe, kind)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_app_edges_src ON app_edges (src_exe);
+                    CREATE INDEX IF NOT EXISTS idx_app_edges_dst ON app_edges (dst_exe);
+                    CREATE INDEX IF NOT EXISTS idx_app_edges_kind ON app_edges (kind);
+
+                    CREATE TABLE IF NOT EXISTS app_domains (
+                        exe_path TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        last_seen TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (exe_path, domain)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_app_domains_domain ON app_domains (domain);
+                    CREATE INDEX IF NOT EXISTS idx_app_domains_last_seen ON app_domains (last_seen);
+                    """
+                )
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 4")
+                ver = 4
+
+            if ver < 5:
+                self.cleanup_poisoned_records()
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 5")
+                ver = 5
+
+            if ver < 6:
+                existing_tables = {
+                    str(r["name"])
+                    for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                with self.conn:
+                    if "app_edges" in existing_tables:
+                        self.conn.execute("DELETE FROM app_edges WHERE kind IN ('shared_domain', 'publisher')")
+                    if "apps" in existing_tables:
+                        self.conn.execute("DELETE FROM apps WHERE lower(exe_path) NOT LIKE '%.exe'")
+                    if "decisions" in existing_tables:
+                        self.conn.execute(
+                            "DELETE FROM decisions WHERE lower(domain) = 'discord.gg' AND layer = 'direct' AND pinned = 0"
+                        )
+                    self.conn.execute("PRAGMA user_version = 6")
+                ver = 6
+
+            if ver < 7:
+                has_apps = (
+                    self.conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='apps'"
+                    ).fetchone()
+                    is not None
+                )
+                with self.conn:
+                    if has_apps:
+                        self.conn.execute(
+                            """
+                            CREATE TABLE apps_new (
+                                exe_path TEXT PRIMARY KEY,
+                                install_root TEXT NOT NULL DEFAULT '',
+                                publisher TEXT NOT NULL DEFAULT '',
+                                mtime INTEGER NOT NULL DEFAULT 0,
+                                size INTEGER NOT NULL DEFAULT 0,
+                                has_raw_sockets INTEGER NOT NULL DEFAULT 0,
+                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'vpn', 'tcp_vpn_udp_direct')),
+                                last_seen TEXT NOT NULL DEFAULT ''
+                            )
+                            """
+                        )
+                        self.conn.execute(
+                            """
+                            INSERT INTO apps_new (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
+                            SELECT exe_path, install_root, publisher, mtime, size, has_raw_sockets,
+                                   CASE WHEN route_mode IN ('auto', 'vpn', 'tcp_vpn_udp_direct') THEN route_mode ELSE 'auto' END,
+                                   last_seen
+                            FROM apps
+                            """
+                        )
+                        self.conn.execute("DROP TABLE apps")
+                        self.conn.execute("ALTER TABLE apps_new RENAME TO apps")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root)")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher)")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
+                    self.conn.execute("PRAGMA user_version = 7")
+                ver = 7
+
+            if ver < 8:
+                self.normalize_legacy_smartdns_decisions()
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 8")
+                ver = 8
+
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS strategy_stats (
+                    network_key TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    wins INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (network_key, strategy_id)
+                );
+                """
+            )
+            dec_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(decisions)").fetchall()
+            }
+            if dec_cols and "probe_host" not in dec_cols:
+                with self.conn:
+                    self.conn.execute("ALTER TABLE decisions ADD COLUMN probe_host TEXT NOT NULL DEFAULT ''")
+
     def upsert_network(self, net: NetworkFingerprint) -> str:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         target_net = net
-        if target_net.asn == 0 and target_net.gateway_mac:
-            existing_row = self.conn.execute(
-                """
-                SELECT network_key, asn, isp
-                FROM networks
-                WHERE kind = ? AND gateway_mac = ? AND asn > 0
-                ORDER BY last_seen DESC
-                LIMIT 1
-                """,
-                (target_net.kind.value, target_net.gateway_mac),
-            ).fetchone()
-            if existing_row is not None:
-                target_net = target_net.model_copy(
-                    update={
-                        "asn": int(existing_row["asn"]),
-                        "isp": target_net.isp if target_net.isp and target_net.isp != "Unknown ISP" else str(existing_row["isp"] or "Unknown ISP"),
-                    }
-                )
-        with self.conn:
-            row = self.conn.execute(
-                "SELECT first_seen FROM networks WHERE network_key = ?", (target_net.key,)
-            ).fetchone()
-            first_seen = row["first_seen"] if row else now
-            self.conn.execute(
-                """
-                INSERT INTO networks (network_key, asn, kind, isp, gateway_mac, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(network_key) DO UPDATE SET
-                    last_seen = excluded.last_seen,
-                    isp = excluded.isp
-                """,
-                (
-                    target_net.key,
-                    target_net.asn,
-                    target_net.kind.value,
-                    target_net.isp,
-                    target_net.gateway_mac,
-                    first_seen,
-                    now,
-                ),
-            )
-            if target_net.asn > 0 and target_net.gateway_mac:
-                existing_cnt = int(
-                    self.conn.execute(
-                        "SELECT COUNT(*) FROM decisions WHERE network_key = ?", (target_net.key,)
-                    ).fetchone()[0]
-                )
-                if existing_cnt == 0:
-                    legacy_key = f"AS0:{target_net.kind.value}:{target_net.gateway_mac}"
-                    self.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO decisions (
-                            network_key, domain, protocol, layer, strategy_id, fallback_json,
-                            ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
-                        )
-                        SELECT
-                            ?, domain, protocol, layer, strategy_id, fallback_json,
-                            ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
-                        FROM decisions
-                        WHERE network_key = ?
-                          AND (
-                              pinned = 1
-                              OR layer IN ('dns', 'vpn')
-                              OR domain IN (
-                                  SELECT domain FROM verdicts
-                                  WHERE network_key = ?
-                                    AND (
-                                        verdicts_json LIKE '%sni_dpi%'
-                                        OR verdicts_json LIKE '%throttle%'
-                                        OR verdicts_json LIKE '%ip_block%'
-                                    )
-                              )
-                          )
-                        """,
-                        (target_net.key, legacy_key, legacy_key),
+        with self._lock:
+            if target_net.asn == 0 and target_net.gateway_mac:
+                existing_row = self.conn.execute(
+                    """
+                    SELECT network_key, asn, isp
+                    FROM networks
+                    WHERE kind = ? AND gateway_mac = ? AND asn > 0
+                    ORDER BY last_seen DESC
+                    LIMIT 1
+                    """,
+                    (target_net.kind.value, target_net.gateway_mac),
+                ).fetchone()
+                if existing_row is not None:
+                    isp_norm = str(target_net.isp or "").strip().lower()
+                    recovered_isp = (
+                        target_net.isp
+                        if isp_norm not in ("", "unknown", "unknown isp")
+                        else str(existing_row["isp"] or "Unknown ISP")
                     )
-        return target_net.key
+                    target_net = target_net.model_copy(
+                        update={
+                            "asn": int(existing_row["asn"]),
+                            "isp": recovered_isp,
+                        }
+                    )
+            with self.conn:
+                row = self.conn.execute(
+                    "SELECT first_seen FROM networks WHERE network_key = ?", (target_net.key,)
+                ).fetchone()
+                first_seen = row["first_seen"] if row else now
+                self.conn.execute(
+                    """
+                    INSERT INTO networks (network_key, asn, kind, isp, gateway_mac, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(network_key) DO UPDATE SET
+                        last_seen = excluded.last_seen,
+                        isp = excluded.isp
+                    """,
+                    (
+                        target_net.key,
+                        target_net.asn,
+                        target_net.kind.value,
+                        target_net.isp,
+                        target_net.gateway_mac,
+                        first_seen,
+                        now,
+                    ),
+                )
+                if target_net.asn > 0 and target_net.gateway_mac:
+                    existing_cnt = int(
+                        self.conn.execute(
+                            "SELECT COUNT(*) FROM decisions WHERE network_key = ?", (target_net.key,)
+                        ).fetchone()[0]
+                    )
+                    if existing_cnt == 0:
+                        legacy_key = f"AS0:{target_net.kind.value}:{target_net.gateway_mac}"
+                        self.conn.execute(
+                            """
+                            INSERT OR IGNORE INTO decisions (
+                                network_key, domain, protocol, layer, strategy_id, fallback_json,
+                                ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
+                            )
+                            SELECT
+                                ?, domain, protocol, layer, strategy_id, fallback_json,
+                                ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
+                            FROM decisions
+                            WHERE network_key = ?
+                              AND (
+                                  pinned = 1
+                                  OR layer IN ('dns', 'vpn')
+                                  OR domain IN (
+                                      SELECT domain FROM verdicts
+                                      WHERE network_key = ?
+                                        AND (
+                                            verdicts_json LIKE '%sni_dpi%'
+                                            OR verdicts_json LIKE '%throttle%'
+                                            OR verdicts_json LIKE '%ip_block%'
+                                        )
+                                  )
+                              )
+                            """,
+                            (target_net.key, legacy_key, legacy_key),
+                        )
+            return target_net.key
 
     def save_verdict(
         self,
@@ -455,7 +642,7 @@ class Storage:
         protocol: Protocol = Protocol.TLS,
     ) -> None:
         norm_domain = normalize_domain_etld1(report.domain)
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO verdicts (
@@ -493,20 +680,21 @@ class Storage:
         protocol: Protocol = Protocol.TLS,
     ) -> DiagnosticReport | None:
         norm_domain = normalize_domain_etld1(domain)
-        row = self.conn.execute(
-            "SELECT * FROM verdicts WHERE network_key = ? AND domain = ? AND protocol = ?",
-            (network_key, norm_domain, protocol.value),
-        ).fetchone()
-        if not row and norm_domain != domain.strip().lower():
+        with self._lock:
             row = self.conn.execute(
                 "SELECT * FROM verdicts WHERE network_key = ? AND domain = ? AND protocol = ?",
-                (network_key, domain.strip().lower(), protocol.value),
+                (network_key, norm_domain, protocol.value),
             ).fetchone()
-        if not row:
-            return None
-        net_row = self.conn.execute(
-            "SELECT asn, kind, gateway_mac FROM networks WHERE network_key = ?", (network_key,)
-        ).fetchone()
+            if not row and norm_domain != domain.strip().lower():
+                row = self.conn.execute(
+                    "SELECT * FROM verdicts WHERE network_key = ? AND domain = ? AND protocol = ?",
+                    (network_key, domain.strip().lower(), protocol.value),
+                ).fetchone()
+            if not row:
+                return None
+            net_row = self.conn.execute(
+                "SELECT asn, kind, gateway_mac FROM networks WHERE network_key = ?", (network_key,)
+            ).fetchone()
         if net_row:
             net_dict: dict[str, Any] = {"asn": net_row["asn"], "kind": net_row["kind"]}
             if net_row["gateway_mac"]:
@@ -528,23 +716,26 @@ class Storage:
     def save_decision(self, decision: Decision) -> None:
         raw_domain = (decision.domain or "").strip().lower().rstrip(".")
         norm_domain = raw_domain if getattr(decision, "pinned", False) else normalize_domain_etld1(raw_domain)
-        with self.conn:
+        explicit_probe = (getattr(decision, "probe_host", None) or "").strip().lower().rstrip(".")
+        probe_host = explicit_probe or (raw_domain if raw_domain and raw_domain != norm_domain else "")
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO decisions (
-                    network_key, domain, protocol, layer, strategy_id, fallback_json,
+                    network_key, domain, protocol, layer, strategy_id, probe_host, fallback_json,
                     ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(network_key, domain, protocol) DO UPDATE SET
                     layer = excluded.layer,
                     strategy_id = excluded.strategy_id,
+                    probe_host = COALESCE(NULLIF(excluded.probe_host, ''), decisions.probe_host),
                     fallback_json = excluded.fallback_json,
                     ttfb_ms = excluded.ttfb_ms,
                     throughput_kbps = excluded.throughput_kbps,
                     consecutive_fails = excluded.consecutive_fails,
                     status = excluded.status,
-                    pinned = excluded.pinned,
+                    pinned = MAX(decisions.pinned, excluded.pinned),
                     updated_at = excluded.updated_at,
                     ttl_sec = excluded.ttl_sec
                 """,
@@ -554,6 +745,7 @@ class Storage:
                     decision.protocol.value,
                     decision.layer,
                     decision.strategy_id,
+                    probe_host,
                     json.dumps(decision.fallback_strategies),
                     decision.ttfb_ms,
                     decision.throughput_kbps,
@@ -573,26 +765,30 @@ class Storage:
         pinned: bool,
     ) -> bool:
         proto_val = protocol.value if isinstance(protocol, Protocol) else str(protocol).strip().lower()
-        clean_dom = domain.strip().lower()
+        clean_dom = domain.strip().lower().rstrip(".")
         norm_dom = normalize_domain_etld1(clean_dom)
-        with self.conn:
+        updated = 0
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 "UPDATE decisions SET pinned = ? WHERE network_key = ? AND domain = ? AND protocol = ?",
                 (1 if pinned else 0, network_key, norm_dom, proto_val),
             )
-            if cur.rowcount == 0 and norm_dom != clean_dom:
-                cur = self.conn.execute(
+            updated += cur.rowcount
+            if norm_dom != clean_dom:
+                cur2 = self.conn.execute(
                     "UPDATE decisions SET pinned = ? WHERE network_key = ? AND domain = ? AND protocol = ?",
                     (1 if pinned else 0, network_key, clean_dom, proto_val),
                 )
-        return cur.rowcount > 0
+                updated += cur2.rowcount
+        return updated > 0
 
     def get_decisions(self, network_key: str, active_only: bool = True) -> list[Decision]:
         query = "SELECT * FROM decisions WHERE network_key = ?"
         params: list[Any] = [network_key]
         if active_only:
             query += " AND status = 'active'"
-        rows = self.conn.execute(query, params).fetchall()
+        with self._lock:
+            rows = self.conn.execute(query, params).fetchall()
         return [
             Decision(
                 network_key=r["network_key"],
@@ -600,6 +796,7 @@ class Storage:
                 protocol=Protocol(r["protocol"]),
                 layer=r["layer"],
                 strategy_id=r["strategy_id"],
+                probe_host=(str(r["probe_host"]).strip() or None) if "probe_host" in r.keys() and r["probe_host"] else None,
                 fallback_strategies=json.loads(r["fallback_json"]),
                 ttfb_ms=r["ttfb_ms"],
                 throughput_kbps=r["throughput_kbps"],
@@ -613,7 +810,7 @@ class Storage:
         ]
 
     def upsert_strategies(self, strategies: list[Strategy]) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             for s in strategies:
                 self.conn.execute(
                     """
@@ -637,13 +834,14 @@ class Storage:
                 )
 
     def get_strategies(self, protocol: Protocol | None = None) -> list[Strategy]:
-        if protocol:
-            rows = self.conn.execute(
-                "SELECT * FROM strategies WHERE protocol = ? ORDER BY tier ASC, id ASC",
-                (protocol.value,),
-            ).fetchall()
-        else:
-            rows = self.conn.execute("SELECT * FROM strategies ORDER BY tier ASC, id ASC").fetchall()
+        with self._lock:
+            if protocol:
+                rows = self.conn.execute(
+                    "SELECT * FROM strategies WHERE protocol = ? ORDER BY tier ASC, id ASC",
+                    (protocol.value,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM strategies ORDER BY tier ASC, id ASC").fetchall()
         return [
             Strategy(
                 id=r["id"],
@@ -658,7 +856,7 @@ class Storage:
 
     def save_subscription(self, sub_id: str, url_or_uri: str, nodes: list[dict[str, Any]]) -> None:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO subscriptions (id, url_or_uri, nodes_json, updated_at)
@@ -672,9 +870,10 @@ class Storage:
             )
 
     def get_subscriptions(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT id, url_or_uri, nodes_json, updated_at FROM subscriptions ORDER BY id ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, url_or_uri, nodes_json, updated_at FROM subscriptions ORDER BY id ASC"
+            ).fetchall()
         return [
             {
                 "id": r["id"],
@@ -686,8 +885,9 @@ class Storage:
         ]
 
     def get_all_subscription_nodes(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute("SELECT id, nodes_json FROM subscriptions ORDER BY id ASC").fetchall()
-        priorities_map = self.get_vpn_selection_policy()["priorities"]
+        with self._lock:
+            rows = self.conn.execute("SELECT id, nodes_json FROM subscriptions ORDER BY id ASC").fetchall()
+            priorities_map = self.get_vpn_selection_policy()["priorities"]
         all_nodes: list[dict[str, Any]] = []
         seen: set[str] = set()
         for r in rows:
@@ -734,12 +934,14 @@ class Storage:
 
     def has_usable_vpn(self) -> bool:
         """Return True when hybrid VPN mode is active and at least one usable VPN node is configured."""
-        stack_mode = self.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
-        if stack_mode == "dpi_only":
-            return False
+        with self._lock:
+            stack_mode = self.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            if stack_mode == "dpi_only":
+                return False
+            nodes = self.get_all_subscription_nodes()
         from netdoctor.vpn import has_usable_vpn_nodes
 
-        return has_usable_vpn_nodes(self.get_all_subscription_nodes())
+        return has_usable_vpn_nodes(nodes)
 
     def upsert_vpn_node_health(self, record: dict[str, Any]) -> None:
         node_tag = str(record.get("node_tag") or record.get("tag") or "").strip()
@@ -768,7 +970,7 @@ class Storage:
         else:
             last_checked_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO vpn_node_health (
@@ -807,7 +1009,8 @@ class Storage:
             )
 
     def get_vpn_node_health_map(self) -> dict[str, dict[str, Any]]:
-        rows = self.conn.execute("SELECT * FROM vpn_node_health ORDER BY node_tag ASC").fetchall()
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM vpn_node_health ORDER BY node_tag ASC").fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
             raw_caps = str(r["target_caps_json"] or "{}")
@@ -836,11 +1039,12 @@ class Storage:
         return out
 
     def get_setting(self, key: str, default: str = "") -> str:
-        row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return str(row["value"]) if row else default
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO settings (key, value) VALUES (?, ?)
@@ -851,10 +1055,11 @@ class Storage:
 
     def get_vpn_selection_policy(self) -> dict[str, Any]:
         """Read persisted VPN node selection mode (`auto` | `priority`), preferred node tag, and priority map."""
-        raw_mode = self.get_setting("vpn_selection_mode", "auto").strip().lower()
-        mode = "priority" if raw_mode == "priority" else "auto"
-        priority_node = self.get_setting("vpn_priority_node", "").strip()
-        raw_prio = self.get_setting("vpn_node_priorities", "{}")
+        with self._lock:
+            raw_mode = self.get_setting("vpn_selection_mode", "auto").strip().lower()
+            mode = "priority" if raw_mode == "priority" else "auto"
+            priority_node = self.get_setting("vpn_priority_node", "").strip()
+            raw_prio = self.get_setting("vpn_node_priorities", "{}")
         priorities: dict[str, int] = {}
         try:
             parsed = json.loads(raw_prio)
@@ -884,23 +1089,24 @@ class Storage:
         priorities: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Persist VPN selection mode, preferred priority node tag, and/or per-node priority mapping."""
-        if mode is not None:
-            clean_mode = "priority" if str(mode).strip().lower() == "priority" else "auto"
-            self.set_setting("vpn_selection_mode", clean_mode)
-        if priority_node is not None:
-            self.set_setting("vpn_priority_node", str(priority_node).strip())
-        if priorities is not None:
-            sanitized: dict[str, int] = {}
-            for k, v in priorities.items():
-                clean_tag = str(k or "").strip()
-                if not clean_tag:
-                    continue
-                try:
-                    sanitized[clean_tag] = max(1, min(999, int(v)))
-                except (TypeError, ValueError):
-                    continue
-            self.set_setting("vpn_node_priorities", json.dumps(sanitized, ensure_ascii=False))
-        return self.get_vpn_selection_policy()
+        with self._lock:
+            if mode is not None:
+                clean_mode = "priority" if str(mode).strip().lower() == "priority" else "auto"
+                self.set_setting("vpn_selection_mode", clean_mode)
+            if priority_node is not None:
+                self.set_setting("vpn_priority_node", str(priority_node).strip())
+            if priorities is not None:
+                sanitized: dict[str, int] = {}
+                for k, v in priorities.items():
+                    clean_tag = str(k or "").strip()
+                    if not clean_tag:
+                        continue
+                    try:
+                        sanitized[clean_tag] = max(1, min(999, int(v)))
+                    except (TypeError, ValueError):
+                        continue
+                self.set_setting("vpn_node_priorities", json.dumps(sanitized, ensure_ascii=False))
+            return self.get_vpn_selection_policy()
 
     def save_custom_dns(self, entry: dict[str, Any]) -> dict[str, Any]:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -911,7 +1117,7 @@ class Storage:
         desc = str(entry.get("description") or "").strip()
         category = str(entry.get("category") or "custom").strip() or "custom"
         badges = list(entry.get("badges") or (["DoH"] if doh_url else ["Custom"]))
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO custom_dns (id, name, ip, doh_url, description, category, badges_json, created_at)
@@ -939,14 +1145,15 @@ class Storage:
         }
 
     def delete_custom_dns(self, dns_id: str) -> bool:
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM custom_dns WHERE id = ?", (dns_id,))
         return cur.rowcount > 0
 
     def get_custom_dns_list(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT id, name, ip, doh_url, description, category, badges_json, created_at FROM custom_dns ORDER BY created_at ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, name, ip, doh_url, description, category, badges_json, created_at FROM custom_dns ORDER BY created_at ASC"
+            ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             try:
@@ -987,7 +1194,7 @@ class Storage:
     ) -> dict[str, Any]:
         ts = tested_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         clean_dom = domain.strip().lower()
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 """
                 INSERT INTO domain_tests (
@@ -1044,24 +1251,30 @@ class Storage:
         window: int = 10,
     ) -> dict[str, dict[str, Any]]:
         """Aggregate recent test pass/fail stats and success rate (%) per domain."""
-        max_rows = max(200, max(window, 1) * 50)
-        rows = self.conn.execute(
-            """
-            SELECT id, domain, service_group, preset_id, strategy_id,
-                   ok, status_code, latency_ms, stage, error, tested_at
-            FROM domain_tests
-            WHERE network_key = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (network_key, max_rows),
-        ).fetchall()
+        win = max(int(window), 1)
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, domain, service_group, preset_id, strategy_id,
+                       ok, status_code, latency_ms, stage, error, tested_at
+                FROM (
+                    SELECT id, domain, service_group, preset_id, strategy_id,
+                           ok, status_code, latency_ms, stage, error, tested_at,
+                           ROW_NUMBER() OVER (PARTITION BY domain ORDER BY id DESC) AS rn
+                    FROM domain_tests
+                    WHERE network_key = ?
+                )
+                WHERE rn <= ?
+                ORDER BY id DESC
+                """,
+                (network_key, win),
+            ).fetchall()
 
         grouped: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
             dom = str(r["domain"]).lower()
             bucket = grouped.setdefault(dom, [])
-            if len(bucket) < max(window, 1):
+            if len(bucket) < win:
                 bucket.append(
                     {
                         "id": int(r["id"]),
@@ -1169,7 +1382,7 @@ class Storage:
         is_working = 1 if entry.get("is_working", True) else 0
         success_rate = entry.get("success_rate")
         last_tested_at = str(entry.get("last_tested_at") or "")
-        with self.conn:
+        with self._lock, self.conn:
             existing = self.conn.execute("SELECT created_at FROM zapret_presets WHERE id = ?", (pid,)).fetchone()
             created_at = str(existing["created_at"]) if existing else now
             self.conn.execute(
@@ -1220,9 +1433,10 @@ class Storage:
         }
 
     def get_zapret_presets(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM zapret_presets ORDER BY is_working DESC, updated_at DESC, name ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM zapret_presets ORDER BY is_working DESC, updated_at DESC, name ASC"
+            ).fetchall()
         return [
             {
                 "id": str(r["id"]),
@@ -1241,7 +1455,8 @@ class Storage:
         ]
 
     def get_zapret_preset(self, preset_id: str) -> dict[str, Any] | None:
-        r = self.conn.execute("SELECT * FROM zapret_presets WHERE id = ?", (preset_id.strip(),)).fetchone()
+        with self._lock:
+            r = self.conn.execute("SELECT * FROM zapret_presets WHERE id = ?", (preset_id.strip(),)).fetchone()
         if not r:
             return None
         return {
@@ -1259,7 +1474,7 @@ class Storage:
         }
 
     def delete_zapret_preset(self, preset_id: str) -> bool:
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM zapret_presets WHERE id = ?", (preset_id.strip(),))
         return cur.rowcount > 0
 
@@ -1270,7 +1485,7 @@ class Storage:
         is_working: bool | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        with self.conn:
+        with self._lock, self.conn:
             if is_working is not None:
                 self.conn.execute(
                     """
@@ -1290,36 +1505,35 @@ class Storage:
                     (round(float(success_rate), 1), now, now, preset_id.strip()),
                 )
 
+    _STALE_DECISIONS_DELETE_SQL = """
+        DELETE FROM decisions
+        WHERE network_key = ?
+          AND COALESCE(pinned, 0) = 0
+          AND (
+              layer = 'direct'
+              OR domain LIKE '%.in-addr.arpa'
+              OR domain LIKE '%.ip6.arpa'
+              OR domain LIKE '%.1e100.net'
+              OR domain LIKE '%.akamaitechnologies.com'
+              OR domain LIKE '%.bc.googleusercontent.com'
+              OR domain LIKE '%.compute.amazonaws.com'
+              OR domain LIKE '%.compute-1.amazonaws.com'
+              OR domain LIKE 'ec2-%'
+              OR domain LIKE 'server-%'
+              OR domain LIKE '%.local'
+          )
+    """
+
     def cleanup_stale_decisions(self, network_key: str) -> int:
         """Delete stale non-pinned direct/rDNS/DNS-infra decisions from a network bucket."""
-        with self.conn:
-            cur = self.conn.execute(
-                """
-                DELETE FROM decisions
-                WHERE network_key = ?
-                  AND COALESCE(pinned, 0) = 0
-                  AND (
-                      layer = 'direct'
-                      OR domain LIKE '%.in-addr.arpa'
-                      OR domain LIKE '%.ip6.arpa'
-                      OR domain LIKE '%.1e100.net'
-                      OR domain LIKE '%.akamaitechnologies.com'
-                      OR domain LIKE '%.bc.googleusercontent.com'
-                      OR domain LIKE '%.compute.amazonaws.com'
-                      OR domain LIKE '%.compute-1.amazonaws.com'
-                      OR domain LIKE 'ec2-%'
-                      OR domain LIKE 'server-%'
-                      OR domain LIKE '%.local'
-                  )
-                """,
-                (network_key,),
-            )
+        with self._lock, self.conn:
+            cur = self.conn.execute(self._STALE_DECISIONS_DELETE_SQL, (network_key,))
         return int(cur.rowcount or 0)
 
     def reset_unhealthy_state(self, network_key: str) -> dict[str, int]:
         """Clear stale/failing unpinned decisions and reset quarantined VPN nodes for a fresh auto-tune."""
-        stale_removed = self.cleanup_stale_decisions(network_key)
-        with self.conn:
+        with self._lock, self.conn:
+            cur_stale = self.conn.execute(self._STALE_DECISIONS_DELETE_SQL, (network_key,))
             cur_fail = self.conn.execute(
                 """
                 DELETE FROM decisions
@@ -1337,11 +1551,14 @@ class Storage:
                     quarantined_until = '',
                     protocol_ok = 1,
                     last_error = ''
-                WHERE cb_state != 'closed' OR consecutive_fails > 0
+                WHERE cb_state != 'closed'
+                   OR consecutive_fails > 0
+                   OR protocol_ok = 0
+                   OR quarantined_until != ''
                 """
             )
         return {
-            "stale_removed": int(stale_removed),
+            "stale_removed": int(cur_stale.rowcount or 0),
             "failing_removed": int(cur_fail.rowcount or 0),
             "vpn_reset": int(cur_vpn.rowcount or 0),
         }
@@ -1360,36 +1577,38 @@ class Storage:
     ) -> dict[str, Any]:
         ts = calibrated_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         meta_json = json.dumps(meta or {}, ensure_ascii=False)
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT INTO network_profiles (
-                    network_key, base_dns_id, best_tls_strategy, quic_blocked, calibrated_at, meta_json
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO network_profiles (
+                        network_key, base_dns_id, best_tls_strategy, quic_blocked, calibrated_at, meta_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(network_key) DO UPDATE SET
+                        base_dns_id = excluded.base_dns_id,
+                        best_tls_strategy = excluded.best_tls_strategy,
+                        quic_blocked = excluded.quic_blocked,
+                        calibrated_at = excluded.calibrated_at,
+                        meta_json = excluded.meta_json
+                    """,
+                    (
+                        network_key,
+                        str(base_dns_id or "").strip(),
+                        str(best_tls_strategy or "").strip(),
+                        1 if quic_blocked else 0,
+                        ts,
+                        meta_json,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(network_key) DO UPDATE SET
-                    base_dns_id = excluded.base_dns_id,
-                    best_tls_strategy = excluded.best_tls_strategy,
-                    quic_blocked = excluded.quic_blocked,
-                    calibrated_at = excluded.calibrated_at,
-                    meta_json = excluded.meta_json
-                """,
-                (
-                    network_key,
-                    str(base_dns_id or "").strip(),
-                    str(best_tls_strategy or "").strip(),
-                    1 if quic_blocked else 0,
-                    ts,
-                    meta_json,
-                ),
-            )
-        return self.get_network_profile(network_key) or {}
+            return self.get_network_profile(network_key) or {}
 
     def get_network_profile(self, network_key: str) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM network_profiles WHERE network_key = ?",
-            (network_key,),
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM network_profiles WHERE network_key = ?",
+                (network_key,),
+            ).fetchone()
         if not row:
             return None
         try:
@@ -1417,46 +1636,47 @@ class Storage:
         pinned: bool | None = None,
     ) -> dict[str, Any]:
         clean_mode = str(mode or "direct_clean").strip().lower()
-        if clean_mode not in ("direct_clean", "direct_dpi", "vpn"):
+        if clean_mode not in ("direct_clean", "direct_dpi", "vpn", "tcp_vpn_udp_direct"):
             raise ValueError(f"Unsupported bundle mode: {mode!r}")
         clean_id = str(bundle_id or "").strip().lower()
         if not clean_id:
             raise ValueError("bundle_id is required")
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        existing = self.conn.execute(
-            "SELECT custom_processes_json, pinned FROM bundle_modes WHERE network_key = ? AND bundle_id = ?",
-            (network_key, clean_id),
-        ).fetchone()
-        if custom_processes is None:
-            procs_json = str(existing["custom_processes_json"]) if existing else "[]"
-        else:
-            procs_json = json.dumps([str(p).strip() for p in custom_processes if str(p).strip()], ensure_ascii=False)
-        pinned_val = (
-            (1 if pinned else 0)
-            if pinned is not None
-            else (int(existing["pinned"]) if existing is not None else 0)
-        )
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT INTO bundle_modes (network_key, bundle_id, mode, custom_processes_json, pinned, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(network_key, bundle_id) DO UPDATE SET
-                    mode = excluded.mode,
-                    custom_processes_json = excluded.custom_processes_json,
-                    pinned = excluded.pinned,
-                    updated_at = excluded.updated_at
-                """,
-                (network_key, clean_id, clean_mode, procs_json, pinned_val, now),
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT custom_processes_json, pinned FROM bundle_modes WHERE network_key = ? AND bundle_id = ?",
+                (network_key, clean_id),
+            ).fetchone()
+            if custom_processes is None:
+                procs_json = str(existing["custom_processes_json"]) if existing else "[]"
+            else:
+                procs_json = json.dumps([str(p).strip() for p in custom_processes if str(p).strip()], ensure_ascii=False)
+            pinned_val = (
+                (1 if pinned else 0)
+                if pinned is not None
+                else (int(existing["pinned"]) if existing is not None else 0)
             )
-        return self.get_bundle_modes(network_key).get(clean_id, {})
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO bundle_modes (network_key, bundle_id, mode, custom_processes_json, pinned, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(network_key, bundle_id) DO UPDATE SET
+                        mode = excluded.mode,
+                        custom_processes_json = excluded.custom_processes_json,
+                        pinned = excluded.pinned,
+                        updated_at = excluded.updated_at
+                    """,
+                    (network_key, clean_id, clean_mode, procs_json, pinned_val, now),
+                )
+            return self.get_bundle_modes(network_key).get(clean_id, {})
 
     def set_bundle_pinned(self, network_key: str, bundle_id: str, pinned: bool) -> bool:
         clean_id = str(bundle_id or "").strip().lower()
         if not clean_id:
             return False
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 "UPDATE bundle_modes SET pinned = ?, updated_at = ? WHERE network_key = ? AND bundle_id = ?",
                 (1 if pinned else 0, now, network_key, clean_id),
@@ -1472,10 +1692,11 @@ class Storage:
         return True
 
     def get_bundle_modes(self, network_key: str) -> dict[str, dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM bundle_modes WHERE network_key = ? ORDER BY bundle_id ASC",
-            (network_key,),
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM bundle_modes WHERE network_key = ? ORDER BY bundle_id ASC",
+                (network_key,),
+            ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
             try:
@@ -1494,12 +1715,451 @@ class Storage:
         return out
 
     def delete_bundle_mode(self, network_key: str, bundle_id: str) -> bool:
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 "DELETE FROM bundle_modes WHERE network_key = ? AND bundle_id = ?",
                 (network_key, str(bundle_id or "").strip().lower()),
             )
         return cur.rowcount > 0
 
+    # ---------------------------------------------------------------- App Graph (v4)
+
+    def upsert_app(
+        self,
+        exe_path: str,
+        *,
+        install_root: str = "",
+        publisher: str = "",
+        mtime: int = 0,
+        size: int = 0,
+        has_raw_sockets: bool = False,
+        route_mode: str | None = None,
+        last_seen: str | None = None,
+    ) -> None:
+        exe_clean = str(exe_path or "").strip()
+        if not exe_clean:
+            return
+        if route_mode is not None and route_mode not in ("auto", "vpn", "tcp_vpn_udp_direct"):
+            raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
+        now = last_seen or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        raw_val = 1 if has_raw_sockets else 0
+        with self._lock, self.conn:
+            if route_mode is None:
+                self.conn.execute(
+                    """
+                    INSERT INTO apps (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, 'auto', ?)
+                    ON CONFLICT(exe_path) DO UPDATE SET
+                        install_root = excluded.install_root,
+                        publisher = CASE WHEN excluded.publisher != '' THEN excluded.publisher ELSE apps.publisher END,
+                        mtime = excluded.mtime,
+                        size = excluded.size,
+                        has_raw_sockets = MAX(apps.has_raw_sockets, excluded.has_raw_sockets),
+                        last_seen = excluded.last_seen
+                    """,
+                    (exe_clean, str(install_root or ""), str(publisher or ""), int(mtime), int(size), raw_val, now),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    INSERT INTO apps (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exe_path) DO UPDATE SET
+                        install_root = excluded.install_root,
+                        publisher = CASE WHEN excluded.publisher != '' THEN excluded.publisher ELSE apps.publisher END,
+                        mtime = excluded.mtime,
+                        size = excluded.size,
+                        has_raw_sockets = MAX(apps.has_raw_sockets, excluded.has_raw_sockets),
+                        route_mode = excluded.route_mode,
+                        last_seen = excluded.last_seen
+                    """,
+                    (
+                        exe_clean,
+                        str(install_root or ""),
+                        str(publisher or ""),
+                        int(mtime),
+                        int(size),
+                        raw_val,
+                        route_mode,
+                        now,
+                    ),
+                )
+
+    def get_app(self, exe_path: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM apps WHERE exe_path = ?",
+                (str(exe_path or "").strip(),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_apps(self, *, route_mode: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if route_mode is not None:
+                rows = self.conn.execute(
+                    "SELECT * FROM apps WHERE route_mode = ? ORDER BY exe_path ASC",
+                    (route_mode,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM apps ORDER BY exe_path ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_vpn_apps(self) -> list[dict[str, Any]]:
+        return self.list_apps(route_mode="vpn")
+
+    def get_tcp_vpn_apps(self) -> list[dict[str, Any]]:
+        return self.list_apps(route_mode="tcp_vpn_udp_direct")
+
+    def set_app_route_mode(self, exe_path: str, route_mode: str) -> bool:
+        mode = str(route_mode or "").strip().lower()
+        if mode not in ("auto", "vpn", "tcp_vpn_udp_direct"):
+            raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
+        exe_clean = str(exe_path or "").strip()
+        if not exe_clean:
+            return False
+        now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE apps SET route_mode = ?, last_seen = ? WHERE exe_path = ?",
+                (mode, now, exe_clean),
+            )
+            if cur.rowcount == 0:
+                self.conn.execute(
+                    """
+                    INSERT INTO apps (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
+                    VALUES (?, '', '', 0, 0, 0, ?, ?)
+                    """,
+                    (exe_clean, mode, now),
+                )
+        return True
+
+    def upsert_app_edge(
+        self,
+        src_exe: str,
+        dst_exe: str,
+        kind: str,
+        *,
+        last_seen: str | None = None,
+    ) -> None:
+        if kind not in ("parent", "publisher", "shared_domain"):
+            raise ValueError(f"Unsupported app_edge kind: {kind!r}")
+        s = str(src_exe or "").strip()
+        d = str(dst_exe or "").strip()
+        if not s or not d or s == d:
+            return
+        now = last_seen or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO app_edges (src_exe, dst_exe, kind, last_seen)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(src_exe, dst_exe, kind) DO UPDATE SET last_seen = excluded.last_seen
+                """,
+                (s, d, kind, now),
+            )
+
+    def get_app_edges(self, exe_path: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if exe_path is not None:
+                exe = str(exe_path).strip()
+                rows = self.conn.execute(
+                    "SELECT * FROM app_edges WHERE src_exe = ? OR dst_exe = ?",
+                    (exe, exe),
+                ).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM app_edges").fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_app_domain(
+        self,
+        exe_path: str,
+        domain: str,
+        *,
+        last_seen: str | None = None,
+    ) -> None:
+        exe = str(exe_path or "").strip()
+        dom = str(domain or "").strip().lower()
+        if not exe or not dom:
+            return
+        now = last_seen or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO app_domains (exe_path, domain, last_seen)
+                VALUES (?, ?, ?)
+                ON CONFLICT(exe_path, domain) DO UPDATE SET last_seen = excluded.last_seen
+                """,
+                (exe, dom, now),
+            )
+
+    def get_app_domains(self, exe_path: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if exe_path is not None:
+                rows = self.conn.execute(
+                    "SELECT * FROM app_domains WHERE exe_path = ? ORDER BY domain ASC",
+                    (str(exe_path).strip(),),
+                ).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM app_domains").fetchall()
+        return [dict(r) for r in rows]
+
+    def prune_expired_app_domains(self, cutoff_iso: str) -> int:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM app_domains WHERE last_seen != '' AND last_seen < ?",
+                (str(cutoff_iso),),
+            )
+            return int(cur.rowcount or 0)
+
+    def get_app_group(self, exe_path: str, *, max_depth: int = 4) -> list[dict[str, Any]]:
+        """Traverse apps + parent edges structurally with barrier isolation (no shared_domain/publisher)."""
+        start = str(exe_path or "").strip()
+        if not start:
+            return []
+        visited: set[str] = {start}
+        if not is_barrier_process(start):
+            frontier: list[str] = [start]
+            with self._lock:
+                for _ in range(max_depth):
+                    if not frontier:
+                        break
+                    next_frontier: list[str] = []
+                    for cur in frontier:
+                        if is_barrier_process(cur):
+                            continue
+                        # Directed parent -> child edges ONLY (never shared_domain or bare publisher)
+                        down_rows = self.conn.execute(
+                            "SELECT dst_exe FROM app_edges WHERE kind = 'parent' AND src_exe = ?",
+                            (cur,),
+                        ).fetchall()
+                        for dr in down_rows:
+                            child = str(dr["dst_exe"] or "").strip()
+                            if child and child not in visited:
+                                visited.add(child)
+                                if not is_barrier_process(child):
+                                    next_frontier.append(child)
+                        up_rows = self.conn.execute(
+                            "SELECT src_exe FROM app_edges WHERE kind = 'parent' AND dst_exe = ?",
+                            (cur,),
+                        ).fetchall()
+                        for ur in up_rows:
+                            parent = str(ur["src_exe"] or "").strip()
+                            if parent and not is_barrier_process(parent) and parent not in visited:
+                                visited.add(parent)
+                                next_frontier.append(parent)
+                        # Merge siblings sharing exact non-generic install_root (excluding barrier processes)
+                        app_row = self.conn.execute(
+                            "SELECT install_root FROM apps WHERE exe_path = ?",
+                            (cur,),
+                        ).fetchone()
+                        root = str(app_row["install_root"] or "").strip() if app_row is not None else ""
+                        if root and not is_generic_install_root(root):
+                            sib_rows = self.conn.execute(
+                                "SELECT exe_path FROM apps WHERE install_root = ?",
+                                (root,),
+                            ).fetchall()
+                            for sr in sib_rows:
+                                cand = str(sr["exe_path"] or "").strip()
+                                if cand and not is_barrier_process(cand) and cand not in visited:
+                                    visited.add(cand)
+                                    next_frontier.append(cand)
+                    frontier = next_frontier
+
+        with self._lock:
+            placeholders = ",".join("?" for _ in visited)
+            rows = self.conn.execute(
+                f"SELECT * FROM apps WHERE exe_path IN ({placeholders}) ORDER BY exe_path ASC",
+                tuple(sorted(visited)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def normalize_legacy_smartdns_decisions(self) -> int:
+        """Normalize legacy per-provider SmartDNS decisions (`dns:comss_*`, etc.) to abstract `smartdns`."""
+        legacy_strategies = (
+            "dns:comss_dns",
+            "dns:comss_east",
+            "dns:comss_west",
+            "dns:zapret_dns",
+            "dns:astracat",
+            "dns:geohide",
+            "dns:geohide_eu",
+            "dns:geohide_us",
+            "dns:malw_link",
+            "dns:malw_link_2",
+            "dns:bezmezhau",
+            "dns:dns_ai",
+            "dns:xbox_dns",
+        )
+        placeholders = ",".join("?" for _ in legacy_strategies)
+        with self._lock:
+            has_decisions = (
+                self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'"
+                ).fetchone()
+                is not None
+            )
+            if not has_decisions:
+                return 0
+            with self.conn:
+                cur = self.conn.execute(
+                    f"""
+                    UPDATE decisions
+                    SET strategy_id = 'smartdns',
+                        fallback_json = '[]'
+                    WHERE layer = 'dns'
+                      AND (strategy_id LIKE 'dns:comss\\_%' ESCAPE '\\' OR strategy_id IN ({placeholders}))
+                    """,
+                    legacy_strategies,
+                )
+                return int(cur.rowcount or 0)
+
+    def cleanup_poisoned_records(self) -> dict[str, int]:
+        """One-time cleanup of poisoned VPN decisions (.ru / unconfirmed IP_BLOCK) and false protocol_block quarantine."""
+        deleted_vpn = 0
+        reset_quarantine = 0
+        with self._lock:
+            existing_tables = {
+                str(r["name"])
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "decisions" in existing_tables:
+                dec_rows = self.conn.execute(
+                    "SELECT network_key, domain, protocol, pinned FROM decisions WHERE layer = 'vpn'"
+                ).fetchall()
+                has_verdicts = "verdicts" in existing_tables
+                to_delete: list[tuple[str, str, str]] = []
+                for row in dec_rows:
+                    if int(row["pinned"] or 0):
+                        continue
+                    nk = str(row["network_key"])
+                    dom = str(row["domain"] or "").strip().lower()
+                    proto = str(row["protocol"])
+                    if dom == "ru" or dom.endswith(".ru"):
+                        to_delete.append((nk, str(row["domain"]), proto))
+                        continue
+
+                    v_row = (
+                        self.conn.execute(
+                            "SELECT verdicts_json, probes_json FROM verdicts WHERE network_key = ? AND domain = ? AND protocol = ?",
+                            (nk, str(row["domain"]), proto),
+                        ).fetchone()
+                        if has_verdicts
+                        else None
+                    )
+                    if v_row is None:
+                        to_delete.append((nk, str(row["domain"]), proto))
+                        continue
+                    try:
+                        verdicts = json.loads(str(v_row["verdicts_json"] or "[]"))
+                    except (TypeError, ValueError):
+                        verdicts = []
+                    try:
+                        probes = json.loads(str(v_row["probes_json"] or "{}"))
+                    except (TypeError, ValueError):
+                        probes = {}
+                    tcp_info = probes.get("tcp") if isinstance(probes, dict) else {}
+                    tcp_res = str((tcp_info or {}).get("result") or "")
+                    tcp_rtt = (tcp_info or {}).get("rtt_ms")
+                    has_confirmed_tcp_block = tcp_res in ("timeout", "reset", "refused")
+                    has_unreliable_rtt = tcp_rtt is not None and float(tcp_rtt) < 5.0
+                    if "ip_block" not in verdicts or not has_confirmed_tcp_block or has_unreliable_rtt:
+                        to_delete.append((nk, str(row["domain"]), proto))
+
+                with self.conn:
+                    for nk, dom_raw, proto in to_delete:
+                        cur = self.conn.execute(
+                            "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
+                            (nk, dom_raw, proto),
+                        )
+                        deleted_vpn += int(cur.rowcount or 0)
+
+            if "vpn_node_health" in existing_tables:
+                with self.conn:
+                    cur_q = self.conn.execute(
+                        """
+                        UPDATE vpn_node_health
+                        SET cb_state = 'closed',
+                            consecutive_fails = 0,
+                            quarantined_until = '',
+                            protocol_ok = 1,
+                            last_error = ''
+                        WHERE last_error = 'protocol_block'
+                           OR (cb_state = 'open' AND consecutive_fails < 3)
+                        """
+                    )
+                    reset_quarantine = int(cur_q.rowcount or 0)
+        return {
+            "deleted_vpn_decisions": deleted_vpn,
+            "reset_vpn_quarantine": reset_quarantine,
+        }
+
+    def record_strategy_outcome(self, network_key: str, strategy_id: str, won: bool) -> None:
+        """Record a win or attempt for a DPI strategy under a given network_key."""
+        nk = (network_key or "").strip()
+        sid = (strategy_id or "").strip()
+        if not nk or not sid:
+            return
+        now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        win_inc = 1 if won else 0
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO strategy_stats (network_key, strategy_id, wins, attempts, updated_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(network_key, strategy_id) DO UPDATE SET
+                    wins = strategy_stats.wins + excluded.wins,
+                    attempts = strategy_stats.attempts + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (nk, sid, win_inc, now),
+            )
+
+    def get_top_strategies_for_network(self, network_key: str, limit: int = 2) -> list[str]:
+        """Return top strategy_ids by win-rate in strategy_stats, padded from active DPI decisions."""
+        nk = (network_key or "").strip()
+        lim = max(1, int(limit))
+        if not nk:
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT strategy_id
+                FROM strategy_stats
+                WHERE network_key = ? AND attempts > 0
+                ORDER BY CAST(wins AS REAL) / MAX(attempts, 1) DESC, wins DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (nk, lim),
+            ).fetchall()
+            for r in rows:
+                sid = str(r["strategy_id"] or "").strip()
+                if sid and sid not in seen:
+                    seen.add(sid)
+                    result.append(sid)
+            if len(result) < lim:
+                dec_rows = self.conn.execute(
+                    """
+                    SELECT strategy_id
+                    FROM decisions
+                    WHERE network_key = ? AND layer = 'dpi' AND status = 'active'
+                      AND strategy_id IS NOT NULL AND strategy_id != ''
+                    GROUP BY strategy_id
+                    ORDER BY COUNT(*) DESC, MAX(updated_at) DESC
+                    LIMIT ?
+                    """,
+                    (nk, lim * 2),
+                ).fetchall()
+                for r in dec_rows:
+                    sid = str(r["strategy_id"] or "").strip()
+                    if sid and sid not in seen:
+                        seen.add(sid)
+                        result.append(sid)
+                        if len(result) >= lim:
+                            break
+        return result[:lim]
+
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()

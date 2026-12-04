@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import ipaddress
 import json
+import os
 import re
+import socket
 import ssl
 import struct
 import subprocess
@@ -16,9 +20,13 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Sequence
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from netdoctor.classifier import is_bare_cdn_apex, is_geoblock_or_ai_domain
 import dns.asyncresolver
 import dns.message
 import dns.name
+import dns.rcode
 import dns.rdatatype
 import dns.resolver
 import httpx
@@ -28,6 +36,37 @@ _PROBE_CACHE_LOCK = threading.Lock()
 _GW_MAC_CACHE: dict[str, tuple[str, float]] = {}
 _NETWORK_FP_CACHE: tuple[str, float, Any] | None = None
 _DEPRIORITIZED_SYSTEM_NS: dict[str, float] = {}
+
+
+class SrcPortAllocator:
+    """Thread-safe circular allocator for local probe source ports (62000-62999)."""
+
+    def __init__(self, start: int = 62000, end: int = 62999) -> None:
+        if start < 1024 or end > 65535 or start >= end:
+            raise ValueError(f"Invalid port range: {start}-{end}")
+        self.start = int(start)
+        self.end = int(end)
+        self._size = self.end - self.start + 1
+        self._offset = 0
+        self._lock = threading.Lock()
+
+    def allocate(self) -> int:
+        with self._lock:
+            port = self.start + self._offset
+            self._offset = (self._offset + 1) % self._size
+            return port
+
+    def allocate_batch(self, count: int) -> list[int]:
+        n = max(1, min(int(count), self._size))
+        with self._lock:
+            ports: list[int] = []
+            for _ in range(n):
+                ports.append(self.start + self._offset)
+                self._offset = (self._offset + 1) % self._size
+            return ports
+
+
+DEFAULT_SRC_PORT_ALLOCATOR = SrcPortAllocator(62000, 62999)
 
 
 def clear_network_fingerprint_cache() -> None:
@@ -43,6 +82,7 @@ def clear_dns_probe_cache() -> None:
     with _PROBE_CACHE_LOCK:
         _DEPRIORITIZED_SYSTEM_NS.clear()
 
+from netdoctor.config_gen import detect_physical_egress_iface
 from netdoctor.models import (
     DnsProbeResult,
     NetworkFingerprint,
@@ -110,36 +150,47 @@ def is_dns_ip_mismatch(dns_res: DnsProbeResult) -> bool:
     return set(dns_res.system_ips).isdisjoint(set(dns_res.doh_ips))
 
 
-def detect_bypass_active() -> bool:
-    """Check if winws/winws2, sing-box, ciadpi, or an active (UP) VPN/TUN adapter is running."""
-    target_names = {
+_BYPASS_PROCESS_NAMES: frozenset[str] = frozenset(
+    {
         "winws.exe",
         "winws2.exe",
         "sing-box.exe",
         "ciadpi.exe",
+        "xray.exe",
     }
+)
+
+_BYPASS_TUN_KEYWORDS: tuple[str, ...] = (
+    "happ-xray",
+    "happ tunnel",
+    "netdoctor-tun",
+    "sing-tun",
+    "wintun",
+    "tap-windows",
+    "openvpn",
+    "tailscale",
+    "zerotier",
+    "xray",
+    "amnezia",
+    "wireguard",
+)
+
+
+def detect_bypass_active() -> bool:
+    """Check if winws/winws2, sing-box, ciadpi, xray, or an active (UP) VPN/TUN adapter is running."""
     for proc in psutil.process_iter(["name"]):
         try:
             name = (proc.info.get("name") or "").lower()
-            if name in target_names:
+            if name in _BYPASS_PROCESS_NAMES:
                 return True
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-    tun_keywords = (
-        "happ-xray",
-        "happ tunnel",
-        "netdoctor-tun",
-        "wintun",
-        "xray",
-        "amnezia",
-        "wireguard",
-    )
     try:
         for iface_name, stats in psutil.net_if_stats().items():
             if stats.isup:
                 low_name = iface_name.lower()
-                if any(kw in low_name for kw in tun_keywords):
+                if any(kw in low_name for kw in _BYPASS_TUN_KEYWORDS):
                     return True
     except Exception:
         pass
@@ -169,17 +220,11 @@ def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
         except Exception:
             pass
 
-    target_names = {
-        "winws.exe",
-        "winws2.exe",
-        "sing-box.exe",
-        "ciadpi.exe",
-    }
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             info = proc.info if isinstance(proc.info, dict) else {}
             name = str(info.get("name") or "").lower()
-            if name in target_names:
+            if name in _BYPASS_PROCESS_NAMES:
                 pid = info.get("pid")
                 if pid is None:
                     pid = getattr(proc, "pid", None)
@@ -188,20 +233,11 @@ def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-    tun_keywords = (
-        "happ-xray",
-        "happ tunnel",
-        "netdoctor-tun",
-        "wintun",
-        "xray",
-        "amnezia",
-        "wireguard",
-    )
     try:
         for iface_name, stats in psutil.net_if_stats().items():
             if stats.isup:
                 low_name = iface_name.lower()
-                if any(kw in low_name for kw in tun_keywords):
+                if any(kw in low_name for kw in _BYPASS_TUN_KEYWORDS):
                     if owns_singbox and "netdoctor-tun" in low_name:
                         continue
                     return True
@@ -233,7 +269,9 @@ def _arp_mac_for_gateway(gw_ip: str) -> str:
             continue
         mac_match = _MAC_RE.search(line)
         if mac_match:
-            return mac_match.group(1).replace("-", ":").lower()
+            mac = mac_match.group(1).replace("-", ":").lower()
+            if mac not in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+                return mac
     return ""
 
 
@@ -274,7 +312,8 @@ def _detect_default_gateway_mac(gw_ip: str | None = None) -> str:
     candidates: list[tuple[int, str]] = []
     for line in (route_proc.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) < 4:
+        # Active Routes have 5 columns (Network, Netmask, Gateway, Interface, Metric); skip 4-col Persistent Routes
+        if len(parts) < 5:
             continue
         if parts[0] != "0.0.0.0" or parts[1] != "0.0.0.0":
             continue
@@ -286,9 +325,9 @@ def _detect_default_gateway_mac(gw_ip: str | None = None) -> str:
         except ValueError:
             continue
         try:
-            metric = int(parts[4]) if len(parts) >= 5 else 9999
+            metric = int(parts[4])
         except ValueError:
-            metric = 9999
+            continue
         candidates.append((metric, cand_gw))
 
     if not candidates:
@@ -323,7 +362,7 @@ async def detect_network_fingerprint(timeout: float = 3.0, *, use_cache: bool = 
     fp = default_fp
     ttl_sec = 15.0
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             resp = await client.get(
                 "https://speed.cloudflare.com/meta",
                 headers={
@@ -345,6 +384,15 @@ async def detect_network_fingerprint(timeout: float = 3.0, *, use_cache: bool = 
                     ttl_sec = 120.0
     except Exception:
         pass
+
+    if not gw_mac:
+        if phys_gw:
+            with _PROBE_CACHE_LOCK:
+                if (_GW_MAC_CACHE.get(phys_gw) or ("", 0.0))[0] == "":
+                    _GW_MAC_CACHE.pop(phys_gw, None)
+        gw_mac = await asyncio.to_thread(_detect_default_gateway_mac, phys_gw or None)
+        if gw_mac:
+            fp = fp.model_copy(update={"gateway_mac": gw_mac})
 
     if use_cache and route_key:
         with _PROBE_CACHE_LOCK:
@@ -420,10 +468,10 @@ async def probe_dns(
 
         q = dns.message.make_query(domain, dns.rdatatype.A)
         wire = q.to_wire()
-        doh_status = "timeout"
-        for candidate_url in doh_candidates:
+
+        async def _query_one(candidate_url: str) -> tuple[str, list[str]]:
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                     resp = await client.post(
                         candidate_url,
                         content=wire,
@@ -434,6 +482,8 @@ async def probe_dns(
                     )
                     if resp.status_code == 200:
                         msg = dns.message.from_wire(resp.content)
+                        if msg.rcode() == dns.rcode.NXDOMAIN:
+                            return "nxdomain", []
                         ips: list[str] = []
                         for rrset in msg.answer:
                             if rrset.rdtype == dns.rdatatype.A:
@@ -443,11 +493,31 @@ async def probe_dns(
                             valid_ips = [ip for ip in ips if not is_stub_ip(ip)]
                             if valid_ips:
                                 return "ok", valid_ips
-                            continue
-                        doh_status = "nxdomain"
             except Exception:
-                continue
-        return doh_status, []
+                pass
+            return "timeout", []
+
+        if len(doh_candidates) == 1:
+            return await _query_one(doh_candidates[0])
+
+        tasks = [asyncio.create_task(_query_one(url)) for url in doh_candidates]
+        pending: set[asyncio.Task[tuple[str, list[str]]]] = set(tasks)
+        last_status = "timeout"
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    status, ips = task.result()
+                    if status == "ok" and ips:
+                        return "ok", ips
+                    if status == "nxdomain":
+                        last_status = "nxdomain"
+            return last_status, []
+        finally:
+            for rem in pending:
+                rem.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     (sys_status, sys_ips), (doh_status, doh_ips) = await asyncio.gather(_query_system(), _query_doh())
 
@@ -459,18 +529,118 @@ async def probe_dns(
     )
 
 
-async def probe_tcp(ip: str, port: int = 443, timeout: float = 3.0) -> TcpProbeResult:
-    """Probe raw TCP connectivity to target IP:port."""
+SUSPICIOUS_LOCAL_TCP_RTT_MS = 5.0
+_IP_UNICAST_IF_OPT = getattr(socket, "IP_UNICAST_IF", 31)
+_IPV6_UNICAST_IF_OPT = getattr(socket, "IPV6_UNICAST_IF", 31)
+
+
+def _is_loopback_or_local_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((ip or "").strip())
+        return bool(addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+    except ValueError:
+        return False
+
+
+def _is_public_routable_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((ip or "").strip())
+        return not (addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_unspecified or addr.is_reserved)
+    except ValueError:
+        return False
+
+
+def _apply_windows_unicast_if(sock: socket.socket, if_index: int | None) -> bool:
+    """Bind a socket's egress interface directly to the physical NIC via IP_UNICAST_IF (bypassing TUN)."""
+    if os.name != "nt" or if_index is None or int(if_index) <= 0:
+        return False
+    idx = int(if_index)
+    try:
+        if sock.family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, _IPV6_UNICAST_IF_OPT, struct.pack("=I", idx))
+        else:
+            # WinSock2 IP_UNICAST_IF takes a 4-byte interface index in network byte order (htonl)
+            sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF_OPT, struct.pack("!I", idx))
+        return True
+    except OSError:
+        return False
+
+
+async def _open_physical_connection(
+    ip: str,
+    port: int,
+    *,
+    timeout: float,
+    ssl_ctx: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
+    iface_idx: int | None = None,
+    local_port: int | None = None,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open a TCP (or TLS) connection bound to the physical egress NIC via IP_UNICAST_IF and optional local_port."""
+    is_local = _is_loopback_or_local_ip(ip)
+    eff_iface = None if is_local else (iface_idx if iface_idx is not None else detect_physical_egress_iface())
+    bind_iface = (not is_local) and os.name == "nt" and eff_iface is not None and int(eff_iface) > 0
+    if not bind_iface and local_port is None:
+        return await asyncio.wait_for(
+            asyncio.open_connection(ip, port, ssl=ssl_ctx, server_hostname=server_hostname),
+            timeout=timeout,
+        )
+
+    family = socket.AF_INET6 if ":" in str(ip) else socket.AF_INET
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        if bind_iface:
+            _apply_windows_unicast_if(sock, int(eff_iface))
+        if local_port is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            bind_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
+            sock.bind((bind_host, int(local_port)))
+        await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), timeout=timeout)
+        return await asyncio.wait_for(
+            asyncio.open_connection(
+                sock=sock,
+                ssl=ssl_ctx,
+                server_hostname=server_hostname,
+            ),
+            timeout=timeout,
+        )
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+async def probe_tcp(
+    ip: str,
+    port: int = 443,
+    timeout: float = 3.0,
+    *,
+    iface_idx: int | None = None,
+    local_port: int | None = None,
+) -> TcpProbeResult:
+    """Probe raw TCP connectivity to target IP:port directly over the physical egress NIC (bypassing TUN)."""
     t0 = time.perf_counter()
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
-        rtt = (time.perf_counter() - t0) * 1000.0
+        open_kw: dict[str, Any] = {"timeout": timeout, "iface_idx": iface_idx}
+        if local_port is not None:
+            open_kw["local_port"] = local_port
+        _reader, writer = await _open_physical_connection(
+            ip,
+            port,
+            **open_kw,
+        )
+        rtt = round((time.perf_counter() - t0) * 1000.0, 2)
         writer.close()
         try:
             await writer.wait_closed()
         except Exception:
             pass
-        return TcpProbeResult(result="ok", rtt_ms=round(rtt, 2), target_ip=ip)
+        unreliable = bool(rtt < SUSPICIOUS_LOCAL_TCP_RTT_MS and _is_public_routable_ip(ip))
+        return TcpProbeResult(result="ok", rtt_ms=rtt, target_ip=ip, unreliable=unreliable)
     except asyncio.TimeoutError:
         return TcpProbeResult(result="timeout", target_ip=ip)
     except ConnectionResetError:
@@ -489,6 +659,8 @@ async def _single_tls_handshake(
     timeout: float,
     *,
     allow_alert: bool = False,
+    iface_idx: int | None = None,
+    local_port: int | None = None,
 ) -> tuple[str, float | None]:
     """Perform a single TLS handshake to ip:port with specified SNI.
     If allow_alert=True (for neutral SNI probe), a TLS alert response from the server counts as 'ok'
@@ -501,9 +673,18 @@ async def _single_tls_handshake(
 
     t0 = time.perf_counter()
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(ip, port, ssl=ctx, server_hostname=sni),
-            timeout=timeout,
+        open_kw: dict[str, Any] = {
+            "timeout": timeout,
+            "ssl_ctx": ctx,
+            "server_hostname": sni,
+            "iface_idx": iface_idx,
+        }
+        if local_port is not None:
+            open_kw["local_port"] = local_port
+        _reader, writer = await _open_physical_connection(
+            ip,
+            port,
+            **open_kw,
         )
         elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
         writer.close()
@@ -518,12 +699,12 @@ async def _single_tls_handshake(
         return ("cert_mismatch" if verify else "ok"), elapsed
     except ssl.SSLError as e:
         msg = str(e).lower()
-        if "internal error" in msg or "eof" in msg or "reset" in msg:
-            return "reset", None
-        # A TLS alert (e.g. unrecognized_name) on neutral SNI proves ClientHello reached the server,
+        # A TLS alert (e.g. unrecognized_name or internal error) on neutral SNI proves ClientHello reached the server,
         # whereas on real SNI it means the server rejected the SNI (e.g. from fake/corrupted ClientHello).
         if allow_alert and ("alert" in msg or "tlsv1" in msg or "unrecognized_name" in msg):
             return "ok", round((time.perf_counter() - t0) * 1000.0, 2)
+        if "internal error" in msg or "eof" in msg or "reset" in msg:
+            return "reset", None
         return "reset", None
     except asyncio.TimeoutError:
         return "timeout", None
@@ -537,14 +718,95 @@ async def probe_tls(
     neutral_sni: str = "example.com",
     port: int = 443,
     timeout: float = 3.5,
+    *,
+    local_port: int | None = None,
+    neutral_local_port: int | None = None,
 ) -> TlsProbeResult:
     """Compare TLS handshake with real SNI vs neutral SNI concurrently to the same IP."""
     silence_proactor_connection_reset()
+    if local_port is not None and neutral_local_port is None:
+        neutral_local_port = DEFAULT_SRC_PORT_ALLOCATOR.allocate()
     (real_res, ttfb), (neutral_res, _) = await asyncio.gather(
-        _single_tls_handshake(ip, port, real_sni, verify=False, timeout=timeout, allow_alert=False),
-        _single_tls_handshake(ip, port, neutral_sni, verify=False, timeout=timeout, allow_alert=True),
+        _single_tls_handshake(ip, port, real_sni, verify=False, timeout=timeout, allow_alert=False, local_port=local_port),
+        _single_tls_handshake(ip, port, neutral_sni, verify=False, timeout=timeout, allow_alert=True, local_port=neutral_local_port),
     )
     return TlsProbeResult(real_sni=real_res, neutral_sni=neutral_res, ttfb_ms=ttfb)
+
+
+_ISP_BLOCK_MARKERS: tuple[str, ...] = ("warning.rt.ru", "eais", "zapret-info", "доступ ограничен")
+_GEO_BLOCK_BODY_MARKERS: tuple[str, ...] = (
+    "unsupported_country",
+    "not available in your country",
+    "not available in your region",
+    "region is not supported",
+    "country_blocked",
+    "geo-blocked",
+    "geoblocked",
+    "service is not available in your country",
+    "unavailable in your country",
+)
+_GEO_BLOCK_LOCATION_MARKERS: tuple[str, ...] = (
+    "unsupported",
+    "unavailable",
+    "geo-block",
+    "geoblock",
+    "not-available",
+)
+
+
+def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
+    """Extract HTTP status, Content-Length, Location, ISP block, and geo-block signals from response head."""
+    http_status: int | None = None
+    content_length: int | None = None
+    location: str | None = None
+    header_len = 0
+    body_bytes = b""
+    if raw_head:
+        sep_idx = raw_head.find(b"\r\n\r\n")
+        if sep_idx != -1:
+            hdr_bytes = raw_head[:sep_idx]
+            header_len = sep_idx + 4
+            body_bytes = raw_head[header_len:]
+        else:
+            hdr_bytes = raw_head
+        lines = hdr_bytes.decode("ascii", errors="ignore").split("\r\n")
+        if lines:
+            m_status = re.match(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b", lines[0].strip())
+            if m_status:
+                try:
+                    http_status = int(m_status.group(1))
+                except ValueError:
+                    http_status = None
+        for hline in lines[1:]:
+            if ":" not in hline:
+                continue
+            k, v = hline.split(":", 1)
+            kl = k.strip().lower()
+            vs = v.strip()
+            if kl == "content-length" and vs.isdigit():
+                content_length = int(vs)
+            elif kl == "location":
+                location = vs
+
+    loc_low = (location or "").lower()
+    body_low = body_bytes.decode("utf-8", errors="ignore").lower()
+    isp_block = any(m in loc_low for m in ("warning.rt.ru", "block.", "rkn", "forbidden", "eais")) or (
+        bool(body_low) and any(m in body_low for m in _ISP_BLOCK_MARKERS)
+    )
+    geo_block = (
+        http_status == 451
+        or any(m in loc_low for m in _GEO_BLOCK_LOCATION_MARKERS)
+        or any(m in body_low for m in _GEO_BLOCK_BODY_MARKERS)
+        or ("access denied" in body_low and ("country" in body_low or "region" in body_low))
+    )
+    return {
+        "http_status": http_status,
+        "content_length": content_length,
+        "location": location,
+        "header_len": header_len,
+        "isp_block": isp_block,
+        "geo_block": geo_block,
+    }
 
 
 async def probe_stall(
@@ -556,6 +818,9 @@ async def probe_stall(
     timeout: float = 4.0,
     url_path: str | None = None,
     min_kbps: float = 0.0,
+    *,
+    iface_idx: int | None = None,
+    local_port: int | None = None,
 ) -> StallProbeResult:
     """Send an HTTPS GET after TLS handshake and check if data transfer stalls or resets (throttling / byte-counter block)."""
     silence_proactor_connection_reset()
@@ -575,11 +840,22 @@ async def probe_stall(
     t0 = time.perf_counter()
     deadline = t0 + timeout
     total_read = 0
+    raw_head = bytearray()
+    eof_clean = False
     writer: asyncio.StreamWriter | None = None
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(ip, port, ssl=ctx, server_hostname=sni),
-            timeout=max(0.1, deadline - time.perf_counter()),
+        open_kw: dict[str, Any] = {
+            "timeout": max(0.1, deadline - time.perf_counter()),
+            "ssl_ctx": ctx,
+            "server_hostname": sni,
+            "iface_idx": iface_idx,
+        }
+        if local_port is not None:
+            open_kw["local_port"] = local_port
+        reader, writer = await _open_physical_connection(
+            ip,
+            port,
+            **open_kw,
         )
         req = (
             f"GET {effective_path} HTTP/1.1\r\n"
@@ -590,39 +866,111 @@ async def probe_stall(
         writer.write(req)
         await asyncio.wait_for(writer.drain(), timeout=max(0.1, deadline - time.perf_counter()))
 
-        raw_head = bytearray()
         while total_read < 32768:
             rem = deadline - time.perf_counter()
             if rem <= 0:
                 raise asyncio.TimeoutError
             chunk = await asyncio.wait_for(reader.read(4096), timeout=rem)
             if not chunk:
+                eof_clean = True
                 break
-            if len(raw_head) < 512:
-                raw_head.extend(chunk[: 512 - len(raw_head)])
+            if len(raw_head) < 4096:
+                raw_head.extend(chunk[: 4096 - len(raw_head)])
             total_read += len(chunk)
 
-        http_status: int | None = None
-        if raw_head:
-            first_line = bytes(raw_head).split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
-            m_status = re.match(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b", first_line.strip())
-            if m_status:
-                try:
-                    http_status = int(m_status.group(1))
-                except ValueError:
-                    http_status = None
+        meta = _parse_http_head_meta(bytes(raw_head))
+        http_status = meta["http_status"]
+        content_length = meta["content_length"]
+        location = meta["location"]
+        header_len = int(meta["header_len"] or 0)
+        isp_block = bool(meta["isp_block"])
+        geo_block = bool(meta["geo_block"])
 
+        if isp_block:
+            return StallProbeResult(
+                result="stall",
+                bytes_read=total_read,
+                http_status=http_status,
+                isp_block_detected=True,
+                geo_block_detected=geo_block,
+                location=location,
+                content_length=content_length,
+                eof_clean=eof_clean,
+            )
+
+        body_received = max(0, total_read - header_len) if header_len > 0 else 0
+        body_complete = (
+            (content_length is not None and header_len > 0 and body_received >= content_length)
+            or (http_status in (204, 304) and header_len > 0)
+        )
         elapsed = max(time.perf_counter() - t0, 0.001)
-        if total_read < expected_min_bytes:
-            return StallProbeResult(result="stall", bytes_read=total_read, http_status=http_status)
         kbps = round((total_read * 8 / 1000.0) / elapsed, 2)
+
+        # Cleanly finished short HTTP response (EOF or full Content-Length < 16KB) is NOT a 16KB stall
+        if (eof_clean or body_complete) and total_read > 0:
+            if min_kbps > 0 and kbps < min_kbps:
+                return StallProbeResult(
+                    result="stall",
+                    bytes_read=total_read,
+                    throughput_kbps=kbps,
+                    http_status=http_status,
+                    geo_block_detected=geo_block,
+                    location=location,
+                    content_length=content_length,
+                    eof_clean=eof_clean,
+                )
+            return StallProbeResult(
+                result="ok",
+                bytes_read=total_read,
+                throughput_kbps=kbps,
+                http_status=http_status,
+                geo_block_detected=geo_block,
+                location=location,
+                content_length=content_length,
+                eof_clean=eof_clean,
+            )
+
+        if total_read < expected_min_bytes:
+            return StallProbeResult(
+                result="stall",
+                bytes_read=total_read,
+                http_status=http_status,
+                geo_block_detected=geo_block,
+                location=location,
+                content_length=content_length,
+                eof_clean=eof_clean,
+            )
         if min_kbps > 0 and kbps < min_kbps:
-            return StallProbeResult(result="stall", bytes_read=total_read, throughput_kbps=kbps, http_status=http_status)
-        return StallProbeResult(result="ok", bytes_read=total_read, throughput_kbps=kbps, http_status=http_status)
+            return StallProbeResult(
+                result="stall",
+                bytes_read=total_read,
+                throughput_kbps=kbps,
+                http_status=http_status,
+                geo_block_detected=geo_block,
+                location=location,
+                content_length=content_length,
+                eof_clean=eof_clean,
+            )
+        return StallProbeResult(
+            result="ok",
+            bytes_read=total_read,
+            throughput_kbps=kbps,
+            http_status=http_status,
+            geo_block_detected=geo_block,
+            location=location,
+            content_length=content_length,
+            eof_clean=eof_clean,
+        )
     except asyncio.TimeoutError:
+        meta = _parse_http_head_meta(bytes(raw_head))
         return StallProbeResult(
             result="stall" if total_read > 0 else "timeout",
             bytes_read=total_read,
+            http_status=meta["http_status"],
+            geo_block_detected=bool(meta["geo_block"]),
+            isp_block_detected=bool(meta["isp_block"]),
+            location=meta["location"],
+            content_length=meta["content_length"],
         )
     except (ConnectionResetError, ssl.SSLError, OSError):
         return StallProbeResult(result="reset", bytes_read=total_read)
@@ -635,29 +983,113 @@ async def probe_stall(
                 pass
 
 
+_QUIC_V1_INITIAL_SALT = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+
+
 def _encode_quic_varint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError("QUIC varint must be non-negative")
     if value < 64:
         return bytes([value])
-    return struct.pack("!H", 0x4000 | (value & 0x3FFF))
+    if value < 16384:
+        return struct.pack("!H", 0x4000 | value)
+    if value < 1073741824:
+        return struct.pack("!I", 0x80000000 | value)
+    if value < (1 << 62):
+        return struct.pack("!Q", 0xC000000000000000 | value)
+    raise ValueError("QUIC varint exceeds 62-bit maximum")
+
+
+def _hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
+    return hmac.new(salt, ikm, hashlib.sha256).digest()
+
+
+def _hkdf_expand_label(secret: bytes, label: bytes, length: int) -> bytes:
+    full_label = b"tls13 " + label
+    hkdf_label = struct.pack("!HB", length, len(full_label)) + full_label + b"\x00"
+    out = bytearray()
+    prev = b""
+    counter = 1
+    while len(out) < length:
+        prev = hmac.new(secret, prev + hkdf_label + bytes([counter]), hashlib.sha256).digest()
+        out.extend(prev)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _build_quic_tls13_client_hello(sni: str) -> bytes:
+    sni_bytes = sni.encode("ascii", errors="ignore")[:253]
+    exts = bytearray()
+    if sni_bytes:
+        host_entry = b"\x00" + struct.pack("!H", len(sni_bytes)) + sni_bytes
+        sn_list = struct.pack("!H", len(host_entry)) + host_entry
+        exts.extend(struct.pack("!HH", 0x0000, len(sn_list)) + sn_list)
+    # supported_versions: TLS 1.3 (0x0304)
+    exts.extend(struct.pack("!HHBH", 0x002B, 3, 2, 0x0304))
+    # supported_groups: x25519 (0x001d)
+    exts.extend(struct.pack("!HHHH", 0x000A, 4, 2, 0x001D))
+    # signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
+    exts.extend(struct.pack("!HHHHH", 0x000D, 6, 4, 0x0403, 0x0804))
+    # key_share: x25519 (32-byte key)
+    ks_entry = struct.pack("!HH", 0x001D, 32) + os.urandom(32)
+    exts.extend(struct.pack("!HHH", 0x0033, len(ks_entry) + 2, len(ks_entry)) + ks_entry)
+    # ALPN: h3
+    alpn_entry = b"\x02h3"
+    exts.extend(struct.pack("!HHH", 0x0010, len(alpn_entry) + 2, len(alpn_entry)) + alpn_entry)
+    # quic_transport_parameters (0x0039): minimal RFC 9000 params + empty initial_source_connection_id (0x0f)
+    tp = bytearray()
+    for param_id, param_val in ((0x04, 1048576), (0x05, 262144), (0x06, 262144), (0x08, 16)):
+        val_b = _encode_quic_varint(param_val)
+        tp.extend(_encode_quic_varint(param_id) + _encode_quic_varint(len(val_b)) + val_b)
+    tp.extend(b"\x0f\x00")
+    exts.extend(struct.pack("!HH", 0x0039, len(tp)) + tp)
+
+    body = (
+        b"\x03\x03"
+        + os.urandom(32)
+        + b"\x00"  # empty legacy_session_id
+        + struct.pack("!H", 6)
+        + b"\x13\x01\x13\x02\x13\x03"
+        + b"\x01\x00"  # null compression
+        + struct.pack("!H", len(exts))
+        + bytes(exts)
+    )
+    return b"\x01" + len(body).to_bytes(3, "big") + body
 
 
 def _build_quic_initial_packet(sni: str) -> bytes:
-    """Build a standards-compliant QUIC v1 Initial Long Header packet padded to 1200 bytes.
+    """Build an RFC 9001 QUIC v1 Initial packet with AEAD-encrypted TLS 1.3 ClientHello and header protection."""
+    dcid = os.urandom(8)
+    initial_secret = _hkdf_extract(_QUIC_V1_INITIAL_SALT, dcid)
+    client_initial_secret = _hkdf_expand_label(initial_secret, b"client in", 32)
+    quic_key = _hkdf_expand_label(client_initial_secret, b"quic key", 16)
+    quic_iv = _hkdf_expand_label(client_initial_secret, b"quic iv", 12)
+    quic_hp = _hkdf_expand_label(client_initial_secret, b"quic hp", 16)
 
-    shortcut: sends unencrypted SNI payload marker rather than full TLS-over-QUIC HKDF Initial crypto;
-    upgrade to full RFC 9001 Initial packet protection if strict servers reject non-AEAD Initial frames.
-    """
-    dcid = b"\x11\x22\x33\x44\x55\x66\x77\x88"
-    header_prefix = b"\xc3" + struct.pack("!I", 1) + bytes([len(dcid)]) + dcid + b"\x00" + b"\x00"
-    sni_bytes = sni.encode("ascii", errors="ignore")[:128]
-    # Minimal CRYPTO frame header (0x06) + offset (0x00) + length varint + SNI marker
-    frame = b"\x06\x00" + _encode_quic_varint(len(sni_bytes) + 17) + b"QUIC_INITIAL_SNI:" + sni_bytes
+    client_hello = _build_quic_tls13_client_hello(sni)
+    # CRYPTO frame (0x06) at offset 0
+    crypto_frame = b"\x06\x00" + _encode_quic_varint(len(client_hello)) + client_hello
     pn = b"\x00\x00\x00\x00"
-    # Pad total datagram to at least 1200 bytes per RFC 9000 Section 14.1
-    body_target = max(len(pn) + len(frame), 1200 - len(header_prefix) - 2)
+    aead_tag_len = 16
+
+    # Long Header: Initial (0xC3 => 4-byte PN), Version 1, 8-byte DCID, 0-byte SCID, 0-byte Token
+    header_prefix = b"\xc3" + struct.pack("!I", 1) + bytes([len(dcid)]) + dcid + b"\x00\x00"
+    min_body = len(pn) + len(crypto_frame) + aead_tag_len
+    body_target = max(min_body, 1200 - len(header_prefix) - 2)
     len_field = _encode_quic_varint(body_target)
-    pad_len = max(0, 1200 - len(header_prefix) - len(len_field) - len(pn) - len(frame))
-    return header_prefix + len_field + pn + frame + (b"\x00" * pad_len)
+    pad_len = max(0, body_target - min_body)
+    plaintext = crypto_frame + (b"\x00" * pad_len)
+
+    unprotected_header = header_prefix + len_field
+    aad = unprotected_header + pn
+    ciphertext = AESGCM(quic_key).encrypt(quic_iv, plaintext, aad)
+
+    # RFC 9001 Section 5.4.1 header protection using AES-128-ECB over 16-byte sample
+    encryptor = Cipher(algorithms.AES(quic_hp), modes.ECB()).encryptor()
+    mask = encryptor.update(ciphertext[:16]) + encryptor.finalize()
+    protected_first = unprotected_header[0] ^ (mask[0] & 0x0F)
+    protected_pn = bytes(b ^ m for b, m in zip(pn, mask[1:5]))
+    return bytes([protected_first]) + unprotected_header[1:] + protected_pn + ciphertext
 
 
 class _QuicDatagramProtocol(asyncio.DatagramProtocol):
@@ -673,17 +1105,40 @@ class _QuicDatagramProtocol(asyncio.DatagramProtocol):
             self.fut.set_exception(exc)
 
 
-async def probe_quic(ip: str, sni: str, port: int = 443, timeout: float = 2.0) -> QuicProbeResult:
-    """Send a UDP/443 QUIC Initial packet and check if a UDP response arrives."""
+async def probe_quic(
+    ip: str,
+    sni: str,
+    port: int = 443,
+    timeout: float = 2.0,
+    *,
+    iface_idx: int | None = None,
+) -> QuicProbeResult:
+    """Send a UDP/443 QUIC Initial packet directly via physical egress NIC and check if a UDP response arrives."""
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[bytes] = loop.create_future()
     t0 = time.perf_counter()
     transport = None
+    udp_sock: socket.socket | None = None
     try:
-        transport, _ = await loop.create_datagram_endpoint(
-            lambda: _QuicDatagramProtocol(fut),
-            remote_addr=(ip, port),
+        eff_iface = iface_idx if iface_idx is not None else (
+            None if _is_loopback_or_local_ip(ip) else detect_physical_egress_iface()
         )
+        if os.name == "nt" and eff_iface is not None and int(eff_iface) > 0 and not _is_loopback_or_local_ip(ip):
+            family = socket.AF_INET6 if ":" in str(ip) else socket.AF_INET
+            udp_sock = socket.socket(family, socket.SOCK_DGRAM)
+            udp_sock.setblocking(False)
+            _apply_windows_unicast_if(udp_sock, int(eff_iface))
+            udp_sock.connect((ip, port))
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: _QuicDatagramProtocol(fut),
+                sock=udp_sock,
+            )
+            udp_sock = None
+        else:
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: _QuicDatagramProtocol(fut),
+                remote_addr=(ip, port),
+            )
         transport.sendto(_build_quic_initial_packet(sni))
         await asyncio.wait_for(fut, timeout=timeout)
         rtt = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -693,6 +1148,11 @@ async def probe_quic(ip: str, sni: str, port: int = 443, timeout: float = 2.0) -
     except (ConnectionResetError, OSError):
         return QuicProbeResult(result="reset")
     finally:
+        if udp_sock is not None:
+            try:
+                udp_sock.close()
+            except OSError:
+                pass
         if transport is not None:
             transport.close()
 
@@ -714,6 +1174,57 @@ async def probe_protocol_block(
     return ProtocolBlockProbeResult(result="ok", detail="stream_healthy")
 
 
+async def run_fast_triage_probes(
+    domain: str,
+    *,
+    probe_host: str | None = None,
+    target_ip: str | None = None,
+    tcp_port: int = 443,
+    doh_url: str = "https://1.1.1.1/dns-query",
+    timeout: float = 1.5,
+    expected_min_bytes: int = 16384,
+) -> ProbesSummary:
+    """1-step lightweight triage without neutral_sni or QUIC probes (DNS -> TCP -> TLS real_sni -> Stall)."""
+    silence_proactor_connection_reset()
+    target_dom = (probe_host or domain or "").strip().lower().rstrip(".")
+    dns_res = await probe_dns(target_dom, doh_url=doh_url, timeout=timeout)
+    ip = target_ip or (dns_res.doh_ips[0] if dns_res.doh_ips else (dns_res.system_ips[0] if dns_res.system_ips else None))
+    if not ip:
+        return ProbesSummary(dns=dns_res)
+
+    use_isolated = not _is_loopback_or_local_ip(ip)
+    tcp_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+    tls_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+    stall_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+
+    tcp_res = await probe_tcp(ip, port=tcp_port, timeout=timeout, local_port=tcp_sport)
+    if tcp_res.result != "ok":
+        return ProbesSummary(dns=dns_res, tcp=tcp_res)
+
+    real_status, ttfb_ms = await _single_tls_handshake(
+        ip, tcp_port, target_dom, verify=False, timeout=timeout, local_port=tls_sport
+    )
+    tls_res = TlsProbeResult(real_sni=real_status, neutral_sni="skipped", ttfb_ms=ttfb_ms)
+    if real_status == "ok":
+        stall_res = await probe_stall(
+            ip,
+            sni=target_dom,
+            port=tcp_port,
+            expected_min_bytes=expected_min_bytes,
+            timeout=timeout,
+            local_port=stall_sport,
+        )
+    else:
+        stall_res = StallProbeResult(result="skipped")
+    return ProbesSummary(
+        dns=dns_res,
+        tcp=tcp_res,
+        tls=tls_res,
+        stall=stall_res,
+        quic=QuicProbeResult(result="skipped"),
+    )
+
+
 async def run_domain_probes(
     domain: str,
     target_ip: str | None = None,
@@ -721,29 +1232,53 @@ async def run_domain_probes(
     udp_port: int = 443,
     doh_url: str = "https://1.1.1.1/dns-query",
     timeout: float = 3.0,
+    *,
+    probe_host: str | None = None,
+    expected_min_bytes: int = 16384,
 ) -> ProbesSummary:
-    """Run the full diagnostic ladder of probes for a domain."""
+    """Run the full diagnostic ladder of probes for a domain using isolated SrcPort 62000-62999 + IP_UNICAST_IF."""
     silence_proactor_connection_reset()
-    dns_res = await probe_dns(domain, doh_url=doh_url, timeout=timeout)
+    target_dom = (probe_host or domain or "").strip().lower().rstrip(".")
+    dns_res = await probe_dns(target_dom, doh_url=doh_url, timeout=timeout)
     ip = target_ip or (dns_res.doh_ips[0] if dns_res.doh_ips else (dns_res.system_ips[0] if dns_res.system_ips else None))
     if not ip:
         return ProbesSummary(dns=dns_res)
 
-    tcp_res = await probe_tcp(ip, port=tcp_port, timeout=timeout)
+    use_isolated = not _is_loopback_or_local_ip(ip)
+    tcp_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+    tls_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+    neutral_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+    stall_sport = DEFAULT_SRC_PORT_ALLOCATOR.allocate() if use_isolated else None
+
+    tcp_res = await probe_tcp(ip, port=tcp_port, timeout=timeout, local_port=tcp_sport)
     if tcp_res.result != "ok":
         return ProbesSummary(dns=dns_res, tcp=tcp_res)
 
     async def _tls_and_stall() -> tuple[TlsProbeResult, StallProbeResult]:
-        tls_r = await probe_tls(ip, real_sni=domain, port=tcp_port, timeout=timeout)
+        tls_r = await probe_tls(
+            ip,
+            real_sni=target_dom,
+            port=tcp_port,
+            timeout=timeout,
+            local_port=tls_sport,
+            neutral_local_port=neutral_sport,
+        )
         if tls_r.real_sni == "ok":
-            stall_r = await probe_stall(ip, sni=domain, port=tcp_port, timeout=timeout)
+            stall_r = await probe_stall(
+                ip,
+                sni=target_dom,
+                port=tcp_port,
+                expected_min_bytes=expected_min_bytes,
+                timeout=timeout,
+                local_port=stall_sport,
+            )
         else:
             stall_r = StallProbeResult(result="skipped")
         return tls_r, stall_r
 
     (tls_res, stall_res), quic_res = await asyncio.gather(
         _tls_and_stall(),
-        probe_quic(ip, sni=domain, port=udp_port, timeout=min(timeout, 1.5)),
+        probe_quic(ip, sni=target_dom, port=udp_port, timeout=min(timeout, 1.5)),
     )
     return ProbesSummary(
         dns=dns_res,
@@ -779,6 +1314,20 @@ DEFAULT_SERVICE_TEST_TARGETS: tuple[dict[str, Any], ...] = (
         "label": "Discord Invite",
         "domain": "discord.gg",
         "url": "https://discord.gg/",
+    },
+    {
+        "service_group": "discord",
+        "label": "Discord CDN (16KB+)",
+        "domain": "cdn.discordapp.com",
+        "url": "https://cdn.discordapp.com/embed/avatars/0.png",
+        "min_bytes": 16384,
+    },
+    {
+        "service_group": "discord",
+        "label": "Discord Media (16KB+)",
+        "domain": "media.discordapp.net",
+        "url": "https://media.discordapp.net/attachments/0/0/test.png",
+        "min_bytes": 16384,
     },
     {
         "service_group": "telegram",
@@ -867,6 +1416,7 @@ async def probe_domain_connectivity(
             timeout=timeout,
             follow_redirects=False,
             verify=verify_tls,
+            trust_env=False,
         ) as client:
             if min_bytes > 0:
                 async with client.stream("GET", target_url, headers=headers) as resp:
@@ -883,7 +1433,7 @@ async def probe_domain_connectivity(
                                 sample.extend(chunk[: 4096 - len(sample)])
                             if bytes_read >= min_bytes:
                                 break
-                    except (httpx.TimeoutException, httpx.RemoteProtocolError, OSError):
+                    except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError, OSError):
                         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                         return {
                             "domain": clean_dom,
@@ -895,7 +1445,8 @@ async def probe_domain_connectivity(
                             "stage": "throttle_16kb",
                             "error": f"Обрыв/троттлинг потока ({bytes_read} из {min_bytes} байт)",
                         }
-                    body_head = bytes(sample).decode("utf-8", errors="ignore").lower() if "html" in ctype else ""
+                    is_text_like = any(t in ctype for t in ("html", "json", "text")) or not ctype
+                    body_head = bytes(sample).decode("utf-8", errors="ignore").lower() if is_text_like else ""
             else:
                 resp = await client.get(target_url, headers=headers)
                 status_code = int(resp.status_code)
@@ -903,7 +1454,8 @@ async def probe_domain_connectivity(
                 ctype = str(resp.headers.get("content-type") or "").lower()
                 content_length = None
                 bytes_read = len(resp.content or b"")
-                body_head = (resp.content or b"")[:4096].decode("utf-8", errors="ignore").lower() if "html" in ctype else ""
+                is_text_like = any(t in ctype for t in ("html", "json", "text")) or not ctype
+                body_head = (resp.content or b"")[:4096].decode("utf-8", errors="ignore").lower() if is_text_like else ""
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         # Reject obvious Russian ISP DPI redirect/HTML block pages
@@ -920,9 +1472,37 @@ async def probe_domain_connectivity(
                 "stage": "dpi_redirect",
                 "error": f"ISP block page -> {loc[:80] or clean_dom}",
             }
-        if min_bytes > 0 and status_code < 500 and bytes_read < min_bytes and (
-            content_length is None or content_length >= min_bytes
+        is_geo_marker = (
+            status_code == 451
+            or any(m in loc for m in _GEO_BLOCK_LOCATION_MARKERS)
+            or (body_head and any(m in body_head for m in _GEO_BLOCK_BODY_MARKERS))
+        )
+        req_path = urllib.parse.urlsplit(target_url).path or "/"
+        is_ai_direct_block = is_geoblock_or_ai_domain(clean_dom) and (
+            status_code in (403, 429, 451)
+            or "/sorry" in loc
+            or (proxy_url is None and status_code in (301, 302) and req_path == "/")
+        )
+        if is_geo_marker or is_ai_direct_block or (
+            proxy_url is not None and is_geoblock_or_ai_domain(clean_dom) and (status_code in (403, 429, 451) or "/sorry" in loc)
         ):
+            return {
+                "domain": clean_dom,
+                "service_group": group,
+                "url": target_url,
+                "ok": False,
+                "status_code": status_code,
+                "latency_ms": elapsed_ms,
+                "stage": "geo_block",
+                "error": f"Geo-block HTTP {status_code}",
+            }
+        clean_eof_short = (
+            content_length is not None
+            and 0 < content_length < min_bytes
+            and bytes_read >= content_length
+            and status_code not in (403, 451)
+        )
+        if min_bytes > 0 and status_code < 500 and bytes_read < min_bytes and not clean_eof_short:
             return {
                 "domain": clean_dom,
                 "service_group": group,
@@ -970,7 +1550,7 @@ async def probe_domain_connectivity(
             "stage": "timeout",
             "error": "Таймаут соединения (блокировка DPI/IP)",
         }
-    except (httpx.ConnectError, httpx.RemoteProtocolError, ssl.SSLError) as exc:
+    except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, ssl.SSLError) as exc:
         msg = str(exc)
         low = msg.lower()
         if "getaddrinfo" in low or "name or service" in low or "dns" in low:

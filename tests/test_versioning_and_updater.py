@@ -603,7 +603,8 @@ def test_install_bat_reuses_system_packages_and_preserves_crlf(tmp_path: Path) -
     assert b"\n" not in raw.replace(b"\r\n", b""), "install.bat must keep strict CRLF line endings"
 
     text = raw.decode("utf-8")
-    assert '"%PY_EXE%" -m venv --system-site-packages .venv' in text
+    assert '"%PY_EXE%" -m venv .venv' in text
+    assert "--system-site-packages" not in text
     assert "--no-build-isolation" in text
     assert "if errorlevel 1 \".venv\\Scripts\\python.exe\" -m pip install --upgrade pip" in text
 

@@ -15,9 +15,11 @@ from netdoctor.config_gen import (
     extract_blob_args,
     resolve_vpn_ips,
 )
+from netdoctor.paths import resolve_workspace_root
 from netdoctor.storage import Storage
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_CANDIDATE_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "presets").is_dir() else resolve_workspace_root()
 DEFAULT_ZAPRET2_PRESETS_DIR = (
     (_REPO_ROOT / "presets" / "zapret2")
     if (_REPO_ROOT / "presets" / "zapret2").is_dir()
@@ -60,11 +62,15 @@ def clear_builtin_presets_cache() -> None:
 
 def slugify_preset_id(name: str, prefix: str = "preset") -> str:
     """Create a deterministic, ASCII/safe identifier from a preset name."""
-    raw = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ._-]+", "_", (name or "").strip()).strip("_")
+    clean_name = (name or "").strip()
+    raw = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ._-]+", "_", clean_name).strip("_")
     ascii_only = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw).strip("_").lower()
     if ascii_only:
+        if any(ord(ch) >= 128 for ch in clean_name):
+            short_hash = hashlib.sha1((clean_name or "custom").encode("utf-8")).hexdigest()[:6]
+            return f"{prefix}_{ascii_only[:41]}_{short_hash}"
         return f"{prefix}_{ascii_only[:48]}"
-    digest = hashlib.sha1((name or "custom").encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha1((clean_name or "custom").encode("utf-8")).hexdigest()[:10]
     return f"{prefix}_{digest}"
 
 
@@ -141,6 +147,20 @@ def _map_zdy_blob_name(raw_val: str, *, is_udp: bool = False) -> str:
     return "fake_default_quic" if is_udp else "fake_default_tls"
 
 
+def _unquote_cli_token(tok: str) -> str:
+    """Strip matching outer quotes and matching surrounding quotes on `--flag="value"`."""
+    cleaned = tok.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.startswith("--") and "=" in cleaned:
+        flag, val = cleaned.split("=", 1)
+        val_stripped = val.strip()
+        while len(val_stripped) >= 2 and val_stripped[0] == val_stripped[-1] and val_stripped[0] in ('"', "'"):
+            val_stripped = val_stripped[1:-1]
+        cleaned = f"{flag}={val_stripped}"
+    return cleaned
+
+
 def _convert_zapret1_profile_to_winws2(tokens: list[str]) -> list[str]:
     """Best-effort converter translating zapret1 `--dpi-desync=...` profile flags to winws2 `--lua-desync=...`."""
     out: list[str] = []
@@ -149,6 +169,9 @@ def _convert_zapret1_profile_to_winws2(tokens: list[str]) -> list[str]:
     split_pos = "2"
     seqovl = ""
     seqovl_pattern = ""
+    fakedsplit_pattern = ""
+    cutoff = ""
+    any_protocol = False
     fooling: list[str] = []
     autottl = ""
     ttl = ""
@@ -170,6 +193,16 @@ def _convert_zapret1_profile_to_winws2(tokens: list[str]) -> list[str]:
             seqovl = tok.split("=", 1)[1].strip()
         elif tok.startswith("--dpi-desync-split-seqovl-pattern="):
             seqovl_pattern = _map_zdy_blob_name(tok.split("=", 1)[1], is_udp=False)
+        elif tok.startswith("--dpi-desync-fakedsplit-pattern="):
+            raw_pat = tok.split("=", 1)[1].strip()
+            if raw_pat.lower().startswith("0x") or raw_pat.isdigit():
+                fakedsplit_pattern = raw_pat
+            elif raw_pat:
+                fakedsplit_pattern = _map_zdy_blob_name(raw_pat, is_udp=False)
+        elif tok.startswith("--dpi-desync-cutoff="):
+            cutoff = tok.split("=", 1)[1].strip()
+        elif tok.startswith("--dpi-desync-any-protocol="):
+            any_protocol = tok.split("=", 1)[1].strip() in ("1", "true", "yes")
         elif tok.startswith("--dpi-desync-fooling="):
             fooling = [p.strip() for p in tok.split("=", 1)[1].split(",") if p.strip()]
         elif tok.startswith("--dpi-desync-autottl="):
@@ -194,11 +227,17 @@ def _convert_zapret1_profile_to_winws2(tokens: list[str]) -> list[str]:
             ip_id_zero = True
         elif tok.startswith("--dpi-desync"):
             continue
-        elif tok.startswith(("--filter-", "--hostlist", "--ipset", "--wf-", "--payload=")):
+        elif tok.startswith(("--filter-", "--hostlist", "--ipset", "--wf-", "--payload=", "--out-range=", "--in-range=")):
             out.append(tok)
 
     if not desync_modes:
         return out
+
+    if cutoff and not any(t.startswith("--out-range=") for t in out):
+        range_val = cutoff if cutoff.startswith("-") else f"-{cutoff}"
+        out.append(f"--out-range={range_val}")
+    if any_protocol and not any(t.startswith("--payload=") for t in out):
+        out.append("--payload=all")
 
     fool_parts: list[str] = []
     if "ts" in fooling:
@@ -253,7 +292,10 @@ def _convert_zapret1_profile_to_winws2(tokens: list[str]) -> list[str]:
                 parts.append("ip_id=zero")
             out.append("--lua-desync=" + ":".join(parts))
         elif mode == "fakedsplit":
-            parts = [f"fakedsplit:pos={split_pos}", f"repeats={repeats}"]
+            parts = [f"fakedsplit:pos={split_pos}"]
+            if fakedsplit_pattern:
+                parts.append(f"pattern={fakedsplit_pattern}")
+            parts.append(f"repeats={repeats}")
             parts.extend(fool_parts)
             out.append("--lua-desync=" + ":".join(parts))
         elif mode == "hostfakesplit":
@@ -289,7 +331,7 @@ def parse_bat_to_winws2_text(bat_content: str, preset_name: str = "") -> str:
         tokens = shlex.split(arg_str, posix=False)
     except ValueError:
         tokens = arg_str.split()
-    tokens = [t.strip('"').strip("'") for t in tokens if t.strip()]
+    tokens = [_unquote_cli_token(t) for t in tokens if t.strip()]
 
     # Already winws2 syntax?
     if any(t.startswith("--lua-desync=") for t in tokens):
@@ -361,9 +403,7 @@ def _tokenize_preset_text(preset_text: str) -> list[str]:
         # If a line contains a single `--flag=...` with no subsequent ` --` option, preserve the whole line
         # (protects paths with spaces and avoids splitting values incorrectly).
         if line.startswith("--") and " --" not in line and not line.endswith('"') and " #" not in line:
-            cleaned = line.strip()
-            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
-                cleaned = cleaned[1:-1]
+            cleaned = _unquote_cli_token(line)
             if cleaned:
                 tokens.append(cleaned)
             continue
@@ -374,12 +414,22 @@ def _tokenize_preset_text(preset_text: str) -> list[str]:
         for p in parts:
             if p.startswith("#"):
                 break
-            cleaned = p.strip()
-            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
-                cleaned = cleaned[1:-1]
+            cleaned = _unquote_cli_token(p)
             if cleaned:
                 tokens.append(cleaned)
     return tokens
+
+
+def _safe_rel_path(base_dir: Path, rel_ref: str) -> Path | None:
+    """Resolve a relative reference inside base_dir, rejecting path traversal escaping base_dir."""
+    try:
+        base_resolved = base_dir.resolve()
+        cand = (base_resolved / rel_ref).resolve()
+        if not cand.is_relative_to(base_resolved):
+            return None
+        return cand
+    except (OSError, ValueError):
+        return None
 
 
 def _resolve_list_file_for_preset(
@@ -392,27 +442,56 @@ def _resolve_list_file_for_preset(
     if not norm:
         return None
     p = Path(norm)
-    if p.is_absolute() and p.is_file():
-        return p
+    if p.is_absolute():
+        try:
+            resolved_abs = p.resolve()
+            allowed_roots = [
+                lists_path.resolve(),
+                Path("lists").resolve(),
+                (_REPO_ROOT / "lists").resolve(),
+                *(d.resolve() for d in extra_search_dirs),
+            ]
+            if resolved_abs.is_file() and any(resolved_abs.is_relative_to(root) for root in allowed_roots):
+                return resolved_abs
+        except (OSError, ValueError):
+            pass
+        return None
+
+    if ".." in p.parts:
+        return None
 
     fname = p.name
-    candidates: list[Path] = [
-        lists_path / norm,
-        lists_path / fname,
-        lists_path / "zapret2" / fname,
-        lists_path.parent / norm,
-        Path("lists") / "zapret2" / fname,
-        Path("lists") / fname,
-        _REPO_ROOT / "lists" / "zapret2" / fname,
-        _REPO_ROOT / "lists" / fname,
+    if not fname or fname in (".", ".."):
+        return None
+
+    lists_resolved = lists_path.resolve()
+    candidates: list[Path | None] = [
+        _safe_rel_path(lists_path, norm),
+        _safe_rel_path(lists_path, fname),
+        _safe_rel_path(lists_path / "zapret2", fname),
     ]
+    # Support legacy `lists/foo.txt` references only if they resolve inside lists_path itself
+    try:
+        parent_cand = (lists_path.parent / norm).resolve()
+        if parent_cand.is_relative_to(lists_resolved):
+            candidates.append(parent_cand)
+    except (OSError, ValueError):
+        pass
+    candidates.extend(
+        [
+            _safe_rel_path(Path("lists") / "zapret2", fname),
+            _safe_rel_path(Path("lists"), fname),
+            _safe_rel_path(_REPO_ROOT / "lists" / "zapret2", fname),
+            _safe_rel_path(_REPO_ROOT / "lists", fname),
+        ]
+    )
     for d in extra_search_dirs:
-        candidates.append(d / fname)
-        candidates.append(d / "base" / fname)
-        candidates.append(d / "user" / fname)
+        candidates.append(_safe_rel_path(d, fname))
+        candidates.append(_safe_rel_path(d / "base", fname))
+        candidates.append(_safe_rel_path(d / "user", fname))
 
     for cand in candidates:
-        if cand.is_file() and cand.stat().st_size > 0:
+        if cand is not None and cand.is_file() and cand.stat().st_size > 0:
             return cand
     return None
 
@@ -422,18 +501,27 @@ def _resolve_blob_file_for_preset(raw_ref: str, bin_path: Path) -> str | None:
     norm = raw_ref.replace("\\", "/").strip()
     if norm.startswith("@"):
         norm = norm[1:]
-    fname = Path(norm).name
-    if (bin_path / norm).is_file():
+    p = Path(norm)
+    if not norm or p.is_absolute() or ".." in p.parts:
+        return None
+    fname = p.name
+    if not fname or fname in (".", ".."):
+        return None
+    direct = _safe_rel_path(bin_path, norm)
+    if direct is not None and direct.is_file():
         return f"@{norm}"
-    if (bin_path / "files" / fname).is_file():
+    files_dir = bin_path / "files"
+    in_files = _safe_rel_path(files_dir, fname)
+    if in_files is not None and in_files.is_file():
         return f"@files/{fname}"
-    # Fallback to project bin/files if running against temporary test bin_dir
-    proj_file = Path("bin") / "files" / fname
-    if proj_file.is_file():
-        return f"@{proj_file.resolve().as_posix()}"
-    repo_file = _REPO_ROOT / "bin" / "files" / fname
-    if repo_file.is_file():
-        return f"@{repo_file.resolve().as_posix()}"
+    # Fallback to project bin/files only when the caller passed a bare/unpopulated bin_dir without files/
+    if not files_dir.is_dir():
+        proj_file = _safe_rel_path(Path("bin") / "files", fname)
+        if proj_file is not None and proj_file.is_file():
+            return f"@{proj_file.as_posix()}"
+        repo_file = _safe_rel_path(_REPO_ROOT / "bin" / "files", fname)
+        if repo_file is not None and repo_file.is_file():
+            return f"@{repo_file.as_posix()}"
     return None
 
 
@@ -594,14 +682,20 @@ def compile_zapret_preset(
 
     for tok in global_tokens:
         if tok.startswith("--lua-init="):
-            raw_ref = tok[len("--lua-init=") :].lstrip("@").replace("\\", "/")
-            fname = Path(raw_ref).name
-            if (bin_path / raw_ref).is_file():
+            raw_ref = tok[len("--lua-init=") :].lstrip("@").replace("\\", "/").strip()
+            p_ref = Path(raw_ref)
+            if not raw_ref or p_ref.is_absolute() or ".." in p_ref.parts:
+                missing_lua.append(p_ref.name or raw_ref)
+                continue
+            fname = p_ref.name
+            direct_lua = _safe_rel_path(bin_path, raw_ref)
+            sub_lua = _safe_rel_path(bin_path / "lua", fname) if fname else None
+            if direct_lua is not None and direct_lua.is_file():
                 resolved_lua = f"@lua/{fname}" if raw_ref.startswith("lua/") else f"@{raw_ref}"
-                lua_disk_path = bin_path / raw_ref
-            elif (bin_path / "lua" / fname).is_file():
+                lua_disk_path = direct_lua
+            elif sub_lua is not None and sub_lua.is_file():
                 resolved_lua = f"@lua/{fname}"
-                lua_disk_path = bin_path / "lua" / fname
+                lua_disk_path = sub_lua
             else:
                 missing_lua.append(fname)
                 continue
@@ -624,11 +718,16 @@ def compile_zapret_preset(
                 compiled_global.append(tok)
                 defined_blobs.add(bname)
         elif tok.startswith("--wf-raw-part="):
-            raw_ref = tok[len("--wf-raw-part=") :].lstrip("@").replace("\\", "/")
-            fname = Path(raw_ref).name
-            if (bin_path / raw_ref).is_file():
+            raw_ref = tok[len("--wf-raw-part=") :].lstrip("@").replace("\\", "/").strip()
+            p_ref = Path(raw_ref)
+            if not raw_ref or p_ref.is_absolute() or ".." in p_ref.parts:
+                continue
+            fname = p_ref.name
+            direct_wf = _safe_rel_path(bin_path, raw_ref)
+            sub_wf = _safe_rel_path(bin_path / "windivert.filter", fname) if fname else None
+            if direct_wf is not None and direct_wf.is_file():
                 compiled_global.append(f"--wf-raw-part=@{raw_ref}")
-            elif (bin_path / "windivert.filter" / fname).is_file():
+            elif sub_wf is not None and sub_wf.is_file():
                 compiled_global.append(f"--wf-raw-part=@windivert.filter/{fname}")
         elif tok.startswith("--ctrack-disable="):
             has_ctrack = True
@@ -720,6 +819,8 @@ def compile_zapret_preset(
     if not tg_ipset_path.is_file() or tg_ipset_path.stat().st_size == 0:
         tg_ipset_path.write_text("\n".join(TELEGRAM_CIDRS) + "\n", encoding="utf-8")
 
+    guard_count = len(compiled_profiles)
+    has_catchall_tcp = False
     for prof in profiles:
         if any(t == "--skip" for t in prof):
             continue
@@ -789,7 +890,25 @@ def compile_zapret_preset(
             )
             if is_game_port_udp or is_wide_game_ipset_udp:
                 continue
+        if (
+            not had_positive_list
+            and not has_telegram_exclude
+            and any(t.startswith("--filter-tcp=") for t in out_prof)
+            and any(t.startswith("--lua-desync=") and t != "--lua-desync=pass" for t in out_prof)
+        ):
+            has_catchall_tcp = True
         compiled_profiles.append(out_prof)
+
+    if not enable_telegram_ipset and has_catchall_tcp and tg_ipset_path.is_file() and tg_ipset_path.stat().st_size > 0:
+        compiled_profiles.insert(
+            guard_count,
+            [
+                "--filter-tcp=80,443,5222",
+                f"--ipset={tg_ipset_path.as_posix()}",
+                "--payload=all",
+                "--lua-desync=pass",
+            ],
+        )
 
     if not compiled_profiles:
         raise ValueError("В пресете не найдено рабочих профилей --lua-desync")
@@ -815,7 +934,18 @@ def compile_zapret_preset(
 
 def merge_winws2_base_preset(auto_args: list[str], base_args: list[str]) -> list[str]:
     """Merge Auto-Orchestrator per-domain profiles ahead of a compiled base Zapret2 preset."""
-    _profile_starts = ("--filter-", "--hostlist", "--ipset", "--lua-desync", "--new")
+    _profile_starts = (
+        "--filter-",
+        "--hostlist",
+        "--ipset",
+        "--payload=",
+        "--out-range=",
+        "--in-range=",
+        "--name=",
+        "--skip",
+        "--lua-desync",
+        "--new",
+    )
 
     def _split(args: list[str]) -> tuple[list[str], list[str]]:
         for idx, tok in enumerate(args):
@@ -831,6 +961,7 @@ def merge_winws2_base_preset(auto_args: list[str], base_args: list[str]) -> list
     blobs: list[str] = []
     seen_blobs: set[str] = set()
     other_globals: list[str] = []
+    seen_wf_raw: set[str] = set()
     seen_keys: set[str] = set()
 
     for tok in [*auto_glob, *base_glob]:
@@ -843,6 +974,11 @@ def merge_winws2_base_preset(auto_args: list[str], base_args: list[str]) -> list
             if bname not in seen_blobs:
                 seen_blobs.add(bname)
                 blobs.append(tok)
+        elif tok.startswith("--wf-raw-part="):
+            # Multiple --wf-raw-part= flags (discord_media, stun, wireguard) are cumulative; dedup by full token.
+            if tok not in seen_wf_raw:
+                seen_wf_raw.add(tok)
+                other_globals.append(tok)
         else:
             key = tok.split("=", 1)[0]
             if key in ("--wf-tcp-out", "--wf-udp-out") and key in seen_keys:
@@ -901,7 +1037,6 @@ def merge_winws2_base_preset(auto_args: list[str], base_args: list[str]) -> list
 
     had_auto_vpn_pass = bool(vpn_ip_pass)
     had_auto_unlocker_pass = bool(unlocker_dom_pass)
-    had_auto_base_pass = False
     rest_base: list[list[str]] = []
     for prof in _split_profiles(base_prof):
         if _is_pass_profile(prof, "exclude_vpn_ips.txt"):
@@ -913,9 +1048,7 @@ def merge_winws2_base_preset(auto_args: list[str], base_args: list[str]) -> list
                 unlocker_dom_pass.append(prof)
             continue
         if _is_pass_profile(prof, "exclude_base_preset_domains.txt"):
-            if not had_auto_base_pass:
-                base_dom_pass.append(prof)
-                had_auto_base_pass = True
+            base_dom_pass.append(prof)
             continue
         rest_base.append(prof)
 

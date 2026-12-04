@@ -14,6 +14,8 @@ netdoctor.db-*
 *.db.bak
 *.db-journal
 *.db-wal
+*.db-shm
+NETDOC~1.DB*
 logs/
 *.log
 
@@ -22,6 +24,13 @@ configs/sing-box.json
 configs/xray.json
 configs/winws2_live_at.txt
 configs/winws2_preset.txt
+configs/winws2_tcp_preset.txt
+configs/winws2_udp_preset.txt
+configs/windivert_main_tcp.txt
+configs/dpi_routes.tsv
+configs/dpi_routes.ver
+configs/netdoctor_router.lua
+configs/netdoctor_probe_dispatch.lua
 
 # Generated dynamic hostlists (keep static lists and zapret2 lists)
 lists/exclude_unlocker_domains.txt
@@ -36,6 +45,7 @@ lists/*.backup
 bin/
 
 # OS / IDE / shortcuts
+.agent/
 *.lnk
 .DS_Store
 Thumbs.db

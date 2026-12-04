@@ -373,9 +373,12 @@ def test_t2_f3_03_empty_db_apply_produces_valid_fallback_configs(
     vpn_sel = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
     assert vpn_sel["default"] == "direct"
 
-    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_preset.txt")
-    assert any(t.startswith("--wf-tcp-out=") for t in tokens)
+    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_tcp_preset.txt")
+    assert any(t.startswith("--wf-raw-part=") for t in tokens)
+    assert any(t.startswith("--filter-tcp=") for t in tokens)
     assert any(t.startswith("--lua-init=") for t in tokens)
+    udp_tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_udp_preset.txt")
+    assert "--wf-udp-out=443,19294-19344,50000-50100" in udp_tokens
 
 
 def test_t2_f3_04_singbox_check_rejects_utf8_bom_copy(
@@ -425,9 +428,10 @@ def test_t2_f3_05_winws2_preset_all_file_tokens_resolve(
     )
     assert res.returncode == 0
 
-    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_preset.txt")
+    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_tcp_preset.txt")
+    udp_tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_udp_preset.txt")
     refs = e2e_support.resolve_winws2_references(
-        tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
+        tokens + udp_tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
     )
     assert refs
     for tok, resolved, ok in refs:
@@ -721,7 +725,8 @@ def test_t2_f5_04_supervisor_rolls_back_on_child_startup_crash(
                     [
                         ("stage1_b", [str(venv_python), "-c", "import time; time.sleep(30)"]),
                         ("stage2", [str(venv_python), "-c", "import sys; sys.exit(34)"]),
-                    ]
+                    ],
+                    startup_wait=2.0,
                 )
         else:
             p2 = sup.start_process("stage2", [str(venv_python), "-c", "import sys; sys.exit(34)"], cwd=e2e_workspace.root)

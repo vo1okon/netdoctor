@@ -2,6 +2,8 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 chcp 65001 >nul 2>&1
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 
 if not exist "%~dp0src\netdoctor" (
     echo ==================================================
@@ -16,7 +18,7 @@ if not exist "%~dp0src\netdoctor" (
 set "NEED_INSTALL=0"
 if not exist ".venv\Scripts\netdoctor-gui.exe" set "NEED_INSTALL=1"
 if "%NEED_INSTALL%"=="0" (
-    ".venv\Scripts\python.exe" -c "import netdoctor, httpx, dns, yaml, pydantic, typer, rich, psutil, tkinter" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import netdoctor, httpx, dns, yaml, pydantic, typer, rich, psutil, tkinter, cryptography, h2, socksio" >nul 2>&1
     if errorlevel 1 set "NEED_INSTALL=1"
 )
 if "%NEED_INSTALL%"=="0" (

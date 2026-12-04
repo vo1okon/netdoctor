@@ -102,9 +102,10 @@ def test_t4_01_scenario_zero_to_ready_setup_and_verification(
     chk = e2e_support.run_singbox_check(bin_dir / "sing-box.exe", sb_path)
     assert chk.returncode == 0, f"sing-box check failed: {chk.stdout} {chk.stderr}"
 
-    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_preset.txt")
+    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_tcp_preset.txt")
+    udp_tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_udp_preset.txt")
     for tok, resolved, ok in e2e_support.resolve_winws2_references(
-        tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
+        tokens + udp_tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
     ):
         assert ok, f"Unresolved winws2 reference {tok} -> {resolved}"
 
@@ -180,14 +181,17 @@ async def test_t4_02_scenario_diagnostic_to_config_pipeline(
     ip_entries = e2e_support.validate_ip_only_file(e2e_workspace.lists_dir / "exclude_vpn_ips.txt")
     assert "198.51.100.88" in ip_entries and "localhost" not in ip_entries
 
-    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_preset.txt")
-    assert any(t.startswith("--wf-tcp-out=") for t in tokens)
+    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_tcp_preset.txt")
+    assert any(t.startswith("--wf-raw-part=") for t in tokens)
+    assert any(t.startswith("--filter-tcp=") for t in tokens)
     assert any(t.startswith("--lua-init=@lua/") for t in tokens)
+    udp_tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_udp_preset.txt")
+    assert "--wf-udp-out=443,19294-19344,50000-50100" in udp_tokens
 
     sb_path = e2e_workspace.configs_dir / "sing-box.json"
     sb_cfg = e2e_support.load_json_no_bom(sb_path)
     tun_in = next(i for i in sb_cfg["inbounds"] if i["type"] == "tun")
-    assert tun_in["stack"] == "gvisor"
+    assert tun_in["stack"] in ("mixed", "gvisor")
     assert tun_in.get("route_exclude_address")
     assert any("process_name" in r and r.get("outbound") == "direct" for r in sb_cfg["route"]["rules"])
     out_tags = {o["tag"] for o in sb_cfg["outbounds"]}

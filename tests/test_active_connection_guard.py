@@ -506,6 +506,8 @@ def test_winws2_tcp_filter_excludes_game_ports_and_active_direct_domains(tmp_pat
         ),
     ]
     strat_map: dict[str, Strategy] = {s.id: s for s in DEFAULT_STRATEGIES}
+    (lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
+    (lists_dir / "zapret2" / "ipset-amazon.txt").write_text("54.0.0.0/8\n", encoding="utf-8")
     args, _ = generate_winws2_config(
         decisions,
         strat_map,
@@ -516,8 +518,8 @@ def test_winws2_tcp_filter_excludes_game_ports_and_active_direct_domains(tmp_pat
     tcp_out = next(a for a in args if a.startswith("--wf-tcp-out="))
     udp_out = next(a for a in args if a.startswith("--wf-udp-out="))
     assert "1024-65535" not in tcp_out
-    assert "1024-65535" in udp_out
-    assert "--filter-udp=1024-65535" in args
+    assert "1024-65535" not in udp_out
+    assert "--filter-udp=1024-65535" not in args
 
     excl_text = (lists_dir / "exclude_unlocker_domains.txt").read_text(encoding="utf-8")
     excl_lines = {line.strip() for line in excl_text.splitlines() if line.strip()}
@@ -647,7 +649,7 @@ def test_xray_bridge_config_and_singbox_mtu_and_scoped_sniff(tmp_path: Path) -> 
     sniff_idx = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
     assert sniff_idx > 0
     assert rules[sniff_idx] == {
-        "port": [53, 80, 443, 8080, 8443],
+        "port": [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443],
         "action": "sniff",
         "timeout": "100ms",
     }
@@ -894,7 +896,16 @@ def test_auto_heal_noop_decision_does_not_reload(
     monkeypatch.setattr(backend, "reload_winws2", lambda *_a, **_kw: (reloads.append("winws2"), {"ok": True})[1])
     monkeypatch.setattr(backend, "reload_singbox", lambda *_a, **_kw: (reloads.append("sing-box"), {"ok": True})[1])
 
-    res = asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+
+    res1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    assert res1["healed"] == []
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
+    res = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert len(res["healed"]) == 1
     assert res["healed"][0]["layer"] == "vpn"
     assert reloads == []
@@ -1267,10 +1278,14 @@ def test_auto_heal_immediate_on_new_domain_or_down_bypass(
         lambda **kw: {"ok": True, "reloaded": True},
     )
 
-    # 1. New domain while bypass is up -> urgent reload (min_interval_sec=0.0), defer_if_active=True
+    # 1. New domain while bypass is up -> 2-strike FSM + Zero-Restart hot-reload (no winws2 restart)
+    mon = backend.orchestrator.monitor
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(
-        backend.orchestrator.monitor,
+        mon,
         "scan_active_connections",
         lambda *a, **kw: [
             {
@@ -1288,15 +1303,18 @@ def test_auto_heal_immediate_on_new_domain_or_down_bypass(
             }
         ],
     )
-    asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
-    assert seen_w_calls and all(c == {"min_interval_sec": 0.0, "defer_if_active": True} for c in seen_w_calls)
+    # H5: brand-new failing domain heals immediately without a 15s wait
+    res_s1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    assert len(res_s1["healed"]) == 1
+    assert seen_w_calls == []
+    assert "brandnew.example\t" in (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="ascii")
 
-    # 2. Existing domain when bypass itself is down (detect_bypass_active == False) -> min_interval_sec=0.0 AND defer_if_active=False
+    # 2. Existing domain when bypass itself is down (detect_bypass_active == False) -> 2-strike FSM + Zero-Restart hot-reload
     seen_w_calls.clear()
-    backend.orchestrator.monitor.cooldown_until.clear()
+    mon.cooldown_until.clear()
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: False)
     monkeypatch.setattr(
-        backend.orchestrator.monitor,
+        mon,
         "scan_active_connections",
         lambda *a, **kw: [
             {
@@ -1328,8 +1346,13 @@ def test_auto_heal_immediate_on_new_domain_or_down_bypass(
         )
     finally:
         st2.close()
-    asyncio.run(backend.orchestrator.monitor.auto_heal_connections(backend, max_domains_per_tick=2))
-    assert seen_w_calls == [{"min_interval_sec": 0.0, "defer_if_active": False}]
+    asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
+    res_f2 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
+    assert len(res_f2["healed"]) == 1
+    assert seen_w_calls == []
+    assert "fellbypass.example\t" in (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="ascii")
 
 
 def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> None:
@@ -1387,8 +1410,12 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     assert vless_ob["packet_encoding"] == "xudp"
     assert sb_cfg["dns"]["final"] == "dns-local"
     assert any(s["tag"] == "dns-base" and s["server"] == "9.9.9.9" for s in sb_cfg["dns"]["servers"])
+    assert any(
+        s["tag"] == "dns-vpn" and s["server"] == "9.9.9.9" and s.get("detour") == "vpn-select"
+        for s in sb_cfg["dns"]["servers"]
+    )
     assert not any(s.get("server") == "1.1.1.1" for s in sb_cfg["dns"]["servers"])
-    assert {"process_name": ["RainbowSix.exe", "upc.exe"], "server": "dns-base"} in sb_cfg["dns"]["rules"]
+    assert {"process_name": ["RainbowSix.exe", "upc.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
 
     # When base_dns is None and VPN is present, VPN DNS falls back to tunneled dns-vpn (detour: vpn-select)
     sb_fallback_dns = generate_singbox_config(
@@ -1403,7 +1430,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     dns_vpn_srv = next(s for s in sb_fallback_dns["dns"]["servers"] if s["tag"] == "dns-vpn")
     assert dns_vpn_srv["detour"] == "vpn-select"
     assert not any(s.get("server") == "1.1.1.1" for s in sb_fallback_dns["dns"]["servers"])
-    assert {"process_name": ["AnyGame.exe"], "server": "dns-vpn"} in sb_fallback_dns["dns"]["rules"]
+    assert {"process_name": ["AnyGame.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_fallback_dns["dns"]["rules"]
 
     rules = sb_cfg["route"]["rules"]
     vpn_proc_idx = next(i for i, r in enumerate(rules) if r.get("process_name") == ["RainbowSix.exe", "upc.exe"])
@@ -1416,7 +1443,10 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     }
     assert "RainbowSix.exe" not in direct_procs_all
     assert "upc.exe" not in direct_procs_all
-    assert {"ip_cidr": ["198.51.100.55/32"], "outbound": "direct"} in rules
+    assert any(
+        "198.51.100.55/32" in (r.get("ip_cidr") or []) and r.get("outbound") == "direct"
+        for r in rules
+    )
 
 
 def test_storage_as0_reuse_and_cleanup_stale_decisions(tmp_path: Path) -> None:
@@ -1513,7 +1543,10 @@ def test_auto_heal_skips_games_udp_refused_and_honors_unconnected_udp_guard(
     cands = backend.orchestrator.monitor._collect_fix_candidates(
         conns, tmp_path / "logs", 5, vpn_processes=["CustomGame.exe"]
     )
-    assert cands == [("refused.example", "chrome.exe", "degraded/unprotected")]
+    assert cands == [
+        ("api.ubi.com", "RainbowSix_DX12.exe", "degraded/unprotected"),
+        ("refused.example", "chrome.exe", "degraded/unprotected"),
+    ]
 
     # Unconnected UDP socket for RainbowSix.exe must protect winws2 reload
     monkeypatch.setattr(

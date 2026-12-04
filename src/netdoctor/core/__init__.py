@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from netdoctor.core.bundles import (
     BUNDLE_MODES,
     DEFAULT_BUNDLES_PATH,
@@ -11,8 +13,16 @@ from netdoctor.core.bundles import (
     load_bundles,
     match_process_to_bundle,
 )
-from netdoctor.core.calibration import CALIBRATION_BEACONS, calibrate_network
 from netdoctor.core.ruleset_server import DEFAULT_RULESET_PORT, DEFAULT_RULESET_TAGS, RuleSetServer
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("CALIBRATION_BEACONS", "calibrate_network"):
+        from netdoctor.core import calibration
+
+        return getattr(calibration, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AppBundle",

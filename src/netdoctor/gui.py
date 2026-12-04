@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 from datetime import datetime
 import gc
 import json
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import tkinter as tk
@@ -23,6 +25,7 @@ from typing import Any, Callable
 from netdoctor import __version__
 from netdoctor.config_gen import parse_process_list
 from netdoctor.core.engine import NetdoctorEngine, elevate_gui
+from netdoctor.paths import resolve_workspace_root
 from netdoctor.supervisor import _is_admin
 from netdoctor.tray import (
     NetdoctorTrayIcon,
@@ -228,6 +231,8 @@ class NetdoctorGuiApp(tk.Tk):
         minimized: bool = False,
         auto_start_stack: bool = False,
         enable_tray: bool | None = None,
+        release_mutex_cb: Callable[[], None] | None = None,
+        reacquire_mutex_cb: Callable[[], bool] | None = None,
         db_path: str | Path = "netdoctor.db",
         configs_dir: str | Path = "configs",
         lists_dir: str | Path = "lists",
@@ -295,6 +300,9 @@ class NetdoctorGuiApp(tk.Tk):
         self._busy = 0
         self._closed = False
         self._exiting = False
+        self._theme_is_light = False
+        self._release_mutex_cb = release_mutex_cb
+        self._reacquire_mutex_cb = reacquire_mutex_cb
         self._unlocker_custom_synced = False
         self._refreshing = False
         self._log_refreshing = False
@@ -476,11 +484,22 @@ class NetdoctorGuiApp(tk.Tk):
         if enable_dark and sys.platform == "win32":
             try:
                 self.update_idletasks()
-                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                user32 = ctypes.windll.user32
+                user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+                user32.GetParent.restype = ctypes.wintypes.HWND
+                dwmapi = ctypes.windll.dwmapi
+                dwmapi.DwmSetWindowAttribute.argtypes = [
+                    ctypes.wintypes.HWND,
+                    ctypes.wintypes.DWORD,
+                    ctypes.c_void_p,
+                    ctypes.wintypes.DWORD,
+                ]
+                dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+                hwnd = user32.GetParent(self.winfo_id())
                 if hwnd:
                     val = ctypes.c_int(1)
                     for attr in (20, 19):
-                        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        dwmapi.DwmSetWindowAttribute(
                             hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
                         )
             except Exception:  # noqa: BLE001
@@ -536,6 +555,8 @@ class NetdoctorGuiApp(tk.Tk):
 
     def _on_shortcut_search(self, _event: Any = None) -> str:
         try:
+            if not self._expert_mode:
+                self.set_expert_mode(True, persist=False)
             self._select_tab(self.tab_domains)
             if hasattr(self, "search_entry"):
                 self.search_entry.focus_set()
@@ -843,6 +864,10 @@ class NetdoctorGuiApp(tk.Tk):
         self.console.insert("end", f"[{stamp}] ", "muted")
         tag = "bad" if "[ERROR]" in text or "ошибка" in text.lower() else ("ok" if "готово" in text.lower() else "")
         self.console.insert("end", f"{text}\n", tag)
+        # Keep console bounded (~1000 lines) during long tray sessions
+        line_count = int(self.console.index("end-1c").split(".")[0])
+        if line_count > 1001:
+            self.console.delete("1.0", f"{line_count - 1000}.0")
         self.console.see("end")
         self.console.configure(state="disabled")
 
@@ -1358,7 +1383,10 @@ class NetdoctorGuiApp(tk.Tk):
             font=FONT_SMALL_B,
             padx=10,
             pady=5,
-            tooltip="Применить отложенные изменения правил прямо сейчас.",
+        )
+        self._apply_pending_tip = self.attach_tooltip(
+            self.apply_pending_btn,
+            "Применить отложенные изменения правил прямо сейчас.",
         )
         self._update_btn_slot = tk.Frame(ctrl, bg=HEADER_BG)
         self._update_btn_slot.pack(side="right")
@@ -2349,8 +2377,32 @@ class NetdoctorGuiApp(tk.Tk):
                 self.bypass_label.pack_forget()
 
         dns_alert = snap.get("dns_alert")
+        preflight = snap.get("preflight") if isinstance(snap.get("preflight"), dict) else {}
+        preflight_issues = [
+            iss for iss in (preflight.get("issues") or []) if isinstance(iss, dict)
+        ]
+        bin_dir = getattr(getattr(self, "backend", None), "bin_dir", None)
+        has_bin_dir = bool(bin_dir and Path(bin_dir).is_dir())
+        err_issue = next(
+            (
+                iss for iss in preflight_issues
+                if iss.get("severity") == "error"
+                and (iss.get("id") != "missing_binaries" or has_bin_dir)
+            ),
+            None,
+        )
+        tg_warn_issue = next((iss for iss in preflight_issues if iss.get("id") == "tg_port_changed"), None)
+        banner_issue = err_issue or tg_warn_issue
         if dns_alert:
             self._home_alert_lbl.configure(text=f"⚠ {dns_alert}")
+            if hasattr(self, "_home_alert_dns_btn") and not self._home_alert_dns_btn.winfo_manager():
+                self._home_alert_dns_btn.pack(side="right")
+            if not self._home_alert_frame.winfo_manager():
+                self._home_alert_frame.pack(fill="x", padx=16, pady=(0, 5), before=self._home_section1_lbl)
+        elif banner_issue:
+            self._home_alert_lbl.configure(text=f"⚠ {banner_issue.get('detail') or banner_issue.get('title') or ''}")
+            if hasattr(self, "_home_alert_dns_btn") and self._home_alert_dns_btn.winfo_manager():
+                self._home_alert_dns_btn.pack_forget()
             if not self._home_alert_frame.winfo_manager():
                 self._home_alert_frame.pack(fill="x", padx=16, pady=(0, 5), before=self._home_section1_lbl)
         elif self._home_alert_frame.winfo_manager():
@@ -2366,16 +2418,37 @@ class NetdoctorGuiApp(tk.Tk):
             self._update_nav_badge(self.tab_presets, str(snap.get("zapret_presets_count") or 0))
 
         processes = snap.get("processes") or {}
+        has_split_winws = ("winws2-tcp" in processes) or ("winws2-udp" in processes)
         for key, (canvas, oval, lbl) in self.leds.items():
-            running = bool((processes.get(key) or {}).get("running"))
+            if key == "winws2" and has_split_winws and not bool((processes.get("winws2") or {}).get("running")):
+                running = bool((processes.get("winws2-tcp") or {}).get("running")) and bool(
+                    (processes.get("winws2-udp") or {}).get("running")
+                )
+            else:
+                running = bool((processes.get(key) or {}).get("running"))
             canvas.itemconfigure(oval, fill=OK if running else ERR)
             lbl.configure(fg=FG if running else MUTED)
 
         stack_running = bool(snap.get("running"))
         pending = snap.get("pending_changes") or {}
+        pending_details = snap.get("pending_changes_details") or {}
         p_cnt = int(pending.get("count") or 0)
         if p_cnt > 0:
-            self._restyle_button(self.apply_pending_btn, f"Применить ({p_cnt})", "warn")
+            p_items = [str(x).strip() for x in (pending_details.get("items") or []) if str(x).strip()]
+            p_summary = str(pending_details.get("summary") or "").strip()
+            if p_summary:
+                if len(p_summary) > 30:
+                    p_summary = p_summary[:29].rstrip() + "…"
+                btn_lbl = f"Применить: {p_summary}"
+            else:
+                btn_lbl = f"Применить ({p_cnt})"
+            self._restyle_button(self.apply_pending_btn, btn_lbl, "warn")
+            if hasattr(self, "_apply_pending_tip"):
+                self._apply_pending_tip.text = (
+                    "Будет применено:\n• " + "\n• ".join(p_items)
+                    if p_items
+                    else "Применить отложенные изменения правил прямо сейчас."
+                )
             if not self.apply_pending_btn.winfo_manager():
                 self.apply_pending_btn.pack(side="right", padx=(0, 8))
         elif self.apply_pending_btn.winfo_manager():
@@ -3295,6 +3368,18 @@ class NetdoctorGuiApp(tk.Tk):
         if not self.selected_conn:
             self.set_status("Выберите соединение в таблице Live-Радара", WARN_TEXT)
             return
+        proc_name = str(self.selected_conn.get("process") or "").strip()
+        if proc_name:
+            try:
+                from netdoctor.core.bundles import load_bundles, match_process_to_bundle
+
+                matched_b = match_process_to_bundle(proc_name, load_bundles())
+            except Exception:  # noqa: BLE001
+                matched_b = None
+            if matched_b is not None:
+                self.on_find_best_bypass_bundle(matched_b.id, allow_downshift=False)
+                return
+
         domain = str(self.selected_conn.get("domain") or "")
         if not domain or domain == "—":
             self.set_status(
@@ -3302,7 +3387,18 @@ class NetdoctorGuiApp(tk.Tk):
                 WARN_TEXT,
             )
             return
-        self._diag_domains([domain], f"Автоподбор для {domain}")
+
+        def done(res: dict[str, Any]) -> None:
+            win = res.get("winner") or {}
+            if res.get("ok") and win:
+                strat = str(win.get("strategy_id") or win.get("layer") or "ok")
+                self.set_status(f"{domain}: подобран обход ({strat})", OK_TEXT)
+                self.log_console(f"[MONITOR] {domain}: подобран {win.get('layer')}/{strat}")
+            else:
+                self.set_status(f"{domain}: не удалось подобрать обход", WARN_TEXT)
+            self._after_change()
+
+        self.run_bg(f"Подбор для {domain}", lambda: self.backend.find_best_bypass_for_domain(domain), done)
 
     # ---------------------------------------------------------------- service / config helpers
 
@@ -3718,14 +3814,17 @@ class NetdoctorGuiApp(tk.Tk):
         def done(res: dict[str, Any]) -> None:
             reloaded = res.get("reloaded") or []
             vpn_sw = res.get("vpn_switched")
+            items = [str(x) for x in (res.get("applied_items") or []) if str(x).strip()]
             parts: list[str] = []
-            if reloaded:
+            if items:
+                parts.extend(items)
+            elif reloaded:
                 parts.append(f"перезагружено: {', '.join(reloaded)}")
-            if vpn_sw:
+            if vpn_sw and not items:
                 parts.append(f"VPN -> {vpn_sw}")
             summary = "; ".join(parts) if parts else "конфиги обновлены"
             self.log_console(f"[APPLY] Новые правила принудительно применены ({summary})")
-            self.set_status(f"Правила применены ({summary})", OK_TEXT)
+            self.set_status(f"Правила применены: {summary}", OK_TEXT)
             self._after_change()
 
         self.run_bg("Применение новых правил", lambda: self.backend.force_apply_pending_changes(iface=iface), done)
@@ -3816,6 +3915,20 @@ class NetdoctorGuiApp(tk.Tk):
 
         self.run_bg("Проверка обновлений", lambda: self.backend.check_updates(force=True), done)
 
+    def _release_single_instance_mutex(self) -> None:
+        if self._release_mutex_cb is not None:
+            try:
+                self._release_mutex_cb()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _reacquire_single_instance_mutex(self) -> None:
+        if self._reacquire_mutex_cb is not None:
+            try:
+                self._reacquire_mutex_cb()
+            except Exception:  # noqa: BLE001
+                pass
+
     def on_apply_update(self) -> None:
         info = self._last_update_info or {}
         latest = str(info.get("latest_version") or "").strip()
@@ -3840,11 +3953,19 @@ class NetdoctorGuiApp(tk.Tk):
                 return
             detail = str(res.get("detail") or "Обновление установлено")
             self.set_status(f"{detail} — перезапуск…", OK_TEXT)
-            restart = self.backend.restart_gui_process()
+            # Release single-instance mutex right before spawning replacement GUI
+            self._release_single_instance_mutex()
+            try:
+                restart = self.backend.restart_gui_process()
+            except Exception as exc:  # noqa: BLE001
+                self._reacquire_single_instance_mutex()
+                restart = {"ok": False, "error": str(exc)}
             if restart.get("ok"):
+                self._exiting = True
                 if not self._closed:
                     self.after(150, self.on_close)
             else:
+                self._reacquire_single_instance_mutex()
                 messagebox.showinfo("Обновление завершено", f"{detail}.\nПерезапустите программу вручную.")
 
         self.run_bg(
@@ -3864,19 +3985,34 @@ class NetdoctorGuiApp(tk.Tk):
         self.run_bg("Проверка и докачка компонентов", self.backend.ensure_deps, done)
 
     def on_elevate(self) -> None:
+        def work() -> dict[str, Any]:
+            # Release single-instance mutex so the elevated replacement can acquire it
+            self._release_single_instance_mutex()
+            try:
+                res = self.backend.elevate_gui()
+            except Exception:
+                self._reacquire_single_instance_mutex()
+                raise
+            if not res.get("ok"):
+                self._reacquire_single_instance_mutex()
+            return res
+
         def done(res: dict[str, Any]) -> None:
             if res.get("ok"):
+                self._exiting = True
                 self.set_status("Запущено окно с правами администратора — закрытие старого окна...", OK_TEXT)
                 self.log_console("Запущено окно с правами администратора")
                 if not self._closed:
                     self.after(150, self.on_close)
             elif res.get("cancelled"):
+                self._reacquire_single_instance_mutex()
                 self.set_status("Запрос прав администратора отменён", WARN_TEXT)
                 self.log_console("Запрос прав администратора (UAC) отменён пользователем")
             else:
+                self._reacquire_single_instance_mutex()
                 self.set_status(f"Не удалось запросить UAC: {res.get('error')}", ERR_TEXT)
 
-        self.run_bg("Запрос прав Admin (UAC)", self.backend.elevate_gui, done)
+        self.run_bg("Запрос прав Admin (UAC)", work, done)
 
     def on_diag_all(self) -> None:
         def done(rows: list[dict[str, Any]]) -> None:
@@ -3969,6 +4105,10 @@ class NetdoctorGuiApp(tk.Tk):
                 f"Закреплено: {decision.get('domain')} [{decision.get('protocol')}] → "
                 f"{decision.get('layer')} / {decision.get('strategy_id') or '—'}"
             )
+            if decision.get("requires_admin"):
+                msg = str(decision.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
+                self.log_console(f"[WARN] {msg}")
+                self.set_status(msg, WARN_TEXT)
             self._after_change()
 
         self.run_bg(
@@ -4011,7 +4151,11 @@ class NetdoctorGuiApp(tk.Tk):
             self._dns_signature = ""
             if self.dns_catalog:
                 self.render_dns_grid(self.dns_catalog, self.active_dns_id)
-            if is_smart:
+            if selected.get("requires_admin"):
+                msg = str(selected.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
+                self.log_console(f"[WARN] {msg}")
+                self.set_status(msg, WARN_TEXT)
+            elif is_smart:
                 base = self._base_dns if isinstance(self._base_dns, dict) and self._base_dns.get("id") else None
                 base_lbl = f"{base['name']} ({base['ip']})" if base else "Авто"
                 self.log_console(f"SmartDNS (ИИ): {selected.get('name')} ({selected.get('ip')}) • Обычный/VPN DNS: {base_lbl}")
@@ -4081,6 +4225,10 @@ class NetdoctorGuiApp(tk.Tk):
         def done(res: dict[str, Any]) -> None:
             state = "включён" if res.get("game_filter") else "выключен"
             self.log_console(f"Игровой фильтр (1024-65535 UDP/TCP): {state}")
+            if res.get("requires_admin"):
+                msg = str(res.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
+                self.log_console(f"[WARN] {msg}")
+                self.set_status(msg, WARN_TEXT)
             self._after_change()
 
         self.run_bg("Переключение игрового фильтра", lambda: self.backend.set_game_filter(enabled), done)
@@ -4218,7 +4366,10 @@ class NetdoctorGuiApp(tk.Tk):
         if hasattr(self.backend, "_collect_processes_state"):
             try:
                 procs = self.backend._collect_processes_state()
-                if bool((procs.get("winws2") or {}).get("running")):
+                if bool((procs.get("winws2") or {}).get("running")) or (
+                    bool((procs.get("winws2-tcp") or {}).get("running"))
+                    and bool((procs.get("winws2-udp") or {}).get("running"))
+                ):
                     return
             except Exception:  # noqa: BLE001
                 pass
@@ -4542,7 +4693,11 @@ class NetdoctorGuiApp(tk.Tk):
             self.active_preset_name = str(res.get("active_preset_name") or "Авто-оркестратор")
             self._sync_active_preset_indicators()
             self.populate_presets_table()
-            if self.active_preset_id == "auto":
+            if res.get("requires_admin"):
+                msg = str(res.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
+                self.log_console(f"[WARN] {msg}")
+                self.set_status(msg, WARN_TEXT)
+            elif self.active_preset_id == "auto":
                 self.log_console("Режим Zapret2: Авто-оркестратор (подбор стратегий по доменам)")
                 self.set_status("Включён режим Авто-оркестратор", ACCENT)
             else:
@@ -4572,7 +4727,12 @@ class NetdoctorGuiApp(tk.Tk):
             self._sync_active_preset_indicators()
             self.populate_presets_table()
             self.log_console(f"Установлен базовый пресет для Авто-оркестратора: {self.base_preset_name}")
-            self.set_status(f"Автоподбор + база: {self.base_preset_name}", OK_TEXT)
+            if res.get("requires_admin"):
+                msg = str(res.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
+                self.log_console(f"[WARN] {msg}")
+                self.set_status(msg, WARN_TEXT)
+            else:
+                self.set_status(f"Автоподбор + база: {self.base_preset_name}", OK_TEXT)
             self._after_change()
 
         self.run_bg(f"Базовый пресет ({pid})", lambda: self.backend.set_base_zapret_preset(pid), done)
@@ -4861,7 +5021,12 @@ class NetdoctorGuiApp(tk.Tk):
 
         def done(res: dict[str, Any]) -> None:
             self.log_console(f"TUN стек sing-box: {res.get('tun_stack')}")
-            self.set_status(f"TUN стек sing-box: {res.get('tun_stack')}", OK_TEXT)
+            if res.get("requires_admin"):
+                msg = str(res.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
+                self.log_console(f"[WARN] {msg}")
+                self.set_status(msg, WARN_TEXT)
+            else:
+                self.set_status(f"TUN стек sing-box: {res.get('tun_stack')}", OK_TEXT)
             self._after_change()
 
         self.run_bg(f"Смена TUN стека ({stack})", lambda: self.backend.set_tun_stack(stack), done)
@@ -4974,10 +5139,37 @@ class NetdoctorGuiApp(tk.Tk):
         if hasattr(self, "home_fix_result_lbl"):
             self.home_fix_result_lbl.configure(text="Подбираем рабочий маршрут…", fg=ACCENT)
 
+        raw_target = str(bundle_id_or_exe or "").strip()
+        low_target = raw_target.lower()
+        is_explicit_bundle = False
+        if raw_target and not low_target.endswith(".exe") and "\\" not in raw_target and "/" not in raw_target:
+            try:
+                if hasattr(self.backend, "get_bundles_status"):
+                    raw_status = self.backend.get_bundles_status()
+                    cur_bundles = (raw_status.get("bundles") if isinstance(raw_status, dict) else raw_status) or []
+                elif hasattr(self.backend, "list_bundles"):
+                    cur_bundles = self.backend.list_bundles() or []
+                else:
+                    cur_bundles = []
+                is_explicit_bundle = any(
+                    str(b.get("id") or "").strip().lower() == low_target for b in cur_bundles
+                )
+            except Exception:
+                is_explicit_bundle = False
+
         def done(res: dict[str, Any]) -> None:
-            bname = str(res.get("bundle_name") or res.get("bundle_id") or bundle_id_or_exe)
-            mode = str(res.get("mode") or "")
-            mode_lbl = {"direct_clean": "Напрямую", "direct_dpi": "DPI", "vpn": "VPN"}.get(mode, mode)
+            bname = str(res.get("bundle_name") or res.get("bundle_id") or res.get("exe_path") or bundle_id_or_exe)
+            winner = res.get("winner") if isinstance(res.get("winner"), dict) else {}
+            mode = str(res.get("mode") or winner.get("layer") or res.get("route_mode") or "")
+            mode_lbl = {
+                "direct_clean": "Напрямую",
+                "direct": "Напрямую",
+                "auto": "Напрямую/DPI",
+                "direct_dpi": "DPI",
+                "dpi": "DPI",
+                "dns": "SmartDNS",
+                "vpn": "VPN",
+            }.get(mode, mode)
             hint = str(res.get("restart_hint") or "")
             if res.get("ok"):
                 msg = f"{bname}: {mode_lbl}" + (f" • {hint}" if hint else "")
@@ -4992,11 +5184,14 @@ class NetdoctorGuiApp(tk.Tk):
                 self.set_status(msg, WARN_TEXT)
             self._after_change()
 
-        self.run_bg(
-            f"Подбор маршрута ({bundle_id_or_exe})",
-            lambda: self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift),
-            done,
-        )
+        def _run_fix() -> dict[str, Any]:
+            if is_explicit_bundle and hasattr(self.backend, "find_best_bypass_for_bundle"):
+                return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift)
+            if hasattr(self.backend, "find_best_bypass_for_app"):
+                return self.backend.find_best_bypass_for_app(bundle_id_or_exe, allow_downshift=allow_downshift)
+            return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift)
+
+        self.run_bg(f"Подбор маршрута ({bundle_id_or_exe})", _run_fix, done)
 
     def on_escalate_bundle_alert(self, bundle_id: str, proc_name: str = "") -> None:
         target = bundle_id or proc_name
@@ -5024,21 +5219,27 @@ class NetdoctorGuiApp(tk.Tk):
 
     def on_toggle_theme(self) -> None:
         want_light = hasattr(self, "theme_mode_var") and self.theme_mode_var.get() == "Светлая"
+        prev_is_light = bool(getattr(self, "_theme_is_light", False))
+        if want_light == prev_is_light:
+            self.set_status(f"Тема переключена: {'Светлая' if want_light else 'Тёмная'}", OK_TEXT)
+            return
+        prev_pal = LIGHT_PALETTE if prev_is_light else DARK_PALETTE
         pal = LIGHT_PALETTE if want_light else DARK_PALETTE
-        bg_map = {BG: pal["BG"], CARD: pal["CARD"], PANEL: pal["PANEL"], ELEVATED: pal["ELEVATED"]}
-        fg_map = {FG: pal["FG"], FG_SOFT: pal["FG_SOFT"], MUTED: pal["MUTED"]}
+        bg_keys = ("BG", "SIDEBAR_BG", "HEADER_BG", "CARD", "CARD_ALT", "CARD_ACTIVE", "INFO_BG", "INPUT", "BORDER")
+        fg_keys = ("FG", "FG_SOFT", "MUTED", "DIM")
+        # Map from previous palette -> target palette so Dark->Light->Dark round-trips cleanly
+        bg_map = {prev_pal[k].lower(): pal[k] for k in bg_keys}
+        fg_map = {prev_pal[k].lower(): pal[k] for k in fg_keys}
 
         def _repaint(widget: tk.Misc) -> None:
             try:
-                cur_bg = str(widget.cget("bg"))
+                cur_bg = str(widget.cget("bg")).lower()
                 if cur_bg in bg_map:
                     widget.configure(bg=bg_map[cur_bg])
-                elif isinstance(widget, (tk.Frame, tk.Canvas)):
-                    widget.configure(bg=pal["CARD"])
             except tk.TclError:
                 pass
             try:
-                cur_fg = str(widget.cget("fg"))
+                cur_fg = str(widget.cget("fg")).lower()
                 if cur_fg in fg_map:
                     widget.configure(fg=fg_map[cur_fg])
             except tk.TclError:
@@ -5051,9 +5252,13 @@ class NetdoctorGuiApp(tk.Tk):
             _repaint(self)
         except tk.TclError:
             pass
+        self._theme_is_light = want_light
         self.set_status(f"Тема переключена: {'Светлая' if want_light else 'Тёмная'}", OK_TEXT)
 
     def on_run_first_calibration(self) -> None:
+        # Capture Tk StringVar on main thread before spawning worker
+        iface = self._iface()
+
         def _progress(step: str, detail: str) -> None:
             def _ui() -> None:
                 if hasattr(self, "_onboarding_step_lbl"):
@@ -5065,7 +5270,7 @@ class NetdoctorGuiApp(tk.Tk):
         def work() -> dict[str, Any]:
             cal = self.backend.run_calibration_sync(progress_cb=_progress)
             if _is_admin():
-                self.backend.start_services(iface=self._iface(), force=True)
+                self.backend.start_services(iface=iface, force=True)
             return cal
 
         def done(cal: dict[str, Any]) -> None:
@@ -5081,9 +5286,13 @@ class NetdoctorGuiApp(tk.Tk):
     def on_set_bundle_mode(self, bundle_id: str, mode: str, *, pinned: bool | None = None) -> None:
         def done(res: dict[str, Any]) -> None:
             warn = str(res.get("udp_warning") or "")
+            reload_warn = str(res.get("reload_warning") or "") if res.get("requires_admin") else ""
             if warn:
                 self.set_status(f"{bundle_id}: {warn}", WARN_TEXT)
                 self.log_console(f"[WARN] {bundle_id} -> {mode}: {warn}")
+            elif reload_warn:
+                self.set_status(reload_warn, WARN_TEXT)
+                self.log_console(f"[WARN] {bundle_id} -> {mode}: {reload_warn}")
             else:
                 self.set_status(f"Профиль {bundle_id} переключён: {mode}", OK_TEXT)
                 self.log_console(f"Приложение {bundle_id} -> {mode}")
@@ -5153,27 +5362,17 @@ def _has_console_window() -> bool:
     if sys.platform != "win32":
         return True
     try:
-        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+        get_console = ctypes.windll.kernel32.GetConsoleWindow
+        get_console.argtypes = []
+        get_console.restype = ctypes.wintypes.HWND
+        return bool(get_console())
     except Exception:  # noqa: BLE001
         return False
 
 
 def _resolve_workspace_root(db_path: str | Path = "netdoctor.db") -> Path:
     """Locate the netdoctor project root even when launched from System32 or Explorer."""
-    cwd = Path.cwd().resolve()
-    if (cwd / "pyproject.toml").is_file() or ((cwd / "bin").is_dir() and (cwd / "configs").is_dir()):
-        return cwd
-    db_candidate = Path(db_path)
-    if db_candidate.is_absolute():
-        parent = db_candidate.resolve().parent
-        if (parent / "bin").is_dir() or (parent / "presets").is_dir():
-            return parent
-    parents = Path(__file__).resolve().parents
-    if len(parents) > 2:
-        repo_root = parents[2]
-        if (repo_root / "pyproject.toml").is_file() or (repo_root / "bin").is_dir() or (repo_root / "presets").is_dir():
-            return repo_root
-    return cwd
+    return resolve_workspace_root(db_path)
 
 
 def _show_startup_error(message: str, logs_dir: Path) -> None:
@@ -5246,6 +5445,25 @@ def launch_gui(
     if not acquired:
         return ctrl.get_status_snapshot()
 
+    mutex_lock = threading.Lock()
+    mutex_state: dict[str, Any] = {"handle": mutex_handle}
+
+    def _release_mutex() -> None:
+        with mutex_lock:
+            h = mutex_state.get("handle")
+            mutex_state["handle"] = None
+        if h is not None:
+            release_single_instance_mutex(h)
+
+    def _reacquire_mutex() -> bool:
+        with mutex_lock:
+            if mutex_state.get("handle") is not None:
+                return True
+            ok, new_h = acquire_single_instance_mutex()
+            if ok:
+                mutex_state["handle"] = new_h
+            return ok
+
     app: NetdoctorGuiApp | None = None
     _enable_dpi_awareness()
     try:
@@ -5253,6 +5471,8 @@ def launch_gui(
             backend=ctrl.backend,
             minimized=minimized,
             auto_start_stack=auto_start_stack,
+            release_mutex_cb=_release_mutex,
+            reacquire_mutex_cb=_reacquire_mutex,
         )
         app.mainloop()
     finally:
@@ -5261,7 +5481,7 @@ def launch_gui(
                 ctrl.backend.stop_services()
             except Exception:
                 pass
-        release_single_instance_mutex(mutex_handle)
+        _release_mutex()
     return ctrl.get_status_snapshot()
 
 

@@ -18,6 +18,7 @@ class VerdictClass(StrEnum):
     QUIC_BLOCK = "quic_block"
     PROTOCOL_BLOCK = "protocol_block"
     GEO_BLOCK = "geo_block"
+    DPI_UNBYPASSABLE = "dpi_unbypassable"
     UNKNOWN = "unknown"
 
 
@@ -55,6 +56,7 @@ class TcpProbeResult(BaseModel):
     result: str = "ok"  # "ok", "timeout", "reset", "refused"
     rtt_ms: float | None = None
     target_ip: str | None = None
+    unreliable: bool = False
 
 
 class TlsProbeResult(BaseModel):
@@ -68,6 +70,11 @@ class StallProbeResult(BaseModel):
     bytes_read: int = 0
     throughput_kbps: float | None = None
     http_status: int | None = None
+    geo_block_detected: bool = False
+    isp_block_detected: bool = False
+    location: str | None = None
+    content_length: int | None = None
+    eof_clean: bool = False
 
 
 class QuicProbeResult(BaseModel):
@@ -124,6 +131,7 @@ class Decision(BaseModel):
     protocol: Protocol = Protocol.TLS
     layer: str  # "direct", "dns", "dpi", "vpn", "tg_ws"
     strategy_id: str | None = None
+    probe_host: str | None = None
     fallback_strategies: list[str] = Field(default_factory=list)
     ttfb_ms: float | None = None
     throughput_kbps: float | None = None

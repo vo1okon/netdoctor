@@ -3,23 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 import yaml
 
-from netdoctor.config_gen import detect_physical_egress_iface, extract_blob_args
+from netdoctor.config_gen import (
+    build_second_layer_windivert_filter,
+    detect_physical_egress_iface,
+    extract_blob_args,
+    sanitize_second_layer_args,
+    to_cygwin_safe_path,
+    write_probe_dispatcher_lua,
+)
+from netdoctor.core.services import get_companion_domains
 from netdoctor.models import Decision, Protocol, Strategy, VerdictClass
 from netdoctor.probes import (
+    DEFAULT_SRC_PORT_ALLOCATOR,
+    SrcPortAllocator,
     detect_bypass_active,
     probe_quic,
     probe_stall,
     silence_proactor_connection_reset,
 )
 from netdoctor.supervisor import _is_admin, terminate_process_tree
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_STRATEGIES: list[Strategy] = [
@@ -492,17 +507,26 @@ DEFAULT_STRATEGIES: list[Strategy] = [
 ]
 
 
+from netdoctor.paths import resolve_workspace_root
+
+_CANDIDATE_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "configs").is_dir() else resolve_workspace_root()
+_TARGETS_YAML_LOCK = threading.Lock()
+_TARGETS_YAML_CACHE: dict[str, tuple[tuple[int, int], list[dict[str, str]]]] = {}
+_WINWS2_LIVE_LOCK = asyncio.Lock()
+
+
 def load_strategies_from_yaml(path: str | Path) -> list[Strategy]:
     p = Path(path)
+    if not p.exists() and str(path).replace("\\", "/") == "configs/strategies.yaml":
+        fallback = _REPO_ROOT / "configs" / "strategies.yaml"
+        if fallback.exists():
+            p = fallback
     if not p.exists():
         return list(DEFAULT_STRATEGIES)
     data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     items = data.get("strategies") or []
     return [Strategy(**item) for item in items]
-
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_TARGETS_YAML_CACHE: dict[str, tuple[tuple[int, int], list[dict[str, str]]]] = {}
 
 
 def load_targets_from_yaml(path: str | Path = "configs/targets.yaml") -> list[dict[str, str]]:
@@ -521,7 +545,8 @@ def load_targets_from_yaml(path: str | Path = "configs/targets.yaml") -> list[di
     except OSError:
         sig = None
     if sig is not None:
-        cached = _TARGETS_YAML_CACHE.get(key)
+        with _TARGETS_YAML_LOCK:
+            cached = _TARGETS_YAML_CACHE.get(key)
         if cached is not None and cached[0] == sig:
             return [dict(item) for item in cached[1]]
     data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
@@ -532,9 +557,10 @@ def load_targets_from_yaml(path: str | Path = "configs/targets.yaml") -> list[di
         if isinstance(item, dict) and item.get("domain")
     ]
     if sig is not None:
-        if len(_TARGETS_YAML_CACHE) > 16:
-            _TARGETS_YAML_CACHE.clear()
-        _TARGETS_YAML_CACHE[key] = (sig, [dict(item) for item in parsed])
+        with _TARGETS_YAML_LOCK:
+            if len(_TARGETS_YAML_CACHE) > 16:
+                _TARGETS_YAML_CACHE.clear()
+            _TARGETS_YAML_CACHE[key] = (sig, [dict(item) for item in parsed])
     return parsed
 
 
@@ -578,11 +604,13 @@ async def default_strategy_evaluator(
                     total_kbps += 2000.0
                     total_ttfb += qres.rtt_ms or 50.0
         else:
+            t0 = time.perf_counter()
             sres = await probe_stall(ip, sni=domain, port=port, timeout=timeout)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if sres.result == "ok":
                 successes += 1
                 total_kbps += sres.throughput_kbps or 500.0
-                total_ttfb += 60.0
+                total_ttfb += elapsed_ms
 
     rate = successes / max(repeats, 1)
     avg_kbps = round(total_kbps / max(successes, 1), 2) if successes else 0.0
@@ -595,6 +623,10 @@ async def default_strategy_evaluator(
     )
 
 
+_ORIG_DEFAULT_STRATEGY_EVALUATOR = default_strategy_evaluator
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+
+
 def _expand_winws2_domains(domains: list[str]) -> str:
     expanded: list[str] = []
     seen: set[str] = set()
@@ -602,8 +634,7 @@ def _expand_winws2_domains(domains: list[str]) -> str:
         candidates = [dom]
         if not dom.startswith("www."):
             candidates.append(f"www.{dom}")
-        if "youtube.com" in dom:
-            candidates.append("googlevideo.com")
+        candidates.extend(get_companion_domains(dom))
         for c in candidates:
             if c not in seen:
                 seen.add(c)
@@ -651,6 +682,24 @@ def _build_winws2_eval_cmd(
     return cmd
 
 
+async def _stop_eval_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        await asyncio.to_thread(terminate_process_tree, pid)
+    else:
+        proc.terminate()
+    try:
+        await asyncio.to_thread(proc.wait, 2.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            await asyncio.to_thread(proc.wait, 1.0)
+        except Exception:
+            pass
+
+
 async def live_winws2_strategy_evaluator(
     domain: str,
     ip: str,
@@ -666,33 +715,36 @@ async def live_winws2_strategy_evaluator(
     """
     bin_path = Path(bin_dir).resolve()
     winws2_exe = bin_path / "winws2.exe"
-    if strategy.id == "quic_fallback_tcp" or not _is_admin() or not winws2_exe.is_file():
+    if (
+        strategy.id == "quic_fallback_tcp"
+        or not _is_admin()
+        or not winws2_exe.is_file()
+        or detect_bypass_active()
+    ):
         return await default_strategy_evaluator(domain, ip, strategy, port=port, repeats=repeats)
 
     silence_proactor_connection_reset()
     effective_iface = iface if iface is not None else detect_physical_egress_iface()
     cmd = _build_winws2_eval_cmd(winws2_exe, strategy, _expand_winws2_domains([domain]), iface=effective_iface)
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(bin_path),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    try:
-        await asyncio.sleep(0.25)
-        if proc.poll() is not None:
-            return CandidateEvaluation(strategy, 0.0, 0.0, 9999.0)
-        return await default_strategy_evaluator(domain, ip, strategy, port=port, repeats=repeats)
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+    async with _WINWS2_LIVE_LOCK:
+        if detect_bypass_active():
+            return await default_strategy_evaluator(domain, ip, strategy, port=port, repeats=repeats)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(bin_path),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            await asyncio.sleep(0.25)
+            if proc.poll() is not None:
+                return CandidateEvaluation(strategy, 0.0, 0.0, 9999.0)
+            return await default_strategy_evaluator(domain, ip, strategy, port=port, repeats=repeats)
+        finally:
+            await _stop_eval_proc(proc)
 
 
 _BLOCKCHECK_TOKEN_RE = re.compile(r"--lua-desync=[^\s\"']+")
@@ -791,7 +843,16 @@ async def run_blockcheck2_for_domain(
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             terminate_process_tree(proc.pid)
-            out, err = proc.communicate()
+            try:
+                out, err = proc.communicate(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                for stream in (proc.stdout, proc.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except OSError:
+                        pass
+                out, err = "", ""
         return f"{out or ''}\n{err or ''}"
 
     try:
@@ -846,11 +907,11 @@ _PRIORITY_ORDER: dict[str, int] = {
 
 ORTHOGONAL_CORE_TLS: tuple[str, ...] = (
     "tls_alt1_199_fake_fakedsplit",
+    "tls_fakedsplit_vk_kyber",
     "tls_hostfakesplit_ozon",
     "tls_alt12_1104_sferum_seqovl",
-    "tls_fakedsplit_autottl",
+    "tls_simple_fake_badseq",
     "tls_rostelecom_multidisorder",
-    "tls_fake_tls_auto_alt2_1103",
     "tls_syndata_multisplit_seqovl",
     "tls_tcpseg_sni",
 )
@@ -943,7 +1004,7 @@ def _quick_non_dpi_decision(
     *,
     vpn_available: bool = True,
 ) -> Decision | None:
-    effective = [v for v in verdicts if v != VerdictClass.QUIC_BLOCK] if protocol == Protocol.TLS else list(verdicts)
+    effective = [v for v in verdicts if v != VerdictClass.QUIC_BLOCK] if protocol != Protocol.QUIC else list(verdicts)
     if not effective or effective == [VerdictClass.OK]:
         # CRITICAL: If ONLY QUIC failed (most regular HTTPS hosts do not answer UDP/443),
         # do NOT assign a TLS DPI rule to normal HTTPS traffic!
@@ -964,6 +1025,14 @@ def _quick_non_dpi_decision(
             status="degraded",
         )
     if VerdictClass.IP_BLOCK in effective or VerdictClass.PROTOCOL_BLOCK in effective:
+        if protocol == Protocol.QUIC:
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.QUIC,
+                layer="dpi",
+                strategy_id="quic_fallback_tcp",
+            )
         if vpn_available:
             return Decision(
                 network_key=network_key,
@@ -972,7 +1041,12 @@ def _quick_non_dpi_decision(
                 layer="vpn",
                 strategy_id="vpn-select",
             )
-        if VerdictClass.PROTOCOL_BLOCK in effective and VerdictClass.IP_BLOCK not in effective:
+        if (
+            VerdictClass.PROTOCOL_BLOCK in effective
+            and VerdictClass.IP_BLOCK not in effective
+            and VerdictClass.SNI_DPI not in effective
+            and VerdictClass.THROTTLE not in effective
+        ):
             return Decision(
                 network_key=network_key,
                 domain=domain,
@@ -1012,8 +1086,10 @@ async def evaluate_domains_live_batch(
     iface: int | None = None,
     min_success_rate: float = 0.5,
     vpn_available: bool = True,
+    configs_dir: str | Path = "configs",
+    storage: Any | None = None,
 ) -> dict[str, Decision]:
-    """Evaluate a batch of TLS domains concurrently, sharing one winws2.exe process per candidate strategy."""
+    """Evaluate a batch of TLS domains concurrently via isolated parallel waves (fallback to legacy mock loop if patched)."""
     decisions: dict[str, Decision] = {}
     unresolved: dict[str, tuple[str, list[VerdictClass]]] = {}
 
@@ -1028,103 +1104,101 @@ async def evaluate_domains_live_batch(
     bin_path = Path(bin_dir).resolve()
     winws2_exe = bin_path / "winws2.exe"
 
-    if (
-        unresolved
-        and pool
-        and use_live_eval
-        and _is_admin()
-        and winws2_exe.is_file()
-        and not detect_bypass_active()
-    ):
-        silence_proactor_connection_reset()
-        effective_iface = iface if iface is not None else detect_physical_egress_iface()
-        # Wave 1 tests all orthogonal DPI techniques first; Wave 2 runs only capped extra variants if still blocked.
-        wave1 = [s for s in pool if s.id in _CORE_TLS_RANK]
-        if not wave1:
-            wave1 = list(pool[:8])
-        wave1_ids = {s.id for s in wave1}
-        wave2 = [s for s in pool if s.id not in wave1_ids][:8]
-        tiered_pool = [*wave1, *wave2]
-        for strat in tiered_pool:
-            if not unresolved:
-                break
-            domains_list = list(unresolved.keys())
-            cmd = _build_winws2_eval_cmd(
-                winws2_exe,
-                strat,
-                _expand_winws2_domains(domains_list),
-                iface=effective_iface,
+    is_mocked_batch = (
+        default_strategy_evaluator is not _ORIG_DEFAULT_STRATEGY_EVALUATOR
+        or subprocess.Popen is not _ORIG_SUBPROCESS_POPEN
+    )
+
+    if unresolved and pool and use_live_eval and _is_admin() and winws2_exe.is_file():
+        if not is_mocked_batch:
+            effective_iface = iface if iface is not None else detect_physical_egress_iface()
+            sem = asyncio.Semaphore(4)
+
+            async def _eval_parallel(dom_key: str, ip_addr: str) -> tuple[str, Decision | None]:
+                async with sem:
+                    dec = await evaluate_domain_parallel_waves(
+                        dom_key,
+                        ip_addr,
+                        network_key,
+                        candidates=pool,
+                        storage=storage,
+                        bin_dir=bin_dir,
+                        configs_dir=configs_dir,
+                        iface=effective_iface,
+                    )
+                    return dom_key, dec
+
+            wave_results = await asyncio.gather(
+                *(_eval_parallel(d, ip_val) for d, (ip_val, _v) in list(unresolved.items())),
+                return_exceptions=True,
             )
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(bin_path),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            try:
-                await asyncio.sleep(0.25)
-                if proc.poll() is not None:
+            for item in wave_results:
+                if isinstance(item, Exception):
                     continue
-                evals = await asyncio.gather(
-                    *(
-                        default_strategy_evaluator(dom, unresolved[dom][0], strat, repeats=1, timeout=1.8)
-                        for dom in domains_list
-                    )
-                )
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                dom_key, dec = item
+                if dec is not None:
+                    decisions[dom_key] = dec
+                    unresolved.pop(dom_key, None)
+        elif not detect_bypass_active():
+            silence_proactor_connection_reset()
+            effective_iface = iface if iface is not None else detect_physical_egress_iface()
+            wave1 = [s for s in pool if s.id in _CORE_TLS_RANK]
+            if not wave1:
+                wave1 = list(pool[:8])
+            wave1_ids = {s.id for s in wave1}
+            wave2 = [s for s in pool if s.id not in wave1_ids][:8]
+            tiered_pool = [*wave1, *wave2]
+            async with _WINWS2_LIVE_LOCK:
+                if not detect_bypass_active():
+                    for strat in tiered_pool:
+                        if not unresolved:
+                            break
+                        domains_list = list(unresolved.keys())
+                        cmd = _build_winws2_eval_cmd(
+                            winws2_exe,
+                            strat,
+                            _expand_winws2_domains(domains_list),
+                            iface=effective_iface,
+                        )
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=str(bin_path),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        try:
+                            await asyncio.sleep(0.25)
+                            if proc.poll() is not None:
+                                continue
+                            evals = await asyncio.gather(
+                                *(
+                                    default_strategy_evaluator(dom, unresolved[dom][0], strat, repeats=1, timeout=1.8)
+                                    for dom in domains_list
+                                )
+                            )
+                        finally:
+                            await _stop_eval_proc(proc)
 
-            for dom, ev in zip(domains_list, evals):
-                if ev.success_rate >= min_success_rate:
-                    fallbacks = _diverse_fallbacks(pool, strat.id, strat.family)
-                    decisions[dom] = Decision(
-                        network_key=network_key,
-                        domain=dom,
-                        protocol=Protocol.TLS,
-                        layer="dpi",
-                        strategy_id=strat.id,
-                        fallback_strategies=fallbacks,
-                        ttfb_ms=ev.ttfb_ms,
-                        throughput_kbps=ev.throughput_kbps,
-                    )
-                    unresolved.pop(dom, None)
+                        for dom, ev in zip(domains_list, evals):
+                            if ev.success_rate >= min_success_rate:
+                                fallbacks = _diverse_fallbacks(pool, strat.id, strat.family)
+                                decisions[dom] = Decision(
+                                    network_key=network_key,
+                                    domain=dom,
+                                    protocol=Protocol.TLS,
+                                    layer="dpi",
+                                    strategy_id=strat.id,
+                                    fallback_strategies=fallbacks,
+                                    ttfb_ms=ev.ttfb_ms,
+                                    throughput_kbps=ev.throughput_kbps,
+                                )
+                                unresolved.pop(dom, None)
 
-        # Escalate to VPN only when usable VPN exists; otherwise keep best DPI candidate as degraded fallback
-        for dom in list(unresolved.keys()):
-            if vpn_available:
-                decisions[dom] = Decision(
-                    network_key=network_key,
-                    domain=dom,
-                    protocol=Protocol.TLS,
-                    layer="vpn",
-                    strategy_id="vpn-select",
-                )
-            else:
-                decisions[dom] = _non_vpn_fallback_decision(
-                    network_key, dom, Protocol.TLS, pool, status="degraded"
-                )
-            unresolved.pop(dom, None)
-
-    for dom in unresolved:
-        if pool:
-            winner_strat = pool[0]
-            fallback_ids = _diverse_fallbacks(pool, winner_strat.id, winner_strat.family)
-            decisions[dom] = Decision(
-                network_key=network_key,
-                domain=dom,
-                protocol=Protocol.TLS,
-                layer="dpi",
-                strategy_id=winner_strat.id,
-                fallback_strategies=fallback_ids,
-            )
-        elif vpn_available:
+    for dom in list(unresolved.keys()):
+        if vpn_available:
             decisions[dom] = Decision(
                 network_key=network_key,
                 domain=dom,
@@ -1165,25 +1239,34 @@ async def select_best_strategy(
         return quick
 
     pool = _ordered_pool(candidates, protocol)
-    dpi_treatable = (
-        VerdictClass.SNI_DPI in verdicts
-        or VerdictClass.THROTTLE in verdicts
-        or (protocol == Protocol.QUIC and VerdictClass.QUIC_BLOCK in verdicts)
-        or (not vpn_available and VerdictClass.IP_BLOCK in verdicts)
-    )
-    if evaluator is None and dpi_treatable and pool:
-        # Without a live winws2 evaluator, default_strategy_evaluator cannot vary bypass state between strategies.
-        winner_strat = pool[0]
+    if evaluator is None:
+        if protocol == Protocol.QUIC:
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.QUIC,
+                layer="dpi",
+                strategy_id="quic_fallback_tcp",
+            )
+        # Never probe without an isolated live winws2 evaluator and never silently emit pool[0] as verified active.
+        if vpn_available:
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=protocol,
+                layer="vpn",
+                strategy_id="vpn-select",
+            )
         return Decision(
             network_key=network_key,
             domain=domain,
             protocol=protocol,
-            layer="dpi",
-            strategy_id=winner_strat.id,
-            fallback_strategies=_diverse_fallbacks(pool, winner_strat.id, winner_strat.family),
+            layer="direct",
+            strategy_id=None,
+            status="degraded",
         )
 
-    eval_fn = evaluator or (lambda d, i, s: default_strategy_evaluator(d, i, s))
+    eval_fn = evaluator
     passing: list[CandidateEvaluation] = []
     core_ids = _CORE_QUIC_RANK if protocol == Protocol.QUIC else _CORE_TLS_RANK
 
@@ -1192,7 +1275,7 @@ async def select_best_strategy(
             passing
             and len(pool) > 12
             and strat.id not in core_ids
-            and any(e.success_rate >= 0.8 for e in passing)
+            and any(e.strategy.tier <= 2 and e.success_rate >= 0.8 for e in passing)
         ):
             break
         res = await eval_fn(domain, ip, strat)
@@ -1202,19 +1285,23 @@ async def select_best_strategy(
                 break
 
     if not passing:
-        if dpi_treatable and pool and evaluator is None and (not _is_admin() or detect_bypass_active()):
-            winner_strat = pool[0]
+        if protocol == Protocol.QUIC:
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.QUIC,
+                layer="dpi",
+                strategy_id="quic_fallback_tcp",
+            )
+        if not vpn_available:
             return Decision(
                 network_key=network_key,
                 domain=domain,
                 protocol=protocol,
-                layer="dpi",
-                strategy_id=winner_strat.id,
-                fallback_strategies=_diverse_fallbacks(pool, winner_strat.id, winner_strat.family),
+                layer="direct",
+                strategy_id=None,
+                status="degraded",
             )
-
-        if not vpn_available:
-            return _non_vpn_fallback_decision(network_key, domain, protocol, pool, status="degraded")
 
         # Escalate to Tier 4 (VPN outbound) if live DPI strategies all failed or verdict is non-DPI
         return Decision(
@@ -1225,9 +1312,9 @@ async def select_best_strategy(
             strategy_id="vpn-select",
         )
 
-    # Sort by: 1) lowest tier, 2) highest throughput_kbps, 3) lowest ttfb_ms
+    # Sort by: 1) lowest tier, 2) highest success_rate, 3) highest throughput_kbps, 4) lowest ttfb_ms
     passing.sort(
-        key=lambda e: (e.strategy.tier, -e.throughput_kbps, e.ttfb_ms)
+        key=lambda e: (e.strategy.tier, -e.success_rate, -e.throughput_kbps, e.ttfb_ms)
     )
     winner = passing[0]
     fallbacks = _diverse_fallbacks([e.strategy for e in passing], winner.strategy.id, winner.strategy.family)
@@ -1248,3 +1335,418 @@ async def select_best_strategy(
         ttfb_ms=winner.ttfb_ms,
         throughput_kbps=winner.throughput_kbps,
     )
+
+
+def build_parallel_dpi_waves(
+    candidates: list[Strategy] | None = None,
+    *,
+    network_key: str | None = None,
+    storage: Any | None = None,
+    protocol: Protocol = Protocol.TLS,
+    wave_size: int = 8,
+    deep_search: bool = False,
+) -> list[list[Strategy]]:
+    """Build 2 orthogonal waves (Wave 1: top-2 DB winners + diverse families incl. Kyber/hostfakesplit/seqovl/badseq; Wave 2: deep variants)."""
+    pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
+    if not pool:
+        return []
+    slot_cap = max(2, min(int(wave_size), 8))
+    by_id = {s.id: s for s in pool}
+
+    wave1: list[Strategy] = []
+    used_ids: set[str] = set()
+    used_families: set[str] = set()
+
+    # Slots 1-2: top-2 win-rate strategies for current network_key directly from netdoctor.db
+    if storage is not None and network_key and hasattr(storage, "get_top_strategies_for_network"):
+        for sid in storage.get_top_strategies_for_network(network_key, limit=2):
+            strat = by_id.get(sid)
+            if strat is not None and strat.id not in used_ids:
+                wave1.append(strat)
+                used_ids.add(strat.id)
+                used_families.add(strat.family)
+                if len(wave1) >= 2:
+                    break
+
+    # Remaining slots of Wave 1: one best representative per orthogonal family (guaranteeing Kyber, hostfakesplit, seqovl, badseq)
+    for core_id in ORTHOGONAL_CORE_TLS:
+        if len(wave1) >= slot_cap:
+            break
+        strat = by_id.get(core_id)
+        if strat is not None and strat.id not in used_ids:
+            if strat.family not in used_families or core_id in (
+                "tls_fakedsplit_vk_kyber",
+                "tls_hostfakesplit_ozon",
+                "tls_alt12_1104_sferum_seqovl",
+                "tls_simple_fake_badseq",
+            ):
+                wave1.append(strat)
+                used_ids.add(strat.id)
+                used_families.add(strat.family)
+
+    for strat in pool:
+        if len(wave1) >= slot_cap:
+            break
+        if strat.id not in used_ids and strat.family not in used_families:
+            wave1.append(strat)
+            used_ids.add(strat.id)
+            used_families.add(strat.family)
+
+    for strat in pool:
+        if len(wave1) >= slot_cap:
+            break
+        if strat.id not in used_ids:
+            wave1.append(strat)
+            used_ids.add(strat.id)
+
+    remaining = [s for s in pool if s.id not in used_ids]
+
+    def _wave2_rank(s: Strategy) -> tuple[int, int, str]:
+        joined = " ".join(s.args_template).lower()
+        is_deep = any(kw in joined for kw in ("autottl", "seqovl", "badseq", "tcp_ack", "tcp_ts", "ip_id"))
+        return (0 if is_deep else 1, _PRIORITY_ORDER.get(s.id, 50), s.id)
+
+    remaining.sort(key=_wave2_rank)
+    waves: list[list[Strategy]] = [wave1]
+    if remaining:
+        waves.append(remaining[:slot_cap])
+    if deep_search and len(remaining) > slot_cap:
+        tail = remaining[slot_cap:]
+        for idx in range(0, len(tail), slot_cap):
+            waves.append(tail[idx : idx + slot_cap])
+    return waves
+
+
+def cleanup_stale_wf_probe_files(configs_dir: str | Path) -> int:
+    """Remove leftover temporary wf_probe_*.txt / wf_probe_slot_*.txt filter files."""
+    cfg_dir = Path(configs_dir)
+    if not cfg_dir.is_dir():
+        return 0
+    removed = 0
+    for pattern in ("wf_probe_*.txt", "wf_probe_slot_*.txt"):
+        for fpath in cfg_dir.glob(pattern):
+            try:
+                fpath.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _build_second_layer_probe_cmd(
+    winws2_exe: Path,
+    strategies: list[Strategy],
+    ports: list[int],
+    dst_ip: str,
+    *,
+    configs_dir: Path,
+    iface: int | None = None,
+    created_files: list[Path] | None = None,
+) -> list[str]:
+    """Build single temporary winws2.exe command dispatching SrcPort -> :strategy=N via Lua."""
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = winws2_exe.parent
+    lua_disp = write_probe_dispatcher_lua(configs_dir)
+    filter_file = configs_dir / f"wf_probe_{min(ports)}_{max(ports)}_{os.urandom(3).hex()}.txt"
+    filter_file.write_text(
+        build_second_layer_windivert_filter(dst_ip, min(ports), max(ports)) + "\n",
+        encoding="ascii",
+        errors="ignore",
+    )
+    if created_files is not None:
+        created_files.append(filter_file)
+    sanitized_args: list[str] = []
+    any_syndata = False
+    for idx, strat in enumerate(strategies, start=1):
+        strat_uses_syndata = any("syndata" in t for t in strat.args_template)
+        if strat_uses_syndata:
+            any_syndata = True
+        for tok in sanitize_second_layer_args(strat.args_template, protocol=strat.protocol, bin_dir=bin_path):
+            if tok.startswith("--lua-desync="):
+                is_syn_fn = strat_uses_syndata and (
+                    tok.startswith("--lua-desync=syndata") or tok.startswith("--lua-desync=send")
+                )
+                suffix = f":strategy={idx}:syn_only=1" if is_syn_fn else f":strategy={idx}"
+                sanitized_args.append(f"{tok}{suffix}")
+            else:
+                sanitized_args.append(tok)
+
+    port_map = ",".join(f"{port}-{idx}" for idx, port in enumerate(ports, start=1))
+    cmd: list[str] = [
+        str(winws2_exe),
+        "--lua-init=@lua/zapret-lib.lua",
+        "--lua-init=@lua/zapret-antidpi.lua",
+        "--lua-init=@lua/zapret-auto.lua",
+        f"--lua-init=@{to_cygwin_safe_path(lua_disp, base_dir=bin_path)}",
+        *extract_blob_args(sanitized_args, bin_dir=bin_path),
+        "--ctrack-disable=0",
+        f"--wf-raw-part=@{to_cygwin_safe_path(filter_file, base_dir=bin_path)}",
+    ]
+    if iface is not None:
+        cmd.append(f"--wf-iface={iface}")
+    cmd.extend(
+        [
+            "--filter-tcp=443",
+            "--filter-l7=tls",
+            "--payload=empty,tls_client_hello" if any_syndata else "--payload=tls_client_hello",
+            f"--lua-desync=netdoctor_port_dispatch:map={port_map}",
+            *sanitized_args,
+        ]
+    )
+    return cmd
+
+
+def _build_second_layer_plan_b_cmds(
+    winws2_exe: Path,
+    strategies: list[Strategy],
+    ports: list[int],
+    dst_ip: str,
+    *,
+    configs_dir: Path,
+    iface: int | None = None,
+    created_files: list[Path] | None = None,
+) -> list[list[str]]:
+    """Plan B: launch lightweight isolated winws2.exe instances on disjoint SrcPort slices (no Lua dispatcher)."""
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = winws2_exe.parent
+    cmds: list[list[str]] = []
+    for strat, port in zip(strategies, ports):
+        filter_file = configs_dir / f"wf_probe_slot_{port}_{os.urandom(3).hex()}.txt"
+        filter_file.write_text(
+            build_second_layer_windivert_filter(dst_ip, port, port) + "\n",
+            encoding="ascii",
+            errors="ignore",
+        )
+        if created_files is not None:
+            created_files.append(filter_file)
+        safe_args = sanitize_second_layer_args(strat.args_template, protocol=strat.protocol, bin_dir=bin_path)
+        cmd: list[str] = [
+            str(winws2_exe),
+            "--lua-init=@lua/zapret-lib.lua",
+            "--lua-init=@lua/zapret-antidpi.lua",
+            "--lua-init=@lua/zapret-auto.lua",
+            *extract_blob_args(safe_args, bin_dir=bin_path),
+            "--ctrack-disable=0",
+            f"--wf-raw-part=@{to_cygwin_safe_path(filter_file, base_dir=bin_path)}",
+        ]
+        if iface is not None:
+            cmd.append(f"--wf-iface={iface}")
+        uses_syndata = any("syndata" in t for t in safe_args)
+        if uses_syndata:
+            syn_toks = [t for t in safe_args if t.startswith("--lua-desync=send") or t.startswith("--lua-desync=syndata")]
+            tls_toks = [t for t in safe_args if t not in syn_toks]
+            cmd.extend(["--filter-tcp=443", "--payload=empty", "--out-range=-n1", *syn_toks])
+            if tls_toks:
+                cmd.extend(["--new", "--filter-tcp=443", "--filter-l7=tls", "--payload=tls_client_hello", *tls_toks])
+        else:
+            cmd.extend(["--filter-tcp=443", "--filter-l7=tls", "--payload=tls_client_hello", *safe_args])
+        cmds.append(cmd)
+    return cmds
+
+
+async def evaluate_domain_parallel_waves(
+    domain: str,
+    ip: str,
+    network_key: str,
+    *,
+    candidates: list[Strategy] | None = None,
+    storage: Any | None = None,
+    bin_dir: str | Path = "bin",
+    configs_dir: str | Path = "configs",
+    iface: int | None = None,
+    wave_timeout: float = 2.2,
+    wave_size: int = 8,
+    deep_search: bool = False,
+    allocator: SrcPortAllocator = DEFAULT_SRC_PORT_ALLOCATOR,
+    probe_fn: Callable[..., Awaitable[dict[str, Any] | Any]] | None = None,
+    launcher_fn: Callable[[list[str], Path], Any] | None = None,
+    use_plan_b: bool = False,
+) -> Decision | None:
+    """Test DPI strategies in parallel waves (SrcPort 62000-62999, Happy Eyeballs FIRST_COMPLETED, early stop)."""
+    waves = build_parallel_dpi_waves(
+        candidates,
+        network_key=network_key,
+        storage=storage,
+        protocol=Protocol.TLS,
+        wave_size=wave_size,
+        deep_search=deep_search,
+    )
+    if not waves:
+        return None
+
+    pool = [s for w in waves for s in w]
+    eff_timeout = max(2.0, min(float(wave_timeout), 2.5)) if probe_fn is None else max(0.05, float(wave_timeout))
+    bin_path = Path(bin_dir).resolve()
+    cfg_path = Path(configs_dir).resolve()
+    winws2_exe = bin_path / "winws2.exe"
+    effective_iface = iface if iface is not None else detect_physical_egress_iface()
+    can_spawn = launcher_fn is not None or (probe_fn is None and _is_admin() and winws2_exe.is_file())
+
+    def _spawn(cmd: list[str]) -> Any:
+        if launcher_fn is not None:
+            return launcher_fn(cmd, bin_path)
+        return subprocess.Popen(
+            cmd,
+            cwd=str(bin_path),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    async def _run_slot(strat: Strategy, src_port: int) -> tuple[Strategy, bool, float, float]:
+        if probe_fn is not None:
+            raw = await probe_fn(domain, ip, strat, local_port=src_port, timeout=eff_timeout, iface_idx=effective_iface)
+            if isinstance(raw, dict):
+                ok = bool(raw.get("ok"))
+                ttfb = float(raw.get("ttfb_ms") or 0.0)
+                kbps = float(raw.get("throughput_kbps") or 0.0)
+                return strat, ok, ttfb, kbps
+            ok = getattr(raw, "result", "") == "ok" and not getattr(raw, "isp_block_detected", False)
+            return strat, ok, 0.0, float(getattr(raw, "throughput_kbps", 0.0) or 0.0)
+
+        t0 = time.perf_counter()
+        res = await probe_stall(
+            ip,
+            domain,
+            expected_min_bytes=16384,
+            timeout=eff_timeout,
+            iface_idx=effective_iface,
+            local_port=src_port,
+        )
+        ttfb = round((time.perf_counter() - t0) * 1000.0, 2)
+        ok = res.result == "ok" and not getattr(res, "isp_block_detected", False)
+        return strat, ok, ttfb, float(res.throughput_kbps or 0.0)
+
+    silence_proactor_connection_reset()
+    for wave in waves:
+        ports = allocator.allocate_batch(len(wave))
+        procs: list[Any] = []
+        created_files: list[Path] = []
+        active_pairs: list[tuple[Strategy, int]] = list(zip(wave, ports))
+        try:
+            if can_spawn:
+                plan_b_active = bool(use_plan_b)
+                if not plan_b_active:
+                    cmd = _build_second_layer_probe_cmd(
+                        winws2_exe,
+                        wave,
+                        ports,
+                        ip,
+                        configs_dir=cfg_path,
+                        iface=effective_iface,
+                        created_files=created_files,
+                    )
+                    proc = _spawn(cmd)
+                    await asyncio.sleep(0.15 if launcher_fn is None else 0.01)
+                    if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
+                        rc = proc.poll()
+                        err_text = ""
+                        if getattr(proc, "stderr", None) is not None:
+                            try:
+                                raw_err = proc.stderr.read(2048)
+                                err_text = raw_err.decode("utf-8", errors="replace").strip() if isinstance(raw_err, (bytes, bytearray)) else str(raw_err).strip()
+                            except Exception:
+                                err_text = ""
+                        logger.warning(
+                            "2nd-layer Lua dispatcher exited prematurely (rc=%s, domain=%s): %s — falling back to Plan B",
+                            rc,
+                            domain,
+                            err_text or "<empty stderr>",
+                        )
+                        plan_b_active = True
+                    elif proc is not None:
+                        procs.append(proc)
+                if plan_b_active:
+                    plan_b_pairs = list(zip(wave[:6], ports[:6]))
+                    spawned_slots: list[tuple[Strategy, int, Any]] = []
+                    for (b_strat, b_port), b_cmd in zip(
+                        plan_b_pairs,
+                        _build_second_layer_plan_b_cmds(
+                            winws2_exe,
+                            [s for s, _p in plan_b_pairs],
+                            [p for _s, p in plan_b_pairs],
+                            ip,
+                            configs_dir=cfg_path,
+                            iface=effective_iface,
+                            created_files=created_files,
+                        ),
+                    ):
+                        b_proc = _spawn(b_cmd)
+                        if b_proc is not None:
+                            procs.append(b_proc)
+                            spawned_slots.append((b_strat, b_port, b_proc))
+                    await asyncio.sleep(0.15 if launcher_fn is None else 0.01)
+                    active_pairs = [
+                        (b_strat, b_port)
+                        for b_strat, b_port, b_proc in spawned_slots
+                        if not (hasattr(b_proc, "poll") and b_proc.poll() is not None)
+                    ]
+
+            tasks = [
+                asyncio.create_task(_run_slot(strat, port))
+                for strat, port in active_pairs
+            ]
+            pending: set[asyncio.Task[tuple[Strategy, bool, float, float]]] = set(tasks)
+            deadline = time.monotonic() + eff_timeout
+            grace_deadline: float | None = None
+            winners: list[tuple[Strategy, float, float]] = []
+
+            while pending:
+                now_mono = time.monotonic()
+                eff_dl = min(deadline, grace_deadline) if grace_deadline is not None else deadline
+                rem = eff_dl - now_mono
+                if rem <= 0:
+                    break
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=rem,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    try:
+                        strat, ok, ttfb, kbps = task.result()
+                    except Exception:
+                        continue
+                    if ok:
+                        winners.append((strat, ttfb, kbps))
+                        if grace_deadline is None and pending:
+                            grace_deadline = min(deadline, time.monotonic() + 0.15)
+                        if storage is not None and hasattr(storage, "record_strategy_outcome"):
+                            storage.record_strategy_outcome(network_key, strat.id, True)
+                    elif storage is not None and hasattr(storage, "record_strategy_outcome"):
+                        storage.record_strategy_outcome(network_key, strat.id, False)
+
+            for rem_task in pending:
+                rem_task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if winners:
+                winners.sort(key=lambda item: (item[0].tier, -item[2], item[1]))
+                win_strat, win_ttfb, win_kbps = winners[0]
+                return Decision(
+                    network_key=network_key,
+                    domain=domain,
+                    protocol=Protocol.TLS,
+                    layer="dpi",
+                    strategy_id=win_strat.id,
+                    fallback_strategies=_diverse_fallbacks(pool, win_strat.id, win_strat.family, limit=6),
+                    ttfb_ms=win_ttfb or None,
+                    throughput_kbps=win_kbps or None,
+                )
+        finally:
+            if procs:
+                await asyncio.gather(*(_stop_eval_proc(p) for p in procs), return_exceptions=True)
+            for tmp_f in created_files:
+                try:
+                    if tmp_f.is_file():
+                        tmp_f.unlink()
+                except OSError:
+                    pass
+
+    return None

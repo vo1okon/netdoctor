@@ -73,9 +73,10 @@ def test_t3_01_f1_x_f3_binaries_and_generated_configs_cross_validate(
     chk = e2e_support.run_singbox_check(bin_dir / "sing-box.exe", sb_path)
     assert chk.returncode == 0, f"sing-box check failed: {chk.stdout} {chk.stderr}"
 
-    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_preset.txt")
+    tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_tcp_preset.txt")
+    udp_tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_udp_preset.txt")
     refs = e2e_support.resolve_winws2_references(
-        tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
+        tokens + udp_tokens, bin_dir=bin_dir, lists_dir=e2e_workspace.lists_dir, workspace_root=e2e_workspace.root
     )
     assert refs
     for tok, resolved, ok in refs:
@@ -152,8 +153,8 @@ async def test_t3_02_f2_x_f3_fake_censor_diag_and_sub_add_propagate_to_configs(
     chk = e2e_support.run_singbox_check(bin_dir / "sing-box.exe", e2e_workspace.configs_dir / "sing-box.json")
     assert chk.returncode == 0
 
-    hostlist_files = list(e2e_workspace.lists_dir.glob("*.txt"))
-    assert any("discord.com" in f.read_text(encoding="utf-8", errors="replace") for f in hostlist_files)
+    routes_tsv = (e2e_workspace.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8", errors="replace")
+    assert "discord.com\t" in routes_tsv
 
 
 def test_t3_03_f1_x_f4_tg_ws_proxy_lifecycle_and_handshake(
@@ -358,6 +359,14 @@ def test_t3_08_f4_x_f5_readiness_gated_startup_and_reverse_teardown(
 
     order_file = e2e_workspace.root / "teardown.txt"
     sup = _make_supervisor(e2e_workspace, bin_dir)
+    stop_order: list[str] = []
+    orig_stop = sup.stop_process
+
+    def _tracked_stop(svc_name: str) -> None:
+        stop_order.append(svc_name)
+        orig_stop(svc_name)
+
+    sup.stop_process = _tracked_stop  # type: ignore[method-assign]
     try:
         cmd, cwd = e2e_support.build_tg_ws_launch_cmd(
             contract,
@@ -365,7 +374,7 @@ def test_t3_08_f4_x_f5_readiness_gated_startup_and_reverse_teardown(
             port=free_tcp_port,
             portable_dir=e2e_workspace.root / "tg_portable",
         )
-        sup.start_process("tg-ws-proxy", cmd, cwd=cwd)
+        p_tg = sup.start_process("tg-ws-proxy", cmd, cwd=cwd)
         assert e2e_support.wait_for_tcp_port("127.0.0.1", free_tcp_port, timeout=6.0)
 
         downstream = (
@@ -378,11 +387,13 @@ def test_t3_08_f4_x_f5_readiness_gated_startup_and_reverse_teardown(
             "    if hasattr(signal, s): signal.signal(getattr(signal, s), _stop)\n"
             "while True: time.sleep(0.1)\n"
         )
-        sup.start_process("sing-box", [str(venv_python), "-c", downstream, str(order_file)], cwd=e2e_workspace.root)
+        p_sb = sup.start_process("sing-box", [str(venv_python), "-c", downstream, str(order_file)], cwd=e2e_workspace.root)
         time.sleep(0.2)
+        stop_order.clear()
         sup.stop_all()
 
-        assert order_file.is_file() and "downstream_stopped" in order_file.read_text(encoding="utf-8")
+        assert stop_order == ["sing-box", "tg-ws-proxy"], f"Expected reverse teardown order, got {stop_order}"
+        assert p_sb.poll() is not None and p_tg.poll() is not None
         with pytest.raises(OSError):
             with socket.create_connection(("127.0.0.1", free_tcp_port), timeout=1.0):
                 pass

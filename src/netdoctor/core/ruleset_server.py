@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import socket
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -19,6 +21,7 @@ DEFAULT_RULESET_TAGS: tuple[str, ...] = (
     "rs-quic-reject",
     "rs-bundles-direct",
     "rs-bundles-vpn",
+    "rs-bundles-tcp-vpn",
     "rs-bundles-dns-vpn",
 )
 
@@ -33,17 +36,27 @@ def _encode_ruleset_payload(rules: list[dict[str, Any]]) -> tuple[bytes, str]:
 class RuleSetServer:
     """In-memory HTTP server serving sing-box source rule_set JSON documents on 127.0.0.1."""
 
-    def __init__(self, host: str = "127.0.0.1", preferred_port: int = DEFAULT_RULESET_PORT) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        preferred_port: int = DEFAULT_RULESET_PORT,
+        token: str | None = None,
+    ) -> None:
         self.host = host
         self.preferred_port = int(preferred_port)
         self._lock = threading.RLock()
-        self._token = secrets.token_urlsafe(16)
+        self._token = (token or "").strip() or secrets.token_urlsafe(16)
         self._rulesets: dict[str, tuple[bytes, str]] = {
             tag: _encode_ruleset_payload([]) for tag in DEFAULT_RULESET_TAGS
         }
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._port: int = 0
+
+    @property
+    def token(self) -> str:
+        with self._lock:
+            return self._token
 
     @property
     def is_running(self) -> bool:
@@ -139,8 +152,14 @@ class RuleSetServer:
                     return
 
             class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
-                allow_reuse_address = True
+                allow_reuse_address = sys.platform != "win32"
                 daemon_threads = True
+
+                def server_bind(self) -> None:
+                    # On Windows, SO_REUSEADDR allows hijacking an active listener; enforce exclusive bind for port fallback.
+                    if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    super().server_bind()
 
             httpd: ThreadingHTTPServer | None = None
             for cand_port in (self.preferred_port, 0):

@@ -6,6 +6,8 @@ import ctypes
 import hashlib
 import io
 import json
+import logging
+import logging.handlers
 import os
 import shutil
 import signal
@@ -16,6 +18,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections import deque
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -31,6 +34,20 @@ DEFAULT_BIN_DIR = Path("bin")
 DEFAULT_LISTS_DIR = Path("lists")
 DEFAULT_PRESETS_DIR = Path("presets")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LOG_ROTATE_MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap per log file
+LOG_ROTATE_BACKUP_COUNT = 2
+_WINDIVERT_OPEN_LOCK = threading.Lock()
+_WINDIVERT_RETRY_BACKOFFS: tuple[float, ...] = (0.5, 1.0, 1.5)
+_WINDIVERT_INIT_WAIT: float = 1.5
+
+
+def _is_windivert_dev_not_exist(text: str) -> bool:
+    low = (text or "").lower()
+    return (
+        "a device which does not exist was specified" in low
+        or "error_dev_not_exist" in low
+        or "error opening filter" in low
+    )
 
 # Strictly pinned upstream GitHub release metadata tied to this netdoctor release
 UPSTREAM_RELEASES: dict[str, dict[str, str]] = {
@@ -180,7 +197,7 @@ def _write_bytes_atomic(target: Path, data: bytes) -> Path:
 
 _MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024
 _MAX_UNCOMPRESSED_MEMBER_BYTES = 200 * 1024 * 1024
-_STATE_LOCK = threading.Lock()
+_STATE_LOCK = threading.RLock()
 
 
 def _redact_cmd(cmd: Sequence[str]) -> list[str]:
@@ -248,7 +265,7 @@ async def _download_bytes(
         resp.raise_for_status()
         data = resp.content
     else:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as own_client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as own_client:
             resp = await own_client.get(url)
             resp.raise_for_status()
             data = resp.content
@@ -274,7 +291,7 @@ async def _fetch_zip_binary(
 ) -> Path:
     """Download a pinned ZIP archive and extract a single named executable atomically."""
     target_exe.parent.mkdir(parents=True, exist_ok=True)
-    if target_exe.exists() and not force:
+    if target_exe.is_file() and target_exe.stat().st_size > 0 and not force:
         return target_exe
 
     archive_bytes = await _download_bytes(url, timeout=timeout, client=client, expected_sha256=expected_sha256)
@@ -553,7 +570,7 @@ async def fetch_byedpi(
     bin_dir = Path(bin_dir)
     bin_dir.mkdir(parents=True, exist_ok=True)
     target_exe = bin_dir / "ciadpi.exe"
-    if target_exe.exists() and not force:
+    if target_exe.is_file() and target_exe.stat().st_size > 0 and not force:
         return target_exe
 
     url = UPSTREAM_RELEASES["byedpi"]["release_archive"]
@@ -563,6 +580,8 @@ async def fetch_byedpi(
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            if info.file_size > _MAX_UNCOMPRESSED_MEMBER_BYTES:
+                raise ValueError(f"Oversized archive member {info.filename}: {info.file_size} bytes")
             rel = _safe_rel_path(info.filename, strip_root=False)
             if rel is not None and rel.name.lower() == "ciadpi.exe":
                 return _safe_extract_file(bin_dir, PurePosixPath("ciadpi.exe"), zf.read(info.filename))
@@ -743,7 +762,7 @@ async def fetch_all_bins(
 
     if client is not None:
         return await _run(client)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as own_client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as own_client:
         return await _run(own_client)
 
 
@@ -1253,14 +1272,18 @@ def verify_binaries(
 
 
 def _is_pid_running(pid: int | None, expected_create_time: float | None = None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     try:
         if not psutil.pid_exists(pid):
             return False
         proc = psutil.Process(pid)
-        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
-            return False
+        try:
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+        except psutil.AccessDenied:
+            # PID exists in OS table but is protected/elevated; treat as running.
+            return True
         if (
             isinstance(expected_create_time, (int, float))
             and not isinstance(expected_create_time, bool)
@@ -1269,10 +1292,14 @@ def _is_pid_running(pid: int | None, expected_create_time: float | None = None) 
             try:
                 if abs(float(proc.create_time()) - float(expected_create_time)) > 2.0:
                     return False
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError, OSError):
+            except psutil.AccessDenied:
+                return True
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, ValueError, OSError):
                 return False
         return True
-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError, OSError):
+    except psutil.AccessDenied:
+        return True
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, ValueError, OSError):
         return False
 
 
@@ -1305,6 +1332,22 @@ def inspect_supervisor_state(
     return result
 
 
+def read_supervisor_meta(
+    state_path: str | Path | None = None,
+    logs_dir: str | Path = Path("logs"),
+) -> dict[str, Any]:
+    """Read optional runtime metadata (e.g. Clash secret, RuleSet token, dynamic ports) from supervisor_state.json."""
+    resolved_state = Path(state_path) if state_path is not None else (Path(logs_dir) / "supervisor_state.json")
+    if not resolved_state.is_file():
+        return {}
+    try:
+        data = json.loads(resolved_state.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    meta = data.get("meta") if isinstance(data, dict) else None
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
 def stop_persisted_supervisor(
     state_path: str | Path | None = None,
     logs_dir: str | Path = Path("logs"),
@@ -1312,46 +1355,71 @@ def stop_persisted_supervisor(
 ) -> list[str]:
     """Stop any live processes (and child process trees) recorded in supervisor_state.json in reverse order."""
     resolved_state = Path(state_path) if state_path is not None else (Path(logs_dir) / "supervisor_state.json")
-    procs: dict[str, Any] = {}
-    if resolved_state.is_file():
-        try:
-            data = json.loads(resolved_state.read_text(encoding="utf-8"))
-            raw_procs = data.get("processes") if isinstance(data, dict) else None
-            if isinstance(raw_procs, dict):
-                procs = raw_procs
-        except Exception:
-            procs = {}
-
-    stopped: list[str] = []
-    for name in reversed(list(procs.keys())):
-        info = procs.get(name)
-        pid = info.get("pid") if isinstance(info, dict) else None
-        expected_ct = info.get("create_time") if isinstance(info, dict) else None
-        if _is_pid_running(pid, expected_create_time=expected_ct):
+    with _STATE_LOCK:
+        procs: dict[str, Any] = {}
+        existing_meta: dict[str, Any] = {}
+        if resolved_state.is_file():
             try:
-                if terminate_process_tree(int(pid)):
-                    stopped.append(str(name))
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired, OSError, ValueError):
-                pass
+                data = json.loads(resolved_state.read_text(encoding="utf-8"))
+                raw_procs = data.get("processes") if isinstance(data, dict) else None
+                if isinstance(raw_procs, dict):
+                    procs = raw_procs
+                raw_meta = data.get("meta") if isinstance(data, dict) else None
+                if isinstance(raw_meta, dict):
+                    existing_meta = dict(raw_meta)
+            except Exception:
+                procs = {}
 
-    if bin_dir is not None:
-        for orphan_name in cleanup_orphaned_service_processes(bin_dir):
-            if orphan_name not in stopped:
-                stopped.append(orphan_name)
+        stopped: list[str] = []
+        remaining: dict[str, Any] = {}
+        for name in reversed(list(procs.keys())):
+            info = procs.get(name)
+            pid = info.get("pid") if isinstance(info, dict) else None
+            expected_ct = info.get("create_time") if isinstance(info, dict) else None
+            if _is_pid_running(pid, expected_create_time=expected_ct):
+                try:
+                    if terminate_process_tree(int(pid)):
+                        stopped.append(str(name))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired, OSError, ValueError):
+                    pass
+                if _is_pid_running(pid, expected_create_time=expected_ct):
+                    remaining[str(name)] = info
 
-    ports_to_wait: list[int] = []
-    for name in stopped:
-        ports_to_wait.extend(SERVICE_PORTS.get(name, ()))
-    if ports_to_wait:
-        wait_ports_released(ports_to_wait, timeout=3.0)
+        if bin_dir is not None:
+            for orphan_name in cleanup_orphaned_service_processes(bin_dir):
+                if orphan_name not in stopped:
+                    stopped.append(orphan_name)
 
-    if resolved_state.is_file() or stopped:
-        _write_bytes_atomic(resolved_state, b'{"processes": {}}\n')
-    return stopped
+        if remaining:
+            remaining = {
+                n: info
+                for n, info in remaining.items()
+                if isinstance(info, dict)
+                and _is_pid_running(info.get("pid"), expected_create_time=info.get("create_time"))
+            }
+
+        ports_to_wait: list[int] = []
+        for name in stopped:
+            ports_to_wait.extend(SERVICE_PORTS.get(name, ()))
+        if ports_to_wait:
+            wait_ports_released(ports_to_wait, timeout=3.0)
+
+        if resolved_state.is_file() or stopped:
+            if remaining:
+                payload: dict[str, Any] = {
+                    "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "processes": remaining,
+                }
+                if "sing-box" in remaining and existing_meta:
+                    payload["meta"] = existing_meta
+                _write_bytes_atomic(resolved_state, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+            else:
+                _write_bytes_atomic(resolved_state, b'{"processes": {}}\n')
+        return stopped
 
 
 SERVICE_PORTS: dict[str, tuple[int, ...]] = {
-    "sing-box": (2080, 19090),
+    "sing-box": (2080, 2081, 19090),
     "tg-ws-proxy": (10808,),
     "byedpi": (10809,),
     "xray": (18100,),
@@ -1370,6 +1438,50 @@ def is_local_port_busy(port: int, host: str = "127.0.0.1") -> bool:
         return True
     finally:
         sock.close()
+
+
+def pick_free_local_port(
+    preferred: int,
+    host: str = "127.0.0.1",
+    exclude: set[int] | None = None,
+) -> int:
+    """Return `preferred` if bindable, otherwise scan nearby ports or ask the OS for a free ephemeral port."""
+    used = set(exclude or ())
+    pref = int(preferred)
+    if pref > 0 and pref not in used and not is_local_port_busy(pref, host=host):
+        return pref
+    start = pref + 1 if pref > 0 else 10000
+    for cand in range(start, min(65535, start + 30)):
+        if cand not in used and not is_local_port_busy(cand, host=host):
+            return cand
+    for _ in range(8):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((host, 0))
+            port = int(sock.getsockname()[1])
+        finally:
+            sock.close()
+        if port > 0 and port not in used and not is_local_port_busy(port, host=host):
+            return port
+    return pref
+
+
+def pick_free_local_ports(
+    count: int,
+    base_port: int,
+    host: str = "127.0.0.1",
+    exclude: set[int] | None = None,
+) -> list[int]:
+    """Pick `count` distinct free local TCP ports starting near `base_port`."""
+    used = set(exclude or ())
+    picked: list[int] = []
+    for idx in range(max(0, int(count))):
+        p = pick_free_local_port(int(base_port) + idx, host=host, exclude=used)
+        used.add(p)
+        picked.append(p)
+    return picked
 
 
 def wait_ports_released(
@@ -1472,10 +1584,12 @@ def terminate_process_tree(
 def cleanup_orphaned_service_processes(
     bin_dir: str | Path,
     names: Sequence[str] | None = None,
+    *,
+    exclude_pids: set[int] | None = None,
 ) -> list[str]:
     """Terminate leftover netdoctor service processes (or venv child interpreters) scoped strictly to bin_dir."""
     bin_path = Path(bin_dir).resolve()
-    target_names = set(names) if names is not None else {"tg-ws-proxy", "sing-box", "winws2", "byedpi", "xray"}
+    target_names = set(names) if names is not None else {"tg-ws-proxy", "sing-box", "winws2", "winws2-tcp", "winws2-udp", "byedpi", "xray"}
 
     def _norm(p: str | Path) -> str:
         return os.path.normcase(os.path.normpath(str(p)))
@@ -1489,13 +1603,14 @@ def cleanup_orphaned_service_processes(
     xray_exe_norm = _norm((bin_path / "xray.exe").resolve())
 
     self_pid = os.getpid()
+    skip_pids = set(exclude_pids or ())
     matches: list[tuple[str, int]] = []
 
     for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
         try:
             info = proc.info if isinstance(proc.info, dict) else {}
             pid = int(info.get("pid") or 0)
-            if pid <= 0 or pid == self_pid:
+            if pid <= 0 or pid == self_pid or pid in skip_pids:
                 continue
             exe_raw = str(info.get("exe") or "").strip()
             exe_norm = _norm(exe_raw) if exe_raw else ""
@@ -1507,10 +1622,19 @@ def cleanup_orphaned_service_processes(
                 exe_norm == sb_exe_norm or (cmd_norms and cmd_norms[0] == sb_exe_norm)
             ):
                 svc_match = "sing-box"
-            elif "winws2" in target_names and (
+            elif any(w in target_names for w in ("winws2", "winws2-tcp", "winws2-udp")) and (
                 exe_norm == winws_exe_norm or (cmd_norms and cmd_norms[0] == winws_exe_norm)
             ):
-                svc_match = "winws2"
+                # Split winws2-tcp and winws2-udp share bin/winws2.exe; distinguish them by role flags
+                cmd_joined = " ".join(cmdline).lower()
+                if "--wf-udp-out" in cmd_joined or "winws2_udp_preset" in cmd_joined:
+                    detected_winws = "winws2-udp"
+                elif "--wf-raw-part" in cmd_joined or "--filter-tcp" in cmd_joined or "winws2_tcp_preset" in cmd_joined:
+                    detected_winws = "winws2-tcp"
+                else:
+                    detected_winws = "winws2"
+                if "winws2" in target_names or detected_winws in target_names:
+                    svc_match = detected_winws
             elif "byedpi" in target_names and (
                 exe_norm == ciadpi_exe_norm or (cmd_norms and cmd_norms[0] == ciadpi_exe_norm)
             ):
@@ -1540,6 +1664,70 @@ def cleanup_orphaned_service_processes(
                 cleaned.append(svc_name)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired, OSError):
             pass
+    return cleaned
+
+
+def _parse_sc_binary_path(qc_output: str) -> str:
+    for line in (qc_output or "").splitlines():
+        if "BINARY_PATH_NAME" in line and ":" in line:
+            val = line.split(":", 1)[1].strip().strip('"').strip("'")
+            if val.startswith("\\??\\"):
+                val = val[4:]
+            return val.strip()
+    return ""
+
+
+def _path_is_inside_dir(target: Path, parent: Path) -> bool:
+    try:
+        t_norm = Path(os.path.normcase(str(target.resolve())))
+        p_norm = Path(os.path.normcase(str(parent.resolve())))
+        return t_norm.is_relative_to(p_norm)
+    except (OSError, ValueError):
+        return False
+
+
+def cleanup_foreign_windivert_service(expected_bin_dir: str | Path) -> list[str]:
+    """Stop & delete stale WinDivert/WinDivert14 SCM services ONLY when their driver path is outside expected_bin_dir."""
+    if os.name != "nt" or not _is_admin():
+        return []
+    expected_root = Path(expected_bin_dir).resolve()
+    cleaned: list[str] = []
+    for svc_name in ("WinDivert", "WinDivert14"):
+        try:
+            qc = subprocess.run(
+                ["sc.exe", "qc", svc_name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3.0,
+                creationflags=_NO_WINDOW,
+            )
+        except (subprocess.SubprocessError, OSError):
+            continue
+        if qc.returncode != 0:
+            continue
+        raw_bin = _parse_sc_binary_path(qc.stdout)
+        if not raw_bin:
+            continue
+        if _path_is_inside_dir(Path(raw_bin), expected_root):
+            continue
+        for action in ("stop", "delete"):
+            try:
+                subprocess.run(
+                    ["sc.exe", action, svc_name],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3.0,
+                    creationflags=_NO_WINDOW,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
+        cleaned.append(svc_name)
     return cleaned
 
 
@@ -1585,6 +1773,136 @@ def validate_xray_config(bin_dir: str | Path, config_path: str | Path) -> tuple[
         return False, str(exc)
 
 
+class RestartStormError(RuntimeError):
+    """Raised when a supervised process hits the restart rate limit (storm protection)."""
+
+
+class _SafeWindowsRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler resilient to transient Windows read locks during rollover."""
+
+    def doRollover(self) -> None:  # noqa: N802
+        if self.stream:
+            try:
+                self.stream.flush()
+            except OSError:
+                pass
+            try:
+                self.stream.close()
+            except OSError:
+                pass
+            self.stream = None  # type: ignore[assignment]
+        try:
+            super().doRollover()
+        except PermissionError:
+            # If an external reader momentarily holds a read handle on Windows, truncate in-place instead of WinError 32
+            try:
+                with open(self.baseFilename, "r+b") as fp:
+                    fp.seek(0)
+                    fp.truncate(0)
+            except OSError:
+                pass
+            if not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    self.stream = None  # type: ignore[assignment]
+
+
+def _safe_prestart_rotate_log(log_path: Path, max_bytes: int = LOG_ROTATE_MAX_BYTES) -> None:
+    """Rotate/truncate a stopped process's log before opening it (never rename an open child handle)."""
+    if not log_path.is_file():
+        return
+    try:
+        prev_size = log_path.stat().st_size
+    except OSError:
+        return
+    if prev_size <= 0:
+        return
+    prev_path = log_path.with_name(f"{log_path.stem}.prev.log")
+    tail_keep = min(512 * 1024, max_bytes)
+    try:
+        if prev_size > max_bytes:
+            with log_path.open("rb") as src:
+                src.seek(max(0, prev_size - tail_keep))
+                _write_bytes_atomic(prev_path, src.read(tail_keep))
+        else:
+            shutil.copy2(log_path, prev_path)
+    except OSError:
+        pass
+    try:
+        with log_path.open("r+b") as fp:
+            fp.seek(0)
+            fp.truncate(0)
+    except OSError:
+        pass
+
+
+def _start_pipe_log_pump(
+    name: str,
+    pipe_stream: Any,
+    log_path: Path,
+    *,
+    max_bytes: int,
+    backup_count: int,
+) -> tuple[threading.Thread, _SafeWindowsRotatingFileHandler]:
+    """Drain child stdout/stderr PIPE in a lightweight thread via RotatingFileHandler."""
+    handler = _SafeWindowsRotatingFileHandler(
+        str(log_path),
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+        delay=False,
+    )
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    write_lock = threading.Lock()
+
+    def _emit_line(line_text: str) -> None:
+        rec = logging.LogRecord(
+            name=f"netdoctor.proc.{name}",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg=line_text,
+            args=(),
+            exc_info=None,
+        )
+        with write_lock:
+            handler.emit(rec)
+            if handler.stream is not None:
+                try:
+                    handler.stream.flush()
+                except OSError:
+                    pass
+
+    def _pump() -> None:
+        try:
+            while True:
+                raw_line = pipe_stream.readline()
+                if not raw_line:
+                    break
+                if isinstance(raw_line, bytes):
+                    text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                else:
+                    text = str(raw_line).rstrip("\r\n")
+                _emit_line(text)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe_stream.close()
+            except Exception:
+                pass
+            with write_lock:
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_pump, name=f"netdoc-log-{name}", daemon=True)
+    t.start()
+    return t, handler
+
+
 class ProcessSupervisor:
     """Manages external processes (winws2, sing-box, tg-ws-proxy) with log redirection, state persistence, and reverse teardown."""
 
@@ -1593,6 +1911,12 @@ class ProcessSupervisor:
         bin_dir: str | Path = DEFAULT_BIN_DIR,
         logs_dir: str | Path = Path("logs"),
         state_path: str | Path | None = None,
+        *,
+        restart_window_sec: float = 60.0,
+        max_restarts_in_window: int = 5,
+        storm_cooldown_sec: float = 30.0,
+        log_max_bytes: int = LOG_ROTATE_MAX_BYTES,
+        log_backup_count: int = LOG_ROTATE_BACKUP_COUNT,
     ) -> None:
         self.bin_dir = Path(bin_dir)
         self.logs_dir = Path(logs_dir)
@@ -1600,10 +1924,84 @@ class ProcessSupervisor:
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self._adopted: dict[str, dict[str, Any]] = {}
         self._log_files: dict[str, Any] = {}
+        self._log_pumps: dict[str, tuple[threading.Thread, _SafeWindowsRotatingFileHandler]] = {}
         self._cmds: dict[str, list[str]] = {}
         self._started_at: dict[str, str] = {}
         self._create_times: dict[str, float] = {}
         self._stopped_names: set[str] = set()
+        self._meta: dict[str, Any] = {}
+        self._lock = threading.RLock()
+        self._restart_window_sec = max(1.0, float(restart_window_sec))
+        self._max_restarts_in_window = max(1, int(max_restarts_in_window))
+        self._storm_cooldown_sec = max(1.0, float(storm_cooldown_sec))
+        self._log_max_bytes = max(1024, int(log_max_bytes))
+        self._log_backup_count = max(1, int(log_backup_count))
+        self._restart_timestamps: dict[str, deque[float]] = {}
+        self._restart_blocked_until: dict[str, float] = {}
+
+    def can_restart(self, name: str, *, now: float | None = None) -> tuple[bool, float]:
+        """Return (allowed, retry_after_sec) for per-service restart storm protection."""
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            blocked_until = self._restart_blocked_until.get(name, 0.0)
+            if cur < blocked_until:
+                return False, round(blocked_until - cur, 2)
+            hist = self._restart_timestamps.get(name)
+            if hist is not None:
+                cutoff = cur - self._restart_window_sec
+                while hist and hist[0] < cutoff:
+                    hist.popleft()
+                if len(hist) >= self._max_restarts_in_window:
+                    new_until = cur + self._storm_cooldown_sec
+                    self._restart_blocked_until[name] = new_until
+                    return False, round(self._storm_cooldown_sec, 2)
+            return True, 0.0
+
+    def _record_restart_attempt(self, name: str, *, now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            allowed, retry_after = self.can_restart(name, now=cur)
+            if not allowed:
+                raise RestartStormError(
+                    f"Restart storm protection active for '{name}': "
+                    f"exceeded {self._max_restarts_in_window} starts in {int(self._restart_window_sec)}s "
+                    f"(cooldown {retry_after:.1f}s)"
+                )
+            hist = self._restart_timestamps.setdefault(name, deque())
+            hist.append(cur)
+
+    def reset_restart_guard(self, name: str | None = None) -> None:
+        """Clear restart storm counters for one service or all services."""
+        with self._lock:
+            if name is None:
+                self._restart_timestamps.clear()
+                self._restart_blocked_until.clear()
+            else:
+                self._restart_timestamps.pop(name, None)
+                self._restart_blocked_until.pop(name, None)
+
+    def get_restart_guard_status(self, name: str) -> dict[str, Any]:
+        allowed, retry_after = self.can_restart(name)
+        with self._lock:
+            recent = len(self._restart_timestamps.get(name, ()))
+        return {
+            "name": name,
+            "allowed": allowed,
+            "retry_after_sec": retry_after,
+            "recent_starts": recent,
+            "max_restarts_in_window": self._max_restarts_in_window,
+            "window_sec": self._restart_window_sec,
+        }
+
+    def set_runtime_meta(self, meta: dict[str, Any]) -> None:
+        """Persist runtime metadata (Clash secret, RuleSet token, dynamic ports) alongside running processes."""
+        with self._lock, _STATE_LOCK:
+            self._meta.update({k: v for k, v in (meta or {}).items() if v is not None})
+            self._save_state()
+
+    def get_runtime_meta(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._meta)
 
     def _read_persisted_state_unlocked(self) -> dict[str, Any]:
         if not self.state_path.is_file():
@@ -1614,6 +2012,8 @@ class ProcessSupervisor:
         except Exception:
             self._adopted = {}
             return {}
+        if not self._meta and isinstance(data, dict) and isinstance(data.get("meta"), dict):
+            self._meta = dict(data["meta"])
         procs = data.get("processes") if isinstance(data, dict) else None
         if not isinstance(procs, dict):
             self._adopted = {}
@@ -1640,11 +2040,11 @@ class ProcessSupervisor:
 
     def adopt_persisted_state(self) -> dict[str, Any]:
         """Read supervisor_state.json and return still-running processes not currently managed or stopped."""
-        with _STATE_LOCK:
+        with self._lock, _STATE_LOCK:
             return self._read_persisted_state_unlocked()
 
     def _save_state(self) -> None:
-        with _STATE_LOCK:
+        with self._lock, _STATE_LOCK:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             merged_processes: dict[str, Any] = self._read_persisted_state_unlocked()
             for name, proc in self.processes.items():
@@ -1658,10 +2058,12 @@ class ProcessSupervisor:
                     if name in self._create_times:
                         entry["create_time"] = self._create_times[name]
                     merged_processes[name] = entry
-            payload = {
+            payload: dict[str, Any] = {
                 "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "processes": merged_processes,
             }
+            if self._meta:
+                payload["meta"] = dict(self._meta)
             _write_bytes_atomic(self.state_path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
 
     def start_process(
@@ -1671,6 +2073,7 @@ class ProcessSupervisor:
         cwd: Path | None = None,
         *,
         skip_stop: bool = False,
+        bypass_storm_guard: bool = False,
     ) -> subprocess.Popen[bytes]:
         if not cmd:
             raise ValueError(f"Empty command for process '{name}'")
@@ -1680,212 +2083,367 @@ class ProcessSupervisor:
             if not exe_path.is_file() and shutil.which(exe) is None:
                 raise FileNotFoundError(f"Executable not found for '{name}': {exe}")
 
-        if name == "winws2":
-            _sync_blockcheck_fake_bins(
-                Path(cwd) if cwd is not None else (exe_path.parent if exe_path.parent != Path(".") else self.bin_dir)
-            )
+        with self._lock:
+            if not bypass_storm_guard:
+                self._record_restart_attempt(name)
+            is_winws = name in ("winws2", "winws2-tcp", "winws2-udp")
+            if is_winws:
+                winws_cwd = Path(cwd) if cwd is not None else (exe_path.parent if exe_path.parent != Path(".") else self.bin_dir)
+                _sync_blockcheck_fake_bins(winws_cwd)
 
-        if not skip_stop:
-            was_running = (name in self.processes and self.processes[name].poll() is None) or (
-                name in self._adopted
-                and _is_pid_running(
-                    self._adopted[name].get("pid"),
-                    expected_create_time=self._adopted[name].get("create_time"),
+            if not skip_stop:
+                was_running = (name in self.processes and self.processes[name].poll() is None) or (
+                    name in self._adopted
+                    and _is_pid_running(
+                        self._adopted[name].get("pid"),
+                        expected_create_time=self._adopted[name].get("create_time"),
+                    )
                 )
-            )
-            if not was_running:
-                persisted = inspect_supervisor_state(state_path=self.state_path)
-                was_running = bool((persisted.get(name) or {}).get("running"))
-            self.stop_process(name)
-            if was_running and name == "winws2":
-                # Allow WinDivert64.sys kernel driver to finish releasing the filter handle cleanly
-                time.sleep(0.35)
-            elif was_running and name == "sing-box":
-                # Allow Wintun adapter teardown to settle before re-creating netdoctor-tun
-                time.sleep(0.25)
+                if not was_running:
+                    persisted = inspect_supervisor_state(state_path=self.state_path)
+                    was_running = bool((persisted.get(name) or {}).get("running"))
+                self.stop_process(name)
+                if was_running and is_winws:
+                    # Allow WinDivert64.sys kernel driver to finish releasing the filter handle cleanly
+                    time.sleep(0.5)
+                elif was_running and name == "sing-box":
+                    # Allow Wintun adapter teardown to settle before re-creating netdoctor-tun
+                    time.sleep(0.25)
 
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
-        log_path = self.logs_dir / f"{name}.log"
-        # Preserve previous non-empty log into <name>.prev.log (capped for multi-MB logs) so crash output is kept fast
-        try:
-            if log_path.is_file():
-                prev_size = log_path.stat().st_size
-                prev_path = self.logs_dir / f"{name}.prev.log"
-                if prev_size > 2 * 1024 * 1024:
-                    tail_keep = 512 * 1024
-                    with log_path.open("rb") as src:
-                        src.seek(max(0, prev_size - tail_keep))
-                        _write_bytes_atomic(prev_path, src.read(tail_keep))
-                elif prev_size > 0:
-                    shutil.copy2(log_path, prev_path)
-        except OSError:
-            pass
-        log_fp = open(log_path, "wb", buffering=0)
-        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | _NO_WINDOW
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(cwd or self.bin_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-                creationflags=flags,
-            )
-        except Exception:
-            log_fp.close()
-            raise
+            prev_fp = self._log_files.pop(name, None)
+            if prev_fp is not None:
+                try:
+                    prev_fp.close()
+                except OSError:
+                    pass
+            prev_pump = self._log_pumps.pop(name, None)
+            if prev_pump is not None:
+                prev_thread, prev_handler = prev_pump
+                prev_thread.join(timeout=0.5)
+                try:
+                    prev_handler.close()
+                except Exception:
+                    pass
 
-        self._stopped_names.discard(name)
-        self.processes[name] = proc
-        self._log_files[name] = log_fp
-        self._cmds[name] = list(cmd)
-        self._started_at[name] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        try:
-            self._create_times[name] = round(float(psutil.Process(proc.pid).create_time()), 2)
-        except (psutil.Error, OSError):
-            self._create_times.pop(name, None)
-        self._save_state()
-        return proc
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path = self.logs_dir / f"{name}.log"
+            # Pre-start safe rotation/truncation before opening RotatingFileHandler (no os.rename on open child handle)
+            _safe_prestart_rotate_log(log_path, max_bytes=self._log_max_bytes)
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | _NO_WINDOW
+
+            def _spawn_with_pump() -> tuple[subprocess.Popen[bytes], int]:
+                try:
+                    pre_sz = log_path.stat().st_size if log_path.is_file() else 0
+                except OSError:
+                    pre_sz = 0
+                p = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd or self.bin_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags,
+                )
+                self._stopped_names.discard(name)
+                self.processes[name] = p
+                p_stdout = getattr(p, "stdout", None)
+                if p_stdout is not None:
+                    try:
+                        pump_thread, rot_handler = _start_pipe_log_pump(
+                            name,
+                            p_stdout,
+                            log_path,
+                            max_bytes=self._log_max_bytes,
+                            backup_count=self._log_backup_count,
+                        )
+                        self._log_pumps[name] = (pump_thread, rot_handler)
+                        self._log_files[name] = rot_handler
+                    except OSError:
+                        pass
+                return p, pre_sz
+
+            def _read_chunk(offset: int) -> str:
+                if not log_path.is_file():
+                    return ""
+                try:
+                    cur_sz = log_path.stat().st_size
+                    start = offset if cur_sz >= offset else 0
+                    with log_path.open("rb") as lf:
+                        lf.seek(start)
+                        return lf.read(max(0, cur_sz - start)).decode("utf-8", errors="replace")
+                except OSError:
+                    return ""
+
+            if is_winws:
+                init_wait = _WINDIVERT_INIT_WAIT
+                with _WINDIVERT_OPEN_LOCK:
+                    for attempt in range(len(_WINDIVERT_RETRY_BACKOFFS) + 1):
+                        proc, pre_sz = _spawn_with_pump()
+                        deadline = time.monotonic() + init_wait
+                        while time.monotonic() < deadline:
+                            if proc.poll() is not None:
+                                break
+                            chunk_low = _read_chunk(pre_sz).lower()
+                            if "windivert initialized" in chunk_low or "capture is started" in chunk_low:
+                                break
+                            time.sleep(0.05)
+                        if proc.poll() is None:
+                            break
+                        # Wait briefly for pipe pump to flush exit reason before checking ERROR_DEV_NOT_EXIST
+                        pump_pair = self._log_pumps.get(name)
+                        if pump_pair is not None:
+                            pump_pair[0].join(timeout=0.25)
+                        if (
+                            attempt < len(_WINDIVERT_RETRY_BACKOFFS)
+                            and _is_windivert_dev_not_exist(_read_chunk(pre_sz))
+                        ):
+                            old_fp = self._log_files.pop(name, None)
+                            if old_fp is not None:
+                                try:
+                                    old_fp.close()
+                                except OSError:
+                                    pass
+                            old_pump = self._log_pumps.pop(name, None)
+                            if old_pump is not None:
+                                try:
+                                    old_pump[0].join(timeout=0.5)
+                                except Exception:
+                                    pass
+                                try:
+                                    old_pump[1].close()
+                                except Exception:
+                                    pass
+                            time.sleep(_WINDIVERT_RETRY_BACKOFFS[attempt])
+                            continue
+                        break
+            else:
+                proc, _ = _spawn_with_pump()
+            self._cmds[name] = list(cmd)
+            self._started_at[name] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            try:
+                self._create_times[name] = round(float(psutil.Process(proc.pid).create_time()), 2)
+            except (psutil.Error, OSError):
+                self._create_times.pop(name, None)
+            self._save_state()
+            return proc
 
     def stop_process(self, name: str) -> None:
-        self._stopped_names.add(name)
-        proc = self.processes.pop(name, None)
-        adopted_info = self._adopted.pop(name, None)
-        log_fp = self._log_files.pop(name, None)
-        self._cmds.pop(name, None)
-        self._started_at.pop(name, None)
-        self._create_times.pop(name, None)
-
-        target_pid: int | None = None
-        if proc is not None and proc.poll() is None:
-            target_pid = proc.pid
-        elif adopted_info and _is_pid_running(
-            adopted_info.get("pid"),
-            expected_create_time=adopted_info.get("create_time"),
-        ):
-            target_pid = int(adopted_info["pid"])
-        elif self.state_path.is_file():
+        with self._lock:
+            self._stopped_names.add(name)
             try:
-                data = json.loads(self.state_path.read_text(encoding="utf-8"))
-                st_entry = (data.get("processes") or {}).get(name) if isinstance(data, dict) else None
-                if isinstance(st_entry, dict) and _is_pid_running(
-                    st_entry.get("pid"),
-                    expected_create_time=st_entry.get("create_time"),
+                proc = self.processes.pop(name, None)
+                adopted_info = self._adopted.pop(name, None)
+                log_fp = self._log_files.pop(name, None)
+                log_pump = self._log_pumps.pop(name, None)
+                self._cmds.pop(name, None)
+                self._started_at.pop(name, None)
+                self._create_times.pop(name, None)
+
+                target_pid: int | None = None
+                if proc is not None and proc.poll() is None:
+                    target_pid = proc.pid
+                elif adopted_info and _is_pid_running(
+                    adopted_info.get("pid"),
+                    expected_create_time=adopted_info.get("create_time"),
                 ):
-                    target_pid = int(st_entry["pid"])
-            except Exception:
-                pass
+                    target_pid = int(adopted_info["pid"])
+                elif self.state_path.is_file():
+                    try:
+                        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                        st_entry = (data.get("processes") or {}).get(name) if isinstance(data, dict) else None
+                        if isinstance(st_entry, dict) and _is_pid_running(
+                            st_entry.get("pid"),
+                            expected_create_time=st_entry.get("create_time"),
+                        ):
+                            target_pid = int(st_entry["pid"])
+                    except Exception:
+                        pass
 
-        # Snapshot child PIDs (e.g. Windows venv pythonw.exe -> Python312\pythonw.exe) BEFORE signalling parent
-        child_pids: list[int] = []
-        if target_pid is not None:
-            try:
-                child_pids = [c.pid for c in psutil.Process(target_pid).children(recursive=True)]
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error, OSError):
-                child_pids = []
+                # Snapshot child PIDs (e.g. Windows venv pythonw.exe -> Python312\pythonw.exe) BEFORE signalling parent
+                child_pids: list[int] = []
+                if target_pid is not None:
+                    try:
+                        child_pids = [c.pid for c in psutil.Process(target_pid).children(recursive=True)]
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error, OSError):
+                        child_pids = []
 
-        # Skip CTRL_BREAK_EVENT on Windows: fails with WinError 6 / CPython 3.12 SystemError under pythonw.exe and cannot reach CREATE_NO_WINDOW children
-        if os.name != "nt" and proc is not None and proc.poll() is None:
-            try:
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=0.6)
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                pass
+                # Skip CTRL_BREAK_EVENT on Windows: fails with WinError 6 / CPython 3.12 SystemError under pythonw.exe and cannot reach CREATE_NO_WINDOW children
+                if os.name != "nt" and proc is not None and proc.poll() is None:
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                        proc.wait(timeout=0.6)
+                    except (subprocess.TimeoutExpired, OSError, ValueError):
+                        pass
 
-        if target_pid is not None:
-            terminate_process_tree(target_pid, extra_pids=child_pids)
+                if target_pid is not None:
+                    terminate_process_tree(target_pid, extra_pids=child_pids)
 
-        if proc is not None:
-            try:
-                proc.wait(timeout=0.5)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
 
-        cleanup_orphaned_service_processes(self.bin_dir, names=(name,))
+                live_other_pids: set[int] = {
+                    int(other_proc.pid)
+                    for k, other_proc in self.processes.items()
+                    if k != name and other_proc is not None and other_proc.poll() is None
+                }
+                for k, a_info in self._adopted.items():
+                    if k != name and isinstance(a_info, dict) and _is_pid_running(
+                        a_info.get("pid"),
+                        expected_create_time=a_info.get("create_time"),
+                    ):
+                        live_other_pids.add(int(a_info["pid"]))
 
-        if log_fp is not None:
-            try:
-                log_fp.close()
-            except OSError:
-                pass
+                cleanup_orphaned_service_processes(self.bin_dir, names=(name,), exclude_pids=live_other_pids)
 
-        ports = SERVICE_PORTS.get(name, ())
-        if ports:
-            wait_ports_released(ports, timeout=2.5)
+                if proc is not None and getattr(proc, "stdout", None) is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                if log_pump is not None:
+                    pump_thread, rot_handler = log_pump
+                    pump_thread.join(timeout=0.5)
+                    try:
+                        rot_handler.close()
+                    except Exception:
+                        pass
+                elif log_fp is not None:
+                    try:
+                        log_fp.close()
+                    except OSError:
+                        pass
 
-        self._save_state()
+                ports: list[int] = list(SERVICE_PORTS.get(name, ()))
+                if name == "sing-box":
+                    for k in ("mixed_port", "vpn_probe_port", "clash_port"):
+                        v = self._meta.get(k)
+                        if isinstance(v, int) and v > 0 and v not in ports:
+                            ports.append(v)
+                elif name == "byedpi":
+                    v = self._meta.get("byedpi_port")
+                    if isinstance(v, int) and v > 0 and v not in ports:
+                        ports.append(v)
+                elif name == "tg-ws-proxy":
+                    v = self._meta.get("tg_ws_port")
+                    if isinstance(v, int) and v > 0 and v not in ports:
+                        ports.append(v)
+                elif name == "xray":
+                    for v in (self._meta.get("xray_ports") or ()):
+                        if isinstance(v, int) and v > 0 and v not in ports:
+                            ports.append(v)
+                if ports:
+                    wait_ports_released(ports, timeout=2.5)
+
+                self._save_state()
+            finally:
+                # Only suppress re-adoption during stop+save; allow adopting future external CLI launches.
+                self._stopped_names.discard(name)
 
     def stop_all(self) -> None:
-        names = list(reversed(list(dict.fromkeys([*self._adopted.keys(), *self.processes.keys()]))))
-        for name in names:
-            self.stop_process(name)
-        self._save_state()
+        with self._lock:
+            names = list(reversed(list(dict.fromkeys([*self._adopted.keys(), *self.processes.keys()]))))
+            for name in names:
+                self.stop_process(name)
+            self.reset_restart_guard()
+            self._save_state()
 
     def start_stack(
         self,
         specs: list[tuple[str, list[str]] | tuple[str, list[str], Path | None]],
-        startup_wait: float = 0.35,
+        startup_wait: float = 0.85,
         *,
         skip_stop: bool = False,
     ) -> dict[str, subprocess.Popen[bytes]]:
-        """Start a stack of services, rolling back all started processes if any crashes."""
-        started: list[tuple[str, subprocess.Popen[bytes]]] = []
-        for spec in specs:
-            if len(spec) == 2:
-                name, cmd = spec
-                cwd = None
-            else:
-                name, cmd, cwd = spec
-            try:
-                proc = self.start_process(name, cmd, cwd=cwd, skip_stop=skip_stop)
-            except Exception:
-                self.stop_all()
-                raise
-            started.append((name, proc))
+        """Start a stack of services, rolling back started processes if any crashes."""
+        with self._lock:
+            started: list[tuple[str, subprocess.Popen[bytes]]] = []
 
-        def _abort_if_exited() -> None:
-            for svc_name, proc in started:
-                rc = proc.poll()
-                if rc is not None:
-                    log_path = self.logs_dir / f"{svc_name}.log"
+            def _rollback() -> None:
+                if skip_stop:
+                    for svc_name, _proc in reversed(started):
+                        self.stop_process(svc_name)
+                else:
                     self.stop_all()
-                    detail = ""
-                    try:
-                        if log_path.is_file():
-                            lines = [
-                                ln.strip()
-                                for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                                if ln.strip()
-                            ]
-                            if lines:
-                                detail = f": {lines[-1][:180]}"
-                    except OSError:
-                        pass
-                    raise RuntimeError(f"Service '{svc_name}' exited prematurely on startup with code {rc}{detail}")
 
-        _abort_if_exited()
-        if startup_wait > 0 and started:
-            deadline = time.monotonic() + float(startup_wait)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.05, remaining))
-                _abort_if_exited()
+            for spec in specs:
+                if len(spec) == 2:
+                    name, cmd = spec
+                    cwd = None
+                else:
+                    name, cmd, cwd = spec
+                try:
+                    proc = self.start_process(name, cmd, cwd=cwd, skip_stop=skip_stop)
+                except Exception:
+                    _rollback()
+                    raise
+                started.append((name, proc))
+
+            def _abort_if_exited() -> None:
+                for svc_name, proc in started:
+                    rc = proc.poll()
+                    if rc is not None:
+                        log_path = self.logs_dir / f"{svc_name}.log"
+                        _rollback()
+                        detail = ""
+                        try:
+                            if log_path.is_file():
+                                lines = [
+                                    ln.strip()
+                                    for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                                    if ln.strip()
+                                ]
+                                if lines:
+                                    detail = f": {lines[-1][:180]}"
+                        except OSError:
+                            pass
+                        raise RuntimeError(f"Service '{svc_name}' exited prematurely on startup with code {rc}{detail}")
+
             _abort_if_exited()
-        return dict(self.processes)
+            if startup_wait > 0 and started:
+                deadline = time.monotonic() + float(startup_wait)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+                    _abort_if_exited()
+                _abort_if_exited()
+            return dict(self.processes)
 
-    def reload_process(self, name: str, cmd: list[str], cwd: Path | None = None) -> subprocess.Popen[bytes]:
+    def reload_process(
+        self,
+        name: str,
+        cmd: list[str],
+        cwd: Path | None = None,
+        *,
+        bypass_storm_guard: bool = False,
+    ) -> subprocess.Popen[bytes]:
         """Atomically stop an existing process and start the updated one."""
-        return self.start_process(name, cmd, cwd=cwd)
+        with self._lock:
+            return self.start_process(name, cmd, cwd=cwd, bypass_storm_guard=bypass_storm_guard)
 
     def status(self) -> dict[str, dict[str, Any]]:
-        report: dict[str, dict[str, Any]] = {}
-        for name, proc in self.processes.items():
-            code = proc.poll()
-            report[name] = {
-                "pid": proc.pid,
-                "running": code is None,
-                "exit_code": code,
-            }
-        return report
+        with self._lock:
+            report: dict[str, dict[str, Any]] = {}
+            for name, info in self._adopted.items():
+                if name in self.processes:
+                    continue
+                pid = info.get("pid") if isinstance(info, dict) else None
+                expected_ct = info.get("create_time") if isinstance(info, dict) else None
+                if _is_pid_running(pid, expected_create_time=expected_ct):
+                    report[name] = {
+                        "pid": pid,
+                        "running": True,
+                        "exit_code": None,
+                    }
+            for name, proc in self.processes.items():
+                code = proc.poll()
+                report[name] = {
+                    "pid": proc.pid,
+                    "running": code is None,
+                    "exit_code": code,
+                }
+            return report

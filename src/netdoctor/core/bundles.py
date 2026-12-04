@@ -10,10 +10,13 @@ import psutil
 import yaml
 from pydantic import BaseModel, Field
 
-BUNDLE_MODES: tuple[str, ...] = ("direct_clean", "direct_dpi", "vpn")
+from netdoctor.paths import resolve_workspace_root
+
+BUNDLE_MODES: tuple[str, ...] = ("direct_clean", "direct_dpi", "vpn", "tcp_vpn_udp_direct")
 CLOUD_GAMING_BEACONS: tuple[str, ...] = ("aws.amazon.com", "cloudflare.com", "ovh.com")
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_CANDIDATE_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "configs").is_dir() else resolve_workspace_root()
 DEFAULT_BUNDLES_PATH = (
     (_REPO_ROOT / "configs" / "bundles.yaml")
     if (_REPO_ROOT / "configs" / "bundles.yaml").is_file()
@@ -145,9 +148,11 @@ def expand_running_bundle_processes(bundles: list[AppBundle]) -> dict[str, dict[
         for p in b.processes:
             proc_to_bundle.setdefault(p.lower(), b)
 
+    has_path_patterns = any(b.path_patterns for b in bundles)
+    attrs = ["pid", "ppid", "name", "exe"] if has_path_patterns else ["pid", "ppid", "name"]
     pid_info: dict[int, tuple[int, str, str]] = {}
     try:
-        for proc in psutil.process_iter(["pid", "ppid", "name", "exe"]):
+        for proc in psutil.process_iter(attrs):
             info = proc.info
             pid = int(info.get("pid") or 0)
             if pid <= 0:
@@ -155,6 +160,13 @@ def expand_running_bundle_processes(bundles: list[AppBundle]) -> dict[str, dict[
             ppid = int(info.get("ppid") or 0)
             name = str(info.get("name") or "").strip()
             exe = str(info.get("exe") or "").strip()
+            if not exe and name:
+                matched_b = proc_to_bundle.get(name.lower())
+                if matched_b is not None and matched_b.coupling == "tight" and callable(getattr(proc, "exe", None)):
+                    try:
+                        exe = str(proc.exe() or "").strip()
+                    except (psutil.Error, OSError):
+                        exe = ""
             if name:
                 pid_info[pid] = (ppid, name, exe)
     except Exception:
@@ -259,14 +271,19 @@ def compile_bundle_rules(
     vpn_procs: list[str] = []
     vpn_regex: list[str] = []
     vpn_domains: list[str] = []
+    tcp_vpn_procs: list[str] = []
+    tcp_vpn_regex: list[str] = []
+    tcp_vpn_domains: list[str] = []
     pass_domains: list[str] = []
     dpi_auth_domains: list[str] = []
     enable_game_udp_dpi = False
 
     seen_dp: set[str] = set()
     seen_vp: set[str] = set()
+    seen_tvp: set[str] = set()
     seen_dd: set[str] = set()
     seen_vd: set[str] = set()
+    seen_tvd: set[str] = set()
     seen_pass: set[str] = set()
     seen_dpi_auth: set[str] = set()
 
@@ -298,6 +315,18 @@ def compile_bundle_rules(
                 if dom not in seen_vd:
                     seen_vd.add(dom)
                     vpn_domains.append(dom)
+        elif mode == "tcp_vpn_udp_direct":
+            for p in all_procs:
+                if p.lower() not in seen_tvp:
+                    seen_tvp.add(p.lower())
+                    tcp_vpn_procs.append(p)
+            for rx in all_regex:
+                if rx not in tcp_vpn_regex:
+                    tcp_vpn_regex.append(rx)
+            for dom in b.auth_domains:
+                if dom not in seen_tvd:
+                    seen_tvd.add(dom)
+                    tcp_vpn_domains.append(dom)
         else:
             for p in all_procs:
                 if p.lower() not in seen_dp:
@@ -330,6 +359,9 @@ def compile_bundle_rules(
         "vpn_processes": vpn_procs,
         "vpn_path_regexes": vpn_regex,
         "vpn_domains": vpn_domains,
+        "tcp_vpn_processes": tcp_vpn_procs,
+        "tcp_vpn_path_regexes": tcp_vpn_regex,
+        "tcp_vpn_domains": tcp_vpn_domains,
         "pass_domains": pass_domains,
         "dpi_auth_domains": dpi_auth_domains,
         "enable_game_udp_dpi": enable_game_udp_dpi,

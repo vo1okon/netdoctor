@@ -165,6 +165,12 @@ bundles:
     processes:
       - Minecraft.exe
       - MinecraftLauncher.exe
+      - "Modrinth App.exe"
+      - PrismLauncher.exe
+      - MultiMC.exe
+      - "Lunar Client.exe"
+      - "Badlion Client.exe"
+      - TLauncher.exe
       - javaw.exe
       - java.exe
     auth_domains:

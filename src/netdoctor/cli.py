@@ -26,6 +26,7 @@ from netdoctor.core.engine import NetdoctorEngine, elevate_gui, launch_gui_detac
 from netdoctor.dynamics import run_canary_cycle
 from netdoctor.gui import _has_console_window, launch_gui
 from netdoctor.models import Protocol, VerdictClass, VpnNode
+from netdoctor.paths import resolve_app_paths
 from netdoctor.orchestrators import (
     DnsLayerOrchestrator,
     VpnLayerOrchestrator,
@@ -272,6 +273,13 @@ def _resolve_winws2_live_args(
                 resolved_args.append(f"{head}:@{to_cygwin_safe_path(bp, base_dir=bin_path)}")
             else:
                 resolved_args.append(tok)
+        elif tok.startswith("--wf-raw-part=@"):
+            raw_ref = tok[len("--wf-raw-part=@") :]
+            bp = Path(raw_ref)
+            if bp.is_absolute() and bp.exists():
+                resolved_args.append(f"--wf-raw-part=@{to_cygwin_safe_path(bp, base_dir=bin_path)}")
+            else:
+                resolved_args.append(tok)
         else:
             resolved_args.append(tok)
     return resolved_args
@@ -325,156 +333,205 @@ def cmd_apply(
         bin_dir=bin_dir,
         logs_dir=logs_dir,
     )
-    try:
-        applied = backend.trigger_apply_configs(iface=iface, strategy_filter=profile)
-    except KeyError:
-        console.print(f"[red]Unknown strategy profile: {profile}[/red]")
-        raise typer.Exit(code=1)
-
-    winws_args = list(applied["winws2_args"])
-    hostlists_cnt = int(applied["hostlists_count"])
-    vpn_nodes_cnt = int(applied["vpn_nodes_count"])
-    xray_bridge_cnt = int(applied.get("xray_bridge_count") or 0)
-    xray_file = Path(str(applied["xray_config"])) if applied.get("xray_config") else None
     st_flags = Storage(db_path)
     try:
         stack_mode = st_flags.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
         byedpi_fallback = st_flags.get_setting("byedpi_fallback", "0") == "1"
+        winws2_debug_log = st_flags.get_setting("winws2_debug_log", "0") == "1"
         telegram_mode = backend.get_telegram_mode(st_flags)
         tg_secret = backend.get_tg_ws_secret(st_flags)
     finally:
         st_flags.close()
 
-    console.print(f"[green]Generated winws2 preset:[/green] {winws_preset_file} ({hostlists_cnt} hostlists)")
-    console.print(f"[green]Generated sing-box config:[/green] {singbox_file} ({vpn_nodes_cnt} VPN nodes in urltest)")
-
-    if no_start:
-        return
-
-    if not _is_admin():
-        console.print(
-            "[red]Error: Administrator privileges required (UAC elevation / WinError 740) "
-            "to start live TUN and WinDivert processes. Use --no-start to only generate configs.[/red]"
-        )
-        raise typer.Exit(code=1)
-
-    stop_persisted_supervisor(logs_dir=Path(logs_dir))
-
-    if not force and detect_bypass_active():
-        console.print(
-            "[red]Error: Conflicting host bypass/VPN is already active. Stop it first or pass --force.[/red]"
-        )
-        raise typer.Exit(code=1)
-
-    bin_path = Path(bin_dir).resolve()
-    lists_path = Path(lists_dir).resolve()
-    logs_path = Path(logs_dir).resolve()
-
-    winws2_exe = bin_path / "winws2.exe"
-    singbox_exe = bin_path / "sing-box.exe"
-    if not winws2_exe.is_file() or not singbox_exe.is_file():
-        console.print(f"[yellow]Missing binaries in {bin_path} — downloading dependencies automatically...[/yellow]")
-        try:
-            asyncio.run(fetch_all_bins(bin_path, lists_path))
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Failed to auto-fetch required binaries: {exc}[/red]")
-            raise typer.Exit(code=1) from exc
-        if not winws2_exe.is_file() or not singbox_exe.is_file():
-            console.print(f"[red]Missing required binaries in {bin_path} after auto-fetch.[/red]")
-            raise typer.Exit(code=1)
-
-    specs: list[tuple[str, list[str], Path | None]] = []
-
-    if profile is None or telegram_mode == "mtproto":
-        tg_script = bin_path / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
-        tg_exe = bin_path / "tg-ws-proxy" / "TgWsProxy_windows.exe"
-        if telegram_mode == "mtproto" and tg_script.is_file():
-            specs.append(
-                (
-                    "tg-ws-proxy",
-                    [
-                        sys.executable,
-                        "-u",
-                        str(tg_script),
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        "10808",
-                        "--secret",
-                        tg_secret,
-                    ],
-                    tg_script.parent.parent,
-                )
-            )
-        elif telegram_mode == "mtproto" and tg_exe.is_file():
-            specs.append(("tg-ws-proxy", [str(tg_exe)], tg_exe.parent))
-
-    ciadpi_exe = bin_path / "ciadpi.exe"
-    if byedpi_fallback and ciadpi_exe.is_file():
-        specs.append(
-            (
-                "byedpi",
-                [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", "10809", "--disorder", "1", "--tlsrec", "1+s"],
-                bin_path,
-            )
-        )
-
-    live_winws_args = _resolve_winws2_live_args(winws_args, lists_path, bin_path=bin_path)
-    specs.append(
-        (
-            "winws2",
-            build_winws2_launch_cmd(winws2_exe, live_winws_args, configs_dir=cfg_path, bin_path=bin_path),
-            bin_path,
-        )
-    )
-    if stack_mode != "dpi_only":
-        xray_exe = bin_path / "xray.exe"
-        if xray_bridge_cnt > 0 and xray_exe.is_file() and xray_file is not None and xray_file.is_file():
-            specs.append(("xray", [str(xray_exe), "run", "-c", str(xray_file.resolve())], bin_path))
-        specs.append(("sing-box", [str(singbox_exe), "run", "-c", str(singbox_file.resolve())], bin_path))
-
-    sup = ProcessSupervisor(bin_dir=bin_path, logs_dir=logs_path)
-    stop_requested = False
-
-    def _handle_sig(_signum: int, _frame: object) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    prev_handlers: list[tuple[int, object]] = []
-    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            try:
-                prev_handlers.append((sig, signal.getsignal(sig)))
-                signal.signal(sig, _handle_sig)
-            except (ValueError, OSError):
-                pass
+    ruleset_started = False
+    if not no_start and stack_mode != "dpi_only":
+        backend.ruleset_server.start()
+        ruleset_started = True
 
     try:
-        sup.start_stack(specs, startup_wait=0.5)
-        console.print("[bold green]Stage 1 stack started:[/bold green] " + ", ".join(s[0] for s in specs))
-        started_at = time.monotonic()
-        while not stop_requested:
-            if duration > 0 and (time.monotonic() - started_at) >= duration:
-                break
-            st = sup.status()
-            exited = [name for name, info in st.items() if not info["running"]]
-            if exited:
-                console.print(f"[red]Service(s) exited unexpectedly: {', '.join(exited)}[/red]")
-                raise typer.Exit(code=1)
-            time.sleep(0.25)
-    finally:
-        sup.stop_all()
-        for sig, prev in prev_handlers:
+        try:
+            applied = backend.trigger_apply_configs(iface=iface, strategy_filter=profile)
+        except KeyError:
+            console.print(f"[red]Unknown strategy profile: {profile}[/red]")
+            raise typer.Exit(code=1)
+
+        winws_args = list(applied.get("winws2_args") or [])
+        winws_tcp_args = applied.get("winws2_tcp_args")
+        winws_udp_args = applied.get("winws2_udp_args")
+        hostlists_cnt = int(applied["hostlists_count"])
+        vpn_nodes_cnt = int(applied["vpn_nodes_count"])
+        xray_bridge_cnt = int(applied.get("xray_bridge_count") or 0)
+        xray_file = Path(str(applied["xray_config"])) if applied.get("xray_config") else None
+
+        preset_label = applied.get("winws2_preset") or winws_preset_file
+        console.print(f"[green]Generated winws2 preset:[/green] {preset_label} ({hostlists_cnt} hostlists)")
+        console.print(f"[green]Generated sing-box config:[/green] {singbox_file} ({vpn_nodes_cnt} VPN nodes in urltest)")
+
+        if no_start:
+            return
+
+        if not _is_admin():
+            console.print(
+                "[red]Error: Administrator privileges required (UAC elevation / WinError 740) "
+                "to start live TUN and WinDivert processes. Use --no-start to only generate configs.[/red]"
+            )
+            raise typer.Exit(code=1)
+
+        bin_path = Path(bin_dir).resolve()
+        lists_path = Path(lists_dir).resolve()
+        logs_path = Path(logs_dir).resolve()
+
+        stop_persisted_supervisor(logs_dir=Path(logs_dir), bin_dir=bin_path)
+
+        if not force and detect_bypass_active():
+            console.print(
+                "[red]Error: Conflicting host bypass/VPN is already active. Stop it first or pass --force.[/red]"
+            )
+            raise typer.Exit(code=1)
+
+        winws2_exe = bin_path / "winws2.exe"
+        singbox_exe = bin_path / "sing-box.exe"
+        missing_core = not winws2_exe.is_file() or (stack_mode != "dpi_only" and not singbox_exe.is_file())
+        if missing_core:
+            console.print(f"[yellow]Missing binaries in {bin_path} — downloading dependencies automatically...[/yellow]")
             try:
-                signal.signal(sig, prev)  # type: ignore[arg-type]
-            except (ValueError, OSError):
-                pass
+                asyncio.run(fetch_all_bins(bin_path, lists_path))
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[red]Failed to auto-fetch required binaries: {exc}[/red]")
+                raise typer.Exit(code=1) from exc
+            if not winws2_exe.is_file() or (stack_mode != "dpi_only" and not singbox_exe.is_file()):
+                console.print(f"[red]Missing required binaries in {bin_path} after auto-fetch.[/red]")
+                raise typer.Exit(code=1)
+
+        if stack_mode != "dpi_only" and not applied.get("singbox_valid", True):
+            console.print(f"[red]Invalid sing-box.json: {applied.get('singbox_check_error')}[/red]")
+            raise typer.Exit(code=1)
+
+        specs: list[tuple[str, list[str], Path | None]] = []
+
+        if profile is None or telegram_mode == "mtproto":
+            tg_script = bin_path / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
+            tg_exe = bin_path / "tg-ws-proxy" / "TgWsProxy_windows.exe"
+            if telegram_mode == "mtproto" and tg_script.is_file():
+                specs.append(
+                    (
+                        "tg-ws-proxy",
+                        [
+                            sys.executable,
+                            "-u",
+                            str(tg_script),
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            "10808",
+                            "--secret",
+                            tg_secret,
+                        ],
+                        tg_script.parent.parent,
+                    )
+                )
+            elif telegram_mode == "mtproto" and tg_exe.is_file():
+                specs.append(("tg-ws-proxy", [str(tg_exe)], tg_exe.parent))
+
+        ciadpi_exe = bin_path / "ciadpi.exe"
+        if byedpi_fallback and ciadpi_exe.is_file():
+            specs.append(
+                (
+                    "byedpi",
+                    [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", "10809", "--disorder", "1", "--tlsrec", "1+s"],
+                    bin_path,
+                )
+            )
+
+        if winws_tcp_args is not None or winws_udp_args is not None:
+            if winws_tcp_args:
+                live_tcp_args = _resolve_winws2_live_args(
+                    list(winws_tcp_args), lists_path, debug_log=winws2_debug_log, bin_path=bin_path
+                )
+                specs.append(
+                    (
+                        "winws2-tcp",
+                        build_winws2_launch_cmd(winws2_exe, live_tcp_args, configs_dir=cfg_path, bin_path=bin_path),
+                        bin_path,
+                    )
+                )
+            if winws_udp_args:
+                live_udp_args = _resolve_winws2_live_args(
+                    list(winws_udp_args), lists_path, debug_log=winws2_debug_log, bin_path=bin_path
+                )
+                specs.append(
+                    (
+                        "winws2-udp",
+                        build_winws2_launch_cmd(winws2_exe, live_udp_args, configs_dir=cfg_path, bin_path=bin_path),
+                        bin_path,
+                    )
+                )
+        elif winws_args:
+            live_winws_args = _resolve_winws2_live_args(
+                winws_args,
+                lists_path,
+                debug_log=winws2_debug_log,
+                bin_path=bin_path,
+            )
+            specs.append(
+                (
+                    "winws2",
+                    build_winws2_launch_cmd(winws2_exe, live_winws_args, configs_dir=cfg_path, bin_path=bin_path),
+                    bin_path,
+                )
+            )
+        if stack_mode != "dpi_only":
+            xray_exe = bin_path / "xray.exe"
+            if xray_bridge_cnt > 0 and xray_exe.is_file() and xray_file is not None and xray_file.is_file():
+                specs.append(("xray", [str(xray_exe), "run", "-c", str(xray_file.resolve())], bin_path))
+            specs.append(("sing-box", [str(singbox_exe), "run", "-c", str(singbox_file.resolve())], bin_path))
+
+        sup = ProcessSupervisor(bin_dir=bin_path, logs_dir=logs_path)
+        stop_requested = False
+
+        def _handle_sig(_signum: int, _frame: object) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_handlers: list[tuple[int, object]] = []
+        for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers.append((sig, signal.getsignal(sig)))
+                    signal.signal(sig, _handle_sig)
+                except (ValueError, OSError):
+                    pass
+
+        try:
+            sup.start_stack(specs, startup_wait=0.5)
+            console.print("[bold green]Stage 1 stack started:[/bold green] " + ", ".join(s[0] for s in specs))
+            started_at = time.monotonic()
+            while not stop_requested:
+                if duration > 0 and (time.monotonic() - started_at) >= duration:
+                    break
+                st = sup.status()
+                exited = [name for name, info in st.items() if not info["running"]]
+                if exited:
+                    console.print(f"[red]Service(s) exited unexpectedly: {', '.join(exited)}[/red]")
+                    raise typer.Exit(code=1)
+                time.sleep(0.25)
+        finally:
+            sup.stop_all()
+            for sig, prev in prev_handlers:
+                try:
+                    signal.signal(sig, prev)  # type: ignore[arg-type]
+                except (ValueError, OSError):
+                    pass
+    finally:
+        if ruleset_started:
+            backend.ruleset_server.stop()
 
 
 @app.command("stop")
 def cmd_stop(
     logs_dir: str = typer.Option("logs", "--logs-dir", help="Directory for process logs and supervisor state"),
+    bin_dir: str = typer.Option("bin", "--bin-dir", help="Directory containing external binaries"),
     db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
 ) -> None:
     """Stop any running Stage 1 processes managed by the supervisor."""
@@ -487,7 +544,7 @@ def cmd_stop(
                 st.close()
         except Exception:  # noqa: BLE001
             pass
-    stopped = stop_persisted_supervisor(logs_dir=Path(logs_dir))
+    stopped = stop_persisted_supervisor(logs_dir=Path(logs_dir), bin_dir=Path(bin_dir).resolve())
     if stopped:
         console.print(f"[green]Stopped processes: {', '.join(stopped)}[/green]")
     else:
@@ -697,6 +754,10 @@ def cmd_sub_update(
 @app.command("daemon")
 def cmd_daemon(
     db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
+    configs_dir: str = typer.Option("configs", "--configs-dir", help="Output directory for generated configs"),
+    lists_dir: str = typer.Option("lists", "--lists-dir", help="Output directory for winws2 hostlists"),
+    bin_dir: str = typer.Option("bin", "--bin-dir", help="Directory containing external binaries"),
+    logs_dir: str = typer.Option("logs", "--logs-dir", help="Directory for process logs and supervisor state"),
     interval: float = typer.Option(60.0, "--interval", help="Seconds between canary cycles"),
     iterations: int = typer.Option(1, "--iterations", help="Number of cycles (0 = run indefinitely)"),
     domain: list[str] | None = typer.Option(None, "--domain", help="Optional domain filter for canary probes"),
@@ -710,6 +771,12 @@ def cmd_daemon(
             storage = Storage(db_path)
             try:
                 summary = await run_canary_cycle(storage, domains=domain)
+            except Exception as exc:  # noqa: BLE001
+                if iterations != 0:
+                    raise
+                console.print(f"[yellow]Canary cycle {cycle} error:[/yellow] {exc}")
+                await asyncio.sleep(interval)
+                continue
             finally:
                 storage.close()
             console.print(
@@ -718,16 +785,92 @@ def cmd_daemon(
             )
             if summary.get("promoted") or summary.get("downshifted"):
                 try:
-                    eng = NetdoctorEngine(db_path=db_path)
+                    eng = NetdoctorEngine(
+                        db_path=db_path,
+                        configs_dir=configs_dir,
+                        lists_dir=lists_dir,
+                        bin_dir=bin_dir,
+                        logs_dir=logs_dir,
+                    )
                     eng.trigger_apply_configs()
-                    if eng.ruleset_server.is_running:
-                        eng.sync_rulesets_live()
+                    if _is_admin():
+                        eng._reload_running_services(winws2=True, singbox=True)
                 except Exception as exc:  # noqa: BLE001
                     console.print(f"[yellow]Config reload note:[/yellow] {exc}")
             if iterations == 0 or cycle < iterations:
                 await asyncio.sleep(interval)
 
     asyncio.run(_run())
+
+
+@app.command("cleanup-db")
+def cmd_cleanup_db(
+    db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
+) -> None:
+    """Clean poisoned VPN records (.ru / unconfirmed IP_BLOCK) and false protocol_block quarantines."""
+    storage = Storage(db_path)
+    try:
+        res = storage.cleanup_poisoned_records()
+    finally:
+        storage.close()
+    console.print(
+        f"[green]DB cleanup complete:[/green] deleted_vpn_decisions={res['deleted_vpn_decisions']}, "
+        f"reset_vpn_quarantine={res['reset_vpn_quarantine']}"
+    )
+
+
+@app.command("bundle-mode")
+def cmd_bundle_mode(
+    bundle_id: str | None = typer.Argument(None, help="Bundle ID (e.g. ubisoft). Omit to list all bundles."),
+    mode: str | None = typer.Argument(None, help="Mode: direct_clean | direct_dpi | tcp_vpn_udp_direct | vpn"),
+    pin: bool = typer.Option(True, "--pin/--no-pin", help="Pin bundle mode against auto-downshift"),
+    db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
+    configs_dir: str = typer.Option("configs", "--configs-dir", help="Directory for generated configs"),
+    lists_dir: str = typer.Option("lists", "--lists-dir", help="Directory for winws2 hostlists"),
+    logs_dir: str = typer.Option("logs", "--logs-dir", help="Directory for process logs and supervisor state"),
+    bin_dir: str = typer.Option("bin", "--bin-dir", help="Directory containing external binaries"),
+) -> None:
+    """List or set routing mode for an app/game bundle (supports `tcp_vpn_udp_direct`)."""
+    from netdoctor.core.bundles import BUNDLE_MODES
+
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=configs_dir,
+        lists_dir=lists_dir,
+        logs_dir=logs_dir,
+        bin_dir=bin_dir,
+    )
+    if bundle_id is None:
+        table = Table(title="App / Game Bundles")
+        table.add_column("ID", style="cyan")
+        table.add_column("Name")
+        table.add_column("Mode", style="green")
+        table.add_column("Pinned")
+        for b in eng.get_bundles_status():
+            table.add_row(str(b["id"]), str(b["name"]), str(b["mode"]), "yes" if b.get("pinned") else "no")
+        console.print(table)
+        return
+
+    if mode is None:
+        match = next((b for b in eng.get_bundles_status() if str(b["id"]).lower() == bundle_id.strip().lower()), None)
+        if match is None:
+            console.print(f"[red]Unknown bundle:[/red] {bundle_id}")
+            raise typer.Exit(code=2)
+        console.print(f"{match['id']}: mode={match['mode']} pinned={bool(match.get('pinned'))}")
+        return
+
+    clean_mode = mode.strip().lower()
+    if clean_mode not in BUNDLE_MODES:
+        console.print(f"[red]Invalid mode '{mode}'.[/red] Expected one of: {', '.join(BUNDLE_MODES)}")
+        raise typer.Exit(code=2)
+
+    res = eng.set_bundle_mode(bundle_id.strip(), clean_mode, pinned=pin, defer_if_active=False)
+    console.print(
+        f"[green]Bundle '{res['bundle_id']}' -> {res['mode']}[/green] "
+        f"(pinned={res['pinned']}, singbox_valid={res.get('singbox_valid')})"
+    )
+    if res.get("requires_admin"):
+        console.print(f"[yellow]Note:[/yellow] {res.get('reload_warning') or 'Run as Administrator to reload running services.'}")
 
 
 @app.command("gui")
@@ -745,6 +888,22 @@ def cmd_gui(
     foreground: bool = typer.Option(False, "--foreground", help="Keep GUI attached to current console instead of detaching"),
 ) -> None:
     """Launch minimal netdoctor desktop control panel."""
+    # Allow direct Python calls in tests where Typer OptionInfo objects remain as defaults.
+    def _opt(val: Any) -> Any:
+        return val.default if type(val).__name__ == "OptionInfo" else val
+
+    db_path = _opt(db_path)
+    logs_dir = _opt(logs_dir)
+    configs_dir = _opt(configs_dir)
+    lists_dir = _opt(lists_dir)
+    bin_dir = _opt(bin_dir)
+    headless_check = bool(_opt(headless_check))
+    minimized = bool(_opt(minimized))
+    auto_start_stack = bool(_opt(auto_start_stack))
+    replace_pid = _opt(replace_pid)
+    no_elevate = bool(_opt(no_elevate))
+    foreground = bool(_opt(foreground))
+
     if headless_check:
         snap = launch_gui(
             db_path=db_path,
@@ -759,16 +918,23 @@ def cmd_gui(
         typer.echo(json.dumps(snap, indent=2, ensure_ascii=False))
         return
 
+    app_paths = resolve_app_paths(
+        db_path=db_path,
+        configs_dir=configs_dir,
+        lists_dir=lists_dir,
+        logs_dir=logs_dir,
+        bin_dir=bin_dir,
+    )
     if sys.platform == "win32":
-        cwd = Path.cwd().resolve()
+        cwd = app_paths.root
         if not no_elevate and not _is_admin():
             res = elevate_gui(
-                db_path=db_path,
-                configs_dir=configs_dir,
-                lists_dir=lists_dir,
-                logs_dir=logs_dir,
+                db_path=app_paths.db_path,
+                configs_dir=app_paths.configs_dir,
+                lists_dir=app_paths.lists_dir,
+                logs_dir=app_paths.logs_dir,
                 working_dir=cwd,
-                bin_dir=bin_dir,
+                bin_dir=app_paths.bin_dir,
                 replace_pid=replace_pid,
                 auto_start=auto_start_stack,
                 minimized=minimized,
@@ -783,12 +949,12 @@ def cmd_gui(
 
         if not foreground and (_has_console_window() or Path(sys.executable).name.lower() != "pythonw.exe"):
             res = launch_gui_detached(
-                db_path=db_path,
-                configs_dir=configs_dir,
-                lists_dir=lists_dir,
-                logs_dir=logs_dir,
+                db_path=app_paths.db_path,
+                configs_dir=app_paths.configs_dir,
+                lists_dir=app_paths.lists_dir,
+                logs_dir=app_paths.logs_dir,
                 working_dir=cwd,
-                bin_dir=bin_dir,
+                bin_dir=app_paths.bin_dir,
                 replace_pid=replace_pid,
                 auto_start=auto_start_stack,
                 minimized=minimized,
@@ -800,11 +966,11 @@ def cmd_gui(
     if replace_pid is not None:
         terminate_pid_gracefully(replace_pid)
     launch_gui(
-        db_path=db_path,
-        logs_dir=logs_dir,
-        configs_dir=configs_dir,
-        lists_dir=lists_dir,
-        bin_dir=bin_dir,
+        db_path=str(app_paths.db_path),
+        logs_dir=str(app_paths.logs_dir),
+        configs_dir=str(app_paths.configs_dir),
+        lists_dir=str(app_paths.lists_dir),
+        bin_dir=str(app_paths.bin_dir),
         headless_check=False,
         minimized=minimized,
         auto_start_stack=auto_start_stack,

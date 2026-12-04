@@ -683,7 +683,7 @@ def test_gui_backend_start_services_auto_fetches_missing_bins_and_surfaces_error
     assert ok_res["ok"] is True, ok_res
     assert ok_res["started"] is True
     assert fetched_paths == [bin_dir]
-    assert [s[0] for s in started_specs] == ["winws2", "sing-box"]
+    assert [s[0] for s in started_specs] == ["winws2-tcp", "winws2-udp", "sing-box"]
 
 
 def test_cli_apply_auto_fetches_missing_binaries(

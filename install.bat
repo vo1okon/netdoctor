@@ -2,6 +2,8 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 chcp 65001 >nul 2>&1
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 
 echo ==================================================
 echo   netdoctor — автоматическая установка для Windows
@@ -47,7 +49,7 @@ echo.
 
 set "VENV_OK=0"
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" -c "import sys, tkinter; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import sys, tkinter, pip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
     if not errorlevel 1 set "VENV_OK=1"
 )
 
@@ -58,7 +60,7 @@ if "%VENV_OK%"=="0" (
     ) else (
         echo [1/4] Создание виртуального окружения ^(.venv^)...
     )
-    "%PY_EXE%" -m venv --system-site-packages .venv
+    "%PY_EXE%" -m venv .venv
     if errorlevel 1 goto :fail
 ) else (
     echo [1/4] Виртуальное окружение .venv уже готово — пропуск.
@@ -66,7 +68,7 @@ if "%VENV_OK%"=="0" (
 
 set "DEPS_OK=0"
 if exist ".venv\Scripts\netdoctor.exe" if exist ".venv\Scripts\netdoctor-gui.exe" (
-    ".venv\Scripts\python.exe" -c "import importlib.metadata as m, pathlib, re, sys, tomllib; d=tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']; pkgs=[re.split(r'[<>=!~;\[\s]',x,1)[0] for x in d['dependencies']]+['h2','socksio']; sys.exit(0 if m.version('netdoctor')==d['version'] and all(m.version(p) for p in pkgs) else 1)" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import importlib.metadata as m, netdoctor, pathlib, re, sys, tomllib; d=tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']; pkgs=[re.split(r'[<>=!~;\[\s]',x,1)[0] for x in d['dependencies']]+['h2','socksio']; in_cd=netdoctor.__file__ is not None and pathlib.Path(netdoctor.__file__).resolve().is_relative_to(pathlib.Path.cwd().resolve()); sys.exit(0 if in_cd and m.version('netdoctor')==d['version'] and all(m.version(p) for p in pkgs) else 1)" >nul 2>&1
     if not errorlevel 1 set "DEPS_OK=1"
 )
 
@@ -115,7 +117,7 @@ exit /b 0
 set "PY_EXE="
 
 :: 1. Проверяем python из PATH
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
 if not errorlevel 1 (
     python -c "import tkinter, venv, ensurepip" >nul 2>&1
     if not errorlevel 1 (
@@ -127,7 +129,7 @@ if not errorlevel 1 (
 )
 
 :: 2. Проверяем лаунчер py -3
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
 if not errorlevel 1 (
     py -3 -c "import tkinter, venv, ensurepip" >nul 2>&1
     if not errorlevel 1 (
@@ -149,7 +151,7 @@ for %%P in (
     "C:\Python311\python.exe"
 ) do (
     if exist "%%~P" (
-        "%%~P" -c "import sys, tkinter, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+        "%%~P" -c "import sys, tkinter, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
         if not errorlevel 1 (
             set "PY_EXE=%%~P"
             goto :eof
@@ -158,23 +160,25 @@ for %%P in (
 )
 
 :: 4. Проверяем реестр Windows
-for /f "tokens=2*" %%A in ('reg query "HKCU\Software\Python\PythonCore\3.12\InstallPath" /ve 2^>nul') do (
-    if exist "%%~B\python.exe" (
-        "%%~B\python.exe" -c "import sys, tkinter, venv, ensurepip" >nul 2>&1
-        if not errorlevel 1 (
-            set "PY_EXE=%%~B\python.exe"
-            goto :eof
+for %%H in (HKCU HKLM) do (
+    for %%V in (3.13 3.12 3.11) do (
+        for /f "delims=" %%L in ('reg query "%%H\Software\Python\PythonCore\%%V\InstallPath" /ve 2^>nul ^| findstr /i "REG_SZ"') do (
+            call :try_reg_line "%%L"
+            if defined PY_EXE goto :eof
         )
     )
 )
-for /f "tokens=2*" %%A in ('reg query "HKLM\Software\Python\PythonCore\3.12\InstallPath" /ve 2^>nul') do (
-    if exist "%%~B\python.exe" (
-        "%%~B\python.exe" -c "import sys, tkinter, venv, ensurepip" >nul 2>&1
-        if not errorlevel 1 (
-            set "PY_EXE=%%~B\python.exe"
-            goto :eof
-        )
-    )
+goto :eof
+
+:try_reg_line
+set "REG_VAL=%~1"
+set "REG_VAL=%REG_VAL:*REG_SZ=%"
+for /f "tokens=*" %%P in ("%REG_VAL%") do set "REG_VAL=%%P"
+if not defined REG_VAL goto :eof
+if "%REG_VAL:~-1%"=="\" set "REG_VAL=%REG_VAL:~0,-1%"
+if exist "%REG_VAL%\python.exe" (
+    "%REG_VAL%\python.exe" -c "import sys, tkinter, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
+    if not errorlevel 1 set "PY_EXE=%REG_VAL%\python.exe"
 )
 goto :eof
 

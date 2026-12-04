@@ -5,21 +5,16 @@
 --lua-init=@lua/zapret-lib.lua
 --lua-init=@lua/zapret-antidpi.lua
 --lua-init=@lua/zapret-auto.lua
---lua-init=@lua/custom_funcs.lua
---lua-init=@lua/custom_diag.lua
---lua-init=@lua/zapret-multishake.lua
---lua-init=@lua/fakemultisplit.lua
---lua-init=@lua/fakemultidisorder.lua
 
 --ctrack-disable=0
 --ipcache-lifetime=8400
 --ipcache-hostname=1
 
 --blob=quic_google:@bin/quic_initial_www_google_com.bin
---blob=fake_dbankcloud:@bin/quic_initial_dbankcloud_ru.bin
+--blob=fake_dbankcloud:@bin/quic_initial_4pda_to.bin
 --blob=tls_google:@bin/tls_clienthello_www_google_com.bin
 --blob=fake_stun_as_tls:@bin/stun.bin
---blob=http_max:@bin/tls_clienthello_max_ru.bin
+--blob=http_max:@bin/tls_clienthello_www_sferum_ru.bin
 --blob=zero256:@bin/zero_256.bin
 --blob=zero64:0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 
