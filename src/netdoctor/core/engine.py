@@ -3947,7 +3947,7 @@ class NetdoctorEngine:
             )
             return {
                 "ok": direct_ok, "latency_ms": probes.tls.ttfb_ms or probes.tcp.rtt_ms,
-                "error": "" if direct_ok else rep.summary, "ip": resolved_ip,
+                "error": "" if direct_ok else (", ".join(v.value for v in rep.verdicts) or "probe_failed"), "ip": resolved_ip,
                 "verdicts": list(rep.verdicts), "geo_block": VerdictClass.GEO_BLOCK in rep.verdicts,
             }
 
@@ -4416,7 +4416,7 @@ class NetdoctorEngine:
                 "probes": probes,
                 "ip": ip_val,
                 "latency_ms": probes.tls.ttfb_ms or probes.tcp.rtt_ms,
-                "error": "" if ok_v else rep.summary,
+                "error": "" if ok_v else (", ".join(v.value for v in rep.verdicts) or "probe_failed"),
             }
 
         def _save_empirical(results: list[dict[str, Any]], *, verdicts_override: list[VerdictClass] | None = None, layer: str = "direct", action: str = "none") -> None:

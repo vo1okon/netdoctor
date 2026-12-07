@@ -9,15 +9,21 @@ from typing import Any
 
 import pytest
 
+import netdoctor.core.engine as engine_mod
 import netdoctor.gui as gui_mod
 import netdoctor.selector as sel_mod
+from netdoctor.classifier import classify_probes
 from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.gui_backend import GuiBackend, merge_domain_and_live_rows
 from netdoctor.models import (
     Decision,
+    DiagnosticReport,
+    DnsProbeResult,
     NetworkFingerprint,
     NetworkKind,
+    ProbesSummary,
     Protocol,
+    TcpProbeResult,
     VerdictClass,
 )
 from netdoctor.selector import (
@@ -473,3 +479,113 @@ def test_c2_and_c3_headless_gui_buttons_unified_pipeline_errors_and_github(
         assert any(kind == "auto_tune" for kind, _ in calls)
     finally:
         app.destroy()
+
+
+def test_c1_diagnostic_report_ip_block_no_summary_attr_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ip_block_probes = ProbesSummary(
+        dns=DnsProbeResult(
+            system="ok",
+            doh="ok",
+            system_ips=["149.154.167.220"],
+            doh_ips=["149.154.167.220"],
+        ),
+        tcp=TcpProbeResult(result="timeout", target_ip="149.154.167.220"),
+    )
+    real_rep = classify_probes(domain="api.telegram.org", probes=ip_block_probes, bypass_active=False)
+    assert isinstance(real_rep, DiagnosticReport)
+    assert real_rep.verdicts == [VerdictClass.IP_BLOCK]
+    assert not hasattr(real_rep, "summary")
+
+    db_path = tmp_path / "c1_diag_rep.db"
+    nk = _seed_c_db(db_path)
+    st = Storage(db_path)
+    try:
+        exe_path = r"C:\Apps\Telegram\Telegram.exe"
+        st.upsert_app(exe_path, install_root=r"C:\Apps\Telegram", route_mode="auto")
+        st.upsert_app_domain(exe_path, "api.telegram.org")
+        st.save_subscription(
+            "sub1",
+            "https://example.invalid/sub",
+            [
+                {
+                    "tag": "EU-1",
+                    "display_name": "EU-1",
+                    "subscription_id": "sub1",
+                    "protocol": "vless",
+                    "server": "198.51.100.20",
+                    "server_port": 443,
+                    "region": "eu",
+                    "enabled": True,
+                    "raw_outbound": {
+                        "type": "vless",
+                        "tag": "EU-1",
+                        "server": "198.51.100.20",
+                        "server_port": 443,
+                        "uuid": "11111111-1111-1111-1111-111111111111",
+                    },
+                }
+            ],
+        )
+    finally:
+        st.close()
+
+    eng = GuiBackend(
+        db_path=db_path,
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+    monkeypatch.setattr(eng, "trigger_apply_configs", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(eng, "_reload_running_services", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
+    monkeypatch.setattr(eng, "reload_singbox", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(engine_mod, "_is_tcp_port_open", lambda _port: True)
+
+    async def _fake_fast_triage(*_a: Any, **_kw: Any) -> ProbesSummary:
+        return ip_block_probes
+
+    async def _fake_probe_conn(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"ok": True, "latency_ms": 35.0, "stage": "ok"}
+
+    monkeypatch.setattr(sel_mod, "run_fast_triage_probes", _fake_fast_triage)
+    monkeypatch.setattr(engine_mod, "run_fast_triage_probes", _fake_fast_triage)
+    monkeypatch.setattr(engine_mod, "probe_domain_connectivity", _fake_probe_conn)
+
+    # 1. selector.py:787
+    res_pipe = asyncio.run(
+        run_strategy_pipeline(
+            network_key=nk,
+            domain="api.telegram.org",
+            budget="interactive",
+            vpn_available=True,
+            can_dns=False,
+        )
+    )
+    assert res_pipe["decision"] is not None
+    assert res_pipe["decision"].layer == "vpn"
+    assert res_pipe["decision"].strategy_id == "vpn-select"
+    assert res_pipe["tried"][0]["error"] == "ip_block"
+
+    # 2. engine.py:3950
+    res_dom = eng.find_best_bypass_for_domain(
+        "api.telegram.org",
+        dns_roll_fn=lambda dom, nkey: None,
+        budget="interactive",
+    )
+    assert res_dom["ok"] is True
+    assert res_dom["winner"]["layer"] == "vpn"
+    assert res_dom["winner"]["strategy_id"] == "vpn-select"
+    assert res_dom["tried"][0]["error"] == "ip_block"
+
+    # 3. engine.py:4419
+    res_app = eng.find_best_bypass_for_app(
+        r"C:\Apps\Telegram\Telegram.exe",
+        udp_check_fn=lambda: {"ok": True},
+        budget="interactive",
+    )
+    assert res_app["ok"] is True
+    assert res_app["route_mode"] == "vpn"

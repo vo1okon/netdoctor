@@ -784,7 +784,7 @@ async def run_strategy_pipeline(
             d_res = {
                 "ok": d_ok,
                 "latency_ms": probes.tls.ttfb_ms or probes.tcp.rtt_ms,
-                "error": "" if d_ok else rep.summary,
+                "error": "" if d_ok else (", ".join(v.value for v in v_list) or "probe_failed"),
                 "ip": probes.tcp.target_ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else (probes.dns.system_ips[0] if probes.dns.system_ips else "")),
                 "verdicts": v_list,
                 "geo_block": VerdictClass.GEO_BLOCK in v_list,
