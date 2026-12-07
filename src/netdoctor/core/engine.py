@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Coroutine, TypeVar
+from typing import Any, Coroutine, Sequence, TypeVar
 
 import psutil
 
@@ -715,6 +715,9 @@ class NetdoctorEngine:
         self._singbox_x509_log_offset: int = 0
         self._last_vpn_reconcile_ts: float = 0.0
         self._last_reactive_vpn_trigger_ts: float = 0.0
+        self._reactive_vpn_errors: deque[tuple[float, str]] = deque()
+        self._last_vpn_alive_probe_ts: float = 0.0
+        self._last_vpn_failover_switch_ts: float = 0.0
         self._vpn_reconciling: bool = False
         self._vpn_reconcile_lock = threading.Lock()
         self._enforce_winws2_storm_guard: bool = False
@@ -7167,6 +7170,11 @@ class NetdoctorEngine:
             if _try_recover_aux("xray", self._restart_xray):
                 restarted.append("xray")
                 xray_running = True
+            elif sb_running:
+                try:
+                    self.notify_active_vpn_stalls(tunnel_down=True)
+                except Exception:
+                    pass
 
         if sb_running:
             with self._lock:
@@ -7868,18 +7876,42 @@ class NetdoctorEngine:
         self,
         stalled_count: int = 1,
         *,
+        hosts: Sequence[str] | None = None,
+        tunnel_down: bool = False,
         debounce_sec: float = 4.0,
     ) -> dict[str, Any]:
-        """Reactive VPN health trigger (3–5s debounce) on repeated timeouts/0-download flows, bypassing 30s timer."""
-        if stalled_count < 2:
-            return {"ok": True, "skipped": "below_threshold"}
-        eff_debounce = max(3.0, min(5.0, float(debounce_sec)))
+        """Reactive VPN health trigger (multi-host or tunnel-down gated, with alive/switch cooldowns)."""
         now = time.monotonic()
+        eff_debounce = max(3.0, min(5.0, float(debounce_sec)))
+        if not tunnel_down:
+            if hosts is not None:
+                norm_hosts = [str(h).strip().lower() for h in hosts if str(h).strip()]
+                with self._lock:
+                    while self._reactive_vpn_errors and (now - self._reactive_vpn_errors[0][0]) > 30.0:
+                        self._reactive_vpn_errors.popleft()
+                    for h in norm_hosts:
+                        self._reactive_vpn_errors.append((now, h))
+                    if norm_hosts and stalled_count > len(norm_hosts):
+                        for _ in range(stalled_count - len(norm_hosts)):
+                            self._reactive_vpn_errors.append((now, norm_hosts[0]))
+                    err_count = len(self._reactive_vpn_errors)
+                    distinct_hosts = {h for _, h in self._reactive_vpn_errors}
+                if len(distinct_hosts) < 2:
+                    return {"ok": True, "skipped": "single_host"}
+                if err_count < 3:
+                    return {"ok": True, "skipped": "below_threshold"}
+            elif stalled_count < 2:
+                return {"ok": True, "skipped": "below_threshold"}
+
         with self._lock:
-            if self._last_reactive_vpn_trigger_ts > 0 and (now - self._last_reactive_vpn_trigger_ts) < eff_debounce:
+            if self._last_vpn_failover_switch_ts > 0 and (now - self._last_vpn_failover_switch_ts) < 90.0:
+                return {"ok": True, "skipped": "switch_cooldown"}
+            if not tunnel_down and self._last_vpn_alive_probe_ts > 0 and (now - self._last_vpn_alive_probe_ts) < 60.0:
+                return {"ok": True, "skipped": "alive_cooldown"}
+            if not tunnel_down and self._last_reactive_vpn_trigger_ts > 0 and (now - self._last_reactive_vpn_trigger_ts) < eff_debounce:
                 return {"ok": True, "skipped": "debounced"}
             self._last_reactive_vpn_trigger_ts = now
-        return self.reconcile_vpn_health(min_interval_sec=eff_debounce, force=False)
+        return self.reconcile_vpn_health(min_interval_sec=0.0 if tunnel_down else eff_debounce, force=False)
 
     def reconcile_vpn_health(
         self,
@@ -7954,6 +7986,7 @@ class NetdoctorEngine:
                             clash_client=self.clash_api,
                             timeout=1.8,
                             force=force,
+                            failover_cooldown_sec=0.0 if force else 90.0,
                         )
                     )
                 finally:
@@ -7964,7 +7997,16 @@ class NetdoctorEngine:
                     x509_rebuild_needed = True
 
                 with self._lock:
-                    self._last_vpn_reconcile_ts = time.monotonic()
+                    now_done = time.monotonic()
+                    self._last_vpn_reconcile_ts = now_done
+                    act = str(res.get("action") or "")
+                    if act in ("keep_auto", "keep_priority", "keep_active_session", "keep_fallback"):
+                        self._last_vpn_alive_probe_ts = now_done
+                    elif act in ("failover", "failover_priority") or (
+                        act == "return_to_auto" and res.get("switched_live") and int(res.get("closed_connections") or 0) > 0
+                    ):
+                        self._last_vpn_failover_switch_ts = now_done
+                        self._reactive_vpn_errors.clear()
                     for p in probed_list:
                         tag = str(p.get("tag") or "").strip()
                         if tag:

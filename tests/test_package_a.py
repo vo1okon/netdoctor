@@ -619,6 +619,251 @@ def test_a5_reactive_trigger_short_debounce(tmp_path: Path, monkeypatch: pytest.
     assert len(called_intervals) == 1
 
 
+def test_a5_single_host_errors_never_trigger_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from netdoctor.orchestrators import RealtimeConnectionMonitor
+
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "a5_single_host.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+    reconcile_calls: list[Any] = []
+    monkeypatch.setattr(
+        eng,
+        "reconcile_vpn_health",
+        lambda min_interval_sec=30.0, force=False: reconcile_calls.append((min_interval_sec, force)) or {"ok": True},
+    )
+
+    # Direct reactive calls with repeated failures to a single domain must NOT trigger failover
+    for _ in range(5):
+        res = eng.notify_active_vpn_stalls(3, hosts=["broken-site.example"])
+        assert res["skipped"] == "single_host"
+    assert reconcile_calls == []
+
+    # Same via RealtimeConnectionMonitor: 3 stalled VPN sockets all to 1 domain -> no failover
+    mon = RealtimeConnectionMonitor()
+    fake_clash = MagicMock()
+    fake_clash.get_connections_sync.return_value = {
+        "connections": [
+            {
+                "id": f"c-{i}",
+                "upload": 512,
+                "download": 0,
+                "chains": ["vpn-select", "NL-1"],
+                "metadata": {
+                    "network": "tcp",
+                    "destinationIP": "198.51.100.50",
+                    "destinationPort": "443",
+                    "sourcePort": str(50000 + i),
+                    "host": "broken-site.example",
+                    "process": "chrome.exe",
+                },
+            }
+            for i in range(3)
+        ]
+    }
+    eng.clash_api = fake_clash
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
+    monkeypatch.setattr("netdoctor.orchestrators._is_admin", lambda: True)
+    monkeypatch.setattr("netdoctor.orchestrators.psutil.net_connections", lambda kind="inet": [])
+    asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1, timeout=0.5))
+    assert reconcile_calls == []
+
+
+def test_a5_multi_host_errors_with_alive_204_probe_sets_60s_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import netdoctor.orchestrators as orch_mod
+
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "a5_alive_cd.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+    st = Storage(eng.db_path)
+    try:
+        nodes = [
+            {"tag": "NL-Alive", "protocol": "vless", "server": "198.51.100.11", "server_port": 443, "region": "eu", "enabled": True},
+            {"tag": "DE-Alt", "protocol": "vless", "server": "198.51.100.12", "server_port": 443, "region": "eu", "enabled": True},
+        ]
+        st.save_subscription("default", "https://sub.example", nodes)
+    finally:
+        st.close()
+
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
+    monkeypatch.setattr(orch_mod, "probe_tcp", lambda *a, **kw: asyncio.sleep(0))
+
+    probed_urls: list[tuple[str, str]] = []
+    select_calls: list[tuple[str, str]] = []
+    proxies = {"vpn-select": {"now": "vpn-auto"}, "vpn-auto": {"now": "NL-Alive"}, "NL-Alive": {}, "DE-Alt": {}}
+
+    fake_clash = MagicMock()
+    fake_clash.get_proxies = lambda: asyncio.sleep(0, result=proxies)
+    fake_clash.get_connections = lambda: asyncio.sleep(0, result={"connections": []})
+
+    async def _delay(tag: str, url: str = "https://www.gstatic.com/generate_204", **_kw):
+        probed_urls.append((tag, url))
+        if "gstatic.com" in url:
+            return {"ok": False, "delay_ms": None, "error": "timeout", "controller_error": False}
+        return {"ok": True, "delay_ms": 42.0, "error": None, "controller_error": False}
+
+    async def _select(sel: str, target: str) -> bool:
+        select_calls.append((sel, target))
+        return True
+
+    fake_clash.measure_node_delay = _delay
+    fake_clash.select_outbound = _select
+    eng.clash_api = fake_clash
+
+    res = eng.notify_active_vpn_stalls(3, hosts=["site-a.example", "site-b.example"])
+    assert res["ok"] is True
+    assert res["action"] == "keep_auto"
+    assert res["selected"] == "NL-Alive"
+    assert ("NL-Alive", "https://www.gstatic.com/generate_204") in probed_urls
+    assert ("NL-Alive", "https://cp.cloudflare.com/generate_204") in probed_urls
+    assert select_calls == []
+
+    # Second reactive trigger within 60s alive-probe cooldown is skipped without re-probing
+    calls_before = len(probed_urls)
+    res2 = eng.notify_active_vpn_stalls(3, hosts=["site-c.example", "site-d.example"])
+    assert res2["skipped"] == "alive_cooldown"
+    assert len(probed_urls) == calls_before
+
+
+def test_a5_multi_host_errors_with_dead_204_probe_failover_ru_guard_and_90s_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import netdoctor.orchestrators as orch_mod
+    from netdoctor.models import TcpProbeResult
+
+    async def _dead_tcp(ip: str, port: int = 443, timeout: float = 1.0) -> TcpProbeResult:
+        return TcpProbeResult(result="timeout", target_ip=ip)
+
+    monkeypatch.setattr(orch_mod, "probe_tcp", _dead_tcp)
+
+    def _setup_engine(name: str):
+        eng = NetdoctorEngine(
+            db_path=tmp_path / f"{name}.db",
+            configs_dir=tmp_path / f"{name}_cfg",
+            lists_dir=tmp_path / f"{name}_lists",
+            logs_dir=tmp_path / f"{name}_logs",
+            bin_dir=tmp_path / f"{name}_bin",
+            ruleset_port=0,
+        )
+        st = Storage(eng.db_path)
+        try:
+            nodes = [
+                {"tag": "NL-Dead", "protocol": "vless", "server": "198.51.100.21", "server_port": 443, "region": "eu", "enabled": True},
+                {"tag": "RU-Node", "protocol": "vless", "server": "198.51.100.22", "server_port": 443, "region": "ru", "enabled": True},
+                {"tag": "PL-Tainted", "protocol": "vless", "server": "198.51.100.23", "server_port": 443, "region": "eu", "enabled": True},
+                {"tag": "DE-Clean", "protocol": "vless", "server": "198.51.100.24", "server_port": 443, "region": "eu", "enabled": True},
+            ]
+            st.save_subscription("default", "https://sub.example", nodes)
+            st.upsert_vpn_node_health(
+                {
+                    "node_tag": "PL-Tainted",
+                    "effective_geo": "RU",
+                    "geo_ru_tainted": 1,
+                }
+            )
+        finally:
+            st.close()
+        monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
+        return eng
+
+    # Case A: vpn-auto group retest moves vpn-auto.now to DE-Clean
+    eng_a = _setup_engine("a5_auto_retest")
+    proxies_a = {
+        "vpn-select": {"now": "vpn-auto"},
+        "vpn-auto": {"now": "NL-Dead"},
+        "NL-Dead": {},
+        "RU-Node": {},
+        "PL-Tainted": {},
+        "DE-Clean": {},
+    }
+    group_delay_calls_a: list[str] = []
+    clash_a = MagicMock()
+    clash_a.get_proxies = lambda: asyncio.sleep(0, result=proxies_a)
+    clash_a.get_connections = lambda: asyncio.sleep(0, result={"connections": []})
+    clash_a.close_connections_by_node = lambda _tag: asyncio.sleep(0, result=1)
+
+    async def _delay_a(tag: str, **_kw):
+        if tag == "NL-Dead":
+            return {"ok": False, "delay_ms": None, "error": "timeout", "controller_error": False}
+        return {"ok": True, "delay_ms": 20.0 if tag == "RU-Node" else 55.0, "error": None, "controller_error": False}
+
+    async def _group_delay_a(group_tag: str, **_kw):
+        group_delay_calls_a.append(group_tag)
+        proxies_a["vpn-auto"]["now"] = "DE-Clean"
+        return {"DE-Clean": 55}
+
+    clash_a.measure_node_delay = _delay_a
+    clash_a.test_group_delay = _group_delay_a
+    clash_a.select_outbound = lambda _sel, _tgt: asyncio.sleep(0, result=True)
+    eng_a.clash_api = clash_a
+
+    res_a = eng_a.notify_active_vpn_stalls(3, hosts=["a.example", "b.example"])
+    assert res_a["ok"] is True
+    assert res_a["action"] == "failover"
+    assert res_a["selected"] == "DE-Clean"
+    assert group_delay_calls_a == ["vpn-auto"]
+    assert proxies_a["vpn-select"]["now"] == "vpn-auto"
+
+    st_a = Storage(eng_a.db_path)
+    try:
+        assert st_a.get_vpn_node_health_map()["NL-Dead"]["consecutive_fails"] >= 1
+    finally:
+        st_a.close()
+    assert eng_a.notify_active_vpn_stalls(3, hosts=["c.example", "d.example"])["skipped"] == "switch_cooldown"
+
+    # Case B: vpn-auto group retest moves to geo_ru_tainted PL-Tainted -> forced PUT /proxies/vpn-select to DE-Clean
+    eng_b = _setup_engine("a5_put_fallback")
+    proxies_b = {
+        "vpn-select": {"now": "vpn-auto"},
+        "vpn-auto": {"now": "NL-Dead"},
+        "NL-Dead": {},
+        "RU-Node": {},
+        "PL-Tainted": {},
+        "DE-Clean": {},
+    }
+    select_calls_b: list[tuple[str, str]] = []
+    clash_b = MagicMock()
+    clash_b.get_proxies = lambda: asyncio.sleep(0, result=proxies_b)
+    clash_b.get_connections = lambda: asyncio.sleep(0, result={"connections": []})
+    clash_b.close_connections_by_node = lambda _tag: asyncio.sleep(0, result=1)
+    clash_b.measure_node_delay = _delay_a
+
+    async def _group_delay_b(group_tag: str, **_kw):
+        proxies_b["vpn-auto"]["now"] = "PL-Tainted"
+        return {"PL-Tainted": 30}
+
+    async def _select_b(sel: str, target: str) -> bool:
+        select_calls_b.append((sel, target))
+        proxies_b[sel]["now"] = target
+        return True
+
+    clash_b.test_group_delay = _group_delay_b
+    clash_b.select_outbound = _select_b
+    eng_b.clash_api = clash_b
+
+    res_b = eng_b.notify_active_vpn_stalls(3, hosts=["a.example", "b.example"])
+    assert res_b["ok"] is True
+    assert res_b["action"] == "failover"
+    assert res_b["selected"] == "DE-Clean"
+    assert select_calls_b == [("vpn-select", "DE-Clean")]
+    assert proxies_b["vpn-select"]["now"] not in ("RU-Node", "PL-Tainted", "NL-Dead")
+    assert eng_b.notify_active_vpn_stalls(3, hosts=["c.example", "d.example"])["skipped"] == "switch_cooldown"
+
+
 # ---------------------------------------------------------------------------
 # A6: circular with pass (fails=1, retrans=3, strategy=2..5) + poisoned DB cleanup
 # ---------------------------------------------------------------------------

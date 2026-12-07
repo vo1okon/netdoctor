@@ -2348,6 +2348,7 @@ class VpnLayerOrchestrator:
         self._lock = threading.RLock()
         self._active_node_tag: str | None = None
         self._last_switch_ts: float = 0.0
+        self._last_failover_ts: float = 0.0
         self._pending_optimal_node: str | None = None
         self._pending_from_active_session: bool = False
 
@@ -2673,7 +2674,9 @@ class VpnLayerOrchestrator:
             if _is_tls_cert_error(err_str):
                 return False, None, _format_tls_x509_error(err_str)
             err_low = err_str.lower()
-            if not any(m in err_low for m in ("not found", "no such host", "connection refused")):
+            is_missing_tag = "not found" in err_low
+            is_local_bridge_down = "127.0.0.1" in err_low and ("refused" in err_low or "10061" in err_low)
+            if not is_missing_tag and not is_local_bridge_down:
                 delay_res = await clash_client.measure_node_delay(
                     clash_tag,
                     url="https://cp.cloudflare.com/generate_204",
@@ -3221,6 +3224,7 @@ class VpnLayerOrchestrator:
         timeout: float = 1.8,
         force: bool = False,
         failback_cooldown_sec: float = 60.0,
+        failover_cooldown_sec: float = 0.0,
         control_host_check_fn: Any | None = None,
     ) -> dict[str, Any]:
         """Automatically verify active VPN node health via Clash API and perform fast failover or priority failback."""
@@ -3235,6 +3239,22 @@ class VpnLayerOrchestrator:
         policy = storage.get_vpn_selection_policy()
         health_map = storage.get_vpn_node_health_map()
         sel_now, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, selector_tag)
+        node_by_tag_all = {str(n.get("tag") or "").strip(): n for n in real_nodes if str(n.get("tag") or "").strip()}
+
+        def _is_ru_or_tainted(node_tag: str, hmap: dict[str, dict[str, Any]]) -> bool:
+            n_obj = node_by_tag_all.get(node_tag)
+            if n_obj is not None and (self._node_region(n_obj) == "ru" or is_geo_ru_tainted(n_obj)):
+                return True
+            return is_geo_ru_tainted(hmap.get(node_tag))
+
+        def _failover_cooldown_active() -> bool:
+            with self._lock:
+                return (
+                    not force
+                    and failover_cooldown_sec > 0
+                    and self._last_failover_ts > 0
+                    and (time.monotonic() - self._last_failover_ts) < failover_cooldown_sec
+                )
 
         clash_conns: list[dict[str, Any]] = []
         get_conns_fn = getattr(clash_client, "get_connections", None)
@@ -3594,8 +3614,32 @@ class VpnLayerOrchestrator:
                 }
 
             channel_outage = await _probe_eligible_pool()
+            if channel_outage:
+                return {
+                    "ok": False,
+                    "action": "transient_timeout",
+                    "selector": sel_now,
+                    "selected": active_leaf,
+                    "previous": active_leaf or sel_now,
+                    "pending_node": None,
+                    "probed": list(probed_results.values()),
+                }
+            if _failover_cooldown_active():
+                return {
+                    "ok": True,
+                    "action": "failover_cooldown",
+                    "selector": sel_now,
+                    "selected": active_leaf,
+                    "previous": active_leaf or sel_now,
+                    "pending_node": None,
+                    "probed": list(probed_results.values()),
+                }
             fresh_health = storage.get_vpn_node_health_map()
-            alive_nodes = [p["node"] for p in probed_results.values() if p.get("alive")]
+            alive_nodes = [
+                p["node"]
+                for p in probed_results.values()
+                if p.get("alive") and not _is_ru_or_tainted(str(p.get("tag") or "").strip(), fresh_health)
+            ]
             ranked = self.rank_candidates(
                 alive_nodes,
                 fresh_health,
@@ -3628,11 +3672,14 @@ class VpnLayerOrchestrator:
                     and active_leaf not in ("vpn-auto", "direct")
                 ):
                     closed = await clash_client.close_connections_by_node(active_leaf)
+                now_mono = time.monotonic()
                 with self._lock:
                     self._active_node_tag = winner_tag
                     self._pending_optimal_node = None
                     self._pending_from_active_session = False
-                    self._last_switch_ts = time.monotonic()
+                    self._last_switch_ts = now_mono
+                    self._last_failover_ts = now_mono
+                _log.warning("A5 VPN failover (priority): %s -> %s (closed=%d)", active_leaf or sel_now, winner_tag, closed)
                 return {
                     "ok": True,
                     "action": "failover_priority",
@@ -3641,17 +3688,6 @@ class VpnLayerOrchestrator:
                     "previous": active_leaf or sel_now,
                     "switched_live": switched,
                     "closed_connections": closed,
-                    "pending_node": None,
-                    "probed": list(probed_results.values()),
-                }
-
-            if channel_outage:
-                return {
-                    "ok": False,
-                    "action": "transient_timeout",
-                    "selector": sel_now,
-                    "selected": active_leaf,
-                    "previous": active_leaf or sel_now,
                     "pending_node": None,
                     "probed": list(probed_results.values()),
                 }
@@ -3672,25 +3708,12 @@ class VpnLayerOrchestrator:
             }
 
         # Auto mode
-        node_by_tag = {str(n.get("tag") or "").strip(): n for n in real_nodes if str(n.get("tag") or "").strip()}
+        node_by_tag = node_by_tag_all
         auto_info = proxies.get("vpn-auto") if isinstance(proxies.get("vpn-auto"), dict) else None
         auto_leaf = str(auto_info["now"]).strip() if (auto_info and auto_info.get("now")) else None
 
-        has_clean_non_ru_geo = any(
-            self._node_region(n) != "ru"
-            and not is_geo_ru_tainted(health_map.get(str(n.get("tag") or "").strip()))
-            for n in real_nodes
-        )
-
         def _is_auto_ru_excluded(node_tag: str) -> bool:
-            n_obj = node_by_tag.get(node_tag)
-            if n_obj is None:
-                return False
-            if self._node_region(n_obj) == "ru":
-                return True
-            if has_clean_non_ru_geo and is_geo_ru_tainted(health_map.get(node_tag)):
-                return True
-            return False
+            return _is_ru_or_tainted(node_tag, health_map)
 
         active_is_ru = bool(active_leaf and _is_auto_ru_excluded(active_leaf))
         active_alive = False
@@ -3745,7 +3768,7 @@ class VpnLayerOrchestrator:
                     or (time.monotonic() - self._last_switch_ts) >= failback_cooldown_sec
                 )
                 pending_snap = self._pending_optimal_node
-            if auto_alive and cooldown_ok:
+            if auto_alive and cooldown_ok and (active_alive or not _failover_cooldown_active()):
                 switched = await clash_client.select_outbound(selector_tag, "vpn-auto")
                 if not switched:
                     return {
@@ -3768,11 +3791,16 @@ class VpnLayerOrchestrator:
                     and active_leaf not in ("vpn-auto", "direct")
                 ):
                     closed = await clash_client.close_connections_by_node(active_leaf)
+                now_mono = time.monotonic()
                 with self._lock:
                     self._active_node_tag = auto_leaf
                     self._pending_optimal_node = None
                     self._pending_from_active_session = False
-                    self._last_switch_ts = time.monotonic()
+                    self._last_switch_ts = now_mono
+                    if not active_alive:
+                        self._last_failover_ts = now_mono
+                if not active_alive:
+                    _log.warning("A5 VPN failover (%s): %s -> vpn-auto (%s) (closed=%d)", sel_now, active_leaf or sel_now, auto_leaf, closed)
                 return {
                     "ok": True,
                     "action": "return_to_auto",
@@ -3801,8 +3829,76 @@ class VpnLayerOrchestrator:
                 }
 
         channel_outage = await _probe_eligible_pool()
+        if channel_outage:
+            with self._lock:
+                self._pending_optimal_node = None
+                self._pending_from_active_session = False
+            return {
+                "ok": False,
+                "action": "transient_timeout",
+                "selector": sel_now,
+                "selected": active_leaf,
+                "previous": active_leaf or sel_now,
+                "pending_node": None,
+                "probed": list(probed_results.values()),
+            }
+        if _failover_cooldown_active():
+            return {
+                "ok": True,
+                "action": "failover_cooldown",
+                "selector": sel_now,
+                "selected": active_leaf,
+                "previous": active_leaf or sel_now,
+                "pending_node": None,
+                "probed": list(probed_results.values()),
+            }
         fresh_health = storage.get_vpn_node_health_map()
-        alive_nodes = [p["node"] for p in probed_results.values() if p.get("alive")]
+        if sel_now == "vpn-auto" and callable(getattr(clash_client, "test_group_delay", None)):
+            await clash_client.test_group_delay(
+                "vpn-auto",
+                url="https://www.gstatic.com/generate_204",
+                timeout_ms=int(max(timeout, 3.0) * 1000),
+            )
+            proxies_after = await clash_client.get_proxies()
+            _, new_auto_leaf, _ = ClashApiClient.resolve_active_proxy(proxies_after, selector_tag)
+            if (
+                new_auto_leaf
+                and new_auto_leaf != active_leaf
+                and new_auto_leaf in node_by_tag
+                and not _is_ru_or_tainted(new_auto_leaf, fresh_health)
+            ):
+                closed = 0
+                if (
+                    (force or not active_rx_growing)
+                    and active_leaf
+                    and active_leaf not in ("vpn-auto", "direct")
+                ):
+                    closed = await clash_client.close_connections_by_node(active_leaf)
+                now_mono = time.monotonic()
+                with self._lock:
+                    self._active_node_tag = new_auto_leaf
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
+                    self._last_switch_ts = now_mono
+                    self._last_failover_ts = now_mono
+                _log.warning("A5 VPN failover (vpn-auto retest): %s -> %s (closed=%d)", active_leaf, new_auto_leaf, closed)
+                return {
+                    "ok": True,
+                    "action": "failover",
+                    "selector": "vpn-auto",
+                    "selected": new_auto_leaf,
+                    "previous": active_leaf or sel_now,
+                    "switched_live": True,
+                    "closed_connections": closed,
+                    "pending_node": None,
+                    "probed": list(probed_results.values()),
+                }
+
+        alive_nodes = [
+            p["node"]
+            for p in probed_results.values()
+            if p.get("alive") and not _is_ru_or_tainted(str(p.get("tag") or "").strip(), fresh_health)
+        ]
         ranked = self.rank_candidates(
             alive_nodes,
             fresh_health,
@@ -3834,11 +3930,14 @@ class VpnLayerOrchestrator:
                 and active_leaf not in ("vpn-auto", "direct")
             ):
                 closed = await clash_client.close_connections_by_node(active_leaf)
+            now_mono = time.monotonic()
             with self._lock:
                 self._active_node_tag = winner_tag
                 self._pending_optimal_node = None
                 self._pending_from_active_session = False
-                self._last_switch_ts = time.monotonic()
+                self._last_switch_ts = now_mono
+                self._last_failover_ts = now_mono
+            _log.warning("A5 VPN failover (%s): %s -> %s (closed=%d)", sel_now, active_leaf or sel_now, winner_tag, closed)
             return {
                 "ok": True,
                 "action": "failover",
@@ -3856,9 +3955,9 @@ class VpnLayerOrchestrator:
             self._pending_from_active_session = False
         return {
             "ok": False,
-            "action": "transient_timeout" if channel_outage else "all_unavailable",
+            "action": "all_unavailable",
             "selector": sel_now,
-            "selected": active_leaf if channel_outage else None,
+            "selected": None,
             "previous": active_leaf or sel_now,
             "pending_node": None,
             "probed": list(probed_results.values()),
@@ -4005,6 +4104,7 @@ class RealtimeConnectionMonitor:
         self._proc_stall_strikes: dict[str, int] = {}
         self._last_stalled_direct_procs: dict[str, dict[str, int]] = {}
         self._last_stalled_vpn_flows: int = 0
+        self._vpn_stall_events: deque[tuple[float, str]] = deque()
         self._manual_vpn_proc_optout: set[str] = set()
         self.pending_bundle_alerts: deque[dict[str, Any]] = deque(maxlen=20)
         self._emitted_bundle_alerts: set[str] = set()
@@ -4436,6 +4536,7 @@ class RealtimeConnectionMonitor:
         stalled_16kb_clash_endpoints: set[tuple[str, int, str]] = set()
         stalled_direct_procs: dict[str, dict[str, int]] = {}
         stalled_vpn_flows = 0
+        stalled_vpn_tick: list[tuple[float, str]] = []
         clash_flows: list[dict[str, Any]] = []
         self_pid = os.getpid()
         self_exe_paths: set[str] = set()
@@ -4552,6 +4653,9 @@ class RealtimeConnectionMonitor:
                 chains = c.get("chains") or []
                 if chains and not any(str(ch).lower() == "direct" for ch in chains):
                     stalled_vpn_flows += 1
+                    target_host = host or rip
+                    if target_host:
+                        stalled_vpn_tick.append((scan_now, target_host))
             if is_16kb_stall:
                 stalled_16kb_clash_endpoints.add((rip, rport, t_proto))
 
@@ -4904,6 +5008,9 @@ class RealtimeConnectionMonitor:
             self._conn_byte_snapshots = new_byte_snapshots
             self._last_stalled_direct_procs = {k: dict(v) for k, v in stalled_direct_procs.items()}
             self._last_stalled_vpn_flows = stalled_vpn_flows
+            while self._vpn_stall_events and (scan_now - self._vpn_stall_events[0][0]) > 30.0:
+                self._vpn_stall_events.popleft()
+            self._vpn_stall_events.extend(stalled_vpn_tick)
             self._last_scan = (time.monotonic(), resolved_key, [dict(r) for r in rows_out])
         return rows_out
 
@@ -5097,6 +5204,26 @@ class RealtimeConnectionMonitor:
                 hosts_path=hosts_path,
                 clash_client=clash_client,
             )
+            now_mono = float(self._clock_fn())
+            with self._lock:
+                while self._vpn_stall_events and (now_mono - self._vpn_stall_events[0][0]) > 30.0:
+                    self._vpn_stall_events.popleft()
+                vpn_stall_events = list(self._vpn_stall_events)
+                vpn_stalls = self._last_stalled_vpn_flows
+            if callable(getattr(backend, "notify_active_vpn_stalls", None)):
+                try:
+                    if vpn_stall_events:
+                        distinct_hosts = sorted({h for _, h in vpn_stall_events})
+                        if len(vpn_stall_events) >= 3 and len(distinct_hosts) >= 2:
+                            backend.notify_active_vpn_stalls(
+                                len(vpn_stall_events),
+                                hosts=distinct_hosts,
+                                debounce_sec=4.0,
+                            )
+                    elif vpn_stalls >= 2:
+                        backend.notify_active_vpn_stalls(vpn_stalls, debounce_sec=4.0)
+                except Exception:
+                    pass
             # When the user activated a fixed working Zapret2 preset, do NOT spin the DPI orchestrator
             # or overwrite/reload winws2 — just return live connections for monitoring!
             if active_preset_id and active_preset_id != "auto":
@@ -5146,7 +5273,6 @@ class RealtimeConnectionMonitor:
             prot_low = {p.lower() for p in guard["processes"]} if guard["enabled"] else set()
             vpn_low = {p.lower() for p in vpn_procs}
             with self._lock:
-                vpn_stalls = self._last_stalled_vpn_flows
                 proc_stats = dict(self._last_stalled_direct_procs)
                 optout = set(self._manual_vpn_proc_optout)
                 for p_name, counts in proc_stats.items():
@@ -5185,12 +5311,6 @@ class RealtimeConnectionMonitor:
                             self._proc_stall_strikes[low] = strikes
         finally:
             storage.close()
-
-        if vpn_stalls >= 2 and callable(getattr(backend, "notify_active_vpn_stalls", None)):
-            try:
-                backend.notify_active_vpn_stalls(vpn_stalls, debounce_sec=4.0)
-            except Exception:
-                pass
 
         for proc_name, low, is_16kb_proc, is_udp_proc in bundle_alerts:
             bundle_label = proc_name

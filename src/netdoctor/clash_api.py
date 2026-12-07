@@ -189,6 +189,29 @@ class ClashApiClient:
             )
             return {"ok": False, "delay_ms": None, "error": str(exc), "controller_error": is_ctrl_err}
 
+    async def test_group_delay(
+        self,
+        group_tag: str,
+        url: str = "https://www.gstatic.com/generate_204",
+        timeout_ms: int = 3500,
+    ) -> dict[str, Any]:
+        """Trigger Clash API URLTest re-evaluation for a group (`GET /group/{group}/delay`)."""
+        req_timeout = self._delay_timeout(timeout_ms)
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=self._headers,
+                timeout=req_timeout,
+                trust_env=False,
+            ) as client:
+                resp = await client.get(
+                    f"/group/{self._quote(group_tag)}/delay",
+                    params={"url": url, "timeout": int(timeout_ms)},
+                )
+                return self._parse_json_dict(resp)
+        except Exception:
+            return {}
+
     async def select_outbound(self, selector_tag: str, target_tag: str) -> bool:
         """Select `target_tag` inside a Clash selector outbound (`PUT /proxies/{selector}`)."""
         try:
