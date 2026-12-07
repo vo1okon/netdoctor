@@ -3174,7 +3174,7 @@ class NetdoctorGuiApp(tk.Tk):
             self.override_strategy_cb.configure(values=["", "doh", *dns_ids])
             return
         if layer == "vpn":
-            self.override_strategy_cb.configure(values=["vpn-select", "vpn-ai", "byedpi-out", ""])
+            self.override_strategy_cb.configure(values=["vpn-select", "byedpi-out", ""])
             return
         if layer == "direct":
             self.override_strategy_cb.configure(values=[""])

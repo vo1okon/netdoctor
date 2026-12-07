@@ -1822,7 +1822,7 @@ class DnsLayerOrchestrator:
                 "ok": True,
                 "active_id": active_id,
                 "rtt_ms": winner_res.get("rtt_ms"),
-                "fallback_to_vpn_ai": False,
+                "fallback_to_vpn": False,
                 "passed_domains": passed_unique,
                 "failed_domains": failed_unique,
                 "results": results,
@@ -1834,7 +1834,7 @@ class DnsLayerOrchestrator:
             "ok": False,
             "active_id": None,
             "rtt_ms": None,
-            "fallback_to_vpn_ai": True,
+            "fallback_to_vpn": True,
             "passed_domains": [],
             "failed_domains": failed_unique,
             "results": results,
@@ -2303,6 +2303,14 @@ class VpnLayerOrchestrator:
             return False
         return float(cand_rtt) < (float(active_rtt) * 0.65) and (float(active_rtt) - float(cand_rtt)) > 120.0
 
+    @staticmethod
+    def _node_region(node: dict[str, Any]) -> str:
+        raw = str(node.get("region") or "").strip().lower()
+        if raw and raw != "other":
+            return raw
+        tag = str(node.get("tag") or "").strip()
+        return infer_node_region(str(node.get("display_name") or tag), str(node.get("server") or ""))
+
     def rank_candidates(
         self,
         nodes: list[dict[str, Any]],
@@ -2356,17 +2364,14 @@ class VpnLayerOrchestrator:
             transport = str(n.get("transport") or n.get("protocol") or "")
             diff_transport_penalty = 0 if (not had_proto_block or transport != prev_transport) else 1
 
-            raw_region = str(n.get("region") or "").strip().lower()
-            region = (
-                raw_region
-                if raw_region and raw_region != "other"
-                else infer_node_region(str(n.get("display_name") or tag), str(n.get("server") or ""))
-            )
-            is_ru_penalty = 1 if region == "ru" else 0
+            region = self._node_region(n)
             try:
                 priority = int(n.get("priority") if n.get("priority") is not None else 100)
             except (TypeError, ValueError):
                 priority = 100
+            explicit_ru_allowed = clean_mode == "priority" and ((bool(pref) and tag == pref) or priority < 100)
+            if region == "ru" and not explicit_ru_allowed:
+                continue
 
             raw_rtt = (
                 p.get("ping_ms")
@@ -2382,7 +2387,6 @@ class VpnLayerOrchestrator:
                     diff_transport_penalty,
                     0 if (pref and tag == pref) else 1,
                     priority,
-                    is_ru_penalty if priority >= 100 else 0,
                     rtt,
                     idx,
                     tag,
@@ -2391,7 +2395,6 @@ class VpnLayerOrchestrator:
                 key = (
                     unhealthy_tier,
                     diff_transport_penalty,
-                    is_ru_penalty,
                     rtt,
                     priority,
                     idx,
@@ -2704,6 +2707,7 @@ class VpnLayerOrchestrator:
             ping = n["ping_ms"] if n.get("ping_ms") is not None else 99999.0
             prio = int(n.get("priority") if n.get("priority") is not None else 100)
             fails = int(n.get("consecutive_fails") or 0)
+            is_ru = 1 if self._node_region(n) == "ru" else 0
             base = (
                 1 if n.get("is_placeholder") else 0,
                 0 if n.get("enabled", True) else 1,
@@ -2712,14 +2716,16 @@ class VpnLayerOrchestrator:
                 fails,
             )
             if sel_mode == "priority":
+                is_explicit = (bool(pref_node) and tag == pref_node) or prio < 100
                 return (
                     *base,
                     0 if (pref_node and tag == pref_node) else 1,
                     prio,
+                    0 if is_explicit else is_ru,
                     ping,
                     tag,
                 )
-            return (*base, ping, prio, tag)
+            return (*base, is_ru, ping, prio, tag)
 
         probed.sort(key=_probed_sort_key)
         return probed
@@ -3126,23 +3132,24 @@ class VpnLayerOrchestrator:
             return False
 
         if effective_mode == "priority":
-            def _prio_sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int]:
-                idx, n = item
+            def _prio_meta(n: dict[str, Any]) -> tuple[str, int, bool]:
                 t = str(n.get("tag") or "").strip()
                 try:
                     pr = int(n.get("priority") if n.get("priority") is not None else 100)
                 except (TypeError, ValueError):
                     pr = 100
-                raw_reg = str(n.get("region") or "").strip().lower()
-                reg = (
-                    raw_reg
-                    if raw_reg and raw_reg != "other"
-                    else infer_node_region(str(n.get("display_name") or t), str(n.get("server") or ""))
-                )
-                is_ru = 1 if reg == "ru" else 0
-                return (0 if (priority_node and t == priority_node) else 1, pr, is_ru if pr >= 100 else 0, idx)
+                explicit = bool((priority_node and t == priority_node) or pr < 100)
+                return t, pr, explicit
 
-            ordered = [n for _idx, n in sorted(enumerate(real_nodes), key=_prio_sort_key)]
+            def _prio_sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
+                idx, n = item
+                t, pr, _ = _prio_meta(n)
+                return (0 if (priority_node and t == priority_node) else 1, pr, idx)
+
+            eligible_prio = [
+                n for n in real_nodes if self._node_region(n) != "ru" or _prio_meta(n)[2]
+            ]
+            ordered = [n for _idx, n in sorted(enumerate(eligible_prio), key=_prio_sort_key)]
             ordered_tags = [str(n.get("tag") or "").strip() for n in ordered]
             node_by_tag = {str(n.get("tag") or "").strip(): n for n in ordered if str(n.get("tag") or "").strip()}
 
@@ -3340,8 +3347,11 @@ class VpnLayerOrchestrator:
         auto_info = proxies.get("vpn-auto") if isinstance(proxies.get("vpn-auto"), dict) else None
         auto_leaf = str(auto_info["now"]).strip() if (auto_info and auto_info.get("now")) else None
 
+        active_is_ru = bool(
+            active_leaf and active_leaf in node_by_tag and self._node_region(node_by_tag[active_leaf]) == "ru"
+        )
         active_alive = False
-        if active_leaf and active_leaf in node_by_tag and active_leaf in proxies:
+        if active_leaf and active_leaf in node_by_tag and active_leaf in proxies and not active_is_ru:
             active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
             if sel_now == "vpn-auto" and active_alive:
                 with self._lock:
@@ -3360,7 +3370,12 @@ class VpnLayerOrchestrator:
 
         if sel_now != "vpn-auto":
             auto_alive = False
-            if auto_leaf and auto_leaf in node_by_tag and auto_leaf in proxies:
+            if (
+                auto_leaf
+                and auto_leaf in node_by_tag
+                and auto_leaf in proxies
+                and self._node_region(node_by_tag[auto_leaf]) != "ru"
+            ):
                 auto_probe = await _probe_via_clash(node_by_tag[auto_leaf])
                 auto_alive = bool(auto_probe.get("alive"))
             if active_alive and not force and active_has_live_traffic:
@@ -3504,129 +3519,6 @@ class VpnLayerOrchestrator:
             "previous": active_leaf or sel_now,
             "pending_node": None,
             "probed": list(probed_results.values()),
-        }
-
-    async def reconcile_ai_node(
-        self,
-        storage: Storage,
-        nodes: list[dict[str, Any]],
-        *,
-        clash_client: ClashApiClient,
-        probe_domain: str = "chatgpt.com",
-        proxy_url: str | None = None,
-        ai_probe_fn: Callable[[str, str | None], Awaitable[dict[str, Any]]] | None = None,
-        timeout: float = 2.5,
-    ) -> dict[str, Any]:
-        """Verify the active `vpn-ai` node against AI/geo targets and switch off dead or banned nodes."""
-        proxies = await clash_client.get_proxies()
-        if not proxies or "vpn-ai" not in proxies:
-            return {"ok": False, "action": "unavailable", "selected": None}
-
-        real_nodes = [n for n in nodes if n.get("enabled", True) and not is_placeholder_node(n)]
-        if not real_nodes:
-            return {"ok": True, "action": "no_nodes", "selected": None}
-
-        sel_now, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-ai")
-        if ai_probe_fn is None and not proxy_url:
-            return {"ok": False, "action": "no_ai_probe_channel", "selected": active_leaf or sel_now}
-        health_map = storage.get_vpn_node_health_map()
-        ai_group_all = set((proxies.get("vpn-ai") or {}).get("all") or ())
-
-        async def _check_ai_candidate(node: dict[str, Any], *, select_before_http: bool = False) -> tuple[bool, float | None, str]:
-            tag = str(node.get("tag") or "").strip()
-            ok, rtt, err = await self._measure_clash_node_delay(clash_client, tag, timeout)
-            if not ok:
-                if _is_tls_cert_error(err):
-                    self.record_node_result(
-                        storage,
-                        node,
-                        ok=False,
-                        protocol_ok=False,
-                        error=_format_tls_x509_error(err),
-                        live_peers_exist=True,
-                    )
-                return False, None, err
-            if ai_probe_fn is not None:
-                res = await ai_probe_fn(probe_domain, tag)
-            elif proxy_url:
-                if select_before_http:
-                    await clash_client.select_outbound("vpn-ai", tag)
-                res = await probe_domain_connectivity(probe_domain, proxy_url=proxy_url, timeout=timeout)
-            else:
-                return False, rtt, "no_ai_probe_channel"
-            code = res.get("status_code") if res.get("status_code") is not None else res.get("http_status")
-            if not res.get("ok") or res.get("stage") == "geo_block" or code in (403, 429, 451):
-                return False, rtt, str(res.get("error") or f"ai_blocked_{code or 'fail'}")
-            return True, rtt, "ok"
-
-        x509_subs: set[str] = set()
-        active_node_obj = next((n for n in real_nodes if str(n.get("tag") or "").strip() == active_leaf), None)
-        if active_leaf and active_leaf in proxies and active_leaf != "direct":
-            cand_node = active_node_obj or {"tag": active_leaf, "subscription_id": "default"}
-            ok_cur, rtt_cur, err_cur = await _check_ai_candidate(cand_node, select_before_http=False)
-            if ok_cur:
-                storage.set_setting("preferred_ai_node", active_leaf)
-                return {"ok": True, "action": "kept", "selected": active_leaf, "rtt_ms": rtt_cur, "x509_detected_subs": []}
-            if _is_tls_cert_error(err_cur):
-                x509_subs.add(str(cand_node.get("subscription_id") or "default"))
-
-        def _eligible_cand(n: dict[str, Any]) -> bool:
-            t = str(n.get("tag") or "").strip()
-            if not t or t == active_leaf or t not in proxies or (ai_group_all and t not in ai_group_all):
-                return False
-            h = health_map.get(t) or {}
-            if _is_tls_cert_error(str(h.get("last_error") or "")):
-                return False
-            if str(h.get("cb_state") or "closed") == "open" and not self._is_quarantine_expired(str(h.get("quarantined_until") or "")):
-                return False
-            return True
-
-        non_ru_cands = [
-            n
-            for n in real_nodes
-            if _eligible_cand(n)
-            and (str(n.get("region") or "").strip().lower() or infer_node_region(str(n.get("tag") or ""), str(n.get("server") or ""))) != "ru"
-        ]
-        cands = non_ru_cands or [n for n in real_nodes if _eligible_cand(n)]
-        best_alive_fallback: tuple[float, str] | None = None
-
-        for node in cands:
-            cand_tag = str(node.get("tag") or "").strip()
-            ok_cand, rtt_cand, err_cand = await _check_ai_candidate(node, select_before_http=True)
-            if ok_cand:
-                if ai_probe_fn is not None or not proxy_url:
-                    await clash_client.select_outbound("vpn-ai", cand_tag)
-                storage.set_setting("preferred_ai_node", cand_tag)
-                return {
-                    "ok": True,
-                    "action": "switched",
-                    "selected": cand_tag,
-                    "previous": active_leaf or sel_now,
-                    "rtt_ms": rtt_cand,
-                    "x509_detected_subs": sorted(x509_subs),
-                }
-            if _is_tls_cert_error(err_cand):
-                x509_subs.add(str(node.get("subscription_id") or "default"))
-            if rtt_cand is not None and (best_alive_fallback is None or rtt_cand < best_alive_fallback[0]):
-                best_alive_fallback = (rtt_cand, cand_tag)
-
-        if best_alive_fallback is not None:
-            await clash_client.select_outbound("vpn-ai", best_alive_fallback[1])
-            return {
-                "ok": False,
-                "action": "fallback_alive",
-                "selected": best_alive_fallback[1],
-                "previous": active_leaf or sel_now,
-                "x509_detected_subs": sorted(x509_subs),
-            }
-        if sel_now and sel_now != active_leaf and sel_now in ai_group_all:
-            await clash_client.select_outbound("vpn-ai", sel_now)
-        return {
-            "ok": False,
-            "action": "all_unavailable",
-            "selected": None,
-            "previous": active_leaf or sel_now,
-            "x509_detected_subs": sorted(x509_subs),
         }
 
     async def check_tg_proxy(
@@ -5230,7 +5122,7 @@ class RealtimeConnectionMonitor:
                                         domain=dom,
                                         protocol=Protocol.TLS,
                                         layer="vpn",
-                                        strategy_id="vpn-ai" if is_geoblock_or_ai_domain(dom) else "vpn-select",
+                                        strategy_id="vpn-select",
                                         status="active",
                                         consecutive_fails=0,
                                     )
@@ -5400,7 +5292,7 @@ class RealtimeConnectionMonitor:
                                             domain=dom,
                                             protocol=Protocol.TLS,
                                             layer="vpn",
-                                            strategy_id="vpn-ai" if is_geoblock_or_ai_domain(dom) else "vpn-select",
+                                            strategy_id="vpn-select",
                                             status="active",
                                             consecutive_fails=0,
                                         )

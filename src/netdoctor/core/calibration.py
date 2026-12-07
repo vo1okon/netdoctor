@@ -275,7 +275,7 @@ async def calibrate_network(
                 except Exception:
                     pass
                 if has_vpn_geo:
-                    return cid, ("vpn", "vpn-ai")
+                    return cid, ("vpn", "vpn-select")
                 return cid, ("dns", "smartdns")
 
             results_geo = await asyncio.gather(*(_probe_geo_cluster(cl) for cl in geo_clusters))

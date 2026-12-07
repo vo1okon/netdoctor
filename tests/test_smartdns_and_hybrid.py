@@ -116,7 +116,7 @@ def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.Monke
     assert res_ok["proxy_valid"] is True
 
 
-def test_smartdns_auto_failover_pool_and_vpn_ai_fallback_singbox_check(tmp_path: Path) -> None:
+def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Path) -> None:
     db_path = tmp_path / "failover.db"
     _seed_hybrid_db(db_path, with_vpn=True)
     eng = NetdoctorEngine(
@@ -157,14 +157,14 @@ def test_smartdns_auto_failover_pool_and_vpn_ai_fallback_singbox_check(tmp_path:
     res1 = eng.check_and_failover_smartdns_sync(force=True, probe_fn=probe_malw_wins)
     assert res1["ok"] is True
     assert res1["active_id"] == "malw_link"
-    assert res1["fallback_to_vpn_ai"] is False
+    assert res1["fallback_to_vpn"] is False
 
     sb1 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     srvs1 = {s["tag"]: s for s in sb1["dns"]["servers"]}
     assert srvs1["dns-smartdns"]["server"] == "179.254.166.171"
     assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("server") == "dns-smartdns" for r in sb1["dns"]["rules"])
 
-    # Phase 2: ALL SmartDNS fail -> dns-smartdns removed, rs-smartdns routes via dns-vpn + vpn-ai
+    # Phase 2: ALL SmartDNS fail -> dns-smartdns removed, rs-smartdns routes via dns-vpn + vpn-select
     async def probe_all_dead(domain: str, srv: dict[str, Any]) -> dict[str, Any]:
         return {
             "dns_id": srv["id"],
@@ -181,13 +181,13 @@ def test_smartdns_auto_failover_pool_and_vpn_ai_fallback_singbox_check(tmp_path:
     res2 = eng.check_and_failover_smartdns_sync(force=True, probe_fn=probe_all_dead)
     assert res2["ok"] is False
     assert res2["active_id"] is None
-    assert res2["fallback_to_vpn_ai"] is True
+    assert res2["fallback_to_vpn"] is True
 
     sb2_path = tmp_path / "configs" / "sing-box.json"
     sb2 = json.loads(sb2_path.read_text(encoding="utf-8"))
     assert not any(s["tag"] == "dns-smartdns" for s in sb2["dns"]["servers"])
     assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("server") == "dns-vpn" for r in sb2["dns"]["rules"])
-    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("outbound") == "vpn-ai" for r in sb2["route"]["rules"])
+    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("outbound") == "vpn-select" for r in sb2["route"]["rules"])
 
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():
@@ -211,7 +211,7 @@ def test_db_migration_v8_normalizes_legacy_smartdns_decisions(tmp_path: Path) ->
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 9
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 10
         decs = {d.domain: d for d in st2.get_decisions(nk)}
         assert decs["chatgpt.com"].strategy_id == "smartdns"
         assert decs["chatgpt.com"].fallback_strategies == []

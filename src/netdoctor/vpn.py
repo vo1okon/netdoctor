@@ -163,7 +163,7 @@ _REGION_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("us", ("new york", "new-york", "new_york", "dallas", "los angeles", "united states")),
-    ("ru", ("russia", "moscow", "saint petersburg")),
+    ("ru", ("russia", "moscow", "saint petersburg", "россия", "москва", "санкт-петербург", "екатеринбург", "новосибирск", "спб", "мск")),
     ("asia", ("asia", "singapore", "japan", "tokyo", "hong kong", "hong-kong", "korea", "seoul", "turkey", "istanbul", "dubai")),
 )
 

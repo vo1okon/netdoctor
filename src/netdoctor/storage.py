@@ -25,7 +25,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 9
+CURRENT_DB_VERSION = 10
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -566,6 +566,12 @@ class Storage:
                     self.conn.execute("PRAGMA user_version = 9")
                 ver = 9
 
+            if ver < 10:
+                self.normalize_legacy_vpn_decisions()
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 10")
+                ver = 10
+
             sub_cols = {
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(subscriptions)").fetchall()
@@ -773,6 +779,9 @@ class Storage:
         norm_domain = raw_domain if getattr(decision, "pinned", False) else normalize_domain_etld1(raw_domain)
         explicit_probe = (getattr(decision, "probe_host", None) or "").strip().lower().rstrip(".")
         probe_host = explicit_probe or (raw_domain if raw_domain and raw_domain != norm_domain else "")
+        eff_strategy_id = (
+            "vpn-select" if decision.layer == "vpn" and decision.strategy_id == "vpn-ai" else decision.strategy_id
+        )
         with self._lock, self.conn:
             self.conn.execute(
                 """
@@ -799,7 +808,7 @@ class Storage:
                     norm_domain,
                     decision.protocol.value,
                     decision.layer,
-                    decision.strategy_id,
+                    eff_strategy_id,
                     probe_host,
                     json.dumps(decision.fallback_strategies),
                     decision.ttfb_ms,
@@ -859,7 +868,7 @@ class Storage:
                 domain=r["domain"],
                 protocol=Protocol(r["protocol"]),
                 layer=r["layer"],
-                strategy_id=r["strategy_id"],
+                strategy_id="vpn-select" if r["layer"] == "vpn" and r["strategy_id"] == "vpn-ai" else r["strategy_id"],
                 probe_host=(str(r["probe_host"]).strip() or None) if "probe_host" in r.keys() and r["probe_host"] else None,
                 fallback_strategies=json.loads(r["fallback_json"]),
                 ttfb_ms=r["ttfb_ms"],
@@ -2175,6 +2184,24 @@ class Storage:
                 )
                 return int(cur.rowcount or 0)
 
+    def normalize_legacy_vpn_decisions(self) -> int:
+        """Normalize legacy `vpn-ai` decisions to unified `vpn-select` and drop `preferred_ai_node`."""
+        with self._lock:
+            tables = {
+                str(r["name"])
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            updated = 0
+            with self.conn:
+                if "decisions" in tables:
+                    cur = self.conn.execute(
+                        "UPDATE decisions SET strategy_id = 'vpn-select' WHERE layer = 'vpn' AND strategy_id = 'vpn-ai'"
+                    )
+                    updated = int(cur.rowcount or 0)
+                if "settings" in tables:
+                    self.conn.execute("DELETE FROM settings WHERE key = 'preferred_ai_node'")
+            return updated
+
     def cleanup_poisoned_records(self) -> dict[str, int]:
         """One-time cleanup of poisoned VPN decisions (.ru / unconfirmed IP_BLOCK) and false protocol_block quarantine."""
         deleted_vpn = 0
@@ -2420,7 +2447,13 @@ class Storage:
                 """,
                 (net_key,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                if d.get("layer") == "vpn" and d.get("strategy_id") == "vpn-ai":
+                    d["strategy_id"] = "vpn-select"
+                out.append(d)
+            return out
 
     def get_decision_row(self, net_key: str, domain: str, protocol: str) -> dict[str, Any] | None:
         """Return stored fallback/timing metadata for a `(network_key, domain, protocol)` key."""

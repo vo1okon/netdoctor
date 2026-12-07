@@ -805,7 +805,8 @@ def test_vpn_rotation_clash_api_circuit_breaker_and_wireguard_endpoints(tmp_path
         assert "endpoints" in sb_cfg
         assert any(ep["tag"] == "AWG-NL" for ep in sb_cfg["endpoints"])
         out_tags = {o["tag"] for o in sb_cfg["outbounds"]}
-        assert "vpn-auto" in out_tags and "vpn-select" in out_tags and "vpn-ai" in out_tags
+        assert "vpn-auto" in out_tags and "vpn-select" in out_tags
+        assert "vpn-ai" not in out_tags and "vpn-ai-auto" not in out_tags
         assert any(t.startswith("ut-sub1-") for t in out_tags)
         assert "experimental" in sb_cfg and "clash_api" in sb_cfg["experimental"]
         if (Path("bin") / "sing-box.exe").is_file():

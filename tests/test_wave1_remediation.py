@@ -467,7 +467,7 @@ def test_wave1_mini_fixes_discord_images_and_udp_filter_l7(tmp_path: Path) -> No
     assert TG_WS_PROXY_PROCESSES
 
 
-def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_ai(tmp_path: Path) -> None:
+def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_path: Path) -> None:
     from netdoctor.models import VpnNode
     from netdoctor.orchestrators import DnsLayerOrchestrator
 
@@ -504,7 +504,7 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_ai(tmp_path: P
         for r in cfg_primary["route"]["rules"]
     )
 
-    # 2. When no working SmartDNS is available, rs-smartdns routes via dns-vpn + vpn-ai (never dns-doh or direct)
+    # 2. When no working SmartDNS is available, rs-smartdns routes via dns-vpn + vpn-select (never dns-doh or direct)
     dead_cat = {
         k: ({**v, "alive": False} if v.get("category") == "ai_bypass" else dict(v))
         for k, v in cat_map.items()
@@ -525,7 +525,7 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_ai(tmp_path: P
         for r in cfg_dead["dns"]["rules"]
     )
     assert {"rule_set": ["rs-smartdns"], "server": "dns-vpn", "strategy": "ipv4_only"} in cfg_dead["dns"]["rules"]
-    assert {"rule_set": ["rs-smartdns"], "outbound": "vpn-ai"} in cfg_dead["route"]["rules"]
+    assert {"rule_set": ["rs-smartdns"], "outbound": "vpn-select"} in cfg_dead["route"]["rules"]
 
 
 def test_discord_probe_clean_eof_short_200_and_404_pass_while_403_and_truncated_fail(
@@ -629,7 +629,7 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 9
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 10
         assert st2.set_app_route_mode(r"c:\games\r6s\rainbowsix.exe", "tcp_vpn_udp_direct") is True
         assert [a["exe_path"] for a in st2.get_tcp_vpn_apps()] == [r"c:\games\r6s\rainbowsix.exe"]
         st2.set_bundle_mode(nk, "ubisoft", "tcp_vpn_udp_direct")

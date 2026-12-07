@@ -51,7 +51,7 @@ from netdoctor.vpn import (
 def test_part_a1_x509_hard_rejected_from_singbox_and_sub_auto_update(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. x509 error immediately quarantines and hard-blocks node from both vpn-select and vpn-ai
+    # 1. x509 error immediately quarantines and hard-blocks node from vpn-select and vpn-auto
     st = Storage(tmp_path / "x509.db")
     try:
         node_bad = VpnNode(
@@ -94,9 +94,8 @@ def test_part_a1_x509_hard_rejected_from_singbox_and_sub_auto_update(
             hard_blocked_tags=hard_blocked,
         )
         sel = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
-        ai_sel = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-ai")
+        assert not any(o["tag"] in ("vpn-ai", "vpn-ai-auto") for o in cfg["outbounds"])
         assert "api-mcp-pol.kaneki.cfd" not in sel["outbounds"]
-        assert "api-mcp-pol.kaneki.cfd" not in ai_sel["outbounds"]
         assert "good-nl" in sel["outbounds"]
 
         # Even as the ONLY node, x509-hard-blocked node is never re-admitted

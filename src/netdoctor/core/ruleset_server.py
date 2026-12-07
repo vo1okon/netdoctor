@@ -17,7 +17,6 @@ DEFAULT_RULESET_TAGS: tuple[str, ...] = (
     "rs-doh",
     "rs-smartdns",
     "rs-vpn",
-    "rs-vpn-ai",
     "rs-byedpi",
     "rs-quic-reject",
     "rs-bundles-direct",

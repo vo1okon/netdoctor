@@ -106,9 +106,12 @@ def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(t
     rules = cfg["route"]["rules"]
     out_tags = {o["tag"] for o in cfg["outbounds"]}
     assert "tg-ws-out" not in out_tags
+    assert "vpn-ai" not in out_tags
+    assert "vpn-ai-auto" not in out_tags
+    assert "ut-default-ru" not in out_tags
+    assert not any(r.get("outbound") == "vpn-ai" for r in rules)
     proc_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "direct" and "process_name" in r)
     vpn_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select" and "domain_suffix" in r)
-    vpn_ai_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-ai")
     byedpi_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "byedpi-out")
 
     assert rules[proc_idx]["inbound"] == ["tun-in"]
@@ -118,21 +121,24 @@ def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(t
         if r.get("outbound") == "direct" and "process_name" in r
     )
     assert proc_idx < vpn_idx
-    assert proc_idx < vpn_ai_idx
     assert proc_idx < byedpi_idx
     assert "telegram.org" in rules[vpn_idx]["domain_suffix"]
     assert "t.me" in rules[vpn_idx]["domain_suffix"]
-    assert "claude.ai" in rules[vpn_ai_idx]["domain_suffix"]
+    assert "claude.ai" in rules[vpn_idx]["domain_suffix"]
     assert "rutracker.org" in rules[byedpi_idx]["domain_suffix"]
 
-    # vpn-auto prefers non-RU nodes when available
+    # vpn-auto contains only non-RU nodes
     vpn_auto = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-auto")
     assert vpn_auto["outbounds"] == ["🇩🇪DE-Node"]
 
-    # Fallback: if only RU nodes exist, vpn-auto keeps them
+    # When only RU nodes exist, vpn-auto is omitted while vpn-select keeps RU node for manual selection (default=direct)
     ru_only_cfg = generate_singbox_config(decisions=[], vpn_nodes=[vpn_nodes[0]], enable_tun=False)
-    ru_auto = next(o for o in ru_only_cfg["outbounds"] if o["tag"] == "vpn-auto")
-    assert ru_auto["outbounds"] == ["🇷🇺RU-Fast"]
+    ru_out_tags = {o["tag"] for o in ru_only_cfg["outbounds"]}
+    assert "vpn-auto" not in ru_out_tags
+    assert "ut-default-ru" not in ru_out_tags
+    ru_sel = next(o for o in ru_only_cfg["outbounds"] if o["tag"] == "vpn-select")
+    assert "🇷🇺RU-Fast" in ru_sel["outbounds"]
+    assert ru_sel["default"] == "direct"
     no_tun_proc = next(r for r in ru_only_cfg["route"]["rules"] if "process_name" in r)
     assert "inbound" not in no_tun_proc
 
@@ -734,3 +740,261 @@ def test_gui_backend_diag_and_apply_never_route_unpinned_vpn_without_active_vpn(
     routes_tsv = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
     assert "netdoctor_router" in tcp_preset
     assert "stale-auto.example\t" in routes_tsv and "stale-auto.example\t0" not in routes_tsv
+
+
+def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -> None:
+    import sqlite3
+    from netdoctor.config_gen import build_singbox_rulesets_payload
+    from netdoctor.orchestrators import VpnLayerOrchestrator
+    from netdoctor.storage import CURRENT_DB_VERSION
+
+    db_file = tmp_path / "mig10.db"
+    st = Storage(db_file)
+    nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+    st.save_decision(
+        Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select")
+    )
+    st.set_setting("preferred_ai_node", "CH-1")
+    st.close()
+
+    # Simulate pre-v10 DB containing legacy vpn-ai row and user_version = 9
+    conn = sqlite3.connect(db_file)
+    with conn:
+        conn.execute(
+            "UPDATE decisions SET strategy_id = 'vpn-ai' WHERE network_key = ? AND domain = 'claude.ai'",
+            (nk,),
+        )
+        conn.execute("PRAGMA user_version = 9")
+    conn.close()
+
+    st2 = Storage(db_file)
+    try:
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 10
+        assert st2.get_setting("preferred_ai_node", "") == ""
+        decs = st2.get_decisions(nk)
+        assert len(decs) == 1 and decs[0].strategy_id == "vpn-select"
+        # Direct legacy row inserted post-open still normalizes on read
+        with st2.conn:
+            st2.conn.execute(
+                "UPDATE decisions SET strategy_id = 'vpn-ai' WHERE network_key = ? AND domain = 'claude.ai'",
+                (nk,),
+            )
+        assert st2.get_decisions(nk)[0].strategy_id == "vpn-select"
+        assert st2.query_domain_decision_rows(nk)[0]["strategy_id"] == "vpn-select"
+    finally:
+        st2.close()
+
+    nodes = [
+        VpnNode(
+            tag="DE-1",
+            protocol="vless",
+            server="198.51.100.1",
+            server_port=443,
+            region="eu",
+            raw_outbound={"type": "vless", "tag": "DE-1", "server": "198.51.100.1", "server_port": 443, "uuid": "u1"},
+        ),
+        VpnNode(
+            tag="US-1",
+            protocol="vless",
+            server="198.51.100.2",
+            server_port=443,
+            region="us",
+            raw_outbound={"type": "vless", "tag": "US-1", "server": "198.51.100.2", "server_port": 443, "uuid": "u2"},
+        ),
+        VpnNode(
+            tag="🇷🇺 екатеринбург >w<",
+            protocol="vless",
+            server="198.51.100.3",
+            server_port=443,
+            region="ru",
+            raw_outbound={"type": "vless", "tag": "🇷🇺 екатеринбург >w<", "server": "198.51.100.3", "server_port": 443, "uuid": "u3"},
+        ),
+        VpnNode(
+            tag="Москва-1",
+            protocol="vless",
+            server="198.51.100.4",
+            server_port=443,
+            raw_outbound={"type": "vless", "tag": "Москва-1", "server": "198.51.100.4", "server_port": 443, "uuid": "u4"},
+        ),
+    ]
+    sb_path = tmp_path / "sing-box.json"
+    cfg = generate_singbox_config(
+        decisions=[Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-ai")],
+        vpn_nodes=nodes,
+        output_path=sb_path,
+        ruleset_base_url="http://127.0.0.1:19091/tok",
+    )
+    raw_json = sb_path.read_text(encoding="utf-8")
+    for banned in ("vpn-ai", "vpn-ai-auto", "rs-vpn-ai", "vpn-ai-probe-in", "2082", "ut-default-ru"):
+        assert banned not in raw_json
+
+    out_by_tag = {o["tag"]: o for o in cfg["outbounds"]}
+    assert out_by_tag["vpn-auto"]["outbounds"] == ["DE-1", "US-1"]
+    assert "🇷🇺 екатеринбург >w<" in out_by_tag["vpn-select"]["outbounds"]
+    assert "Москва-1" in out_by_tag["vpn-select"]["outbounds"]
+
+    rs_payload = build_singbox_rulesets_payload(
+        [Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-ai")]
+    )
+    assert "rs-vpn-ai" not in rs_payload
+    assert "claude.ai" in rs_payload["rs-vpn"][0]["domain_suffix"]
+
+    node_dicts = [n.model_dump(mode="json") for n in nodes]
+    auto_ranked = [n["tag"] for n in VpnLayerOrchestrator().rank_candidates(node_dicts, mode="auto")]
+    assert auto_ranked == ["DE-1", "US-1"]
+    prio_ru = [
+        n["tag"]
+        for n in VpnLayerOrchestrator().rank_candidates(node_dicts, mode="priority", preferred_tag="🇷🇺 екатеринбург >w<")
+    ]
+    assert prio_ru[0] == "🇷🇺 екатеринбург >w<"
+
+    if (Path("bin") / "sing-box.exe").is_file():
+        ok, err = validate_singbox_config("bin", sb_path)
+        assert ok is True, f"sing-box check failed: {err}"
+
+
+def test_xray_server_ips_excluded_in_windivert_ipset_and_singbox_without_reality_sni(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+    import netdoctor.config_gen as cfg_mod
+    from netdoctor.config_gen import generate_winws2_udp_config
+    from netdoctor.self_exclusion import extract_xray_server_targets
+    from netdoctor.selector import DEFAULT_STRATEGIES
+
+    clear_vpn_dns_cache()
+    cfg_dir = tmp_path / "configs"
+    lists_dir = tmp_path / "lists"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    xray_file = cfg_dir / "xray.json"
+    xray_cfg = {
+        "outbounds": [
+            {"protocol": "freedom", "tag": "direct"},
+            {
+                "tag": "out-1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "157.173.30.213", "port": 443, "users": [{"id": "u1"}]}]},
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {"serverName": "distributed-content-api.deep-link.cloud"},
+                },
+            },
+            {
+                "tag": "out-2",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "93.157.138.247", "port": 443, "users": [{"id": "u2"}]}]},
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {"serverName": "global-content-delivery.deep-link.cloud"},
+                },
+            },
+            {
+                "tag": "out-3",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "vpn-sidecar.example", "port": 8443, "users": [{"id": "u3"}]}]},
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {"serverName": "reality-decoy.example"},
+                },
+            },
+        ]
+    }
+    xray_file.write_text(json.dumps(xray_cfg), encoding="utf-8")
+
+    monkeypatch.setattr(
+        cfg_mod,
+        "_resolve_single_hostname",
+        lambda host: ["203.0.113.77"] if host == "vpn-sidecar.example" else [],
+    )
+    x_hosts, x_ips = extract_xray_server_targets(xray_file)
+    assert x_hosts == {"vpn-sidecar.example"}
+    assert x_ips == {"157.173.30.213", "93.157.138.247"}
+    assert "distributed-content-api.deep-link.cloud" not in x_hosts
+    assert "global-content-delivery.deep-link.cloud" not in x_hosts
+    assert "reality-decoy.example" not in x_hosts
+
+    strat_map = {s.id: s for s in DEFAULT_STRATEGIES}
+    tcp_args, _, routes = generate_winws2_tcp_config(
+        decisions=[],
+        strategies=strat_map,
+        lists_dir=lists_dir,
+        configs_dir=cfg_dir,
+        xray_config_path=xray_file,
+    )
+    udp_args = generate_winws2_udp_config(
+        decisions=[],
+        strategies=strat_map,
+        lists_dir=lists_dir,
+        configs_dir=cfg_dir,
+        xray_config_path=xray_file,
+    )
+
+    excl_ips = set((lists_dir / "exclude_vpn_ips.txt").read_text(encoding="utf-8").splitlines())
+    assert {"157.173.30.213", "93.157.138.247", "203.0.113.77"}.issubset(excl_ips)
+    assert any(a.startswith("--ipset-exclude=") for a in tcp_args)
+    assert any(a.startswith("--ipset-exclude=") for a in udp_args)
+
+    wd_filter = (cfg_dir / "windivert_main_tcp.txt").read_text(encoding="utf-8").strip()
+    for expected_ip in ("157.173.30.213", "93.157.138.247", "203.0.113.77"):
+        assert f"remoteAddr != {expected_ip}" in wd_filter
+    assert "distributed-content-api.deep-link.cloud" not in routes
+    assert "global-content-delivery.deep-link.cloud" not in routes
+
+    wd_dll = Path("bin") / "WinDivert.dll"
+    if wd_dll.is_file():
+        wd = ctypes.WinDLL(str(wd_dll))
+        compile_fn = wd.WinDivertHelperCompileFilter
+        compile_fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        compile_fn.restype = ctypes.c_bool
+        err_str = ctypes.c_char_p()
+        err_pos = ctypes.c_uint(0)
+        assert compile_fn(wd_filter.encode("ascii"), 0, None, 0, ctypes.byref(err_str), ctypes.byref(err_pos)) is True
+
+    nodes = [
+        VpnNode(
+            tag="NL-Sidecar",
+            protocol="vless",
+            server="157.173.30.213",
+            server_port=443,
+            region="eu",
+            raw_outbound={"type": "vless", "tag": "NL-Sidecar", "server": "157.173.30.213", "server_port": 443, "uuid": "u1"},
+        )
+    ]
+    sb_path = cfg_dir / "sing-box.json"
+    sb_cfg = generate_singbox_config(
+        decisions=[Decision(network_key="net", domain="example.org", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select")],
+        vpn_nodes=nodes,
+        output_path=sb_path,
+        xray_bridge_ports={"NL-Sidecar": 18100},
+        resolved_vpn_ips=["157.173.30.213", "93.157.138.247", "203.0.113.77"],
+        xray_config_path=xray_file,
+    )
+    tun_in = next(ib for ib in sb_cfg["inbounds"] if ib["tag"] == "tun-in")
+    for cidr in ("157.173.30.213/32", "93.157.138.247/32", "203.0.113.77/32"):
+        assert cidr in tun_in["route_exclude_address"]
+
+    rules = sb_cfg["route"]["rules"]
+    assert "xray.exe" in rules[0]["process_name"] and rules[0]["outbound"] == "direct"
+    assert any(
+        r.get("outbound") == "direct"
+        and {"157.173.30.213/32", "93.157.138.247/32", "203.0.113.77/32"}.issubset(set(r.get("ip_cidr") or []))
+        for r in rules
+    )
+    assert any(
+        r.get("server") == "dns-local" and "vpn-sidecar.example" in (r.get("domain_suffix") or [])
+        for r in sb_cfg["dns"]["rules"]
+    )
+    assert any(
+        r.get("server") == "dns-local" and "xray.exe" in (r.get("process_name") or [])
+        for r in sb_cfg["dns"]["rules"]
+    )
+    if (Path("bin") / "sing-box.exe").is_file():
+        ok, err = validate_singbox_config("bin", sb_path)
+        assert ok is True, f"sing-box check failed: {err}"

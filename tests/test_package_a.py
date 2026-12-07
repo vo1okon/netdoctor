@@ -768,7 +768,7 @@ def test_winws2_strategy_search_bypasses_restart_storm_guard(tmp_path: Path) -> 
         sup.stop_all()
 
 
-def test_ai_smartdns_http_403_rejected_and_falls_back_to_vpn_ai(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
     import netdoctor.orchestrators as orch_mod
     from netdoctor.config_gen import build_singbox_rulesets_payload
@@ -830,9 +830,10 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_vpn_ai(monkeypatch: pyt
         ),
     ]
     payload = build_singbox_rulesets_payload(decs, smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"])
-    rs_vpn_ai = payload["rs-vpn-ai"][0]["domain_suffix"]
-    assert "chatgpt.com" in rs_vpn_ai
-    assert "claude.ai" in rs_vpn_ai
+    assert "rs-vpn-ai" not in payload
+    rs_vpn = payload["rs-vpn"][0]["domain_suffix"]
+    assert "chatgpt.com" in rs_vpn
+    assert "claude.ai" in rs_vpn
     rs_smartdns = payload["rs-smartdns"][0]["domain_suffix"]
     assert "chatgpt.com" not in rs_smartdns
     assert "claude.ai" not in rs_smartdns
@@ -868,7 +869,7 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_vpn_ai(monkeypatch: pyt
     assert dns_servers_by_tag["dns-vpn"]["server"] == "9.9.9.9"
     assert dns_servers_by_tag["dns-vpn"]["detour"] == "vpn-select"
     assert any(
-        r.get("server") == "dns-vpn" and "rs-vpn-ai" in (r.get("rule_set") or [])
+        r.get("server") == "dns-vpn" and "rs-vpn" in (r.get("rule_set") or [])
         for r in sb_cfg["dns"]["rules"]
     )
 

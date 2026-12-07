@@ -326,14 +326,20 @@ async def test_reconcile_active_node_auto_and_priority_modes(
         assert res_keep["action"] == "keep_auto"
         assert res_keep["selected"] == "NL-2"
 
-        # 2. Auto mode: when NL-2 and DE-1 are down, fails over to alive RU-3 and closes dead NL-2 sockets
+        # 2. Auto mode: when NL-2 fails, fails over to alive DE-1 (never RU-3), and closes dead NL-2 sockets
         delays["NL-2"] = None
-        delays["DE-1"] = None
-        res_ru = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash)  # type: ignore[arg-type]
-        assert res_ru["action"] == "failover"
-        assert res_ru["selected"] == "RU-3"
-        assert proxies["vpn-select"]["now"] == "RU-3"
+        res_de = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash)  # type: ignore[arg-type]
+        assert res_de["action"] == "failover"
+        assert res_de["selected"] == "DE-1"
+        assert proxies["vpn-select"]["now"] == "DE-1"
         assert "NL-2" in clash.closed_nodes
+
+        # 2b. Even if ALL non-RU nodes (NL-2, DE-1) are down, auto mode NEVER selects RU-3
+        delays["DE-1"] = None
+        res_no_ru = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash)  # type: ignore[arg-type]
+        assert res_no_ru["ok"] is False
+        assert res_no_ru["selected"] != "RU-3"
+        assert proxies["vpn-select"]["now"] != "RU-3"
 
         # 3. Auto mode: when vpn-auto recovers (NL-2 back alive), returns to vpn-auto after cooldown
         delays["NL-2"] = 55.0

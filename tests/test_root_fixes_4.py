@@ -521,12 +521,13 @@ def test_no_restart_storm_smartdns_live_ruleset_and_adopted_hashes(
             return {"dns_id": srv["id"], "ok": False, "proxy_valid": False, "rtt_ms": None}
 
         sd_res = eng.check_and_failover_smartdns_sync(force=True, probe_fn=_all_dead)
-        assert sd_res["fallback_to_vpn_ai"] is True
+        assert sd_res["fallback_to_vpn"] is True
         assert sb_reloads == []
         rs_sd_doc = json.loads(eng.ruleset_server.get_ruleset_bytes("rs-smartdns")[0])
         assert rs_sd_doc["rules"] == []
-        rs_ai_doc = json.loads(eng.ruleset_server.get_ruleset_bytes("rs-vpn-ai")[0])
-        assert "chatgpt.com" in rs_ai_doc["rules"][0]["domain_suffix"]
+        rs_vpn_doc = json.loads(eng.ruleset_server.get_ruleset_bytes("rs-vpn")[0])
+        assert "chatgpt.com" in rs_vpn_doc["rules"][0]["domain_suffix"]
+        assert eng.ruleset_server.get_ruleset_bytes("rs-vpn-ai") is None
 
         # auto_heal_connections DPI -> VPN escalation uses Lua hot-swap + RuleSetServer, zero full restarts
         mon = eng.orchestrator.monitor
@@ -625,7 +626,7 @@ def test_discord_cluster_no_split_and_game_launcher_dpi_without_vpn(tmp_path: Pa
     assert "discordapp.com" not in routes
 
 
-def test_empirical_smartdns_fallback_to_vpn_ai_and_reconcile_ai_node(
+def test_empirical_smartdns_fallback_to_unified_vpn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import netdoctor.core.services as services_mod
@@ -689,11 +690,11 @@ def test_empirical_smartdns_fallback_to_vpn_ai_and_reconcile_ai_node(
     rolled = eng.roll_ai_dns_batch_sync(["gemini.google.com", "claude.ai"])
     by_dom = {d["domain"]: d for d in rolled}
     assert by_dom["gemini.google.com"]["layer"] == "vpn"
-    assert by_dom["gemini.google.com"]["strategy_id"] == "vpn-ai"
+    assert by_dom["gemini.google.com"]["strategy_id"] == "vpn-select"
     assert by_dom["claude.ai"]["layer"] == "dns"
     assert by_dom["claude.ai"]["strategy_id"] == "dns:comss_dns"
 
-    # Companion split-IP exclusion still closes clients6.google.com when gemini.google.com is on vpn-ai
+    # Companion split-IP exclusion still closes clients6.google.com when gemini.google.com is on unified VPN
     stale_decs = [
         Decision(network_key=nk, domain="clients6.google.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_rostelecom_multidisorder"),
         Decision(network_key=nk, domain="aistudio.google.com", protocol=Protocol.TLS, layer="dns", strategy_id="dns:stormycloud"),
@@ -705,77 +706,25 @@ def test_empirical_smartdns_fallback_to_vpn_ai_and_reconcile_ai_node(
         VpnNode(tag="EU-2", name="EU-2", protocol="vless", server="198.51.100.2", server_port=443, raw_outbound={"type": "vless", "server": "198.51.100.2", "server_port": 443, "uuid": "u"}),
     ]
     rs = build_singbox_rulesets_payload(stale_decs, smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"], has_usable_vpn=True)
-    vpn_ai_doms = set(rs["rs-vpn-ai"][0]["domain_suffix"])
+    assert "rs-vpn-ai" not in rs
+    vpn_doms = set(rs["rs-vpn"][0]["domain_suffix"])
     smart_doms = set(rs["rs-smartdns"][0]["domain_suffix"])
-    assert {"gemini.google.com", "aistudio.google.com", "clients6.google.com"}.issubset(vpn_ai_doms)
+    assert {"gemini.google.com", "aistudio.google.com", "clients6.google.com"}.issubset(vpn_doms)
     assert "clients6.google.com" not in smart_doms
     assert "claude.ai" in smart_doms
 
     cfg = generate_singbox_config(decisions=stale_decs, vpn_nodes=vpn_nodes, output_path=tmp_path / "sb.json", smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"])
     assert not any(s.get("tag") == "dns-stormycloud" for s in cfg["dns"]["servers"])
-    vpn_ai_ob = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-ai")
-    assert vpn_ai_ob["type"] == "selector"
-    assert "vpn-ai-auto" in vpn_ai_ob["outbounds"]
+    out_tags = {o["tag"] for o in cfg["outbounds"]}
+    assert "vpn-ai" not in out_tags
+    assert "vpn-ai-auto" not in out_tags
+    vpn_sel_ob = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
+    assert vpn_sel_ob["type"] == "selector"
+    assert "vpn-auto" in vpn_sel_ob["outbounds"]
 
     _, _, routes = generate_winws2_tcp_config(decisions=stale_decs, strategies={s.id: s for s in DEFAULT_STRATEGIES}, lists_dir=tmp_path / "lists", configs_dir=tmp_path / "configs", bin_dir=tmp_path / "bin")
     assert "clients6.google.com" not in routes
     assert "aistudio.google.com" not in routes
-
-    # vpn-ai node liveness switches away from a 403/banned AI node to a clean node
-    class _FakeClash:
-        def __init__(self) -> None:
-            self.selected: list[tuple[str, str]] = []
-
-        async def get_proxies(self) -> dict[str, Any]:
-            return {
-                "vpn-ai": {"type": "Selector", "now": "vpn-ai-auto", "all": ["vpn-ai-auto", "EU-1", "EU-2", "direct"]},
-                "vpn-ai-auto": {"type": "URLTest", "now": "EU-1", "all": ["EU-1", "EU-2"]},
-                "EU-1": {"type": "VLESS", "history": [{"delay": 40}]},
-                "EU-2": {"type": "VLESS", "history": [{"delay": 55}]},
-            }
-
-        async def measure_node_delay(self, tag: str, url: str = "", timeout_ms: int = 3500) -> dict[str, Any]:
-            return {"ok": True, "delay_ms": 40.0 if tag == "EU-1" else 55.0}
-
-        async def select_outbound(self, sel: str, target: str) -> bool:
-            self.selected.append((sel, target))
-            return True
-
-    fake_clash = _FakeClash()
-
-    async def _fake_ai_http(_dom: str, tag: str | None) -> dict[str, Any]:
-        if tag == "EU-1":
-            return {"ok": False, "status_code": 403, "stage": "geo_block", "error": "HTTP 403"}
-        return {"ok": True, "status_code": 200}
-
-    st2 = Storage(db_path)
-    try:
-        nodes = st2.get_all_subscription_nodes()
-        rec = asyncio.run(
-            orch_mod.VpnLayerOrchestrator().reconcile_ai_node(
-                st2, nodes, clash_client=fake_clash, probe_domain="gemini.google.com", ai_probe_fn=_fake_ai_http
-            )
-        )
-    finally:
-        st2.close()
-    assert rec["ok"] is True
-    assert rec["action"] == "switched"
-    assert rec["selected"] == "EU-2"
-    assert ("vpn-ai", "EU-2") in fake_clash.selected
-
-    # Without an AI HTTP probe channel (no proxy_url / ai_probe_fn), reconcile_ai_node must NOT trust gstatic alone
-    st3 = Storage(db_path)
-    try:
-        nodes3 = st3.get_all_subscription_nodes()
-        rec_no_chan = asyncio.run(
-            orch_mod.VpnLayerOrchestrator().reconcile_ai_node(
-                st3, nodes3, clash_client=fake_clash, probe_domain="gemini.google.com", proxy_url=None, ai_probe_fn=None
-            )
-        )
-    finally:
-        st3.close()
-    assert rec_no_chan["ok"] is False
-    assert rec_no_chan["action"] == "no_ai_probe_channel"
 
     # Per-cluster validate_and_select_smartdns splits passed vs failed geo_sensitive clusters empirically
     async def _cluster_probe(dom: str, srv: dict[str, Any]) -> dict[str, Any]:
@@ -796,23 +745,21 @@ def test_empirical_smartdns_fallback_to_vpn_ai_and_reconcile_ai_node(
     assert "chatgpt.com" in sd_res["passed_domains"]
     assert "gemini.google.com" in sd_res["failed_domains"]
 
-    # Route rule ordering: rs-quic-reject must precede rs-vpn & rs-vpn-ai, and vpn-ai-probe-in -> vpn-ai must exist
+    # Route rule ordering: rs-quic-reject must precede rs-vpn, and vpn-ai / port 2082 must be absent
     cfg_rs = generate_singbox_config(
         decisions=stale_decs,
         vpn_nodes=vpn_nodes,
         output_path=tmp_path / "sb_rs.json",
         smartdns_domains=["chatgpt.com", "claude.ai"],
         ruleset_base_url="http://127.0.0.1:19191/rulesets",
-        vpn_ai_probe_port=2082,
     )
-    assert any(ib.get("tag") == "vpn-ai-probe-in" and ib.get("listen_port") == 2082 for ib in cfg_rs["inbounds"])
+    assert not any(ib.get("tag") == "vpn-ai-probe-in" or ib.get("listen_port") == 2082 for ib in cfg_rs["inbounds"])
+    assert not any(rs_item.get("tag") == "rs-vpn-ai" for rs_item in cfg_rs["route"]["rule_set"])
     r_list = cfg_rs["route"]["rules"]
     idx_quic = next(i for i, r in enumerate(r_list) if r.get("rule_set") == ["rs-quic-reject"])
     idx_vpn = next(i for i, r in enumerate(r_list) if r.get("rule_set") == ["rs-vpn"])
-    idx_vpn_ai = next(i for i, r in enumerate(r_list) if r.get("rule_set") == ["rs-vpn-ai"])
-    idx_ai_in = next(i for i, r in enumerate(r_list) if r.get("inbound") == ["vpn-ai-probe-in"] and r.get("outbound") == "vpn-ai")
-    assert idx_quic < idx_vpn < idx_vpn_ai
-    assert idx_ai_in < idx_vpn_ai
+    idx_probe_in = next(i for i, r in enumerate(r_list) if r.get("inbound") == ["vpn-probe-in"] and r.get("outbound") == "vpn-select")
+    assert idx_quic < idx_vpn < idx_probe_in
 
     # QUIC DPI decision for chatgpt.com must NOT evict chatgpt.com from slot 0 (VERDICT_PASS) in dpi_routes.tsv
     st_q = Storage(db_path)

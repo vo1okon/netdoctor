@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -163,6 +164,28 @@ def is_self_excluded_process(
     return False
 
 
+def _collect_target_addr(
+    raw: Any,
+    hosts: set[str],
+    ips: set[str],
+    non_routable_nets: Iterable[Any],
+) -> None:
+    s = str(raw or "").strip().lower().rstrip(".")
+    if not s or s in ("127.0.0.1", "::1", "localhost"):
+        return
+    if _is_ip_or_cidr(s):
+        ip_clean = s.strip("[]")
+        try:
+            addr = ipaddress.ip_address(ip_clean.split("/", 1)[0])
+            if any(addr in net for net in non_routable_nets):
+                return
+        except ValueError:
+            pass
+        ips.add(ip_clean)
+    elif "." in s:
+        hosts.add(s)
+
+
 def extract_vpn_node_targets(vpn_nodes: Iterable[Any]) -> tuple[set[str], set[str]]:
     """Extract (hostnames, ips) of real VPN server/peer endpoints from subscriptions."""
     from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, is_placeholder_node
@@ -170,36 +193,61 @@ def extract_vpn_node_targets(vpn_nodes: Iterable[Any]) -> tuple[set[str], set[st
     hosts: set[str] = set()
     ips: set[str] = set()
 
-    def _add_target(raw: Any) -> None:
-        s = str(raw or "").strip().lower().rstrip(".")
-        if not s or s in ("127.0.0.1", "::1", "localhost"):
-            return
-        if _is_ip_or_cidr(s):
-            ip_clean = s.strip("[]")
-            try:
-                addr = ipaddress.ip_address(ip_clean.split("/", 1)[0])
-                if any(addr in net for net in _NON_ROUTABLE_IP_NETS):
-                    return
-            except ValueError:
-                pass
-            ips.add(ip_clean)
-        elif "." in s:
-            hosts.add(s)
-
     for node in vpn_nodes or ():
         if is_placeholder_node(node):
             continue
         if isinstance(node, dict):
-            _add_target(node.get("server"))
+            _collect_target_addr(node.get("server"), hosts, ips, _NON_ROUTABLE_IP_NETS)
             raw_ob = node.get("raw_outbound")
         else:
-            _add_target(getattr(node, "server", None))
+            _collect_target_addr(getattr(node, "server", None), hosts, ips, _NON_ROUTABLE_IP_NETS)
             raw_ob = getattr(node, "raw_outbound", None)
         if isinstance(raw_ob, dict):
-            _add_target(raw_ob.get("server"))
+            _collect_target_addr(raw_ob.get("server"), hosts, ips, _NON_ROUTABLE_IP_NETS)
             for peer in raw_ob.get("peers") or ():
                 if isinstance(peer, dict):
-                    _add_target(peer.get("address"))
+                    _collect_target_addr(peer.get("address"), hosts, ips, _NON_ROUTABLE_IP_NETS)
+            settings = raw_ob.get("settings")
+            if isinstance(settings, dict):
+                for key in ("vnext", "servers"):
+                    for entry in settings.get(key) or ():
+                        if isinstance(entry, dict):
+                            _collect_target_addr(entry.get("address"), hosts, ips, _NON_ROUTABLE_IP_NETS)
+    return hosts, ips
+
+
+def extract_xray_server_targets(xray_source: dict[str, Any] | str | Path | None) -> tuple[set[str], set[str]]:
+    """Extract (hostnames, ips) of real Xray proxy servers (never Reality/TLS SNI)."""
+    from netdoctor.vpn import _NON_ROUTABLE_IP_NETS
+
+    hosts: set[str] = set()
+    ips: set[str] = set()
+    if xray_source is None:
+        return hosts, ips
+    cfg: Any = xray_source
+    if isinstance(xray_source, (str, Path)):
+        p = Path(xray_source)
+        if not p.is_file():
+            return hosts, ips
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError):
+            return hosts, ips
+    if not isinstance(cfg, dict):
+        return hosts, ips
+
+    for ob in cfg.get("outbounds") or ():
+        if not isinstance(ob, dict):
+            continue
+        proto = str(ob.get("protocol") or ob.get("type") or "").strip().lower()
+        if proto in ("freedom", "blackhole", "direct", "block"):
+            continue
+        settings = ob.get("settings")
+        if isinstance(settings, dict):
+            for key in ("vnext", "servers"):
+                for entry in settings.get(key) or ():
+                    if isinstance(entry, dict):
+                        _collect_target_addr(entry.get("address"), hosts, ips, _NON_ROUTABLE_IP_NETS)
     return hosts, ips
 
 
