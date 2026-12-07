@@ -23,7 +23,7 @@ from netdoctor.self_exclusion import (
 )
 from netdoctor.storage import Storage, normalize_domain_etld1
 
-APP_ROUTE_MODES: tuple[str, ...] = ("auto", "vpn", "tcp_vpn_udp_direct")
+APP_ROUTE_MODES: tuple[str, ...] = ("auto", "direct_dpi", "tcp_vpn_udp_direct", "vpn")
 APP_EDGE_KINDS: tuple[str, ...] = ("parent", "publisher", "shared_domain")
 
 # Common shared CDNs/cloud infra that must never link unrelated apps via app_domains
@@ -839,6 +839,166 @@ class AppGraphIndexer:
         out.sort(key=lambda item: float(item["ts"]))
         return out
 
+    def list_app_groups(
+        self,
+        storage: Storage,
+        *,
+        running_exes: set[str] | None = None,
+        running_names: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build a read-only snapshot of dynamic app groups respecting H6 barrier isolation."""
+        all_apps = storage.list_apps()
+        all_edges = storage.get_app_edges()
+        all_domains = storage.get_app_domains()
+        recent_failed = self.get_recent_failed_sockets(window_sec=300.0)
+
+        run_exes_low = {normalize_exe_path(p).lower() for p in (running_exes or ()) if p}
+        run_names_low = {exe_basename(n).lower() for n in (running_names or ()) if n}
+
+        def _is_running_exe(exe_norm: str) -> bool:
+            base = exe_basename(exe_norm).lower()
+            return exe_norm.lower() in run_exes_low or (bool(base) and base in run_names_low)
+
+        apps_by_exe: dict[str, dict[str, Any]] = {}
+        for row in all_apps:
+            exe = normalize_exe_path(row.get("exe_path") or "")
+            if not exe or is_self_excluded_process(exe) or is_system_shell_process(exe):
+                continue
+            item = dict(row)
+            item["exe_path"] = exe
+            apps_by_exe[exe] = item
+
+        if not apps_by_exe:
+            return []
+
+        parent_edges: set[tuple[str, str]] = set()
+        for edge in all_edges:
+            if str(edge.get("kind") or "") != "parent":
+                continue
+            src = normalize_exe_path(edge.get("src_exe") or "")
+            dst = normalize_exe_path(edge.get("dst_exe") or "")
+            if src in apps_by_exe and dst in apps_by_exe and src != dst:
+                parent_edges.add((src, dst))
+
+        domains_by_exe: dict[str, set[str]] = {}
+        for d_row in all_domains:
+            exe = normalize_exe_path(d_row.get("exe_path") or "")
+            dom = normalize_app_domain(str(d_row.get("domain") or ""))
+            if exe in apps_by_exe and dom:
+                domains_by_exe.setdefault(exe, set()).add(dom)
+
+        ram_domains_by_exe: dict[str, set[str]] = {}
+        ram_domains_by_name: dict[str, set[str]] = {}
+        for ev in recent_failed:
+            ev_exe = normalize_exe_path(ev.get("exe_path") or "")
+            target = str(ev.get("target") or "").strip().lower()
+            host_part = target.rsplit(":", 1)[0] if ":" in target and not target.startswith("[") else target
+            dom = normalize_app_domain(host_part.strip("[]"))
+            if not dom:
+                continue
+            if ev_exe:
+                ram_domains_by_exe.setdefault(ev_exe, set()).add(dom)
+                ram_domains_by_name.setdefault(exe_basename(ev_exe).lower(), set()).add(dom)
+
+        mode_priority = {"vpn": 3, "tcp_vpn_udp_direct": 2, "direct_dpi": 1, "auto": 0}
+        ordered_exes = sorted(
+            apps_by_exe.keys(),
+            key=lambda e: (1 if is_barrier_process(e) else 0, e),
+        )
+        assigned: set[str] = set()
+        groups: list[dict[str, Any]] = []
+
+        for seed_exe in ordered_exes:
+            if seed_exe in assigned:
+                continue
+            if is_barrier_process(seed_exe):
+                members = [apps_by_exe[seed_exe]]
+                assigned.add(seed_exe)
+            else:
+                raw_group = storage.get_app_group(seed_exe)
+                members = []
+                seen_m: set[str] = set()
+                for g_row in raw_group:
+                    g_exe = normalize_exe_path(g_row.get("exe_path") or "")
+                    if not g_exe or g_exe in seen_m or g_exe not in apps_by_exe:
+                        continue
+                    if is_barrier_process(g_exe):
+                        continue
+                    if g_exe in assigned:
+                        continue
+                    seen_m.add(g_exe)
+                    members.append(apps_by_exe[g_exe])
+                if not members:
+                    members = [apps_by_exe[seed_exe]]
+                for m in members:
+                    assigned.add(m["exe_path"])
+
+            member_exes = sorted({m["exe_path"] for m in members})
+            member_set = set(member_exes)
+            in_deg = {e: 0 for e in member_exes}
+            for src, dst in parent_edges:
+                if src in member_set and dst in member_set:
+                    in_deg[dst] += 1
+
+            def _root_sort_key(exe: str) -> tuple[int, int, int, int, str]:
+                return (
+                    in_deg[exe],
+                    1 if is_barrier_process(exe) else 0,
+                    1 if is_wrapper_service_exe(exe) else 0,
+                    0 if _is_running_exe(exe) else 1,
+                    exe,
+                )
+
+            root_exe = min(member_exes, key=_root_sort_key)
+            root_name = exe_basename(root_exe) or root_exe
+            stem = Path(root_name).stem or root_name
+            display_name = stem if any(ch.isupper() for ch in stem) else stem.capitalize()
+
+            processes = sorted({exe_basename(e) for e in member_exes if exe_basename(e)}, key=str.lower)
+            running_processes = sorted(
+                {exe_basename(e) for e in member_exes if _is_running_exe(e) and exe_basename(e)},
+                key=str.lower,
+            )
+
+            best_mode = "auto"
+            for m in members:
+                m_mode = str(m.get("route_mode") or "auto").strip().lower()
+                if m_mode not in APP_ROUTE_MODES:
+                    m_mode = "auto"
+                if mode_priority[m_mode] > mode_priority[best_mode]:
+                    best_mode = m_mode
+
+            publishers = [str(m.get("publisher") or "").strip() for m in members if str(m.get("publisher") or "").strip()]
+            publisher = next((p for p in publishers if not is_system_runtime_publisher(p)), publishers[0] if publishers else "")
+            has_raw_sockets = any(bool(m.get("has_raw_sockets")) for m in members)
+            last_seen = max((str(m.get("last_seen") or "") for m in members), default="")
+
+            doms: set[str] = set()
+            for e in member_exes:
+                doms.update(domains_by_exe.get(e, ()))
+                doms.update(ram_domains_by_exe.get(e, ()))
+                doms.update(ram_domains_by_name.get(exe_basename(e).lower(), ()))
+
+            groups.append(
+                {
+                    "root_exe": root_exe,
+                    "root_name": root_name,
+                    "name": display_name,
+                    "route_mode": best_mode,
+                    "running": bool(running_processes),
+                    "running_processes": running_processes,
+                    "processes": processes,
+                    "exe_paths": member_exes,
+                    "publisher": publisher,
+                    "has_raw_sockets": has_raw_sockets,
+                    "domains": sorted(doms),
+                    "last_seen": last_seen,
+                }
+            )
+
+        groups.sort(key=lambda g: (0 if g["running"] else 1, g["name"].lower(), g["root_exe"]))
+        return groups
+
     def set_route_mode(
         self,
         storage: Storage,
@@ -847,7 +1007,7 @@ class AppGraphIndexer:
         *,
         include_group: bool = True,
     ) -> list[str]:
-        """Explicitly set 'auto' or 'vpn' for an app (and optionally its dynamic group)."""
+        """Explicitly set one of the 4 APP_ROUTE_MODES for an app (and optionally its dynamic group)."""
         mode = str(route_mode or "auto").strip().lower()
         if mode not in APP_ROUTE_MODES:
             raise ValueError(f"Unsupported app route_mode: {route_mode!r}; expected one of {APP_ROUTE_MODES}")
@@ -865,9 +1025,10 @@ class AppGraphIndexer:
         return targets
 
     def compile_vpn_group_rules(self, storage: Storage) -> dict[str, Any]:
-        """Compile sing-box VPN rules ONLY for apps explicitly in 'vpn' or 'tcp_vpn_udp_direct' (empty in 'auto')."""
+        """Compile sing-box VPN/TCP-VPN and direct_dpi domain rules (0 process rules in 'auto' mode)."""
         vpn_apps = storage.get_vpn_apps()
         tcp_vpn_apps = storage.get_tcp_vpn_apps()
+        direct_dpi_apps = storage.get_direct_dpi_apps()
 
         def _collect_group(apps: list[dict[str, Any]]) -> tuple[list[str], list[str], list[str]]:
             if not apps:
@@ -911,9 +1072,12 @@ class AppGraphIndexer:
 
         vpn_procs, vpn_regexes, vpn_domains = _collect_group(vpn_apps)
         raw_tv_procs, raw_tv_regexes, raw_tv_domains = _collect_group(tcp_vpn_apps)
+        _dpi_procs, _dpi_regexes, raw_dpi_domains = _collect_group(direct_dpi_apps)
         vpn_procs_low = {p.lower() for p in vpn_procs}
         vpn_rx_set = set(vpn_regexes)
         vpn_dom_set = set(vpn_domains)
+        tcp_vpn_doms = [d for d in raw_tv_domains if d not in vpn_dom_set]
+        tcp_vpn_dom_set = set(tcp_vpn_doms)
 
         return {
             "direct_processes": [],
@@ -924,8 +1088,8 @@ class AppGraphIndexer:
             "vpn_domains": vpn_domains,
             "tcp_vpn_processes": [p for p in raw_tv_procs if p.lower() not in vpn_procs_low],
             "tcp_vpn_path_regexes": [rx for rx in raw_tv_regexes if rx not in vpn_rx_set],
-            "tcp_vpn_domains": [d for d in raw_tv_domains if d not in vpn_dom_set],
+            "tcp_vpn_domains": tcp_vpn_doms,
             "pass_domains": [],
-            "dpi_auth_domains": [],
+            "dpi_auth_domains": [d for d in raw_dpi_domains if d not in vpn_dom_set and d not in tcp_vpn_dom_set],
             "enable_game_udp_dpi": False,
         }

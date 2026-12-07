@@ -79,10 +79,10 @@ def test_gui_bundle_dispatch_uses_real_engine_spec_and_empty_app_fails_closed(tm
     mock_backend = MagicMock(spec=NetdoctorEngine)
     mock_backend.get_bundles_status.return_value = {"bundles": [{"id": "discord", "name": "Discord"}]}
     mock_backend.find_best_bypass_for_app.side_effect = (
-        lambda target, allow_downshift=True: called.append(("app", target)) or {"ok": True, "route_mode": "auto"}
+        lambda target, allow_downshift=True, **_kw: called.append(("app", target)) or {"ok": True, "route_mode": "auto"}
     )
     mock_backend.find_best_bypass_for_bundle.side_effect = (
-        lambda target, allow_downshift=True: called.append(("bundle", target)) or {"ok": True, "mode": "direct_dpi"}
+        lambda target, allow_downshift=True, **_kw: called.append(("bundle", target)) or {"ok": True, "mode": "direct_dpi"}
     )
     fake_gui = SimpleNamespace(
         backend=mock_backend,
@@ -629,7 +629,7 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 11
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 12
         assert st2.set_app_route_mode(r"c:\games\r6s\rainbowsix.exe", "tcp_vpn_udp_direct") is True
         assert [a["exe_path"] for a in st2.get_tcp_vpn_apps()] == [r"c:\games\r6s\rainbowsix.exe"]
         st2.set_bundle_mode(nk, "ubisoft", "tcp_vpn_udp_direct")

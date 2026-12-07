@@ -695,10 +695,10 @@ def test_h6_structural_app_graph_barriers_and_gui_dispatch(tmp_path: Path, monke
     mock_backend = MagicMock(spec=NetdoctorEngine)
     mock_backend.get_bundles_status.return_value = {"bundles": [{"id": "discord", "name": "Discord"}]}
     mock_backend.find_best_bypass_for_app.side_effect = (
-        lambda target, allow_downshift=True: called.append(("app", target)) or {"ok": True, "route_mode": "auto"}
+        lambda target, allow_downshift=True, **_kw: called.append(("app", target)) or {"ok": True, "route_mode": "auto"}
     )
     mock_backend.find_best_bypass_for_bundle.side_effect = (
-        lambda target, allow_downshift=True: called.append(("bundle", target)) or {"ok": True, "mode": "direct_dpi"}
+        lambda target, allow_downshift=True, **_kw: called.append(("bundle", target)) or {"ok": True, "mode": "direct_dpi"}
     )
     fake_gui = SimpleNamespace(
         backend=mock_backend,

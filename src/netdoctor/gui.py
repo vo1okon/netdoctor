@@ -2685,13 +2685,26 @@ class NetdoctorGuiApp(tk.Tk):
                 self._home_tg_val.configure(text="Прозрачный режим (через сеть)", fg=ACCENT)
 
         bundles_data = snap.get("bundles")
+        app_groups_data = snap.get("app_groups")
+        if isinstance(bundles_data, dict) or isinstance(app_groups_data, list):
+            render_bundles_subview(
+                self,
+                bundles_data if isinstance(bundles_data, dict) else None,
+                app_groups=app_groups_data if isinstance(app_groups_data, list) else None,
+            )
+        if isinstance(app_groups_data, list) and hasattr(self, "_home_apps_summary"):
+            vpn_cnt = sum(1 for x in app_groups_data if str(x.get("route_mode")) in ("vpn", "tcp_vpn_udp_direct"))
+            dpi_cnt = sum(1 for x in app_groups_data if str(x.get("route_mode")) == "direct_dpi")
+            run_cnt = sum(1 for x in app_groups_data if x.get("running"))
+            self._home_apps_summary.configure(
+                text=f"Группы приложений: активно {run_cnt}  •  DPI: {dpi_cnt}  •  VPN: {vpn_cnt}"
+            )
         if isinstance(bundles_data, dict):
-            render_bundles_subview(self, bundles_data)
             b_items = list(bundles_data.get("bundles") or [])
-            vpn_cnt = sum(1 for x in b_items if str(x.get("mode")) == "vpn")
-            dpi_cnt = sum(1 for x in b_items if str(x.get("mode")) == "direct_dpi")
-            run_cnt = sum(1 for x in b_items if x.get("running"))
-            if hasattr(self, "_home_apps_summary"):
+            if not isinstance(app_groups_data, list) and hasattr(self, "_home_apps_summary"):
+                vpn_cnt = sum(1 for x in b_items if str(x.get("mode")) in ("vpn", "tcp_vpn_udp_direct"))
+                dpi_cnt = sum(1 for x in b_items if str(x.get("mode")) == "direct_dpi")
+                run_cnt = sum(1 for x in b_items if x.get("running"))
                 self._home_apps_summary.configure(
                     text=f"Игры и программы: активно {run_cnt}  •  DPI: {dpi_cnt}  •  VPN: {vpn_cnt}"
                 )
@@ -5620,6 +5633,80 @@ class NetdoctorGuiApp(tk.Tk):
             self._after_change()
 
         self.run_bg("Первичная настройка интернета", work, done)
+
+    def on_set_app_group_route_mode(
+        self,
+        exe_path: str,
+        route_mode: str,
+        *,
+        group_name: str = "",
+    ) -> None:
+        label_name = group_name or Path(str(exe_path).replace("\\", "/")).name or exe_path
+        mode_labels = {
+            "auto": "Авто",
+            "direct_dpi": "DPI",
+            "tcp_vpn_udp_direct": "TCP→VPN / UDP→прямо",
+            "vpn": "VPN",
+        }
+        mode_lbl = mode_labels.get(str(route_mode).strip().lower(), route_mode)
+
+        def done(res: dict[str, Any]) -> None:
+            updated = list((res or {}).get("updated_exes") or [])
+            cnt_txt = f" ({len(updated)} проц.)" if len(updated) > 1 else ""
+            msg = f"{label_name}: режим «{mode_lbl}»{cnt_txt}"
+            self.set_status(msg, OK_TEXT)
+            self.log_console(f"Группа {label_name} -> {route_mode}{cnt_txt}")
+            self._after_change()
+
+        self.run_bg(
+            f"Маршрут группы ({label_name} -> {mode_lbl})",
+            lambda: self.backend.set_app_route_mode(
+                exe_path,
+                route_mode,
+                include_group=True,
+                defer_if_active=False,
+            ),
+            done,
+        )
+
+    def on_fix_app_group(self, exe_path: str, *, group_name: str = "") -> None:
+        label_name = group_name or Path(str(exe_path).replace("\\", "/")).name or exe_path
+
+        def done(res: dict[str, Any]) -> None:
+            winner = res.get("winner") if isinstance(res.get("winner"), dict) else {}
+            mode = str(winner.get("layer") or res.get("route_mode") or winner.get("mode") or "")
+            mode_lbl = {
+                "direct": "Напрямую",
+                "auto": "Авто",
+                "direct_dpi": "DPI",
+                "dpi": "DPI",
+                "dns": "SmartDNS",
+                "tcp_vpn_udp_direct": "TCP→VPN / UDP→прямо",
+                "vpn": "VPN",
+            }.get(mode, mode or "Авто")
+            if res.get("ok"):
+                msg = f"{label_name}: {mode_lbl}"
+                self.set_status(msg, OK_TEXT)
+                self.log_console(f"Починка программы {label_name} -> {mode}")
+            else:
+                reason = str(res.get("reason") or "")
+                udp_chk = res.get("udp_check") if isinstance(res.get("udp_check"), dict) else {}
+                udp_reason = str(udp_chk.get("reason") or "")
+                detail = (
+                    "нет наблюдаемых доменов/сокетов"
+                    if reason == "no_observed_targets"
+                    else (udp_reason or reason or "не удалось пробить маршрут")
+                )
+                msg = f"{label_name}: {detail}"
+                self.set_status(msg, WARN_TEXT)
+                self.log_console(f"[WARN] Починка программы {label_name}: {detail}")
+            self._after_change()
+
+        self.run_bg(
+            f"Починка программы ({label_name})",
+            lambda: self.backend.find_best_bypass_for_app(exe_path, budget="interactive"),
+            done,
+        )
 
     def on_set_bundle_mode(self, bundle_id: str, mode: str, *, pinned: bool | None = None) -> None:
         def done(res: dict[str, Any]) -> None:

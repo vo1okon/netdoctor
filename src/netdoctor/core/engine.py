@@ -1064,6 +1064,7 @@ class NetdoctorEngine:
             telegram_mode = self.get_telegram_mode(storage)
             network_profile = storage.get_network_profile(net_key)
             bundles_status = self.get_bundles_status(storage=storage, net_key=net_key)
+            app_groups = self.get_app_groups_snapshot(storage=storage)
             tg_secret = self.get_tg_ws_secret(storage)
             unlocker_guard = build_unlocker_protection_context(storage=storage, hosts_path=self.hosts_path)
             all_zapret_presets = list_all_zapret_presets(
@@ -1217,6 +1218,7 @@ class NetdoctorEngine:
             "telegram_mode": telegram_mode,
             "network_profile": network_profile,
             "bundles": bundles_status,
+            "app_groups": app_groups,
             "pending_bundle_alerts": self.get_pending_bundle_alerts(),
             "ruleset_server_url": self.ruleset_server.base_url if self.ruleset_server.is_running else "",
             "preflight": self.run_preflight_checks(stack_mode=stack_mode),
@@ -2189,6 +2191,33 @@ class NetdoctorEngine:
         extra_procs = list(guard.get("processes") or ())
         return decisions, exclude_domains, exclude_ips, extra_procs
 
+    def get_app_groups_snapshot(self, *, storage: Storage | None = None) -> list[dict[str, Any]]:
+        """Return read-only structural app_groups enriched with live process running state."""
+        running_exes: set[str] = set()
+        running_names: set[str] = set()
+        try:
+            for proc in psutil.process_iter(["name", "exe"]):
+                try:
+                    info = proc.info or {}
+                    p_name = str(info.get("name") or "").strip()
+                    p_exe = str(info.get("exe") or "").strip()
+                    if p_exe:
+                        running_exes.add(normalize_exe_path(p_exe))
+                    if p_name:
+                        running_names.add(p_name.lower())
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except Exception:
+            pass
+
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            return self.app_graph.list_app_groups(st, running_exes=running_exes, running_names=running_names)
+        finally:
+            if own_st:
+                st.close()
+
     def set_app_route_mode(
         self,
         exe_path: str,
@@ -2197,7 +2226,7 @@ class NetdoctorEngine:
         include_group: bool = True,
         defer_if_active: bool = True,
     ) -> dict[str, Any]:
-        """Explicitly set an app (and its dynamic group) to 'auto' or 'vpn' and apply live rulesets."""
+        """Explicitly set an app (and its dynamic group) to one of APP_ROUTE_MODES and apply live rulesets."""
         clean_mode = str(route_mode or "auto").strip().lower()
         if clean_mode not in APP_ROUTE_MODES:
             raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
@@ -4308,6 +4337,7 @@ class NetdoctorEngine:
             # Step: guard empty targets — never mark an app 'direct' blindly when zero targets exist
         procs = self._collect_processes_state()
         sb_running = bool((procs.get("sing-box") or {}).get("running"))
+        can_mutate_route_mode = str(budget or "").strip().lower() != "background"
         tried: list[dict[str, Any]] = []
 
         def _app_res(
@@ -4455,7 +4485,8 @@ class NetdoctorEngine:
                 st_d = Storage(self.db_path)
                 cleared_vpn = 0
                 try:
-                    self.app_graph.set_route_mode(st_d, raw, "auto", include_group=True)
+                    if can_mutate_route_mode:
+                        self.app_graph.set_route_mode(st_d, raw, "auto", include_group=True)
                     stale_vpn_keys = [
                         (d.domain, d.protocol.value)
                         for d in st_d.get_decisions(net_key, active_only=False)
@@ -4467,14 +4498,20 @@ class NetdoctorEngine:
                         cleared_vpn = st_d.delete_decisions(net_key, stale_vpn_keys)
                 finally:
                     st_d.close()
-                if prev_route_mode == "vpn" or cleared_vpn > 0:
+                if (can_mutate_route_mode and prev_route_mode != "auto") or cleared_vpn > 0:
                     self.trigger_apply_configs()
                     if sb_running:
                         if self.ruleset_server.is_running:
                             self.sync_rulesets_live()
                         else:
                             self.reload_singbox()
-                return _app_res(True, "auto", {"layer": "direct", "mode": "auto"}, exit_ip_changed=(prev_route_mode == "vpn"))
+                eff_mode = "auto" if can_mutate_route_mode else prev_route_mode
+                return _app_res(
+                    True,
+                    eff_mode,
+                    {"layer": "direct", "mode": eff_mode},
+                    exit_ip_changed=(can_mutate_route_mode and prev_route_mode in ("vpn", "tcp_vpn_udp_direct")),
+                )
 
             remaining_failing = list(failing)
 
@@ -4524,7 +4561,7 @@ class NetdoctorEngine:
                         for dec in dns_resolved:
                             st_dns.save_decision(dec)
                         remaining_failing = [r for r in remaining_failing if r["domain"] not in dns_healed_doms]
-                        if not remaining_failing and not raw_broken:
+                        if not remaining_failing and not raw_broken and can_mutate_route_mode:
                             self.app_graph.set_route_mode(st_dns, raw, "auto", include_group=True)
                 finally:
                     st_dns.close()
@@ -4537,9 +4574,12 @@ class NetdoctorEngine:
                     )
                     if not remaining_failing and not raw_broken:
                         tried.append({"layer": "dns", "ok": True, "domains": [d.domain for d in dns_resolved]})
+                        eff_mode = "auto" if can_mutate_route_mode else prev_route_mode
                         return _app_res(
-                            True, "auto", {"layer": "dns", "mode": "auto", "strategy_id": dns_resolved[0].strategy_id},
-                            exit_ip_changed=(prev_route_mode == "vpn"),
+                            True,
+                            eff_mode,
+                            {"layer": "dns", "mode": eff_mode, "strategy_id": dns_resolved[0].strategy_id},
+                            exit_ip_changed=(can_mutate_route_mode and prev_route_mode in ("vpn", "tcp_vpn_udp_direct")),
                         )
                 tried.append({"layer": "dns", "ok": False, "domains": [r["domain"] for r in dns_candidates]})
 
@@ -4607,7 +4647,8 @@ class NetdoctorEngine:
                             )
                     remaining_failing = [r for r in remaining_failing if r["domain"] not in dpi_healed_doms]
                     if not remaining_failing:
-                        self.app_graph.set_route_mode(st_dpi, raw, "auto", include_group=True)
+                        if can_mutate_route_mode:
+                            self.app_graph.set_route_mode(st_dpi, raw, "auto", include_group=True)
                         _save_empirical(
                             [r for r in dpi_candidates if r["domain"] in dpi_healed_doms],
                             layer="dpi",
@@ -4617,7 +4658,7 @@ class NetdoctorEngine:
                     st_dpi.close()
 
                 if not remaining_failing and dpi_winners:
-                    if prev_route_mode == "vpn":
+                    if can_mutate_route_mode and prev_route_mode in ("vpn", "tcp_vpn_udp_direct"):
                         self.trigger_apply_configs()
                         if sb_running:
                             if self.ruleset_server.is_running:
@@ -4625,9 +4666,13 @@ class NetdoctorEngine:
                             else:
                                 self.reload_singbox()
                     tried.append({"layer": "dpi", "ok": True, "strategies": [d.strategy_id for d in dpi_winners]})
+                    eff_mode = "auto" if can_mutate_route_mode else prev_route_mode
                     return _app_res(
-                        True, "auto", {"layer": "dpi", "mode": "auto", "strategy_id": dpi_winners[0].strategy_id},
-                        exit_ip_changed=(prev_route_mode == "vpn"), hot_reloaded=True,
+                        True,
+                        eff_mode,
+                        {"layer": "dpi", "mode": eff_mode, "strategy_id": dpi_winners[0].strategy_id},
+                        exit_ip_changed=(can_mutate_route_mode and prev_route_mode in ("vpn", "tcp_vpn_udp_direct")),
+                        hot_reloaded=True,
                     )
                 tried.append({"layer": "dpi", "ok": False, "domains": [r["domain"] for r in dpi_candidates]})
 
@@ -4649,12 +4694,13 @@ class NetdoctorEngine:
             if has_raw_sockets and not udp_check.get("ok"):
                 return False, udp_check, str(udp_check.get("reason") or "udp_unavailable")
 
-            st_v = Storage(self.db_path)
-            try:
-                self.app_graph.set_route_mode(st_v, raw, "vpn", include_group=True)
-            finally:
-                st_v.close()
-            self.trigger_apply_configs()
+            if can_mutate_route_mode:
+                st_v = Storage(self.db_path)
+                try:
+                    self.app_graph.set_route_mode(st_v, raw, "vpn", include_group=True)
+                finally:
+                    st_v.close()
+                self.trigger_apply_configs()
 
             probe_port = self._vpn_probe_port if _is_tcp_port_open(self._vpn_probe_port) else self._mixed_port
             proxy_arg = f"http://127.0.0.1:{probe_port}" if sb_running or probe_fn is not None else None
@@ -4689,7 +4735,7 @@ class NetdoctorEngine:
             return auto_res
 
         # Step 4: Escalate entire dynamic group to route_mode='vpn' (forbidden in `background` budget)
-        if not budget_prof["allow_app_vpn_escalation"]:
+        if not budget_prof["allow_app_vpn_escalation"] or not can_mutate_route_mode:
             tried.append({"layer": "vpn", "ok": False, "error": "forbidden_in_background_budget"})
             return _app_res(False, prev_route_mode, udp_check={"ok": False, "reason": "forbidden_in_background_budget"})
         ok_vpn, udp_chk, err_vpn = _try_vpn_escalation(switch_node=False)
@@ -4697,11 +4743,12 @@ class NetdoctorEngine:
         if ok_vpn:
             return _app_res(True, "vpn", {"layer": "vpn", "mode": "vpn"}, exit_ip_changed=(prev_route_mode != "vpn"), udp_check=udp_chk)
 
-        st_restore = Storage(self.db_path)
-        try:
-            self.app_graph.set_route_mode(st_restore, raw, prev_route_mode, include_group=True)
-        finally:
-            st_restore.close()
+        if can_mutate_route_mode:
+            st_restore = Storage(self.db_path)
+            try:
+                self.app_graph.set_route_mode(st_restore, raw, prev_route_mode, include_group=True)
+            finally:
+                st_restore.close()
         return _app_res(False, prev_route_mode, udp_check=udp_chk)
 
     def find_best_bypass_for_bundle(

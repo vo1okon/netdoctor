@@ -4985,7 +4985,7 @@ class RealtimeConnectionMonitor:
                     rip_s, rport_s = h_s, int(p_s)
             is_ip_t = _is_ip_literal(host_part)
             dom_s = "—" if is_ip_t else host_part
-            proto_s = "tls" if rport in (443, 8443) else ("http" if rport == 80 else "tcp")
+            proto_s = "tls" if rport_s in (443, 8443) else ("http" if rport_s == 80 else "tcp")
             m_dom, m_dec = _match_decision_domain(None if is_ip_t else dom_s, decisions_map)
             rows_out.append(
                 {

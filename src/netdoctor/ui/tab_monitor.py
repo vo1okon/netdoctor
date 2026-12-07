@@ -638,19 +638,48 @@ def build_bundles_subview(app: Any, parent: tk.Frame) -> None:
     canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=max(320, int(e.width))))
     app._bundle_items_cache: list[dict[str, Any]] = []
     app._bundle_alerts_cache: list[dict[str, Any]] = []
+    app._app_groups_cache: list[dict[str, Any]] = []
+    app._app_group_widgets: dict[str, dict[str, Any]] = {}
 
 
-def render_bundles_subview(app: Any, status_payload: dict[str, Any] | None = None) -> None:
-    """Render AppBundle cards inside Monitor -> `Программы и игры` with auto-ladder & pin overrides."""
+APP_GROUP_MODE_DEFS: tuple[tuple[str, str, str], ...] = (
+    ("auto", "Авто", "Подоменный обход (direct → DNS → DPI → VPN) без процессных правил"),
+    ("direct_dpi", "DPI", "Принудительный прямой DPI-профиль для доменов группы без VPN"),
+    ("tcp_vpn_udp_direct", "TCP→VPN", "TCP группы через VPN + dns-vpn, игровой/голосовой UDP напрямую"),
+    ("vpn", "VPN", "Вся группа целиком (TCP и UDP) через VPN + dns-vpn"),
+)
+
+_APP_GROUP_MODE_LABELS: dict[str, str] = {
+    "auto": "Авто",
+    "direct_dpi": "DPI",
+    "tcp_vpn_udp_direct": "TCP→VPN / UDP→прямо",
+    "vpn": "VPN",
+}
+
+
+def render_bundles_subview(
+    app: Any,
+    status_payload: dict[str, Any] | None = None,
+    *,
+    app_groups: list[dict[str, Any]] | None = None,
+) -> None:
+    """Render dynamic structural App Groups and 4-mode Routing Switcher inside Monitor -> `Программы и игры`."""
     if not hasattr(app, "apps_list_frame"):
         return
     if status_payload is not None:
         app._bundle_items_cache = list(status_payload.get("bundles") or [])
         app._bundle_alerts_cache = list(status_payload.get("alerts") or [])
+        if app_groups is None and "app_groups" in status_payload:
+            app_groups = list(status_payload.get("app_groups") or [])
+    if app_groups is not None:
+        app._app_groups_cache = [dict(g) for g in app_groups if isinstance(g, dict)]
+
+    groups_all = list(getattr(app, "_app_groups_cache", []) or [])
+    custom_all = [it for it in app._bundle_items_cache if it.get("custom")]
 
     if hasattr(app, "_subtab_bundles_btn"):
-        run_cnt = sum(1 for i in app._bundle_items_cache if i.get("running"))
-        tot_cnt = len(app._bundle_items_cache)
+        run_cnt = sum(1 for g in groups_all if g.get("running")) + sum(1 for c in custom_all if c.get("running"))
+        tot_cnt = len(groups_all) + len(custom_all)
         lbl_txt = f"Программы и игры ({run_cnt}/{tot_cnt})" if run_cnt else f"Программы и игры ({tot_cnt})"
         app._restyle_button(
             app._subtab_bundles_btn,
@@ -694,56 +723,86 @@ def render_bundles_subview(app: Any, status_payload: dict[str, Any] | None = Non
             app._apps_alert_card.pack_forget()
 
     needle = app.apps_search_var.get().strip().lower() if hasattr(app, "apps_search_var") else ""
-    items = [
+    groups = [
+        g
+        for g in groups_all
+        if not needle
+        or needle in str(g.get("name") or "").lower()
+        or needle in str(g.get("root_exe") or "").lower()
+        or needle in str(g.get("publisher") or "").lower()
+        or any(needle in str(p).lower() for p in (g.get("processes") or ()))
+        or any(needle in str(d).lower() for d in (g.get("domains") or ()))
+    ]
+    groups.sort(key=lambda g: (0 if g.get("running") else 1, str(g.get("name") or "").lower(), str(g.get("root_exe") or "")))
+
+    custom_items = [
         it
-        for it in app._bundle_items_cache
+        for it in custom_all
         if not needle
         or needle in str(it.get("name") or "").lower()
-        or any(needle in str(p).lower() for p in (it.get("processes") or []))
+        or any(needle in str(p).lower() for p in (it.get("processes") or ()))
     ]
-    items.sort(key=lambda x: (0 if x.get("running") else 1, str(x.get("name") or "").lower()))
+    custom_items.sort(key=lambda x: (0 if x.get("running") else 1, str(x.get("name") or "").lower()))
 
-    sig = tuple(
-        (
-            str(i.get("id")),
-            str(i.get("mode")),
-            bool(i.get("pinned")),
-            bool(i.get("running")),
-            tuple(i.get("running_processes") or ()),
-        )
-        for i in items
+    sig = (
+        tuple(
+            (
+                str(g.get("root_exe")),
+                str(g.get("route_mode") or "auto"),
+                bool(g.get("running")),
+                tuple(g.get("running_processes") or ()),
+                tuple(g.get("processes") or ()),
+                tuple(g.get("domains") or ()),
+                str(g.get("publisher") or ""),
+                bool(g.get("has_raw_sockets")),
+            )
+            for g in groups
+        ),
+        tuple(
+            (
+                str(i.get("id")),
+                str(i.get("mode")),
+                bool(i.get("pinned")),
+                bool(i.get("running")),
+                tuple(i.get("running_processes") or ()),
+            )
+            for i in custom_items
+        ),
+        needle,
     )
-    if getattr(app, "_last_apps_render_sig", None) == sig and len(app.apps_list_frame.winfo_children()) == len(items):
+    if getattr(app, "_last_apps_render_sig", None) == sig:
         return
     app._last_apps_render_sig = sig
+
+    if not hasattr(app, "_app_group_widgets"):
+        app._app_group_widgets = {}
+    app._app_group_widgets.clear()
 
     for w in app.apps_list_frame.winfo_children():
         w.destroy()
 
-    if not items:
-        tk.Label(app.apps_list_frame, text="Совпадений не найдено.", bg=BG, fg=MUTED, font=FONT_SMALL, pady=18).pack(
-            fill="x"
+    if not groups and not custom_items:
+        empty_msg = (
+            "Совпадений не найдено."
+            if needle
+            else "Пока нет наблюдаемых групп приложений — откройте программу или включите мониторинг."
         )
+        tk.Label(app.apps_list_frame, text=empty_msg, bg=BG, fg=MUTED, font=FONT_SMALL, pady=18).pack(fill="x")
         return
 
-    mode_defs: tuple[tuple[str, str], ...] = (
-        ("direct_clean", "Напрямую"),
-        ("direct_dpi", "DPI"),
-        ("vpn", "VPN"),
-    )
-    cat_labels = {"game": "Игра", "app": "Программа", "custom": "Своё"}
-
-    for item in items:
-        bid = str(item.get("id") or "")
-        name = str(item.get("name") or bid)
-        icon = str(item.get("icon") or "🎮")
-        mode = str(item.get("mode") or "direct_clean")
-        pinned = bool(item.get("pinned"))
-        cat = str(item.get("category") or "game")
-        running = bool(item.get("running"))
-        run_procs = list(item.get("running_processes") or [])
-        procs = list(item.get("processes") or [])
-        is_game = cat == "game" or bool(item.get("vpn_required"))
+    for grp in groups:
+        root_exe = str(grp.get("root_exe") or "")
+        root_name = str(grp.get("root_name") or root_exe)
+        name = str(grp.get("name") or root_name)
+        mode = str(grp.get("route_mode") or "auto").strip().lower()
+        if mode not in _APP_GROUP_MODE_LABELS:
+            mode = "auto"
+        running = bool(grp.get("running"))
+        run_procs = list(grp.get("running_processes") or ())
+        procs = list(grp.get("processes") or ())
+        domains = list(grp.get("domains") or ())
+        publisher = str(grp.get("publisher") or "").strip()
+        has_raw = bool(grp.get("has_raw_sockets"))
 
         card_wrap = RoundedCard(
             app.apps_list_frame,
@@ -764,93 +823,202 @@ def render_bundles_subview(app: Any, status_payload: dict[str, Any] | None = Non
 
         title_line = tk.Frame(info_col, bg=CARD)
         title_line.pack(fill="x")
-        tk.Label(title_line, text=f"{icon}  {name}", bg=CARD, fg=FG, font=FONT_UI_B, anchor="w").pack(side="left")
+        tk.Label(title_line, text=f"{name} ({root_name})", bg=CARD, fg=FG, font=FONT_UI_B, anchor="w").pack(side="left")
+
+        if running:
+            run_txt = f"● запущено ({', '.join(run_procs[:2])})" if run_procs else "● запущено"
+            tk.Label(title_line, text=run_txt, bg=OK_BG, fg=OK_TEXT, font=FONT_MICRO, padx=6, pady=1).pack(
+                side="left", padx=(6, 0)
+            )
+        else:
+            tk.Label(title_line, text="○ в истории", bg=CARD_ALT, fg=MUTED, font=FONT_MICRO, padx=6, pady=1).pack(
+                side="left", padx=(6, 0)
+            )
+
         tk.Label(
             title_line,
-            text=cat_labels.get(cat, cat),
-            bg=INPUT,
-            fg=LAVENDER,
+            text=_APP_GROUP_MODE_LABELS.get(mode, mode),
+            bg=PILL_ACTIVE_BG if mode != "auto" else INPUT,
+            fg=LAVENDER if mode != "auto" else FG_SOFT,
             font=FONT_MICRO,
             padx=6,
             pady=1,
         ).pack(side="left", padx=(6, 0))
-        if pinned:
+
+        if publisher:
             tk.Label(
                 title_line,
-                text="📌 Закреплено",
+                text=f"Издатель: {publisher}",
+                bg=INPUT,
+                fg=FG_SOFT,
+                font=FONT_MICRO,
+                padx=6,
+                pady=1,
+            ).pack(side="left", padx=(6, 0))
+
+        if has_raw:
+            tk.Label(
+                title_line,
+                text="⚡ Raw IP/UDP",
                 bg=WARN_BG,
                 fg=WARN_TEXT,
                 font=FONT_MICRO,
                 padx=6,
                 pady=1,
             ).pack(side="left", padx=(6, 0))
-        else:
-            tk.Label(
-                title_line,
-                text="Авто",
-                bg=CARD_ALT,
-                fg=MUTED,
-                font=FONT_MICRO,
-                padx=6,
-                pady=1,
-            ).pack(side="left", padx=(6, 0))
-        if running:
-            tk.Label(
-                title_line,
-                text=f"● запущено ({', '.join(run_procs[:2])})",
-                bg=OK_BG,
-                fg=OK_TEXT,
-                font=FONT_MICRO,
-                padx=6,
-                pady=1,
-            ).pack(side="left", padx=(6, 0))
 
-        sub_parts = [", ".join(procs[:4]) + ("…" if len(procs) > 4 else "")]
-        if item.get("auth_domains"):
-            sub_parts.append("Авторизация: " + ", ".join(list(item["auth_domains"])[:3]))
+        proc_preview = ", ".join(procs[:5]) + (f" (+{len(procs) - 5})" if len(procs) > 5 else "")
+        dom_preview = (
+            ", ".join(domains[:5]) + (f" (+{len(domains) - 5})" if len(domains) > 5 else "")
+            if domains
+            else "пока не наблюдались"
+        )
+        sub_parts = []
+        if proc_preview:
+            sub_parts.append(f"Процессы: {proc_preview}")
+        sub_parts.append(f"Домены: {dom_preview}")
         tk.Label(
             info_col,
-            text="  •  ".join(p for p in sub_parts if p),
+            text="  •  ".join(sub_parts),
             bg=CARD,
             fg=MUTED,
             font=FONT_MICRO,
             anchor="w",
-        ).pack(fill="x", pady=(2, 0))
+        ).pack(fill="x", pady=(3, 0))
 
         btn_col = tk.Frame(row, bg=CARD)
         btn_col.pack(side="right", padx=(10, 0))
-        app.make_button(
+        fix_btn = app.make_button(
             btn_col,
-            "⚡ Авто",
-            lambda b_id=bid: app.on_find_best_bypass_bundle(b_id),
+            "Починить программу",
+            lambda exe=root_exe, gn=name: app.on_fix_app_group(exe, group_name=gn),
             "cyan_ghost",
             font=FONT_MICRO,
-            padx=7,
+            padx=8,
             pady=3,
-            tooltip="Подобрать лучший рабочий слой автоматически (Напрямую → DPI → VPN).",
-        ).pack(side="left", padx=(0, 4))
-        for m_key, m_lbl in mode_defs:
+            tooltip="Подобрать обход для группы приложений (direct → DNS → DPI → VPN).",
+        )
+        fix_btn.pack(side="left", padx=(0, 6))
+
+        mode_btns: dict[str, Any] = {}
+        for m_key, m_lbl, m_tip in APP_GROUP_MODE_DEFS:
             active = m_key == mode
-            app.make_button(
+            mb = app.make_button(
                 btn_col,
                 m_lbl,
-                lambda b_id=bid, b_name=name, mk=m_key, ig=is_game: _on_select_bundle_mode(app, b_id, b_name, mk, ig),
+                lambda exe=root_exe, mk=m_key, gn=name: app.on_set_app_group_route_mode(exe, mk, group_name=gn),
                 "pill_active" if active else "neutral",
                 font=FONT_MICRO,
-                padx=8,
+                padx=7,
                 pady=3,
-            ).pack(side="left", padx=2)
-        app.make_button(
-            btn_col,
-            "📌" if not pinned else "✕ 📌",
-            lambda b_id=bid, target=(not pinned): app.on_toggle_bundle_pin(b_id, target),
-            "warn" if pinned else "ghost",
-            font=FONT_MICRO,
-            padx=6,
-            pady=3,
-            tooltip="Закрепить/снять фиксацию выбранного режима бандла.",
-        ).pack(side="left", padx=(4, 0))
-        if item.get("custom"):
+                tooltip=m_tip,
+            )
+            mb.pack(side="left", padx=2)
+            mode_btns[m_key] = mb
+
+        app._app_group_widgets[root_exe] = {
+            "card": card_wrap,
+            "fix_btn": fix_btn,
+            "mode_buttons": mode_btns,
+            "mode": mode,
+            "processes": procs,
+            "domains": domains,
+            "publisher": publisher,
+            "has_raw_sockets": has_raw,
+        }
+
+    if custom_items:
+        tk.Label(
+            app.apps_list_frame,
+            text="Пользовательские профили (.exe)",
+            bg=BG,
+            fg=MUTED,
+            font=FONT_SMALL_B,
+            anchor="w",
+        ).pack(fill="x", padx=10, pady=(10, 2))
+        custom_mode_defs: tuple[tuple[str, str], ...] = (
+            ("direct_clean", "Напрямую"),
+            ("direct_dpi", "DPI"),
+            ("tcp_vpn_udp_direct", "TCP→VPN"),
+            ("vpn", "VPN"),
+        )
+        for item in custom_items:
+            bid = str(item.get("id") or "")
+            name = str(item.get("name") or bid)
+            mode = str(item.get("mode") or "direct_clean")
+            pinned = bool(item.get("pinned"))
+            running = bool(item.get("running"))
+            run_procs = list(item.get("running_processes") or [])
+            procs = list(item.get("processes") or [])
+            is_game = str(item.get("category") or "") == "game" or bool(item.get("vpn_required"))
+
+            card_wrap = RoundedCard(
+                app.apps_list_frame,
+                bg=CARD,
+                outer_bg=BG,
+                border=PILL_ACTIVE_BORDER if running else BORDER,
+                radius=12,
+                pad=2,
+            )
+            card_wrap.pack(fill="x", padx=6, pady=3)
+            body = card_wrap.body
+            row = tk.Frame(body, bg=CARD)
+            row.pack(fill="x", padx=12, pady=7)
+
+            info_col = tk.Frame(row, bg=CARD)
+            info_col.pack(side="left", fill="x", expand=True)
+            title_line = tk.Frame(info_col, bg=CARD)
+            title_line.pack(fill="x")
+            tk.Label(title_line, text=name, bg=CARD, fg=FG, font=FONT_UI_B, anchor="w").pack(side="left")
+            if running:
+                tk.Label(
+                    title_line,
+                    text=f"● запущено ({', '.join(run_procs[:2])})",
+                    bg=OK_BG,
+                    fg=OK_TEXT,
+                    font=FONT_MICRO,
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(6, 0))
+            tk.Label(
+                info_col,
+                text=", ".join(procs[:4]) + ("…" if len(procs) > 4 else ""),
+                bg=CARD,
+                fg=MUTED,
+                font=FONT_MICRO,
+                anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+
+            btn_col = tk.Frame(row, bg=CARD)
+            btn_col.pack(side="right", padx=(10, 0))
+            app.make_button(
+                btn_col,
+                "Починить программу",
+                lambda b_id=bid: app.on_find_best_bypass_bundle(b_id),
+                "cyan_ghost",
+                font=FONT_MICRO,
+                padx=7,
+                pady=3,
+            ).pack(side="left", padx=(0, 4))
+            for m_key, m_lbl in custom_mode_defs:
+                app.make_button(
+                    btn_col,
+                    m_lbl,
+                    lambda b_id=bid, b_name=name, mk=m_key, ig=is_game: _on_select_bundle_mode(app, b_id, b_name, mk, ig),
+                    "pill_active" if m_key == mode else "neutral",
+                    font=FONT_MICRO,
+                    padx=7,
+                    pady=3,
+                ).pack(side="left", padx=2)
+            app.make_button(
+                btn_col,
+                "📌" if not pinned else "✕ 📌",
+                lambda b_id=bid, target=(not pinned): app.on_toggle_bundle_pin(b_id, target),
+                "warn" if pinned else "ghost",
+                font=FONT_MICRO,
+                padx=6,
+                pady=3,
+            ).pack(side="left", padx=(4, 0))
             app.make_button(
                 btn_col,
                 "✕",
@@ -916,7 +1084,7 @@ def open_add_bundle_dialog(app: Any) -> None:
         fill="x", padx=16, pady=(10, 3)
     )
     mode_var = tk.StringVar(value="direct_clean")
-    ttk.Combobox(dlg, textvariable=mode_var, values=("direct_clean", "direct_dpi", "vpn"), state="readonly").pack(
+    ttk.Combobox(dlg, textvariable=mode_var, values=("direct_clean", "direct_dpi", "tcp_vpn_udp_direct", "vpn"), state="readonly").pack(
         fill="x", padx=16
     )
 

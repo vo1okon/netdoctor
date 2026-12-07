@@ -211,7 +211,7 @@ def test_db_migration_v8_normalizes_legacy_smartdns_decisions(tmp_path: Path) ->
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 11
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 12
         decs = {d.domain: d for d in st2.get_decisions(nk)}
         assert decs["chatgpt.com"].strategy_id == "smartdns"
         assert decs["chatgpt.com"].fallback_strategies == []

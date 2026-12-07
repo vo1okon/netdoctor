@@ -87,7 +87,7 @@ def test_db_v10_to_v11_migration_and_geo_persistence(tmp_path: Path) -> None:
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 11
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 12
         st2.upsert_vpn_node_health(
             {
                 "node_tag": "🇵🇱 польшa ^^",
