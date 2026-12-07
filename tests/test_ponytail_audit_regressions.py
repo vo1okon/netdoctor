@@ -14,7 +14,7 @@ import pytest
 
 from netdoctor.clash_api import ClashApiClient
 from netdoctor.classifier import classify_probes
-from netdoctor.config_gen import generate_singbox_config, generate_winws2_config
+from netdoctor.config_gen import generate_singbox_config, generate_winws2_udp_config
 from netdoctor.core.calibration import calibrate_network
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.core.ruleset_server import RuleSetServer
@@ -34,7 +34,7 @@ from netdoctor.models import (
     VpnNode,
 )
 from netdoctor.orchestrators import VpnLayerOrchestrator, parse_custom_exclusions
-from netdoctor.presets import compile_zapret_preset, merge_winws2_base_preset, parse_bat_to_winws2_text
+from netdoctor.presets import compile_zapret_preset, parse_bat_to_winws2_text
 from netdoctor.probes import _build_quic_initial_packet, _single_tls_handshake
 from netdoctor.selector import CandidateEvaluation, DEFAULT_STRATEGIES, select_best_strategy
 from netdoctor.storage import Storage
@@ -44,12 +44,10 @@ from netdoctor.vpn import parse_single_uri, parse_subscription_payload
 
 def test_config_gen_no_blanket_udp_without_cloud_ipsets_and_safe_wg_xhttp_placeholders(tmp_path: Path) -> None:
     strategies = {s.id: s for s in DEFAULT_STRATEGIES}
-    args, _ = generate_winws2_config(
+    args = generate_winws2_udp_config(
         decisions=[],
         strategies=strategies,
         lists_dir=tmp_path / "empty_lists",
-        game_filter=True,
-        enable_game_udp_dpi=True,
     )
     assert "--filter-udp=1024-65535" not in args
 
@@ -124,36 +122,6 @@ def test_presets_unquote_bat_and_merge_keeps_wf_raw_parts_and_udp_pass(tmp_path:
     assert '"' not in converted
     assert "pattern=0x00" in converted
     assert "--out-range=-n4" in converted
-
-    auto_args = [
-        "--lua-init=@lua/zapret-lib.lua",
-        "--wf-raw-part=@windivert.filter/discord_media.txt",
-        "--filter-tcp=443",
-        "--hostlist=lists/s1.txt",
-        "--lua-desync=fake",
-    ]
-    base_args = [
-        "--lua-init=@lua/zapret-lib.lua",
-        "--wf-raw-part=@windivert.filter/stun.txt",
-        "--wf-raw-part=@windivert.filter/wireguard.txt",
-        "--filter-tcp=80,443-65535",
-        "--hostlist=lists/exclude_base_preset_domains.txt",
-        "--payload=tls_client_hello,http_req",
-        "--lua-desync=pass",
-        "--new",
-        "--filter-udp=443",
-        "--hostlist=lists/exclude_base_preset_domains.txt",
-        "--payload=quic_initial",
-        "--lua-desync=pass",
-        "--new",
-        "--filter-tcp=443",
-        "--lua-desync=multisplit",
-    ]
-    merged = merge_winws2_base_preset(auto_args, base_args)
-    assert "--wf-raw-part=@windivert.filter/discord_media.txt" in merged
-    assert "--wf-raw-part=@windivert.filter/stun.txt" in merged
-    assert "--wf-raw-part=@windivert.filter/wireguard.txt" in merged
-    assert merged.count("--hostlist=lists/exclude_base_preset_domains.txt") == 2
 
 
 def test_vpn_uri_parsing_legacy_ss_hy2_ports_colon_password_and_bom() -> None:

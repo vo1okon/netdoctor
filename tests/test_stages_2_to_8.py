@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from netdoctor.classifier import classify_probes
-from netdoctor.config_gen import generate_singbox_config, generate_winws2_config
+from netdoctor.config_gen import generate_singbox_config, generate_winws2_tcp_config, generate_winws2_udp_config
 from netdoctor.dynamics import (
     get_downshift_candidates,
     parse_circular_rotations,
@@ -83,15 +83,22 @@ def test_alt9_strategies_and_blob_injection(tmp_path: Path) -> None:
             strategy_id="quic_fake_google_autottl",
         ),
     ]
-    args, hostlists = generate_winws2_config(
+    lists_dir = tmp_path / "lists"
+    tcp_args, _palette, tcp_routes = generate_winws2_tcp_config(
         decisions=decisions,
         strategies=strat_map,
-        lists_dir=tmp_path / "lists",
+        lists_dir=lists_dir,
+        configs_dir=tmp_path / "configs",
     )
-    assert "--blob=tls_google:@files/tls_clienthello_www_google_com.bin" in args
-    assert "--blob=quic_google:@files/quic_initial_www_google_com.bin" in args
-    assert "tls_alt9_youtube_video.txt" in hostlists
-    assert "quic_fake_google_autottl.txt" in hostlists
+    udp_args = generate_winws2_udp_config(
+        decisions=decisions,
+        strategies=strat_map,
+        lists_dir=lists_dir,
+    )
+    assert "--blob=tls_google:@files/tls_clienthello_www_google_com.bin" in tcp_args
+    assert "--blob=quic_google:@files/quic_initial_www_google_com.bin" in udp_args
+    assert tcp_routes["googlevideo.com"] >= 2
+    assert (lists_dir / "quic_fake_google_autottl_udp.txt").is_file()
 
 
 def test_targets_yaml_loader_and_dual_protocol_diag_storage(tmp_path: Path) -> None:

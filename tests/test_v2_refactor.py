@@ -19,7 +19,8 @@ from netdoctor.config_gen import (
     QUIC_HOSTLIST_DOMAINS,
     build_singbox_rulesets_payload,
     generate_singbox_config,
-    generate_winws2_config,
+    generate_winws2_tcp_config,
+    generate_winws2_udp_config,
     generate_xray_bridge_config,
 )
 from netdoctor.core.bundles import compile_bundle_rules, expand_running_bundle_processes, load_bundles
@@ -160,40 +161,45 @@ def test_winws2_v2_circular_pass_discord_lock_and_game_cloud(tmp_path: Path) -> 
     ]
     (tmp_path / "lists" / "zapret2").mkdir(parents=True, exist_ok=True)
     (tmp_path / "lists" / "zapret2" / "ipset-amazon.txt").write_text("54.0.0.0/8\n", encoding="utf-8")
-    args, _ = generate_winws2_config(
+    lists_dir = tmp_path / "lists"
+    cfg_dir = tmp_path / "configs"
+    tcp_args, _palette, routes = generate_winws2_tcp_config(
         decisions=decs,
         strategies=strategies,
-        lists_dir=tmp_path / "lists",
-        enable_circular_catchall=True,
-        enable_tcp_in=True,
+        lists_dir=lists_dir,
+        configs_dir=cfg_dir,
         isp_best_tls="tls_alt1_199_fake_fakedsplit",
         bundle_pass_domains=["connect.ubisoft.com"],
-        enable_game_udp_dpi=True,
         dns_infra_ips=["9.9.9.9"],
         dns_infra_domains=["dns.quad9.net"],
     )
-    joined = "\n".join(args)
+    udp_args = generate_winws2_udp_config(
+        decisions=decs,
+        strategies=strategies,
+        lists_dir=lists_dir,
+        dns_infra_ips=["9.9.9.9"],
+    )
+    joined_tcp = "\n".join(tcp_args)
+    joined_udp = "\n".join(udp_args)
 
-    assert "--wf-tcp-in=80,443" in args
-    assert "--lua-desync=pass:strategy=1" in joined
-    assert ":strategy=2" in joined
-    assert "--filter-l7=discord,stun" in joined
+    assert "inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443)" in (cfg_dir / "windivert_main_tcp.txt").read_text(encoding="utf-8")
+    assert "--lua-desync=pass:strategy=1" in joined_tcp
+    assert ":strategy=2" in joined_tcp
+    assert "--filter-l7=discord,stun" in joined_udp
     # discord,stun must stay locked to its voice ports, never 1024-65535
-    discord_idx = args.index("--filter-l7=discord,stun")
-    discord_slice = args[max(0, discord_idx - 3) : discord_idx + 4]
+    discord_idx = udp_args.index("--filter-l7=discord,stun")
+    discord_slice = udp_args[max(0, discord_idx - 3) : discord_idx + 4]
     assert "--filter-udp=19294-19344,50000-50100" in discord_slice
     assert "--filter-udp=1024-65535" not in discord_slice
 
     # H1: global UDP 1024-65535 and cloud UDP ipsets are completely removed from winws2
-    assert "--filter-udp=1024-65535" not in args
-    assert "1024-65535" not in next(a for a in args if a.startswith("--wf-udp-out="))
+    assert "--filter-udp=1024-65535" not in udp_args
+    assert "1024-65535" not in next(a for a in udp_args if a.startswith("--wf-udp-out="))
 
-    # pass_domains.txt & dns infra use --lua-desync=pass
-    pass_file = tmp_path / "lists" / "pass_domains.txt"
-    assert pass_file.is_file()
-    pass_txt = pass_file.read_text(encoding="utf-8")
-    assert "connect.ubisoft.com" in pass_txt
-    assert "dns.quad9.net" in pass_txt
+    # bundle pass_domains & dns_infra_domains stay at pass slot 0 while active DPI domains keep > 0
+    assert routes["connect.ubisoft.com"] == 0
+    assert routes["dns.quad9.net"] == 0
+    assert routes["youtube.com"] > 0
 
 
 def test_app_bundles_and_child_inheritance(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -535,22 +541,22 @@ def test_find_best_bypass_for_bundle_and_xray_dns_fix(tmp_path: Path, monkeypatc
     assert xcfg["dns"]["servers"][0] == "localhost"
     assert xcfg["routing"]["rules"][0] == {"type": "field", "port": 53, "outboundTag": "direct"}
 
-    # 2. winws2 passes VPN server hostnames via pass_domains.txt but never swallows active DPI domains (discord.com)
+    # 2. winws2 passes VPN server hostnames via pass slot 0 but never swallows active DPI domains (discord.com)
     strategies = {s.id: s for s in DEFAULT_STRATEGIES}
     decs = [
         Decision(network_key="AS1:home:default", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_alt1_199_fake_fakedsplit"),
     ]
-    _, _ = generate_winws2_config(
+    _, _, routes_w2 = generate_winws2_tcp_config(
         decisions=decs,
         strategies=strategies,
         lists_dir=tmp_path / "lists_w2",
+        configs_dir=tmp_path / "cfg_w2",
         vpn_server_ips=["api-bacx.kaneki.cfd"],
         bundle_pass_domains=["discord.com", "ubi.com"],
     )
-    pass_txt = (tmp_path / "lists_w2" / "pass_domains.txt").read_text(encoding="utf-8")
-    assert "api-bacx.kaneki.cfd" in pass_txt
-    assert "ubi.com" in pass_txt
-    assert "discord.com" not in pass_txt.splitlines()
+    assert routes_w2["api-bacx.kaneki.cfd"] == 0
+    assert routes_w2["ubi.com"] == 0
+    assert routes_w2["discord.com"] > 0
 
     # 3. find_best_bypass_for_bundle escalates direct_clean -> direct_dpi -> vpn & persists to SQLite
     db_path = tmp_path / "bundle_ladder.db"
@@ -670,15 +676,16 @@ def test_telegram_two_layer_mode_winws2_singbox_and_settings_ui(tmp_path: Path, 
         Decision(network_key="AS1:home:default", domain="telesco.pe", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
     ]
 
-    # 1. mtproto mode: NO ipset-telegram desync profile; circular & presets exclude ipset-telegram.txt; no TELEGRAM_CIDRS in vpn-select
-    args_mt, _ = generate_winws2_config(
+    # 1. mtproto mode: NO ipset-telegram desync profile; presets exclude ipset-telegram.txt; no TELEGRAM_CIDRS in vpn-select
+    args_mt, _, _ = generate_winws2_tcp_config(
         decisions=decs,
         strategies=strategies,
         lists_dir=tmp_path / "lists_mt",
+        configs_dir=tmp_path / "cfg_mt",
+        bin_dir=tmp_path / "bin",
         enable_telegram_ipset=False,
     )
     assert not any(a.startswith("--ipset=") and "ipset-telegram" in a for a in args_mt)
-    assert any(a.startswith("--ipset-exclude=") and "ipset-telegram" in a for a in args_mt)
 
     preset_txt = (
         "--wf-tcp-out=80,443,5222\n"
@@ -700,13 +707,19 @@ def test_telegram_two_layer_mode_winws2_singbox_and_settings_ui(tmp_path: Path, 
     assert any("telegram.org" in (r.get("domain_suffix") or []) for r in payload_mt["rs-vpn"])
 
     # 2. transparent mode: ipset-telegram enabled in winws2/presets & TELEGRAM_CIDRS fallback in vpn-select
-    args_tr, _ = generate_winws2_config(
+    args_tr, _, _ = generate_winws2_tcp_config(
         decisions=decs,
         strategies=strategies,
         lists_dir=tmp_path / "lists_tr",
+        configs_dir=tmp_path / "cfg_tr",
+        bin_dir=tmp_path / "bin",
         enable_telegram_ipset=True,
     )
-    assert any(a.startswith("--ipset=") and "ipset-telegram" in a for a in args_tr)
+    assert any(
+        a.startswith("--ipset=")
+        and Path(a.split("=", 1)[1]).resolve() == (tmp_path / "lists_tr" / "ipset-telegram.txt").resolve()
+        for a in args_tr
+    )
     payload_tr = build_singbox_rulesets_payload(decs, telegram_mode="transparent")
     assert any(set(TELEGRAM_CIDRS) <= set(r.get("ip_cidr") or []) for r in payload_tr["rs-vpn"])
 

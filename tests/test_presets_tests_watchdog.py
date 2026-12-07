@@ -16,8 +16,14 @@ import httpx
 import psutil
 import pytest
 
-from netdoctor.cli import _resolve_winws2_live_args, build_winws2_launch_cmd
-from netdoctor.config_gen import generate_singbox_config, generate_winws2_config, to_cygwin_safe_path
+from netdoctor.config_gen import (
+    _resolve_winws2_live_args,
+    build_winws2_launch_cmd,
+    generate_singbox_config,
+    generate_winws2_tcp_config,
+    generate_winws2_udp_config,
+    to_cygwin_safe_path,
+)
 from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.gui_backend import GuiBackend
 from netdoctor.models import Decision, Protocol, VerdictClass
@@ -196,20 +202,31 @@ def test_telegram_hosts_not_excluded_and_winws2_config_has_telegram_ipset(tmp_pa
         layer="dpi",
         strategy_id="tls_alt1_199_fake_fakedsplit",
     )
-    args, _hostlists = generate_winws2_config(
+    args, _palette, _routes = generate_winws2_tcp_config(
         decisions=[dec],
         strategies=strategies,
         lists_dir=lists_dir,
+        configs_dir=tmp_path / "configs",
+        bin_dir=tmp_path / "bin",
         vpn_server_ips=["45.10.20.30"],
-        game_filter=True,
         enable_telegram_ipset=True,
+    )
+    udp_args = generate_winws2_udp_config(
+        decisions=[dec],
+        strategies=strategies,
+        lists_dir=lists_dir,
+        bin_dir=tmp_path / "bin",
+        vpn_server_ips=["45.10.20.30"],
     )
     assert "--ctrack-disable=0" in args
     assert "--ipcache-lifetime=8400" in args
     assert "--ipcache-hostname=1" in args
-    assert any("ipset-telegram.txt" in a for a in args)
+    assert any(
+        a.startswith("--ipset=") and Path(a.split("=", 1)[1]).resolve() == (lists_dir / "ipset-telegram.txt").resolve()
+        for a in args
+    )
     assert (lists_dir / "ipset-telegram.txt").is_file()
-    assert any("--filter-l7=discord,stun" in a for a in args)
+    assert any("--filter-l7=discord,stun" in a for a in udp_args)
 
 
 @pytest.mark.asyncio
@@ -347,6 +364,12 @@ def test_preset_lock_pinned_protection_and_demo_vpn_unblackhole(
     assert tick["healed"] == []
 
     # Switch back to auto & pin youtube.com -> auto_heal must skip pinned decision without probing!
+    from netdoctor.models import NetworkFingerprint, NetworkKind
+
+    async def _fake_net_lock(*_a: Any, **_kw: Any) -> NetworkFingerprint:
+        return NetworkFingerprint(asn=12389, kind=NetworkKind.HOME)
+
+    monkeypatch.setattr("netdoctor.orchestrators.detect_network_fingerprint", _fake_net_lock)
     backend.select_zapret_preset("auto")
     backend.pin_domain_strategy("youtube.com", "tls", "dpi", "tls_alt1_199_fake_fakedsplit", pinned=True)
     probed: list[str] = []
@@ -1980,78 +2003,7 @@ def test_start_autopilot_admin_single_apply_and_nonblocking_vpn_tasks(
     assert vpn_sync_started.wait(timeout=1.0)
 
 
-def test_base_zapret_preset_merges_with_auto_orchestrator_decisions(tmp_path: Path) -> None:
-    """Base Zapret2 preset sits beneath Auto-Orchestrator DB decisions and excludes already-managed domains."""
-    from netdoctor.models import NetworkFingerprint, NetworkKind
-
-    bin_dir = tmp_path / "bin"
-    (bin_dir / "lua").mkdir(parents=True)
-    for fname in ("zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"):
-        (bin_dir / "lua" / fname).write_text("function multisplit() end\nfunction fake() end\n", encoding="utf-8")
-
-    db_path = tmp_path / "base_preset.db"
-    lists_dir = tmp_path / "lists"
-    backend = GuiBackend(
-        db_path=db_path,
-        configs_dir=tmp_path / "configs",
-        lists_dir=lists_dir,
-        logs_dir=tmp_path / "logs",
-        bin_dir=bin_dir,
-        presets_dir=tmp_path / "presets_z2",
-        zdy_presets_dir=tmp_path / "presets_zdy",
-    )
-
-    st = Storage(db_path)
-    try:
-        nk = st.upsert_network(NetworkFingerprint(asn=12389, kind=NetworkKind.HOME, isp="TestISP"))
-        st.upsert_strategies(DEFAULT_STRATEGIES)
-        st.save_decision(
-            Decision(
-                network_key=nk,
-                domain="custom-site.example",
-                protocol=Protocol.TLS,
-                layer="dpi",
-                strategy_id="tls_multisplit_pos2",
-            )
-        )
-        st.save_decision(
-            Decision(
-                network_key=nk,
-                domain="vpn-site.example",
-                protocol=Protocol.TLS,
-                layer="vpn",
-                strategy_id="vpn-select",
-                pinned=True,
-            )
-        )
-    finally:
-        st.close()
-
-    saved = backend.add_user_zapret_preset(
-        name="My Base Preset",
-        content="--lua-desync=multisplit:pos=1",
-        activate=False,
-    )
-    preset_id = str(saved["preset"]["id"])
-
-    res = backend.set_base_zapret_preset(preset_id)
-    assert res["ok"] is True
-    assert res["active_preset_id"] == "auto"
-    assert res["base_preset_id"] == preset_id
-
-    assert res["applied"]["winws2_args"] == []
-    routes_tsv = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
-    assert "custom-site.example\t" in routes_tsv
-    assert "custom-site.example\t0" not in routes_tsv
-    tcp_args = res["applied"]["winws2_tcp_args"]
-    assert any("netdoctor_router" in tok for tok in tcp_args)
-    # A1 invariant: winws2 never drops pinned layer=vpn domains from circular DPI fallback
-    assert "vpn-site.example\t0" not in routes_tsv
-
-
-def test_merge_winws2_base_preset_orders_vpn_pass_first_and_strips_game_filter(tmp_path: Path) -> None:
-    from netdoctor.presets import merge_winws2_base_preset
-
+def test_compile_zapret_preset_strips_game_filter_and_cloud_ipsets(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     (bin_dir / "lua").mkdir(parents=True, exist_ok=True)
     for lua_name in ("zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"):
@@ -2061,16 +2013,6 @@ def test_merge_winws2_base_preset_orders_vpn_pass_first_and_strips_game_filter(t
     (lists_dir / "ipset-amazon.txt").write_text("18.0.0.0/8\n", encoding="utf-8")
     (lists_dir / "list-general.txt").write_text("example.com\n", encoding="utf-8")
 
-    auto_args = [
-        "--lua-init=@lua/zapret-lib.lua",
-        "--filter-tcp=80,443",
-        f"--hostlist={(lists_dir / 'list-general.txt').as_posix()}",
-        "--lua-desync=fake:blob=tls_google",
-        "--new",
-        "--filter-udp=443",
-        "--filter-l7=discord,stun",
-        "--lua-desync=fake:blob=stun_pat",
-    ]
     base_content = "\n".join(
         [
             "--wf-tcp-out=80,443",
@@ -2098,27 +2040,6 @@ def test_merge_winws2_base_preset_orders_vpn_pass_first_and_strips_game_filter(t
     assert "--wf-udp-out=443,50000-50099" in compiled_base
     assert "--filter-udp=5000-5500,7000-8000" not in compiled_base
     assert all("ipset-amazon.txt" not in tok for tok in compiled_base)
-
-    merged = merge_winws2_base_preset(auto_args, compiled_base)
-    profiles: list[list[str]] = []
-    cur: list[str] = []
-    for tok in merged:
-        if tok == "--new":
-            if cur:
-                profiles.append(cur)
-                cur = []
-        elif cur or tok.startswith(("--filter-", "--hostlist", "--ipset", "--lua-desync")):
-            cur.append(tok)
-    if cur:
-        profiles.append(cur)
-
-    # First two profiles MUST be TCP+UDP pass for exclude_vpn_ips.txt
-    assert any("exclude_vpn_ips.txt" in t for t in profiles[0]) and "--lua-desync=pass" in profiles[0]
-    assert any("exclude_vpn_ips.txt" in t for t in profiles[1]) and "--lua-desync=pass" in profiles[1]
-    # Generic stun/discord profile must come AFTER exclude_unlocker_domains.txt pass profiles
-    unlocker_last_idx = max(i for i, p in enumerate(profiles) if any("exclude_unlocker_domains.txt" in t for t in p))
-    stun_idx = next(i for i, p in enumerate(profiles) if "--filter-l7=discord,stun" in p)
-    assert unlocker_last_idx < stun_idx
 
 
 

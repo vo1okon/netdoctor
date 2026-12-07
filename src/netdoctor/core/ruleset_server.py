@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 import socket
@@ -111,13 +112,12 @@ class RuleSetServer:
 
                 def do_GET(self) -> None:  # noqa: N802
                     path = self.path.split("?", 1)[0].strip("/")
-                    prefix = f"{parent._token}/"
-                    if not path.startswith(prefix):
+                    seg, sep, rel_path = path.partition("/")
+                    if not sep or not hmac.compare_digest(seg, parent._token):
                         self.send_response(403)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                    rel_path = path[len(prefix) :]
                     if not rel_path.endswith(".json"):
                         self.send_response(404)
                         self.send_header("Content-Length", "0")

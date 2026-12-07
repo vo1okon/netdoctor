@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import os
 import re
@@ -13,6 +14,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter, deque
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -25,10 +27,8 @@ import psutil
 
 from netdoctor.clash_api import ClashApiClient
 from netdoctor.classifier import (
-    AI_GEOBLOCK_DOMAINS,
     build_empirical_verdict_report,
     classify_probes,
-    is_bare_cdn_apex,
     is_geoblock_or_ai_domain,
 )
 from netdoctor.config_gen import is_game_process, parse_process_list
@@ -36,7 +36,7 @@ from netdoctor.core.services import (
     get_domain_aliases,
     get_geo_sensitive_domains,
     get_service_presets,
-    is_smartdns_incompatible_domain,
+    load_service_catalog,
 )
 from netdoctor.self_exclusion import (
     DEFAULT_BYPASS_PROCESSES,
@@ -47,15 +47,16 @@ from netdoctor.self_exclusion import (
     is_self_excluded_host,
     is_self_excluded_process,
 )
-from netdoctor.dynamics import parse_circular_rotations, promote_fallback_on_failure
+from netdoctor.dynamics import parse_circular_rotations, promote_fallback_on_failure, resolve_winws2_log_path
 from netdoctor.paths import get_windows_hosts_path, resolve_workspace_root
 from netdoctor.models import (
     Decision,
     DiagnosticReport,
-    NetworkFingerprint,
     Protocol,
     Strategy,
     VerdictClass,
+    ensure_utc,
+    parse_iso_utc,
 )
 from netdoctor.probes import (
     _apply_windows_unicast_if,
@@ -65,6 +66,7 @@ from netdoctor.probes import (
     detect_physical_egress_iface,
     is_stub_ip,
     probe_dns,
+    probe_domain_connectivity,
     probe_stall,
     probe_tcp,
     run_domain_probes,
@@ -75,7 +77,6 @@ _ORIG_RUN_DOMAIN_PROBES = run_domain_probes
 _ORIG_PROBE_DNS = probe_dns
 _ORIG_UDP_RESOLVE = dns.asyncresolver.Resolver.resolve
 from netdoctor.selector import (
-    DEFAULT_STRATEGIES,
     _ordered_pool,
     evaluate_domain_parallel_waves,
     live_winws2_strategy_evaluator,
@@ -120,19 +121,6 @@ _INTERNAL_PROXY_PROCESSES = {
     "netdoctor-gui",
     "netdoctor-gui.exe",
 }
-
-ANTIGRAVITY_CRITICAL_DOMAINS: tuple[str, ...] = (
-    "antigravity.google",
-    "www.antigravity.google",
-    "daily-cloudcode-pa.googleapis.com",
-    "alkalicore-pa.clients6.google.com",
-    "alkalimakersuite-pa.clients6.google.com",
-    "appcatalyst.pa.googleapis.com",
-    "geller-pa.googleapis.com",
-    "developerprofiles-pa.googleapis.com",
-    "assistant-s3-pa.googleapis.com",
-    "aisandbox-pa.googleapis.com",
-)
 
 
 def parse_custom_exclusions(raw_text: str) -> dict[str, list[str]]:
@@ -346,10 +334,6 @@ _LOG_DOMAIN_IP_RE = re.compile(
 )
 _WINWS2_IP_HOST_RE = re.compile(
     r"\bip=(\d{1,3}(?:\.\d{1,3}){3})\b[^\r\n]*?\bhostname='([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})*\.[a-z]{2,})'",
-    re.IGNORECASE,
-)
-_LOG_HOSTNAME_RE = re.compile(
-    r"\b(?:host|hostname|sni|domain)[=:\s]+([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})*\.[a-z]{2,})\b",
     re.IGNORECASE,
 )
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -609,19 +593,10 @@ def _parse_clash_conn_age_sec(start_raw: Any, now_dt: datetime | None = None) ->
     """Parse Clash API RFC3339/ISO-8601 connection start timestamp and return age in seconds."""
     if not start_raw or not isinstance(start_raw, str):
         return None
-    raw = start_raw.strip()
-    if not raw:
+    parsed = parse_iso_utc(start_raw)
+    if parsed is None:
         return None
-    if raw.endswith(("Z", "z")):
-        raw = raw[:-1] + "+00:00"
-    raw = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1)[:6]).ljust(6, "0"), raw)
-    try:
-        parsed = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    cur = now_dt or datetime.now(timezone.utc).astimezone()
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=cur.tzinfo)
+    cur = ensure_utc(now_dt) if now_dt is not None else datetime.now(timezone.utc)
     return max(0.0, (cur - parsed).total_seconds())
 
 
@@ -841,11 +816,10 @@ BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
     _dns("wikimedia_dns", "Wikimedia DNS", "185.71.138.138", "Без фильтров, Википедия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://wikimedia-dns.org/dns-query"),
     _dns("rethinkdns", "RethinkDNS", "104.21.83.62", "Без цензуры, быстрый DoH", "uncommon", ["DNSSEC", "DoH"], "https://sky.rethinkdns.com/dns-query"),
     _dns("libredns", "LibreDNS", "116.202.176.26", "Без цензуры и логов, Греция", "uncommon", ["DNSSEC", "DoH"], "https://doh.libredns.gr/dns-query"),
-    # Для ИИ (5) — живые SmartDNS-серверы сообщества
+    # Для ИИ (4) — живые SmartDNS-серверы сообщества
     _dns("comss_dns", "Comss DNS", "91.107.124.176", "Нейросети и сайты, без рекламы", "ai_bypass", ["DoH"], "https://dns.comss.one/dns-query"),
     _dns("malw_link", "Malw.link", "179.254.166.171", "SmartDNS прокси для ИИ и сайтов", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query"),
     _dns("malw_link_2", "Malw.link (резерв)", "164.5.224.81", "Резервный DoH/SmartDNS узел Malw.link", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query"),
-    _dns("bezmezhau", "Bezmezhau", "143.20.64.55", "SmartDNS прокси (UDP/53)", "ai_bypass", ["SmartDNS"], ""),
     _dns("geohide_eu", "GeoHide EU", "5.175.161.3", "SmartDNS прокси EU (UDP/53)", "ai_bypass", ["SmartDNS"], ""),
 ]
 
@@ -1164,6 +1138,104 @@ class DnsLayerOrchestrator:
             pass
         return False, None
 
+    async def select_live_doh_server(
+        self,
+        preferred: dict[str, Any] | None = None,
+        *,
+        base_dns: dict[str, Any] | None = None,
+        storage: Storage | None = None,
+        timeout: float = 2.5,
+    ) -> dict[str, Any]:
+        """Validate DoH upstream with a real HTTPS DNS query and auto-failover to a working DoH server."""
+        all_servers = self.get_all_dns_servers(storage)
+
+        def _is_eligible_doh(srv: dict[str, Any] | None) -> bool:
+            if not isinstance(srv, dict):
+                return False
+            cat = str(srv.get("category") or "").strip().lower()
+            doh_url = str(srv.get("doh_url") or "").strip()
+            return (
+                cat != "ai_bypass"
+                and not srv.get("doh_broken")
+                and doh_url.startswith("https://")
+            )
+
+        ordered: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        raw_candidates: list[dict[str, Any] | None] = [
+            preferred,
+            base_dns,
+            *all_servers,
+        ]
+        for cand in raw_candidates:
+            if not _is_eligible_doh(cand):
+                continue
+            assert cand is not None
+            cid = str(cand.get("id") or cand.get("ip") or "")
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            ordered.append(dict(cand))
+
+        fallback_default = dict(ordered[0]) if ordered else {}
+        if not ordered:
+            res = dict(fallback_default)
+            res["alive"] = False
+            res["ping_ms"] = None
+            return res
+
+        ssl_ctx = ssl.create_default_context()
+        wire_query = dns.message.make_query("example.com", dns.rdatatype.A).to_wire()
+        limits = httpx.Limits(max_connections=16, max_keepalive_connections=16)
+        async with httpx.AsyncClient(http2=True, verify=ssl_ctx, timeout=timeout, limits=limits, trust_env=False) as client:
+            probed_ids: set[str] = set()
+            for first_cand in (preferred, base_dns):
+                if not _is_eligible_doh(first_cand):
+                    continue
+                assert first_cand is not None
+                fc_id = str(first_cand.get("id") or first_cand.get("ip") or "")
+                if fc_id in probed_ids:
+                    continue
+                probed_ids.add(fc_id)
+                picked = dict(first_cand)
+                ok_f, rtt_f = await self._probe_doh_realtime(client, wire_query, str(picked["doh_url"]).strip(), timeout=timeout)
+                if ok_f:
+                    picked["alive"] = True
+                    picked["ping_ms"] = rtt_f
+                    return picked
+
+            rest = [
+                s
+                for s in ordered
+                if str(s.get("id") or s.get("ip") or "") not in probed_ids
+            ]
+            sem = asyncio.Semaphore(6)
+
+            async def _chk(srv: dict[str, Any]) -> tuple[dict[str, Any], bool, float | None]:
+                async with sem:
+                    ok, rtt = await self._probe_doh_realtime(client, wire_query, str(srv["doh_url"]).strip(), timeout=timeout)
+                    return srv, ok, rtt
+
+            checked = await asyncio.gather(*(_chk(s) for s in rest)) if rest else []
+            alive_items = [(srv, rtt) for srv, ok, rtt in checked if ok]
+            if alive_items:
+                alive_items.sort(
+                    key=lambda item: (
+                        float(item[1]) if item[1] is not None else 9999.0,
+                        str(item[0].get("id") or ""),
+                    )
+                )
+                win_srv, win_rtt = alive_items[0]
+                out = dict(win_srv)
+                out["alive"] = True
+                out["ping_ms"] = win_rtt
+                return out
+
+        offline_pick = dict(preferred) if _is_eligible_doh(preferred) else dict(fallback_default)
+        offline_pick["alive"] = False
+        offline_pick["ping_ms"] = None
+        return offline_pick
+
     async def roll_base_dns(
         self,
         storage: Storage | None = None,
@@ -1346,6 +1418,7 @@ class DnsLayerOrchestrator:
         baseline_ips: set[str] | None = None,
         timeout: float = 1.8,
         require_proxy_validation: bool = False,
+        min_https_bytes: int = 0,
     ) -> dict[str, Any]:
         """Resolve `domain` via a specific DNS server and verify TCP/443 reachability + SmartDNS proxy validity."""
         t0 = time.perf_counter()
@@ -1436,28 +1509,34 @@ class DnsLayerOrchestrator:
         clean_dom = domain.strip().lower().strip(".")
         is_ai_service = any(clean_dom == d or clean_dom.endswith("." + d) for d in _AI_SERVICE_DOMAINS)
         needs_proxy_check = require_proxy_validation or is_ai_service
+        needs_https_probe = needs_proxy_check or min_https_bytes > 0
         proxy_valid = False
-        if tls_ok and needs_proxy_check:
-            if direct_egress_hit or (baseline_ips and not is_proxy_ip):
+        if tls_ok and needs_https_probe:
+            if needs_proxy_check and (direct_egress_hit or (baseline_ips and not is_proxy_ip)):
                 tls_ok = False
             else:
                 try:
+                    req_bytes = max(1, int(min_https_bytes))
                     stall_res = await probe_stall(
                         resolved_ips[0],
                         sni=domain,
-                        expected_min_bytes=1,
-                        timeout=min(timeout, 2.0),
+                        expected_min_bytes=req_bytes,
+                        timeout=min(timeout, 2.5 if min_https_bytes > 0 else 2.0),
                     )
                     loc_low = str(getattr(stall_res, "location", "") or "").lower()
+                    bytes_read = int(getattr(stall_res, "bytes_read", 0) or 0)
                     if (
                         stall_res.result in ("reset", "timeout", "stall")
+                        or (min_https_bytes > 0 and bytes_read < min_https_bytes)
                         or stall_res.http_status in (403, 429, 451)
                         or "/sorry" in loc_low
                         or getattr(stall_res, "geo_block_detected", False)
                     ):
                         tls_ok = False
-                    else:
+                    elif needs_proxy_check:
                         proxy_valid = True
+                    else:
+                        proxy_valid = bool(is_proxy_ip and not direct_egress_hit)
                 except Exception:
                     tls_ok = False
         elif tls_ok:
@@ -1493,6 +1572,7 @@ class DnsLayerOrchestrator:
         candidate_categories: tuple[str, ...] | None = None,
         probe_fn: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         timeout: float = 1.8,
+        min_https_bytes: int = 0,
     ) -> Decision:
         """Concurrently test candidate bypass DNS servers for `domain` and pick the fastest working one."""
         clean_domain = domain.strip().lower()
@@ -1530,6 +1610,7 @@ class DnsLayerOrchestrator:
                         baseline_ips=baseline_ips,
                         timeout=timeout,
                         require_proxy_validation=is_ai,
+                        min_https_bytes=min_https_bytes,
                     )
                 res.setdefault("doh_broken", bool(srv.get("doh_broken", False)))
                 return res
@@ -1595,6 +1676,17 @@ class DnsLayerOrchestrator:
                 ttfb_ms=None,
             )
 
+        if min_https_bytes > 0:
+            return Decision(
+                network_key=network_key,
+                domain=clean_domain,
+                protocol=Protocol.TLS,
+                layer="dns",
+                strategy_id="dns:dnssb",
+                fallback_strategies=["dns:gcore", "dns:cloudflare"],
+                ttfb_ms=None,
+            )
+
         return Decision(
             network_key=network_key,
             domain=clean_domain,
@@ -1607,65 +1699,132 @@ class DnsLayerOrchestrator:
     async def validate_and_select_smartdns(
         self,
         storage: Storage | None = None,
-        probe_domain: str = "api.openai.com",
+        probe_domain: str | None = None,
         probe_fn: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         timeout: float = 2.5,
+        probe_domains: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Validate all SmartDNS pool entries with live proxy checks and pick the fastest or fail over to vpn-ai."""
+        """Validate SmartDNS pool per geo_sensitive cluster/domain with live proxy checks."""
         all_servers = self.get_all_dns_servers(storage)
         pool = [
             s
             for s in all_servers
             if str(s.get("category") or "").strip().lower() == "ai_bypass" and not s.get("doh_broken")
         ]
-        baseline_ips: set[str] = set()
-        if probe_fn is None and pool:
-            try:
-                base_dns = await probe_dns(probe_domain, timeout=min(timeout, 1.5))
-                baseline_ips = set(base_dns.doh_ips or base_dns.system_ips or [])
-            except Exception:
-                baseline_ips = set()
+
+        cluster_targets: list[tuple[str, tuple[str, ...]]] = []
+        if probe_domains:
+            for raw_d in probe_domains:
+                clean_d = str(raw_d or "").strip().lower()
+                if clean_d:
+                    cluster_targets.append((clean_d, (clean_d,)))
+        elif probe_domain:
+            clean_d = probe_domain.strip().lower()
+            if clean_d:
+                cluster_targets.append((clean_d, (clean_d,)))
+        else:
+            for cl in (load_service_catalog().get("clusters") or ()):
+                if not cl.get("geo_sensitive"):
+                    continue
+                doms = tuple(str(d).strip().lower() for d in (cl.get("domains") or ()) if str(d).strip())
+                if doms:
+                    cluster_targets.append((doms[0], doms))
+            if not cluster_targets:
+                fallback_doms = tuple(get_geo_sensitive_domains())
+                if fallback_doms:
+                    cluster_targets = [(fallback_doms[0], (fallback_doms[0],))]
+
+        baseline_cache: dict[str, set[str]] = {}
+
+        async def _get_baseline(dom: str) -> set[str]:
+            if dom not in baseline_cache:
+                try:
+                    base_dns = await probe_dns(dom, timeout=min(timeout, 1.5))
+                    baseline_cache[dom] = set(base_dns.doh_ips or base_dns.system_ips or [])
+                except Exception:
+                    baseline_cache[dom] = set()
+            return baseline_cache[dom]
 
         sem = asyncio.Semaphore(8)
 
-        async def _eval(srv: dict[str, Any]) -> dict[str, Any]:
+        async def _eval_server(dom: str, srv: dict[str, Any]) -> dict[str, Any]:
             async with sem:
                 if probe_fn is not None:
-                    res = dict(await probe_fn(probe_domain, srv))
+                    res = dict(await probe_fn(dom, srv))
                 else:
+                    baseline_ips = await _get_baseline(dom)
                     res = await self.probe_dns_server_for_domain(
-                        probe_domain,
+                        dom,
                         srv,
                         baseline_ips=baseline_ips,
                         timeout=timeout,
                         require_proxy_validation=True,
                     )
                 res.setdefault("doh_broken", bool(srv.get("doh_broken", False)))
+                res.setdefault("probe_domain", dom)
                 return res
 
-        results = await asyncio.gather(*(_eval(s) for s in pool)) if pool else []
-        passing = [
-            r
-            for r in results
-            if r.get("ok") and r.get("proxy_valid", True) and not r.get("doh_broken", False)
-        ]
-        passing.sort(
-            key=lambda r: (
-                0 if r.get("doh_ok", True) else 1,
-                r.get("rtt_ms") if r.get("rtt_ms") is not None else 9999.0,
-                str(r.get("dns_id") or ""),
-            )
-        )
-        if passing:
-            winner = passing[0]
-            active_id = str(winner["dns_id"])
+        def _is_passing(r: dict[str, Any]) -> bool:
+            return bool(r.get("ok") and r.get("proxy_valid", True) and not r.get("doh_broken", False))
+
+        results: list[dict[str, Any]] = []
+        winner_srv: dict[str, Any] | None = None
+        winner_res: dict[str, Any] | None = None
+        passed_domains: list[str] = []
+        failed_domains: list[str] = []
+
+        if not pool or not cluster_targets:
+            for _lead, doms in cluster_targets:
+                failed_domains.extend(doms)
+        else:
+            lead_idx = 0
+            while lead_idx < len(cluster_targets):
+                lead_dom, doms = cluster_targets[lead_idx]
+                batch = await asyncio.gather(*(_eval_server(lead_dom, s) for s in pool))
+                results.extend(batch)
+                passing = [r for r in batch if _is_passing(r)]
+                if passing:
+                    passing.sort(
+                        key=lambda r: (
+                            0 if r.get("doh_ok", True) else 1,
+                            r.get("rtt_ms") if r.get("rtt_ms") is not None else 9999.0,
+                            str(r.get("dns_id") or ""),
+                        )
+                    )
+                    winner_res = passing[0]
+                    win_id = str(winner_res.get("dns_id") or "")
+                    winner_srv = next((s for s in pool if str(s.get("id") or "") == win_id), None)
+                    passed_domains.extend(doms)
+                    lead_idx += 1
+                    break
+                failed_domains.extend(doms)
+                lead_idx += 1
+
+            if winner_srv is not None and lead_idx < len(cluster_targets):
+                remaining = cluster_targets[lead_idx:]
+                rem_results = await asyncio.gather(
+                    *(_eval_server(lead_dom, winner_srv) for lead_dom, _ in remaining)
+                )
+                for (_lead_dom, doms), r in zip(remaining, rem_results):
+                    results.append(r)
+                    if _is_passing(r):
+                        passed_domains.extend(doms)
+                    else:
+                        failed_domains.extend(doms)
+
+        passed_unique = list(dict.fromkeys(passed_domains))
+        failed_unique = list(dict.fromkeys(d for d in failed_domains if d not in set(passed_unique)))
+        if winner_res is not None and passed_unique:
+            active_id = str(winner_res["dns_id"])
             if storage is not None:
                 storage.set_setting("active_smartdns_id", active_id)
             return {
                 "ok": True,
                 "active_id": active_id,
-                "rtt_ms": winner.get("rtt_ms"),
+                "rtt_ms": winner_res.get("rtt_ms"),
                 "fallback_to_vpn_ai": False,
+                "passed_domains": passed_unique,
+                "failed_domains": failed_unique,
                 "results": results,
             }
 
@@ -1676,6 +1835,8 @@ class DnsLayerOrchestrator:
             "active_id": None,
             "rtt_ms": None,
             "fallback_to_vpn_ai": True,
+            "passed_domains": [],
+            "failed_domains": failed_unique,
             "results": results,
         }
 
@@ -1875,12 +2036,127 @@ def _is_clash_controller_error(err_msg: str, controller_error: bool = False) -> 
     return ("10061" in low or "10054" in low or "actively refused" in low) and "dial tcp " not in low
 
 
+_TLS_CERT_ERR_MARKERS: tuple[str, ...] = (
+    "x509",
+    "certificate is valid for",
+    "certificate signed by",
+    "certificate has expired",
+    "failed to verify certificate",
+    "hostname mismatch",
+    "cert_verify_failed",
+    "tls_x509",
+)
+_SINGBOX_X509_LOG_RE = re.compile(
+    r"outbound/\w+\[([^\]]+)\]:.*?(?:x509:|failed to verify certificate)",
+    re.IGNORECASE,
+)
+
+
+def _is_tls_cert_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    return any(m in low for m in _TLS_CERT_ERR_MARKERS)
+
+
+def _format_tls_x509_error(err_msg: str) -> str:
+    raw = str(err_msg or "").strip()
+    if raw.lower().startswith("tls_x509:"):
+        return raw[:110]
+    m = re.search(r"(x509:\s*[^\r\n]+)", raw, re.IGNORECASE)
+    detail = m.group(1) if m else raw
+    detail = re.sub(r"\s+", " ", detail).strip()
+    return f"tls_x509: {detail[:98]}"
+
+
+def scan_singbox_log_for_x509(log_path: Path, last_offset: int = 0) -> tuple[set[str], int]:
+    """Scan newly appended lines (or tail) of sing-box.log for outbounds failing x509 certificate verification."""
+    if not log_path.is_file():
+        return set(), 0
+    try:
+        size = log_path.stat().st_size
+        start = last_offset if 0 <= last_offset <= size else max(0, size - 65536)
+        if start == 0 and size > 65536:
+            start = size - 65536
+        with log_path.open("rb") as fh:
+            fh.seek(start)
+            chunk = fh.read(131072)
+            new_offset = fh.tell()
+    except OSError:
+        return set(), last_offset
+    text = chunk.decode("utf-8", errors="ignore")
+    bad_tags: set[str] = set()
+    for m in _SINGBOX_X509_LOG_RE.finditer(text):
+        tag = m.group(1).strip()
+        if tag:
+            bad_tags.add(tag)
+    return bad_tags, new_offset
+
+
+async def _probe_node_tls_handshake(
+    server: str,
+    port: int,
+    *,
+    sni: str,
+    timeout: float,
+) -> tuple[bool, float | None, str]:
+    """Perform strict TLS handshake (cert + hostname verification) against a VPN server."""
+    from netdoctor.probes import _open_physical_connection
+
+    ctx = ssl.create_default_context()
+    target_ip = server
+    if not _is_ip_literal(server):
+        try:
+            infos = await asyncio.to_thread(socket.getaddrinfo, server, port, type=socket.SOCK_STREAM)
+            if infos:
+                target_ip = str(infos[0][4][0]).split("%", 1)[0]
+        except OSError:
+            pass
+    t0 = time.perf_counter()
+    writer: asyncio.StreamWriter | None = None
+    try:
+        _reader, writer = await _open_physical_connection(
+            target_ip,
+            port,
+            timeout=timeout,
+            ssl_ctx=ctx,
+            server_hostname=sni or server,
+        )
+        rtt = round((time.perf_counter() - t0) * 1000.0, 1)
+        return True, rtt, "ok"
+    except ssl.SSLCertVerificationError as exc:
+        return False, None, _format_tls_x509_error(f"x509: {exc}")
+    except ssl.SSLError as exc:
+        msg = str(exc)
+        if _is_tls_cert_error(msg):
+            return False, None, _format_tls_x509_error(msg)
+        return False, None, f"tls_error: {msg[:90]}"
+    except asyncio.TimeoutError:
+        return False, None, "timeout"
+    except OSError as exc:
+        return False, None, f"tcp_error: {exc}"
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(str(host or "").strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
 class VpnLayerOrchestrator:
     """Layer 4 orchestrator: probes VPN nodes (TCP + Clash API tunnel), tracks quarantine & sticky rotation."""
 
     QUARANTINE_BACKOFF_SEC: tuple[int, ...] = (60, 180, 600, 1800)
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._active_node_tag: str | None = None
         self._last_switch_ts: float = 0.0
         self._pending_optimal_node: str | None = None
@@ -1890,14 +2166,11 @@ class VpnLayerOrchestrator:
     def _is_quarantine_expired(quarantined_until: str, now_dt: datetime | None = None) -> bool:
         if not quarantined_until:
             return True
-        try:
-            until_dt = datetime.fromisoformat(quarantined_until)
-            cur = now_dt or datetime.now(timezone.utc).astimezone()
-            if until_dt.tzinfo is None:
-                until_dt = until_dt.replace(tzinfo=cur.tzinfo)
-            return cur >= until_dt
-        except ValueError:
+        until_dt = parse_iso_utc(quarantined_until)
+        if until_dt is None:
             return True
+        cur = ensure_utc(now_dt) if now_dt is not None else datetime.now(timezone.utc)
+        return cur >= until_dt
 
     def record_node_result(
         self,
@@ -1950,6 +2223,14 @@ class VpnLayerOrchestrator:
             ewma_rtt = prev_ewma
             effective_proto_ok = prev_proto_ok
             last_error = "transient_timeout"
+        elif _is_tls_cert_error(error):
+            # Deterministic TLS/x509 cert errors bypass 3-strike grace and quarantine immediately.
+            consecutive_fails = max(prev_fails + 1, 3)
+            ewma_rtt = prev_ewma
+            cb_state = "open"
+            quarantined_until = (now_dt + timedelta(seconds=self.QUARANTINE_BACKOFF_SEC[-1])).isoformat(timespec="seconds")
+            effective_proto_ok = False
+            last_error = _format_tls_x509_error(error)
         else:
             consecutive_fails = prev_fails + 1
             ewma_rtt = prev_ewma
@@ -2006,7 +2287,11 @@ class VpnLayerOrchestrator:
             return True
 
         cur_now = now_ts if now_ts is not None else time.monotonic()
-        sw_ts = self._last_switch_ts if last_switch_ts is None else last_switch_ts
+        if last_switch_ts is None:
+            with self._lock:
+                sw_ts = self._last_switch_ts
+        else:
+            sw_ts = last_switch_ts
         if sw_ts > 0 and (cur_now - sw_ts) < 120.0:
             return False
 
@@ -2145,6 +2430,8 @@ class VpnLayerOrchestrator:
             err_str = str(delay_res.get("error") or "")
             if _is_clash_controller_error(err_str, bool(delay_res.get("controller_error"))):
                 return False, None, "clash_unavailable"
+            if _is_tls_cert_error(err_str):
+                return False, None, _format_tls_x509_error(err_str)
             err_low = err_str.lower()
             if not any(m in err_low for m in ("not found", "no such host", "connection refused")):
                 delay_res = await clash_client.measure_node_delay(
@@ -2157,6 +2444,8 @@ class VpnLayerOrchestrator:
         err_str = str(delay_res.get("error") or "timeout")
         if _is_clash_controller_error(err_str, bool(delay_res.get("controller_error"))):
             return False, None, "clash_unavailable"
+        if _is_tls_cert_error(err_str):
+            return False, None, _format_tls_x509_error(err_str)
         return False, None, err_str
 
     async def _classify_tunnel_failure(
@@ -2172,6 +2461,8 @@ class VpnLayerOrchestrator:
         """Classify a Clash delay failure into `(probe_err, protocol_ok, skip_cb_record)`."""
         if _is_clash_controller_error(err_msg):
             return "clash_unavailable", prev_proto_ok, True
+        if _is_tls_cert_error(err_msg):
+            return _format_tls_x509_error(err_msg), False, False
         err_low = str(err_msg or "").lower()
         if "127.0.0.1" in err_low and ("refused" in err_low or "reset" in err_low or "10061" in err_low):
             return "bridge_unavailable", prev_proto_ok, False
@@ -2306,14 +2597,39 @@ class VpnLayerOrchestrator:
                         enriched["protocol_ok"] = proto_ok
                         enriched["tunnel_verified"] = not skip_cb_record
                 else:
-                    tcp_res = await probe_tcp(server, port=port, timeout=timeout)
-                    tcp_ok = tcp_res.result == "ok"
-                    tcp_rtt = round(tcp_res.rtt_ms, 1) if tcp_res.rtt_ms is not None else None
-                    enriched["alive"] = tcp_ok
-                    enriched["ping_ms"] = tcp_rtt
-                    enriched["probe_result"] = tcp_res.result
-                    enriched["protocol_ok"] = True if tcp_ok else bool(prev_health.get("protocol_ok", 1))
-                    enriched["tunnel_verified"] = False
+                    raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
+                    tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
+                    reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
+                    use_strict_tls = (
+                        not is_udp_proto
+                        and bool(tls_cfg.get("enabled"))
+                        and not bool(tls_cfg.get("insecure"))
+                        and not bool(reality_cfg.get("enabled"))
+                    )
+                    if use_strict_tls:
+                        sni = str(tls_cfg.get("server_name") or server).strip() or server
+                        tls_ok, tls_rtt, tls_err = await _probe_node_tls_handshake(
+                            server,
+                            port,
+                            sni=sni,
+                            timeout=timeout,
+                        )
+                        enriched["alive"] = tls_ok
+                        enriched["ping_ms"] = tls_rtt
+                        enriched["probe_result"] = tls_err
+                        enriched["protocol_ok"] = (
+                            False if _is_tls_cert_error(tls_err) else (True if tls_ok else bool(prev_health.get("protocol_ok", 1)))
+                        )
+                        enriched["tunnel_verified"] = False
+                    else:
+                        tcp_res = await probe_tcp(server, port=port, timeout=timeout)
+                        tcp_ok = tcp_res.result == "ok"
+                        tcp_rtt = round(tcp_res.rtt_ms, 1) if tcp_res.rtt_ms is not None else None
+                        enriched["alive"] = tcp_ok
+                        enriched["ping_ms"] = tcp_rtt
+                        enriched["probe_result"] = tcp_res.result
+                        enriched["protocol_ok"] = True if tcp_ok else bool(prev_health.get("protocol_ok", 1))
+                        enriched["tunnel_verified"] = False
 
                 enriched["_skip_cb_record"] = skip_cb_record
                 enriched["_prev_cb"] = prev_cb
@@ -2346,18 +2662,15 @@ class VpnLayerOrchestrator:
             prev_cb = str(enriched.pop("_prev_cb", "closed"))
             prev_health = dict(enriched.pop("_prev_health", {}) or {})
             db_tag = str(enriched.get("tag") or "").strip()
-            is_transient_fail = bool(channel_outage and not enriched.get("alive") and not skip_cb_record)
+            is_x509 = _is_tls_cert_error(str(enriched.get("probe_result") or ""))
+            is_transient_fail = bool(channel_outage and not enriched.get("alive") and not skip_cb_record and not is_x509)
             if is_transient_fail:
                 enriched["probe_result"] = "transient_timeout"
                 enriched["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
 
             if storage is not None and db_tag and not skip_cb_record:
                 if prev_cb == "half_open" and not is_transient_fail:
-                    storage.conn.execute(
-                        "UPDATE vpn_node_health SET cb_state = 'half_open' WHERE node_tag = ?",
-                        (db_tag,),
-                    )
-                    storage.conn.commit()
+                    storage.set_vpn_node_cb_state(db_tag, "half_open")
                 node_for_db = dict(enriched)
                 node_for_db["tag"] = db_tag
                 rec = self.record_node_result(
@@ -2374,10 +2687,14 @@ class VpnLayerOrchestrator:
                 enriched["consecutive_fails"] = rec["consecutive_fails"]
                 enriched["ewma_rtt_ms"] = rec["ewma_rtt_ms"]
                 enriched["protocol_ok"] = bool(rec["protocol_ok"])
+                enriched["last_error"] = rec["last_error"]
+                enriched["quarantined_until"] = rec["quarantined_until"]
             else:
                 enriched["cb_state"] = prev_cb
                 enriched["consecutive_fails"] = int(prev_health.get("consecutive_fails") or 0)
                 enriched["ewma_rtt_ms"] = prev_health.get("ewma_rtt_ms")
+                enriched["last_error"] = str(prev_health.get("last_error") or "")
+                enriched["quarantined_until"] = str(prev_health.get("quarantined_until") or "")
 
         sel_mode = str(policy.get("mode") or "auto")
         pref_node = str(policy.get("priority_node") or "").strip()
@@ -2422,8 +2739,9 @@ class VpnLayerOrchestrator:
 
         policy = storage.get_vpn_selection_policy()
         health_map = storage.get_vpn_node_health_map()
-        prev_selector_now: str | None = self._active_node_tag
-        prev_leaf_tag: str | None = self._active_node_tag
+        with self._lock:
+            prev_selector_now: str | None = self._active_node_tag
+            prev_leaf_tag: str | None = self._active_node_tag
         if clash_client is not None:
             proxies = clash_client.get_proxies_sync()
             sel_now, leaf_now, _ = ClashApiClient.resolve_active_proxy(proxies, selector_tag)
@@ -2462,8 +2780,9 @@ class VpnLayerOrchestrator:
                         }
                     if prev_leaf_tag and prev_leaf_tag != clean_target and prev_leaf_tag not in ("vpn-auto", "direct"):
                         closed_sockets = clash_client.close_connections_by_node_sync(prev_leaf_tag)
-                self._active_node_tag = clean_target
-                self._last_switch_ts = time.monotonic()
+                with self._lock:
+                    self._active_node_tag = clean_target
+                    self._last_switch_ts = time.monotonic()
                 return {
                     "ok": True,
                     "previous": prev_leaf_tag or prev_selector_now,
@@ -2543,8 +2862,9 @@ class VpnLayerOrchestrator:
             if prev_leaf_tag and prev_leaf_tag != chosen_tag and prev_leaf_tag not in ("vpn-auto", "direct"):
                 closed_sockets = clash_client.close_connections_by_node_sync(prev_leaf_tag)
 
-        self._active_node_tag = chosen_tag
-        self._last_switch_ts = time.monotonic()
+        with self._lock:
+            self._active_node_tag = chosen_tag
+            self._last_switch_ts = time.monotonic()
         return {
             "ok": True,
             "previous": prev_leaf_tag or prev_selector_now,
@@ -2698,12 +3018,10 @@ class VpnLayerOrchestrator:
             committed_tags.add(tag)
             prev_cb = str(res.get("_prev_cb") or "closed")
             if prev_cb == "half_open" and not transient:
-                storage.conn.execute(
-                    "UPDATE vpn_node_health SET cb_state = 'half_open' WHERE node_tag = ?",
-                    (tag,),
-                )
-                storage.conn.commit()
-            if transient and not res.get("alive"):
+                storage.set_vpn_node_cb_state(tag, "half_open")
+            is_x509 = _is_tls_cert_error(str(res.get("probe_result") or ""))
+            eff_transient = bool(transient and not res.get("alive") and not is_x509)
+            if eff_transient:
                 res["probe_result"] = "transient_timeout"
             node_for_db = dict(res["node"])
             node_for_db["tag"] = tag
@@ -2714,13 +3032,15 @@ class VpnLayerOrchestrator:
                 rtt_ms=res.get("ping_ms"),
                 protocol_ok=bool(res.get("protocol_ok", True)),
                 error=str(res.get("probe_result") or ""),
-                transient=bool(transient and not res.get("alive")),
+                transient=eff_transient,
                 live_peers_exist=live_peers_exist,
             )
             res["cb_state"] = rec["cb_state"]
             res["consecutive_fails"] = rec["consecutive_fails"]
             res["ewma_rtt_ms"] = rec["ewma_rtt_ms"]
             res["protocol_ok"] = bool(rec["protocol_ok"])
+            res["last_error"] = rec["last_error"]
+            res["quarantined_until"] = rec["quarantined_until"]
 
         async def _probe_eligible_pool() -> bool:
             eligible: list[dict[str, Any]] = []
@@ -2773,6 +3093,9 @@ class VpnLayerOrchestrator:
                 _commit_probe_result(probe, live_peers_exist=True, transient=False)
                 return True
             if probe.get("probe_result") == "clash_unavailable":
+                return False
+            if _is_tls_cert_error(str(probe.get("probe_result") or "")):
+                _commit_probe_result(probe, live_peers_exist=True, transient=False)
                 return False
 
             # A5 Fast Failover: 1 short retry (0.25s) before declaring active node down & switching to a neighbor
@@ -2830,9 +3153,10 @@ class VpnLayerOrchestrator:
             if active_alive and ordered_tags and active_leaf == ordered_tags[0]:
                 if sel_now != active_leaf:
                     await clash_client.select_outbound(selector_tag, active_leaf)
-                self._active_node_tag = active_leaf
-                self._pending_optimal_node = None
-                self._pending_from_active_session = False
+                with self._lock:
+                    self._active_node_tag = active_leaf
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
                 return {
                     "ok": True,
                     "action": "keep_priority",
@@ -2864,26 +3188,30 @@ class VpnLayerOrchestrator:
                     )
                 top_tag = str(top_alive.get("tag") or "").strip() if top_alive is not None else None
                 if not force and active_has_live_traffic:
-                    self._active_node_tag = active_leaf
-                    self._pending_optimal_node = top_tag
-                    self._pending_from_active_session = bool(top_tag)
+                    with self._lock:
+                        self._active_node_tag = active_leaf
+                        self._pending_optimal_node = top_tag
+                        self._pending_from_active_session = bool(top_tag)
+                        pending_snap = self._pending_optimal_node
                     return {
                         "ok": True,
                         "action": "keep_active_session",
                         "selector": sel_now,
                         "selected": active_leaf,
                         "previous": active_leaf,
-                        "pending_node": self._pending_optimal_node,
+                        "pending_node": pending_snap,
                         "probed": list(probed_results.values()),
                     }
                 if top_tag:
-                    cooldown_ok = (
-                        force
-                        or (self._pending_from_active_session and self._pending_optimal_node == top_tag)
-                        or self._last_switch_ts <= 0
-                        or (time.monotonic() - self._last_switch_ts) >= failback_cooldown_sec
-                        or sel_now in ("vpn-auto", "direct")
-                    )
+                    with self._lock:
+                        cooldown_ok = (
+                            force
+                            or (self._pending_from_active_session and self._pending_optimal_node == top_tag)
+                            or self._last_switch_ts <= 0
+                            or (time.monotonic() - self._last_switch_ts) >= failback_cooldown_sec
+                            or sel_now in ("vpn-auto", "direct")
+                        )
+                        pending_snap = self._pending_optimal_node
                     if cooldown_ok:
                         switched = await clash_client.select_outbound(selector_tag, top_tag)
                         if not switched:
@@ -2895,13 +3223,14 @@ class VpnLayerOrchestrator:
                                 "previous": active_leaf or sel_now,
                                 "switched_live": False,
                                 "closed_connections": 0,
-                                "pending_node": self._pending_optimal_node,
+                                "pending_node": pending_snap,
                                 "probed": list(probed_results.values()),
                             }
-                        self._active_node_tag = top_tag
-                        self._pending_optimal_node = None
-                        self._pending_from_active_session = False
-                        self._last_switch_ts = time.monotonic()
+                        with self._lock:
+                            self._active_node_tag = top_tag
+                            self._pending_optimal_node = None
+                            self._pending_from_active_session = False
+                            self._last_switch_ts = time.monotonic()
                         return {
                             "ok": True,
                             "action": "failback_priority",
@@ -2913,16 +3242,18 @@ class VpnLayerOrchestrator:
                             "pending_node": None,
                             "probed": list(probed_results.values()),
                         }
-                self._active_node_tag = active_leaf
-                self._pending_optimal_node = top_tag
-                self._pending_from_active_session = False
+                with self._lock:
+                    self._active_node_tag = active_leaf
+                    self._pending_optimal_node = top_tag
+                    self._pending_from_active_session = False
+                    pending_snap = self._pending_optimal_node
                 return {
                     "ok": True,
                     "action": "keep_fallback",
                     "selector": sel_now,
                     "selected": active_leaf,
                     "previous": active_leaf,
-                    "pending_node": self._pending_optimal_node,
+                    "pending_node": pending_snap,
                     "probed": list(probed_results.values()),
                 }
 
@@ -2940,6 +3271,8 @@ class VpnLayerOrchestrator:
                 winner_tag = str(ranked[0].get("tag") or "").strip()
                 switched = await clash_client.select_outbound(selector_tag, winner_tag)
                 if not switched:
+                    with self._lock:
+                        pending_snap = self._pending_optimal_node
                     return {
                         "ok": False,
                         "action": "switch_failed",
@@ -2948,7 +3281,7 @@ class VpnLayerOrchestrator:
                         "previous": active_leaf or sel_now,
                         "switched_live": False,
                         "closed_connections": 0,
-                        "pending_node": self._pending_optimal_node,
+                        "pending_node": pending_snap,
                         "probed": list(probed_results.values()),
                     }
                 closed = 0
@@ -2959,10 +3292,11 @@ class VpnLayerOrchestrator:
                     and active_leaf not in ("vpn-auto", "direct")
                 ):
                     closed = await clash_client.close_connections_by_node(active_leaf)
-                self._active_node_tag = winner_tag
-                self._pending_optimal_node = None
-                self._pending_from_active_session = False
-                self._last_switch_ts = time.monotonic()
+                with self._lock:
+                    self._active_node_tag = winner_tag
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
+                    self._last_switch_ts = time.monotonic()
                 return {
                     "ok": True,
                     "action": "failover_priority",
@@ -2988,8 +3322,9 @@ class VpnLayerOrchestrator:
 
             if sel_now != "vpn-auto" and "vpn-auto" in proxies:
                 await clash_client.select_outbound(selector_tag, "vpn-auto")
-            self._pending_optimal_node = None
-            self._pending_from_active_session = False
+            with self._lock:
+                self._pending_optimal_node = None
+                self._pending_from_active_session = False
             return {
                 "ok": False,
                 "action": "all_unavailable",
@@ -3009,9 +3344,10 @@ class VpnLayerOrchestrator:
         if active_leaf and active_leaf in node_by_tag and active_leaf in proxies:
             active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
             if sel_now == "vpn-auto" and active_alive:
-                self._active_node_tag = active_leaf
-                self._pending_optimal_node = None
-                self._pending_from_active_session = False
+                with self._lock:
+                    self._active_node_tag = active_leaf
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
                 return {
                     "ok": True,
                     "action": "keep_auto",
@@ -3028,25 +3364,29 @@ class VpnLayerOrchestrator:
                 auto_probe = await _probe_via_clash(node_by_tag[auto_leaf])
                 auto_alive = bool(auto_probe.get("alive"))
             if active_alive and not force and active_has_live_traffic:
-                self._active_node_tag = active_leaf
-                self._pending_optimal_node = "vpn-auto" if auto_alive else None
-                self._pending_from_active_session = bool(auto_alive)
+                with self._lock:
+                    self._active_node_tag = active_leaf
+                    self._pending_optimal_node = "vpn-auto" if auto_alive else None
+                    self._pending_from_active_session = bool(auto_alive)
+                    pending_snap = self._pending_optimal_node
                 return {
                     "ok": True,
                     "action": "keep_active_session",
                     "selector": sel_now,
                     "selected": active_leaf,
                     "previous": active_leaf,
-                    "pending_node": self._pending_optimal_node,
+                    "pending_node": pending_snap,
                     "probed": list(probed_results.values()),
                 }
-            cooldown_ok = (
-                not active_alive
-                or force
-                or (self._pending_from_active_session and self._pending_optimal_node == "vpn-auto")
-                or self._last_switch_ts <= 0
-                or (time.monotonic() - self._last_switch_ts) >= failback_cooldown_sec
-            )
+            with self._lock:
+                cooldown_ok = (
+                    not active_alive
+                    or force
+                    or (self._pending_from_active_session and self._pending_optimal_node == "vpn-auto")
+                    or self._last_switch_ts <= 0
+                    or (time.monotonic() - self._last_switch_ts) >= failback_cooldown_sec
+                )
+                pending_snap = self._pending_optimal_node
             if auto_alive and cooldown_ok:
                 switched = await clash_client.select_outbound(selector_tag, "vpn-auto")
                 if not switched:
@@ -3058,7 +3398,7 @@ class VpnLayerOrchestrator:
                         "previous": active_leaf or sel_now,
                         "switched_live": False,
                         "closed_connections": 0,
-                        "pending_node": self._pending_optimal_node,
+                        "pending_node": pending_snap,
                         "probed": list(probed_results.values()),
                     }
                 closed = 0
@@ -3070,10 +3410,11 @@ class VpnLayerOrchestrator:
                     and active_leaf not in ("vpn-auto", "direct")
                 ):
                     closed = await clash_client.close_connections_by_node(active_leaf)
-                self._active_node_tag = auto_leaf
-                self._pending_optimal_node = None
-                self._pending_from_active_session = False
-                self._last_switch_ts = time.monotonic()
+                with self._lock:
+                    self._active_node_tag = auto_leaf
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
+                    self._last_switch_ts = time.monotonic()
                 return {
                     "ok": True,
                     "action": "return_to_auto",
@@ -3086,16 +3427,18 @@ class VpnLayerOrchestrator:
                     "probed": list(probed_results.values()),
                 }
             if active_alive:
-                self._active_node_tag = active_leaf
-                self._pending_optimal_node = "vpn-auto" if auto_alive else None
-                self._pending_from_active_session = False
+                with self._lock:
+                    self._active_node_tag = active_leaf
+                    self._pending_optimal_node = "vpn-auto" if auto_alive else None
+                    self._pending_from_active_session = False
+                    pending_snap = self._pending_optimal_node
                 return {
                     "ok": True,
                     "action": "keep_failover",
                     "selector": sel_now,
                     "selected": active_leaf,
                     "previous": active_leaf,
-                    "pending_node": self._pending_optimal_node,
+                    "pending_node": pending_snap,
                     "probed": list(probed_results.values()),
                 }
 
@@ -3112,6 +3455,8 @@ class VpnLayerOrchestrator:
             winner_tag = str(ranked[0].get("tag") or "").strip()
             switched = await clash_client.select_outbound(selector_tag, winner_tag)
             if not switched:
+                with self._lock:
+                    pending_snap = self._pending_optimal_node
                 return {
                     "ok": False,
                     "action": "switch_failed",
@@ -3120,7 +3465,7 @@ class VpnLayerOrchestrator:
                     "previous": active_leaf or sel_now,
                     "switched_live": False,
                     "closed_connections": 0,
-                    "pending_node": self._pending_optimal_node,
+                    "pending_node": pending_snap,
                     "probed": list(probed_results.values()),
                 }
             closed = 0
@@ -3131,10 +3476,11 @@ class VpnLayerOrchestrator:
                 and active_leaf not in ("vpn-auto", "direct")
             ):
                 closed = await clash_client.close_connections_by_node(active_leaf)
-            self._active_node_tag = winner_tag
-            self._pending_optimal_node = None
-            self._pending_from_active_session = False
-            self._last_switch_ts = time.monotonic()
+            with self._lock:
+                self._active_node_tag = winner_tag
+                self._pending_optimal_node = None
+                self._pending_from_active_session = False
+                self._last_switch_ts = time.monotonic()
             return {
                 "ok": True,
                 "action": "failover",
@@ -3147,8 +3493,9 @@ class VpnLayerOrchestrator:
                 "probed": list(probed_results.values()),
             }
 
-        self._pending_optimal_node = None
-        self._pending_from_active_session = False
+        with self._lock:
+            self._pending_optimal_node = None
+            self._pending_from_active_session = False
         return {
             "ok": False,
             "action": "transient_timeout" if channel_outage else "all_unavailable",
@@ -3157,6 +3504,129 @@ class VpnLayerOrchestrator:
             "previous": active_leaf or sel_now,
             "pending_node": None,
             "probed": list(probed_results.values()),
+        }
+
+    async def reconcile_ai_node(
+        self,
+        storage: Storage,
+        nodes: list[dict[str, Any]],
+        *,
+        clash_client: ClashApiClient,
+        probe_domain: str = "chatgpt.com",
+        proxy_url: str | None = None,
+        ai_probe_fn: Callable[[str, str | None], Awaitable[dict[str, Any]]] | None = None,
+        timeout: float = 2.5,
+    ) -> dict[str, Any]:
+        """Verify the active `vpn-ai` node against AI/geo targets and switch off dead or banned nodes."""
+        proxies = await clash_client.get_proxies()
+        if not proxies or "vpn-ai" not in proxies:
+            return {"ok": False, "action": "unavailable", "selected": None}
+
+        real_nodes = [n for n in nodes if n.get("enabled", True) and not is_placeholder_node(n)]
+        if not real_nodes:
+            return {"ok": True, "action": "no_nodes", "selected": None}
+
+        sel_now, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-ai")
+        if ai_probe_fn is None and not proxy_url:
+            return {"ok": False, "action": "no_ai_probe_channel", "selected": active_leaf or sel_now}
+        health_map = storage.get_vpn_node_health_map()
+        ai_group_all = set((proxies.get("vpn-ai") or {}).get("all") or ())
+
+        async def _check_ai_candidate(node: dict[str, Any], *, select_before_http: bool = False) -> tuple[bool, float | None, str]:
+            tag = str(node.get("tag") or "").strip()
+            ok, rtt, err = await self._measure_clash_node_delay(clash_client, tag, timeout)
+            if not ok:
+                if _is_tls_cert_error(err):
+                    self.record_node_result(
+                        storage,
+                        node,
+                        ok=False,
+                        protocol_ok=False,
+                        error=_format_tls_x509_error(err),
+                        live_peers_exist=True,
+                    )
+                return False, None, err
+            if ai_probe_fn is not None:
+                res = await ai_probe_fn(probe_domain, tag)
+            elif proxy_url:
+                if select_before_http:
+                    await clash_client.select_outbound("vpn-ai", tag)
+                res = await probe_domain_connectivity(probe_domain, proxy_url=proxy_url, timeout=timeout)
+            else:
+                return False, rtt, "no_ai_probe_channel"
+            code = res.get("status_code") if res.get("status_code") is not None else res.get("http_status")
+            if not res.get("ok") or res.get("stage") == "geo_block" or code in (403, 429, 451):
+                return False, rtt, str(res.get("error") or f"ai_blocked_{code or 'fail'}")
+            return True, rtt, "ok"
+
+        x509_subs: set[str] = set()
+        active_node_obj = next((n for n in real_nodes if str(n.get("tag") or "").strip() == active_leaf), None)
+        if active_leaf and active_leaf in proxies and active_leaf != "direct":
+            cand_node = active_node_obj or {"tag": active_leaf, "subscription_id": "default"}
+            ok_cur, rtt_cur, err_cur = await _check_ai_candidate(cand_node, select_before_http=False)
+            if ok_cur:
+                storage.set_setting("preferred_ai_node", active_leaf)
+                return {"ok": True, "action": "kept", "selected": active_leaf, "rtt_ms": rtt_cur, "x509_detected_subs": []}
+            if _is_tls_cert_error(err_cur):
+                x509_subs.add(str(cand_node.get("subscription_id") or "default"))
+
+        def _eligible_cand(n: dict[str, Any]) -> bool:
+            t = str(n.get("tag") or "").strip()
+            if not t or t == active_leaf or t not in proxies or (ai_group_all and t not in ai_group_all):
+                return False
+            h = health_map.get(t) or {}
+            if _is_tls_cert_error(str(h.get("last_error") or "")):
+                return False
+            if str(h.get("cb_state") or "closed") == "open" and not self._is_quarantine_expired(str(h.get("quarantined_until") or "")):
+                return False
+            return True
+
+        non_ru_cands = [
+            n
+            for n in real_nodes
+            if _eligible_cand(n)
+            and (str(n.get("region") or "").strip().lower() or infer_node_region(str(n.get("tag") or ""), str(n.get("server") or ""))) != "ru"
+        ]
+        cands = non_ru_cands or [n for n in real_nodes if _eligible_cand(n)]
+        best_alive_fallback: tuple[float, str] | None = None
+
+        for node in cands:
+            cand_tag = str(node.get("tag") or "").strip()
+            ok_cand, rtt_cand, err_cand = await _check_ai_candidate(node, select_before_http=True)
+            if ok_cand:
+                if ai_probe_fn is not None or not proxy_url:
+                    await clash_client.select_outbound("vpn-ai", cand_tag)
+                storage.set_setting("preferred_ai_node", cand_tag)
+                return {
+                    "ok": True,
+                    "action": "switched",
+                    "selected": cand_tag,
+                    "previous": active_leaf or sel_now,
+                    "rtt_ms": rtt_cand,
+                    "x509_detected_subs": sorted(x509_subs),
+                }
+            if _is_tls_cert_error(err_cand):
+                x509_subs.add(str(node.get("subscription_id") or "default"))
+            if rtt_cand is not None and (best_alive_fallback is None or rtt_cand < best_alive_fallback[0]):
+                best_alive_fallback = (rtt_cand, cand_tag)
+
+        if best_alive_fallback is not None:
+            await clash_client.select_outbound("vpn-ai", best_alive_fallback[1])
+            return {
+                "ok": False,
+                "action": "fallback_alive",
+                "selected": best_alive_fallback[1],
+                "previous": active_leaf or sel_now,
+                "x509_detected_subs": sorted(x509_subs),
+            }
+        if sel_now and sel_now != active_leaf and sel_now in ai_group_all:
+            await clash_client.select_outbound("vpn-ai", sel_now)
+        return {
+            "ok": False,
+            "action": "all_unavailable",
+            "selected": None,
+            "previous": active_leaf or sel_now,
+            "x509_detected_subs": sorted(x509_subs),
         }
 
     async def check_tg_proxy(
@@ -3299,6 +3769,45 @@ class RealtimeConnectionMonitor:
         self._strike_min_window_sec: float = 15.0
         self._strike_max_window_sec: float = 180.0
         self._clock_fn: Callable[[], float] = time.monotonic
+
+    def _record_dead_host_backoff(self, dom: str) -> float:
+        dom_low = dom.strip().lower()
+        with self._lock:
+            cnt = self.domain_fail_counts.get(dom_low, 0) + 1
+            self.domain_fail_counts[dom_low] = cnt
+            cd_s = min(600.0, 60.0 * (2 ** min(cnt - 1, 4)))
+            until = float(self._clock_fn()) + cd_s
+            self.cooldown_until[dom] = until
+            self.cooldown_until[dom_low] = until
+            return cd_s
+
+    async def _probe_via_vpn(self, probe_host: str, backend: Any, timeout: float = 2.5) -> bool | None:
+        """Probe `probe_host` via sing-box VPN proxy; return None if VPN proxy is unavailable."""
+        try:
+            procs = backend._collect_processes_state() if hasattr(backend, "_collect_processes_state") else {}
+            if not bool((procs.get("sing-box") or {}).get("running")):
+                return None
+            vpn_probe_port = int(getattr(backend, "_vpn_probe_port", 0) or 0)
+            if vpn_probe_port <= 0:
+                return None
+
+            def _port_open() -> bool:
+                try:
+                    with socket.create_connection(("127.0.0.1", vpn_probe_port), timeout=0.25):
+                        return True
+                except OSError:
+                    return False
+
+            if not await asyncio.to_thread(_port_open):
+                return None
+            res = await probe_domain_connectivity(
+                probe_host,
+                proxy_url=f"http://127.0.0.1:{vpn_probe_port}",
+                timeout=min(float(timeout), 2.5),
+            )
+            return bool(res.get("ok"))
+        except Exception:
+            return False
 
     async def check_local_internet_health(
         self,
@@ -3475,9 +3984,7 @@ class RealtimeConnectionMonitor:
 
         new_map: dict[str, str] = {}
         try:
-            sig_row = storage.conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(checked_at), ''), COALESCE(SUM(length(probes_json)), 0) FROM verdicts"
-            ).fetchone()
+            sig_row = storage.get_verdicts_signature()
             db_sig = (
                 str(storage.db_path),
                 int(sig_row[0]),
@@ -3490,11 +3997,10 @@ class RealtimeConnectionMonitor:
                 new_map.update(verdicts_cached)
             else:
                 ip_to_domains: dict[str, set[str]] = {}
-                rows = storage.conn.execute("SELECT domain, probes_json FROM verdicts").fetchall()
-                for r in rows:
-                    dom = str(r["domain"]).lower()
+                for dom_raw, probes_raw in storage.list_verdict_probes():
+                    dom = dom_raw.lower()
                     try:
-                        probes = json.loads(r["probes_json"] or "{}")
+                        probes = json.loads(probes_raw or "{}")
                     except (json.JSONDecodeError, TypeError):
                         continue
                     dns = probes.get("dns") or {}
@@ -3526,7 +4032,7 @@ class RealtimeConnectionMonitor:
         except Exception:  # noqa: BLE001 - best-effort cache seeding
             pass
 
-        for fname in ("sing-box.log", "winws2.log"):
+        for fname in ("sing-box.log", "winws2-tcp.log", "winws2.log"):
             fpath = logs_dir / fname
             try:
                 st = fpath.stat()
@@ -3633,9 +4139,7 @@ class RealtimeConnectionMonitor:
 
         resolved_key = net_key
         if resolved_key is None:
-            row = storage.conn.execute(
-                "SELECT network_key FROM networks ORDER BY last_seen DESC LIMIT 1"
-            ).fetchone()
+            row = storage.get_network_row()
             resolved_key = str(row["network_key"]) if row else "AS12389:home:default"
 
         decisions = storage.get_decisions(resolved_key, active_only=False)
@@ -3672,7 +4176,7 @@ class RealtimeConnectionMonitor:
         known_targets = {e["domain"].lower() for e in load_targets_from_yaml(targets_file) if e.get("domain")}
 
         # Tail logs rather than reading multi-MB logs completely on every 3s tick
-        rotations = parse_circular_rotations(_tail_text(logs_dir / "winws2.log", max_bytes=131072))
+        rotations = parse_circular_rotations(_tail_text(resolve_winws2_log_path(logs_dir), max_bytes=131072))
         rotated_domains = {
             str(ev["domain"]).lower() for ev in rotations[-20:] if ev.get("domain")
         }
@@ -3832,6 +4336,7 @@ class RealtimeConnectionMonitor:
                 and proc_name
                 and low_proc not in _INTERNAL_PROXY_PROCESSES
                 and rport not in (53, 123, 137, 138, 1900, 5353, 5355)
+                and not (t_proto == "udp" and rport == 443)
                 and (t_proto == "udp" or rport not in _WEB_PORTS)
             ):
                 chains = c.get("chains") or []
@@ -4066,6 +4571,10 @@ class RealtimeConnectionMonitor:
 
             with self._lock:
                 observed_host = flow["host"] or self.ip_to_domain.get(flow["rip"])
+            if is_self_excluded_host(flow["rip"], vpn_hosts, vpn_ips) or (
+                observed_host and is_self_excluded_host(observed_host, vpn_hosts, vpn_ips)
+            ):
+                continue
             if not observed_host:
                 self._schedule_rdns(flow["rip"])
 
@@ -4232,7 +4741,7 @@ class RealtimeConnectionMonitor:
                 rport_val = int(conn.get("remote_port") or 0)
             except (TypeError, ValueError):
                 rport_val = 0
-            is_web_tcp = proto_val in ("tls", "http") and rport_val in _WEB_PORTS
+            is_web_tcp = (not proto_val or proto_val in ("tls", "http")) and (rport_val == 0 or rport_val in _WEB_PORTS)
             if (
                 conn.get("layer") == "unlocker"
                 or conn.get("health") != "needs_fix"
@@ -4250,7 +4759,7 @@ class RealtimeConnectionMonitor:
                 or dom.lower() in healthy_domains
             ):
                 continue
-            if dom in seen or cooldowns.get(dom, 0.0) > now:
+            if dom in seen or max(cooldowns.get(dom, 0.0), cooldowns.get(dom.lower(), 0.0)) > now:
                 continue
             seen.add(dom)
             sock_st = str(conn.get("socket_status") or "")
@@ -4266,13 +4775,13 @@ class RealtimeConnectionMonitor:
             if len(candidates) >= max_domains:
                 return candidates
 
-        for rot in reversed(parse_circular_rotations(_tail_text(logs_dir / "winws2.log", max_bytes=131072))):
+        for rot in reversed(parse_circular_rotations(_tail_text(resolve_winws2_log_path(logs_dir), max_bytes=131072))):
             dom = str(rot.get("domain") or "").lower()
             if (
                 not dom
                 or dom in seen
                 or dom in active_healthy_domains
-                or cooldowns.get(dom, 0.0) > now
+                or max(cooldowns.get(dom, 0.0), cooldowns.get(dom.lower(), 0.0)) > now
                 or _is_rdns_ptr_hostname(dom)
                 or _is_telemetry_noise_domain(dom)
                 or _is_vpn_host(dom)
@@ -4297,7 +4806,7 @@ class RealtimeConnectionMonitor:
                     not dom
                     or dom in seen
                     or dom in active_healthy_domains
-                    or cooldowns.get(dom, 0.0) > now
+                    or max(cooldowns.get(dom, 0.0), cooldowns.get(dom.lower(), 0.0)) > now
                     or _is_rdns_ptr_hostname(dom)
                     or _is_telemetry_noise_domain(dom)
                     or _is_vpn_host(dom)
@@ -4405,21 +4914,25 @@ class RealtimeConnectionMonitor:
                         or low in optout
                     ):
                         continue
+                    is_game_proc = is_game_process(p_name, extra_processes=vpn_procs)
                     stalled_16kb = int(counts.get("stalled_16kb", 0))
-                    stalled_active_udp = int(counts.get("stalled_active_udp", 0))
-                    hard_stall = stalled_16kb > 0 or (
-                        stalled_active_udp > 0 and is_game_process(p_name, extra_processes=vpn_procs)
+                    stalled_active_udp = int(counts.get("stalled_active_udp", 0)) if is_game_proc else 0
+                    eff_stalled = (
+                        int(counts.get("stalled", 0))
+                        if is_game_proc
+                        else max(0, int(counts.get("stalled", 0)) - int(counts.get("stalled_udp", 0)))
                     )
+                    hard_stall = stalled_16kb > 0 or (stalled_active_udp > 0 and is_game_proc)
                     if counts.get("healthy", 0) > 0 and not hard_stall:
                         self._proc_stall_strikes.pop(low, None)
-                    elif counts.get("stalled", 0) >= 1:
+                    elif eff_stalled >= 1:
                         strikes = self._proc_stall_strikes.get(low, 0) + 1
-                        if counts.get("stalled", 0) >= 2 or stalled_active_udp >= 2 or strikes >= 2:
+                        if eff_stalled >= 2 or stalled_active_udp >= 2 or strikes >= 2:
                             self._proc_stall_strikes.pop(low, None)
                             if low not in self._emitted_bundle_alerts:
                                 self._emitted_bundle_alerts.add(low)
                                 bundle_alerts.append(
-                                    (p_name, low, stalled_16kb > 0, int(counts.get("stalled_udp", 0)) > 0)
+                                    (p_name, low, stalled_16kb > 0, is_game_proc and int(counts.get("stalled_udp", 0)) > 0)
                                 )
                         else:
                             self._proc_stall_strikes[low] = strikes
@@ -4503,10 +5016,7 @@ class RealtimeConnectionMonitor:
                 active_decisions = {
                     (d.domain.lower(), d.protocol): d for d in storage.get_decisions(net_key, active_only=False)
                 }
-                pinned_domains = {
-                    str(r[0]).lower()
-                    for r in storage.conn.execute("SELECT DISTINCT domain FROM decisions WHERE pinned = 1").fetchall()
-                }
+                pinned_domains = storage.get_pinned_domains(net_key)
             finally:
                 storage.close()
 
@@ -4526,6 +5036,15 @@ class RealtimeConnectionMonitor:
                     )
                     if _is_domain_pinned(dom) or (existing is not None and getattr(existing, "pinned", False)):
                         # User explicitly pinned this working rule — never churn it automatically!
+                        continue
+                    if existing is not None and existing.status == "active" and existing.layer == "vpn":
+                        dom_low = dom.lower()
+                        cnt = self.domain_fail_counts.get(dom_low, 0) + 1
+                        self.domain_fail_counts[dom_low] = cnt
+                        cd_s = min(600.0, 60.0 * (2 ** min(cnt - 1, 4)))
+                        self.cooldown_until[dom] = now_cd + cd_s
+                        self.cooldown_until[dom_low] = now_cd + cd_s
+                        self.fail_strikes.pop(dom_low, None)
                         continue
                     eligible.append((dom, proc_name, reason, existing))
                 self._prune_caches_locked(now_cd)
@@ -4567,6 +5086,10 @@ class RealtimeConnectionMonitor:
                 async def _heal_one(dom: str, proc_name: str, reason: str, existing: Decision | None) -> None:
                     nonlocal any_saved, dpi_or_vpn_changed, winws2_changed, singbox_changed, has_new_domain, bypass_fell
                     async with sem:
+                        if is_self_excluded_host(dom, vpn_hosts_set, vpn_ips_set) or (
+                            is_self_excluded_process(proc_name) and reason != "sing-box error"
+                        ):
+                            return
                         dom_low = dom.strip().lower()
                         probe_host = resolve_probe_host(dom, decision=existing)
                         probes = (
@@ -4595,6 +5118,7 @@ class RealtimeConnectionMonitor:
                         if not probe_failed:
                             with self._lock:
                                 self.fail_strikes.pop(dom_low, None)
+                                self.domain_fail_counts.pop(dom_low, None)
                             return
 
                         # New domains with a confirmed failure heal immediately (no 15s wait);
@@ -4634,14 +5158,13 @@ class RealtimeConnectionMonitor:
                         )
                         wants_smart_dns = (
                             can_dns_bypass
-                            and not (has_real_vpn and is_smartdns_incompatible_domain(dom))
                             and (
                                 VerdictClass.DNS_POISON in report.verdicts
                                 or VerdictClass.GEO_BLOCK in report.verdicts
                                 or (not has_real_vpn and VerdictClass.IP_BLOCK in report.verdicts)
                                 or is_geoblock_or_ai_domain(dom)
                             )
-                            and (tls_failed or existing is None or existing.layer != "dns")
+                            and (tls_failed or existing is None or existing.layer != "dns" or not existing.strategy_id)
                         )
 
                         st_local = Storage(backend.db_path)
@@ -4652,23 +5175,36 @@ class RealtimeConnectionMonitor:
                             action = ""
                             empirical_verdict = list(report.verdicts)
 
-                            if existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass:
-                                new_dec = promote_fallback_on_failure(
-                                    st_local, existing.model_copy(deep=True), vpn_available=effective_vpn_avail
+                            is_transport_stall = any(
+                                tok in reason for tok in ("16KB", "Clash stall", "SYN_SENT", "DIAL_FAILED", "sing-box error")
+                            )
+                            dns_tried_failed = False
+
+                            if (
+                                not (existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass)
+                                and wants_smart_dns
+                                and (existing is None or existing.layer != "dns" or not existing.strategy_id)
+                            ):
+                                roll_kw: dict[str, Any] = {
+                                    "network_key": net_key,
+                                    "storage": st_local,
+                                    "timeout": min(timeout, 1.5),
+                                }
+                                supports_16kb_probe = (
+                                    "min_https_bytes" in inspect.signature(DnsLayerOrchestrator.roll_dns_for_domain).parameters
                                 )
-                                action = f"DNS fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
-                            elif wants_smart_dns and (existing is None or existing.layer != "dns"):
-                                rolled_dns = await DnsLayerOrchestrator().roll_dns_for_domain(
-                                    dom,
-                                    network_key=net_key,
-                                    storage=st_local,
-                                    timeout=min(timeout, 1.5),
-                                )
-                                if (
+                                if is_transport_stall and supports_16kb_probe:
+                                    roll_kw["min_https_bytes"] = 16384
+                                rolled_dns = await DnsLayerOrchestrator().roll_dns_for_domain(dom, **roll_kw)
+                                dns_passed = (
                                     isinstance(rolled_dns, Decision)
                                     and rolled_dns.layer == "dns"
-                                    and (rolled_dns.ttfb_ms is not None or not effective_vpn_avail)
-                                ):
+                                    and (
+                                        rolled_dns.ttfb_ms is not None
+                                        or (not effective_vpn_avail and not (is_transport_stall and supports_16kb_probe))
+                                    )
+                                )
+                                if dns_passed:
                                     new_dec = rolled_dns
                                     st_local.save_decision(new_dec)
                                     empirical_verdict = (
@@ -4676,8 +5212,19 @@ class RealtimeConnectionMonitor:
                                         if VerdictClass.DNS_POISON in report.verdicts
                                         else [VerdictClass.GEO_BLOCK]
                                     )
-                                    action = f"SmartDNS ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
+                                    dns_label = "SmartDNS" if new_dec.strategy_id == "smartdns" else "DNS"
+                                    action = f"{dns_label} ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
+                                elif is_transport_stall:
+                                    # Transport stall did not pass >16KB HTTPS via DNS: continue ladder to DPI or VPN.
+                                    dns_tried_failed = True
                                 elif effective_vpn_avail:
+                                    vpn_ok = await self._probe_via_vpn(probe_host, backend, timeout=min(float(timeout), 2.5))
+                                    if vpn_ok is False:
+                                        self._record_dead_host_backoff(dom)
+                                        with self._lock:
+                                            self.fail_strikes.pop(dom_low, None)
+                                        self.record_event(dom, proc_name, f"Хост недоступен и через VPN ({reason})", "direct", None)
+                                        return
                                     new_dec = Decision(
                                         network_key=net_key,
                                         domain=dom,
@@ -4690,6 +5237,14 @@ class RealtimeConnectionMonitor:
                                     st_local.save_decision(new_dec)
                                     empirical_verdict = [VerdictClass.GEO_BLOCK] if is_geoblock_or_ai_domain(dom) else [VerdictClass.IP_BLOCK]
                                     action = f"VPN ({reason}) -> vpn/{new_dec.strategy_id}"
+
+                            if new_dec is not None:
+                                pass
+                            elif existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass:
+                                new_dec = promote_fallback_on_failure(
+                                    st_local, existing.model_copy(deep=True), vpn_available=effective_vpn_avail
+                                )
+                                action = f"DNS fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
                             elif existing is not None and existing.layer == "dpi" and bypass and tls_broken:
                                 recovered_direct = False
                                 if winws_running_pre and _is_admin():
@@ -4755,17 +5310,33 @@ class RealtimeConnectionMonitor:
                                             fb_source.fallback_strategies = rotated[:3]
                                     new_dec = promote_fallback_on_failure(st_local, fb_source, vpn_available=effective_vpn_avail)
                                     action = f"Fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
+                            elif (
+                                existing is not None
+                                and existing.layer == "dns"
+                                and existing.strategy_id
+                                and VerdictClass.DNS_POISON in report.verdicts
+                                and not tls_failed
+                            ):
+                                with self._lock:
+                                    self.fail_strikes.pop(dom_low, None)
+                                _set_post_cooldown(dom, existing)
+                                return
                             else:
                                 # 1-step triage: TCP SYN fail -> skip DPI, go straight to VPN;
                                 # TCP OK + TLS/stall fail -> parallel DPI waves; NO silent pool[0] write on 0 wins!
+                                dpi_ip = ip
+                                if dns_tried_failed and probes.dns.doh_ips:
+                                    dpi_ip = probes.dns.doh_ips[0]
+                                blocked_dpi_verdicts = (
+                                    (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK)
+                                    if dns_tried_failed
+                                    else (VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK)
+                                )
                                 can_try_dpi = (
-                                    ip
-                                    and ip != "127.0.0.1"
+                                    dpi_ip
+                                    and dpi_ip != "127.0.0.1"
                                     and probes.tcp.result == "ok"
-                                    and not any(
-                                        v in report.verdicts
-                                        for v in (VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK)
-                                    )
+                                    and not any(v in report.verdicts for v in blocked_dpi_verdicts)
                                 )
                                 if can_try_dpi and winws_running_pre and _is_admin():
                                     if live_winws2_strategy_evaluator is not _ORIG_LIVE_WINWS2_EVAL:
@@ -4817,6 +5388,13 @@ class RealtimeConnectionMonitor:
 
                                 if new_dec is None:
                                     if effective_vpn_avail:
+                                        vpn_ok = await self._probe_via_vpn(probe_host, backend, timeout=min(float(timeout), 2.5))
+                                        if vpn_ok is False:
+                                            self._record_dead_host_backoff(dom)
+                                            with self._lock:
+                                                self.fail_strikes.pop(dom_low, None)
+                                            self.record_event(dom, proc_name, f"Хост недоступен и через VPN ({reason})", "direct", None)
+                                            return
                                         new_dec = Decision(
                                             network_key=net_key,
                                             domain=dom,
@@ -4832,6 +5410,16 @@ class RealtimeConnectionMonitor:
                                             else [VerdictClass.DPI_UNBYPASSABLE]
                                         )
                                     else:
+                                        if (
+                                            not can_try_dpi
+                                            and probes.tcp.result == "ok"
+                                            and probes.tls.real_sni == "ok"
+                                            and probes.stall.result == "ok"
+                                        ):
+                                            with self._lock:
+                                                self.fail_strikes.pop(dom_low, None)
+                                            _set_post_cooldown(dom, existing)
+                                            return
                                         # H4: NEVER silently write unverified pool[0] when 0 DPI strategies pass
                                         st_local.save_verdict(
                                             net_key,
@@ -4895,17 +5483,18 @@ class RealtimeConnectionMonitor:
                             if new_dec.layer in ("dpi", "direct", "dns", "vpn") and hasattr(backend, "apply_dpi_route_hot_reload"):
                                 backend.apply_dpi_route_hot_reload(
                                     dom,
-                                    new_dec.strategy_id if new_dec.layer == "dpi" else None,
+                                    new_dec.strategy_id if new_dec.layer in ("dpi", "dns") else None,
                                     layer=new_dec.layer,
                                     storage=st_local,
                                     net_key=net_key,
                                     fallback_strategies=new_dec.fallback_strategies if new_dec.layer == "dpi" else None,
-                                    save=(new_dec.layer != "vpn"),
+                                    save=False,
                                 )
                                 hot_reloaded_dpi = True
 
                             with self._lock:
                                 self.fail_strikes.pop(dom_low, None)
+                                self.domain_fail_counts.pop(dom_low, None)
                                 any_saved = True
                                 decision_changed = (
                                     existing is None
@@ -5041,19 +5630,16 @@ class MasterRoutingOrchestrator:
         """Collect structured telemetry for all 4 orchestration layers (optionally probing live RTT/pings)."""
         decisions = storage.get_decisions(network_key, active_only=False)
         nodes = storage.get_all_subscription_nodes()
-        verdict_rows_raw = storage.conn.execute(
-            "SELECT verdicts_json FROM verdicts WHERE network_key = ?",
-            (network_key,),
-        ).fetchall()
+        verdict_rows_raw = storage.list_verdict_jsons(network_key)
         import json
 
         verdict_rows = [
-            {"verdicts": json.loads(r["verdicts_json"] or "[]")} for r in verdict_rows_raw
+            {"verdicts": json.loads(vj or "[]")} for vj in verdict_rows_raw
         ]
 
         active_dns = self.dns.get_active_dns(storage)
         dns_summary = self.dns.inspect_status(decisions, verdict_rows, active_dns=active_dns)
-        dpi_summary = self.dpi.inspect_status(decisions, logs_dir / "winws2.log", processes=processes)
+        dpi_summary = self.dpi.inspect_status(decisions, resolve_winws2_log_path(logs_dir), processes=processes)
         vpn_summary = self.vpn.inspect_status(
             decisions,
             nodes,

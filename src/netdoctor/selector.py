@@ -27,6 +27,7 @@ from netdoctor.models import Decision, Protocol, Strategy, VerdictClass
 from netdoctor.probes import (
     DEFAULT_SRC_PORT_ALLOCATOR,
     SrcPortAllocator,
+    clear_bypass_active_cache,
     detect_bypass_active,
     probe_quic,
     probe_stall,
@@ -37,476 +38,6 @@ from netdoctor.supervisor import _is_admin, terminate_process_tree
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_STRATEGIES: list[Strategy] = [
-    Strategy(
-        id="tls_multisplit_pos2",
-        family="multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=["--lua-desync=multisplit:pos=2"],
-        description="Light TLS ClientHello split at byte 2",
-    ),
-    Strategy(
-        id="tls_multisplit_sni",
-        family="multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=["--lua-desync=multisplit:pos=midsld"],
-        description="Light TLS ClientHello split at middle of SLD",
-    ),
-    Strategy(
-        id="tls_fakedsplit_pos2",
-        family="fakedsplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=["--lua-desync=fakedsplit:pos=2:tcp_ts=-600000:tcp_md5"],
-        description="Light TLS fake + split at byte 2",
-    ),
-    Strategy(
-        id="tls_fake_repeats6",
-        family="fake",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_ack=-66000:tcp_ts_up:ip_autottl=-1,3-20:ip6_autottl=-1,3-20"
-        ],
-        description="Heavy TLS fake ClientHello with 6 repeats",
-    ),
-    Strategy(
-        id="tls_multidisorder_seqovl",
-        family="multidisorder",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=["--lua-desync=multidisorder:pos=1,midsld:seqovl=5"],
-        description="Heavy TLS disorder with sequence overlap",
-    ),
-    Strategy(
-        id="quic_fake_repeats6",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=["--lua-desync=fake:blob=fake_default_quic:repeats=6"],
-        description="QUIC Initial fake packet injection (6 repeats)",
-    ),
-    Strategy(
-        id="quic_fallback_tcp",
-        family="quic_fallback",
-        protocol=Protocol.QUIC,
-        tier=3,
-        args_template=[],
-        description="Drop UDP/443 in sing-box so browser falls back to TCP/TLS",
-    ),
-    Strategy(
-        id="tls_hostfakesplit_ozon",
-        family="hostfakesplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=["--lua-desync=hostfakesplit:host=ozon.ru:tcp_ts=-600000:tcp_md5:repeats=4"],
-        description="ALT9 TLS hostfakesplit impersonating ozon.ru with TCP MD5",
-    ),
-    Strategy(
-        id="tls_hostfakesplit_google",
-        family="hostfakesplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=["--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:repeats=4:ip_id=zero"],
-        description="ALT9 TLS hostfakesplit impersonating www.google.com",
-    ),
-    Strategy(
-        id="tls_fakedsplit_autottl",
-        family="fakedsplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fakedsplit:pos=1:repeats=10:tcp_ack=-66000:tcp_ts_up:ip_autottl=-1,3-20:ip6_autottl=-1,3-20"
-        ],
-        description="ALT9 Cloudflare fakedsplit with autottl and bad tcp_ack",
-    ),
-    Strategy(
-        id="tls_alt9_youtube_video",
-        family="fake_multisplit",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:tcp_ts_up:ip_id=zero:repeats=8",
-            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero",
-        ],
-        description="ALT9 YouTube video fake + seqovl multisplit with tls_google blob",
-    ),
-    Strategy(
-        id="tls_alt9_discord",
-        family="fake_multisplit",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:tcp_ts_up:repeats=8",
-            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google",
-        ],
-        description="ALT9 Discord fake TLS SNI mod + seqovl multisplit",
-    ),
-    Strategy(
-        id="quic_fake_google_autottl",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=quic_google:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=10:payload=all"
-        ],
-        description="ALT9 QUIC fake using quic_google blob and autottl",
-    ),
-    # --- Expanded proven Zapret2 strategies (Flowseal 1.9.9 & 1.10.3) ---
-    Strategy(
-        id="tls_alt1_199_fake_fakedsplit",
-        family="fake_fakedsplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:ip_id=zero:repeats=6",
-            "--lua-desync=fakedsplit:pattern=0x00:tcp_ts=-600000:ip_id=zero:repeats=6",
-        ],
-        description="ALT1 1.9.9: fake tls_google + fakedsplit (проверенный пресет для YouTube/Discord)",
-    ),
-    Strategy(
-        id="tls_alt1_1103_fake_fakedsplit",
-        family="fake_fakedsplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:tcp_ts_up:ip_id=zero:repeats=6",
-            "--lua-desync=fakedsplit:pos=2:pattern=0x00:tcp_ts=-600000:tcp_ts_up:ip_id=zero:repeats=6",
-        ],
-        description="ALT1 1.10.3: fake tls_google + fakedsplit pos=2 с tcp_ts_up",
-    ),
-    Strategy(
-        id="tls_general_1103_seqovl681",
-        family="multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero"
-        ],
-        description="general 1.10.3: multisplit seqovl=681 с паттерном tls_google (YouTube)",
-    ),
-    Strategy(
-        id="tls_general_1103_seqovl568_4pda",
-        family="multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda"
-        ],
-        description="general 1.10.3: multisplit seqovl=568 с паттерном tls_4pda (Discord/общий)",
-    ),
-    Strategy(
-        id="tls_fake_tls_auto_alt2_1103",
-        family="fake_multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=10000000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=8",
-            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero",
-        ],
-        description="FAKE TLS AUTO ALT2 1.10.3: fake SNI + tcp_seq + multisplit seqovl 681",
-    ),
-    Strategy(
-        id="tls_fake_tls_auto_11",
-        family="fake_multidisorder",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=0x00000000:repeats=11:tcp_ack=-66000:tcp_ts_up",
-            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:repeats=11:tcp_ack=-66000:tcp_ts_up",
-            "--lua-desync=multidisorder_legacy:pos=1,midsld:repeats=11",
-        ],
-        description="ALL TCP & UDP fake_tls_auto_11: двойной fake x11 + multidisorder_legacy",
-    ),
-    Strategy(
-        id="tls_simple_fake_alt2_max",
-        family="fake",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=tls_max:tcp_ts=1:repeats=6"
-        ],
-        description="SIMPLE FAKE ALT2: лёгкий fake tls_max (tcp_ts=1, repeats=6)",
-    ),
-    Strategy(
-        id="tls_simple_fake_badseq",
-        family="fake",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=fake_default_tls:repeats=6:tcp_ack=-66000:tcp_ts_up"
-        ],
-        description="SIMPLE FAKE: fake ClientHello с badseq (tcp_ack=-66000) и tcp_ts_up",
-    ),
-    Strategy(
-        id="tls_rostelecom_multidisorder",
-        family="multidisorder",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1"
-        ],
-        description="Ростелеком: сложная нарезка multidisorder вокруг SNI (7 позиций)",
-    ),
-    Strategy(
-        id="tls_multisplit_complex",
-        family="multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=multisplit:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1"
-        ],
-        description="Multisplit Complex: нарезка ClientHello по 7 позициям SNI",
-    ),
-    Strategy(
-        id="tls_hostfakesplit_2gis",
-        family="hostfakesplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=hostfakesplit:host=2gis.ru:repeats=4:tcp_ts=-600000"
-        ],
-        description="ALT9 Discord: hostfakesplit с подменой SNI на 2gis.ru",
-    ),
-    Strategy(
-        id="tls_hostfakesplit_ozon_ts1000",
-        family="hostfakesplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=hostfakesplit:host=ozon.ru:tcp_ts=-1000:tcp_md5:repeats=4"
-        ],
-        description="hostfakesplit ozon.ru с tcp_ts=-1000 и tcp_md5 (мессенджеры и веб)",
-    ),
-    Strategy(
-        id="tls_syndata_multidisorder_legacy",
-        family="syndata",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=send:repeats=2",
-            "--lua-desync=syndata:blob=tls_google",
-            "--lua-desync=multidisorder_legacy:pos=2",
-        ],
-        description="Syndata + MultiDisorder legacy с паттерном tls_google",
-    ),
-    Strategy(
-        id="tls_syndata_multisplit_seqovl",
-        family="syndata",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=send:repeats=2",
-            "--lua-desync=syndata:blob=tls_google",
-            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google",
-        ],
-        description="Syndata + MultiSplit seqovl=681 (tls_google)",
-    ),
-    Strategy(
-        id="tls_censorliber_google_seqovl",
-        family="fake",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=tls_google:ip_autottl=-1,3-20:ip6_autottl=-1,3-20:repeats=6:tcp_ack=-66000:seqovl=680:seqovl_pattern=tls_google"
-        ],
-        description="Censorliber: fake tls_google + AutoTTL + TCP ACK + seqovl=680",
-    ),
-    Strategy(
-        id="tls_censorliber_max_seqovl",
-        family="fake",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=tls_max:ip_autottl=-1,3-20:ip6_autottl=-1,3-20:repeats=6:tcp_ack=-66000:seqovl=680:seqovl_pattern=tls_max"
-        ],
-        description="Censorliber: fake tls_max + AutoTTL + TCP ACK + seqovl=680",
-    ),
-    Strategy(
-        id="tls_fake_datanoack",
-        family="fake",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=fake_default_tls:tcp_flags_unset=ack:tls_mod=rnd,rndsni,padencap"
-        ],
-        description="Fake DataNoAck: сброс ACK-флага + рандомизация SNI и padencap",
-    ),
-    Strategy(
-        id="tls_fakeddisorder_autottl",
-        family="fakeddisorder",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fakeddisorder:pos=2,midsld-2:tcp_ack=-66000:ip_autottl=0,3-20:ip6_autottl=0,3-20"
-        ],
-        description="FakedDisorder AutoTTL: расщепление с обратным порядком и badseq",
-    ),
-    Strategy(
-        id="tls_telegram_alt1_combo",
-        family="fake_fakedsplit",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=fake_stun_as_tls:tcp_ts=-600000:repeats=6",
-            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6",
-            "--lua-desync=fakedsplit:pattern=0x00:tcp_ts=-600000:repeats=6",
-            "--lua-desync=fake:blob=tls_max:tcp_ts=-600000:repeats=6",
-        ],
-        description="ALT1 Telegram / WhatsApp / Social комбо (STUN + Google + fakedsplit + Max)",
-    ),
-    Strategy(
-        id="quic_fake_google_repeats6",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=quic_google:repeats=6:payload=all"
-        ],
-        description="ALT1 QUIC fake quic_google (6 повторов)",
-    ),
-    Strategy(
-        id="quic_fake_google_repeats11",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=quic_google:repeats=11:payload=all"
-        ],
-        description="FAKE TLS AUTO ALT2 QUIC fake quic_google (11 повторов)",
-    ),
-    Strategy(
-        id="quic_fake_autottl_repeats12",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=quic_google:repeats=12:ip_autottl=2,3-20:ip6_autottl=2,3-20:payload=all"
-        ],
-        description="QUIC fake quic_google AutoTTL (12 повторов)",
-    ),
-    Strategy(
-        id="quic_fake_zero64",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=zero64:repeats=12:payload=all"
-        ],
-        description="QUIC fake zero64 (12 повторов для сложных UDP-блокировок)",
-    ),
-    Strategy(
-        id="quic_fake_ttl0_badsum",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=3,
-        args_template=[
-            "--lua-desync=fake:blob=quic_google:repeats=15:ip_ttl=0:ip6_ttl=0:badsum:payload=all"
-        ],
-        description="QUIC fake TTL=0 + badsum (15 повторов)",
-    ),
-    # --- Flowseal 1.10.4 & Zapret2 v1.0.7 modern strategies ---
-    Strategy(
-        id="tls_alt12_1104_sferum_seqovl",
-        family="fake_multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=stun_pat:tcp_ts=-600000:repeats=8",
-            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
-            "--lua-desync=multisplit:pos=1:seqovl=664:seqovl_pattern=tls_sferum",
-        ],
-        description="ALT12 1.10.4: двойной fake (STUN + Sferum) + multisplit seqovl=664",
-    ),
-    Strategy(
-        id="tls_alt13_1104_sochi_hostfakesplit",
-        family="fake_hostfakesplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=tls_sochi:tcp_ts=-600000:repeats=5",
-            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=5",
-            "--lua-desync=hostfakesplit:host=mail.ru:altorder=1:tcp_ts=-600000:repeats=5",
-        ],
-        description="ALT13 1.10.4: двойной fake (Sochi + STUN2) + hostfakesplit mail.ru altorder=1",
-    ),
-    Strategy(
-        id="tls_exp_1104_hostfakesplit_google",
-        family="hostfakesplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero"
-        ],
-        description="EXP 1.10.4: hostfakesplit www.google.com с tcp_ts и ip_id=zero",
-    ),
-    Strategy(
-        id="tls_fakedsplit_vk_kyber",
-        family="fake_fakedsplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=tls_vk_kyber:tcp_ts=-600000:ip_id=zero:repeats=6",
-            "--lua-desync=fakedsplit:pos=2:pattern=0x00:tcp_ts=-600000:ip_id=zero:repeats=6",
-        ],
-        description="Kyber: fake tls_vk_kyber + fakedsplit pos=2 (для постквантового TLS)",
-    ),
-    Strategy(
-        id="tls_clone_multisplit_sni",
-        family="multisplit",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=tls_client_hello_clone:blob=tls_google",
-            "--lua-desync=multisplit:pos=1,midsld",
-        ],
-        description="Zapret2 v1.0.7: tls_client_hello_clone + multisplit по midsld",
-    ),
-    Strategy(
-        id="tls_oob_multisplit_pos2",
-        family="oob",
-        protocol=Protocol.TLS,
-        tier=3,
-        args_template=[
-            "--lua-desync=oob:pos=2",
-        ],
-        description="Zapret2 v1.0.7: TCP OOB urgent byte на pos=2",
-    ),
-    Strategy(
-        id="tls_tcpseg_sni",
-        family="tcpseg",
-        protocol=Protocol.TLS,
-        tier=2,
-        args_template=[
-            "--lua-desync=tcpseg:pos=0,midsld",
-        ],
-        description="Zapret2 v1.0.7: TCP сегментация ClientHello без overlap (tcpseg)",
-    ),
-    Strategy(
-        id="quic_fake_rutube_repeats8",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=quic_rutube:repeats=8:payload=all"
-        ],
-        description="QUIC fake под Rutube Initial (8 повторов)",
-    ),
-    Strategy(
-        id="quic_fake_5ka_repeats8",
-        family="quic_fake",
-        protocol=Protocol.QUIC,
-        tier=2,
-        args_template=[
-            "--lua-desync=fake:blob=quic_5ka:repeats=8:payload=all"
-        ],
-        description="QUIC fake под 5ka Initial (8 повторов)",
-    ),
-]
-
-
 from netdoctor.paths import resolve_workspace_root
 
 _CANDIDATE_ROOT = Path(__file__).resolve().parents[2]
@@ -515,18 +46,32 @@ _TARGETS_YAML_LOCK = threading.Lock()
 _TARGETS_YAML_CACHE: dict[str, tuple[tuple[int, int], list[dict[str, str]]]] = {}
 _WINWS2_LIVE_LOCK = asyncio.Lock()
 
+_FALLBACK_STRATEGIES: tuple[Strategy, ...] = (
+    Strategy(
+        id="tls_multisplit_pos2",
+        family="multisplit",
+        protocol=Protocol.TLS,
+        tier=2,
+        args_template=["--lua-desync=multisplit:pos=2"],
+        description="Light TLS ClientHello split at byte 2",
+    ),
+)
 
-def load_strategies_from_yaml(path: str | Path) -> list[Strategy]:
+
+def load_strategies_from_yaml(path: str | Path = "configs/strategies.yaml") -> list[Strategy]:
     p = Path(path)
     if not p.exists() and str(path).replace("\\", "/") == "configs/strategies.yaml":
         fallback = _REPO_ROOT / "configs" / "strategies.yaml"
         if fallback.exists():
             p = fallback
     if not p.exists():
-        return list(DEFAULT_STRATEGIES)
+        return list(_FALLBACK_STRATEGIES)
     data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     items = data.get("strategies") or []
     return [Strategy(**item) for item in items]
+
+
+DEFAULT_STRATEGIES: list[Strategy] = load_strategies_from_yaml()
 
 
 def load_targets_from_yaml(path: str | Path = "configs/targets.yaml") -> list[dict[str, str]]:
@@ -698,6 +243,7 @@ async def _stop_eval_proc(proc: subprocess.Popen[Any]) -> None:
             await asyncio.to_thread(proc.wait, 1.0)
         except Exception:
             pass
+    clear_bypass_active_cache()
 
 
 async def live_winws2_strategy_evaluator(
@@ -728,6 +274,7 @@ async def live_winws2_strategy_evaluator(
     cmd = _build_winws2_eval_cmd(winws2_exe, strategy, _expand_winws2_domains([domain]), iface=effective_iface)
 
     async with _WINWS2_LIVE_LOCK:
+        clear_bypass_active_cache()
         if detect_bypass_active():
             return await default_strategy_evaluator(domain, ip, strategy, port=port, repeats=repeats)
         proc = subprocess.Popen(
@@ -738,6 +285,7 @@ async def live_winws2_strategy_evaluator(
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        clear_bypass_active_cache()
         try:
             await asyncio.sleep(0.25)
             if proc.poll() is not None:
@@ -967,35 +515,6 @@ def _diverse_fallbacks(
     return chosen
 
 
-def _non_vpn_fallback_decision(
-    network_key: str,
-    domain: str,
-    protocol: Protocol,
-    pool: list[Strategy],
-    *,
-    status: str = "degraded",
-) -> Decision:
-    if pool:
-        winner = pool[0]
-        return Decision(
-            network_key=network_key,
-            domain=domain,
-            protocol=protocol,
-            layer="dpi",
-            strategy_id=winner.id,
-            fallback_strategies=_diverse_fallbacks(pool, winner.id, winner.family),
-            status=status,
-        )
-    return Decision(
-        network_key=network_key,
-        domain=domain,
-        protocol=protocol,
-        layer="direct",
-        strategy_id=None,
-        status="degraded",
-    )
-
-
 def _quick_non_dpi_decision(
     network_key: str,
     domain: str,
@@ -1169,6 +688,7 @@ async def evaluate_domains_live_batch(
                             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                             | getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         )
+                        clear_bypass_active_cache()
                         try:
                             await asyncio.sleep(0.25)
                             if proc.poll() is not None:

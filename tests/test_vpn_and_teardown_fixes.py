@@ -21,7 +21,7 @@ from netdoctor.config_gen import (
     _resolve_single_hostname,
     clear_vpn_dns_cache,
     generate_singbox_config,
-    generate_winws2_config,
+    generate_winws2_tcp_config,
 )
 from netdoctor.gui_backend import GuiBackend
 from netdoctor.models import (
@@ -171,7 +171,7 @@ def test_vpn_dns_fallback_host_exclusions_udp_pass_and_tag_strip(
     assert _resolve_single_hostname("vpn-node.example.com") == ["203.0.113.55"]
     assert _resolve_single_hostname("missing.example.invalid") == []
 
-    # generate_winws2_config excludes VPN server hostnames in circular --hostlist-exclude
+    # generate_winws2_tcp_config routes VPN server hostnames to pass slot 0
     lists_dir = tmp_path / "lists"
     strategies = {
         "tls_s1": Strategy(
@@ -182,14 +182,15 @@ def test_vpn_dns_fallback_host_exclusions_udp_pass_and_tag_strip(
             args_template=["--lua-desync=multisplit:pos=2"],
         )
     }
-    args, _ = generate_winws2_config(
+    _args, _palette, routes = generate_winws2_tcp_config(
         decisions=[Decision(network_key="net", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_s1")],
         strategies=strategies,
         lists_dir=lists_dir,
+        configs_dir=tmp_path / "configs",
         vpn_server_ips=["vpn-node.example.com"],
     )
-    assert any("--hostlist-exclude=" in a and "exclude_unlocker_domains.txt" in a for a in args)
-    assert "vpn-node.example.com" in (lists_dir / "exclude_unlocker_domains.txt").read_text(encoding="utf-8")
+    assert routes["vpn-node.example.com"] == 0
+    assert routes["discord.com"] >= 2
 
     # compile_zapret_preset emits both TCP and UDP pass profiles for exclude_vpn_ips.txt
     compiled = compile_zapret_preset(
@@ -388,6 +389,7 @@ def test_watchdog_idle_stopping_guards_and_auto_heal_reloads_singbox(
         "_collect_processes_state",
         lambda: {"winws2": {"running": True}, "sing-box": {"running": True}},
     )
+    backend._vpn_probe_port = 0
     sb_reloads: list[str] = []
     winws_reloads: list[str] = []
     monkeypatch.setattr(backend, "reload_winws2_if_changed", lambda **_kw: (winws_reloads.append("winws2"), {"ok": True})[1])

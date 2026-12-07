@@ -138,7 +138,7 @@ clusters:
     title: "🤖 ChatGPT / Claude / ИИ"
     preset_group: ai
     enable_game_filter: false
-    recommended_dns: comss_dns
+    recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
     domains:
@@ -156,7 +156,7 @@ clusters:
     title: "🤖 ChatGPT / Claude / ИИ"
     preset_group: ai
     enable_game_filter: false
-    recommended_dns: comss_dns
+    recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
     domains:
@@ -172,7 +172,6 @@ clusters:
     enable_game_filter: false
     recommended_dns: null
     geo_sensitive: true
-    smartdns_incompatible: true
     quic_reject: true
     domains:
       - gemini.google.com
@@ -181,6 +180,7 @@ clusters:
       - alkalimakersuite-pa.clients6.google.com
     companion_domains:
       - clients6.google.com
+      - gemini.gstatic.com
       - ai.google.dev
       - gemini.google
       - deepmind.com
@@ -195,7 +195,7 @@ clusters:
     title: "🤖 ChatGPT / Claude / ИИ"
     preset_group: ai
     enable_game_filter: false
-    recommended_dns: comss_dns
+    recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
     domains:
@@ -207,7 +207,7 @@ clusters:
     title: "🤖 ChatGPT / Claude / ИИ"
     preset_group: ai
     enable_game_filter: false
-    recommended_dns: comss_dns
+    recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
     domains:
@@ -248,7 +248,7 @@ clusters:
     title: "🎵 Spotify & Twitch"
     preset_group: music
     enable_game_filter: false
-    recommended_dns: comss_dns
+    recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: false
     domains:
@@ -260,7 +260,7 @@ clusters:
     title: "🎵 Spotify & Twitch"
     preset_group: music
     enable_game_filter: false
-    recommended_dns: comss_dns
+    recommended_dns: smartdns
     geo_sensitive: false
     quic_reject: false
     domains:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Sequence
+from datetime import datetime, timezone
+import hashlib
 import ipaddress
 import json
 import re
@@ -40,7 +42,20 @@ _INFO_BANNER_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _PLACEHOLDER_MARKERS: tuple[str, ...] = ("↙", "↘", "⬇", "↓", "⬆", "===", "───", "———")
-_PLACEHOLDER_SERVER_SUFFIXES: tuple[str, ...] = (".invalid", ".local", ".localhost", ".internal", ".obed")
+_PLACEHOLDER_SERVER_SUFFIXES: tuple[str, ...] = (".invalid", ".local", ".localhost", ".internal", ".obed", ".lan", ".home", ".arpa")
+_NON_ROUTABLE_IP_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def is_auto_select_node(node_or_tag: VpnNode | dict[str, Any] | str) -> bool:
@@ -84,15 +99,18 @@ def is_placeholder_node(node: VpnNode | dict[str, Any]) -> bool:
         return True
     try:
         addr = ipaddress.ip_address(low_srv)
-        if addr.is_loopback or addr.is_unspecified:
+        if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast or any(addr in net for net in _NON_ROUTABLE_IP_NETS):
             return True
     except ValueError:
-        pass
-
-    tls_obj = raw_outbound.get("tls")
-    if isinstance(tls_obj, dict):
-        sni = str(tls_obj.get("server_name") or "").strip().lower().rstrip(".")
-        if sni == "exampl.com":
+        if "." not in low_srv or low_srv.isdigit():
+            return True
+        labels = low_srv.split(".")
+        if (
+            len(labels) < 2
+            or any(not _HOST_LABEL_RE.fullmatch(lbl) for lbl in labels)
+            or labels[-1].isdigit()
+            or len(labels[-1]) < 2
+        ):
             return True
 
     label = f"{tag} {display_name}".strip()
@@ -1647,7 +1665,7 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
                         default_server="",
                     )
                     _append_deduped_xray_nodes(extracted, nodes, seen_json_tags, subscription_id, idx)
-                return nodes
+                return [n for n in nodes if not is_placeholder_node(n)]
             if isinstance(data, dict):
                 outbounds = data.get("outbounds") or []
                 endpoints = data.get("endpoints") or []
@@ -1718,7 +1736,7 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
                         default_server="",
                     )
                     _append_deduped_xray_nodes(extracted, nodes, seen_json_tags, subscription_id, 0)
-                return nodes
+                return [n for n in nodes if not is_placeholder_node(n)]
         except Exception:
             pass
 
@@ -1727,7 +1745,7 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
     if "[interface]" in low_text and "[peer]" in low_text:
         wg_nodes = _parse_wireguard_conf(text, subscription_id=subscription_id)
         if wg_nodes:
-            return wg_nodes
+            return [n for n in wg_nodes if not is_placeholder_node(n)]
 
     # 1c. Clash / Mihomo YAML subscription
     if "proxies:" in low_text:
@@ -1736,7 +1754,7 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
             if isinstance(yaml_data, dict) and isinstance(yaml_data.get("proxies"), list):
                 yaml_nodes = _parse_clash_yaml_proxies(yaml_data, subscription_id=subscription_id)
                 if yaml_nodes:
-                    return yaml_nodes
+                    return [n for n in yaml_nodes if not is_placeholder_node(n)]
         except Exception:
             pass
 
@@ -1789,6 +1807,8 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
         except Exception:
             continue
         for n in decoded_nodes:
+            if is_placeholder_node(n):
+                continue
             n.subscription_id = subscription_id
             n.tag = _dedup_tag(n.tag, seen_tags, idx)
             n.raw_outbound["tag"] = n.tag
@@ -1814,11 +1834,24 @@ def _unwrap_subscription_deeplink(raw_input: str) -> str:
     return val
 
 
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def _is_non_public_ip(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str.strip().strip("[]"))
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_non_public_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None and _is_non_public_ip(str(addr.sixtofour)):
+            return True
+        if addr.teredo is not None:
+            if _is_non_public_ip(str(addr.teredo[0])) or _is_non_public_ip(str(addr.teredo[1])):
+                return True
+        if addr in _NAT64_WELL_KNOWN_NET or bool(getattr(addr, "is_site_local", False)):
+            return True
     return bool(
         addr.is_private
         or addr.is_loopback
@@ -1826,11 +1859,12 @@ def _is_non_public_ip(ip_str: str) -> bool:
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
+        or not addr.is_global
     )
 
 
 def _validate_remote_subscription_url(url: str, *, resolve_dns: bool = True) -> None:
-    """Reject SSRF targets (private, loopback, link-local, localhost) on remote subscription fetches/redirects."""
+    """Reject SSRF targets (private, loopback, link-local, localhost, unresolved DNS) fail-closed."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported subscription scheme: {parsed.scheme}")
@@ -1845,70 +1879,222 @@ def _validate_remote_subscription_url(url: str, *, resolve_dns: bool = True) -> 
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError:
-            return
+        except OSError as exc:
+            raise ValueError(f"Failed to resolve subscription host {host}: {exc}") from exc
+        if not infos:
+            raise ValueError(f"Empty DNS resolution for subscription host: {host}")
         for _fam, _tp, _pr, _cn, sockaddr in infos:
             ip_part = str(sockaddr[0]).split("%", 1)[0]
             if _is_non_public_ip(ip_part):
                 raise ValueError(f"Blocked non-public subscription target IP {ip_part} for {host}")
 
 
-async def fetch_subscription(url_or_uri: str, subscription_id: str = "default", timeout: float = 10.0) -> list[VpnNode]:
-    """Fetch a remote subscription URL (preferring native Sing-box JSON, falling back to Happ/Clash) or parse an inline URI/config."""
-    url_or_uri = _unwrap_subscription_deeplink(url_or_uri)
-    if "\n" in url_or_uri or "\r" in url_or_uri:
-        return parse_subscription_payload(url_or_uri, subscription_id=subscription_id)
+def _looks_like_html_payload(text: str) -> bool:
+    head = (text or "").lstrip()[:512].lower()
+    if not head:
+        return True
+    return head.startswith(("<!doctype html", "<html", "<?xml")) or any(
+        marker in head for marker in ("<html", "<head>", "<title>", "cloudflare", "just a moment...")
+    )
 
-    # HTTP/HTTPS proxy credentials URI (e.g. http://user:pass@host:port) must be parsed locally, not fetched
-    is_http_url = url_or_uri.lower().startswith(("http://", "https://"))
+
+def _parse_profile_update_interval(headers: httpx.Headers | Any) -> float | None:
+    raw = None
+    try:
+        raw = headers.get("Profile-Update-Interval") or headers.get("profile-update-interval")
+    except Exception:
+        raw = None
+    if raw is None:
+        return None
+    try:
+        hours = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if hours <= 0:
+        return None
+    return max(1.0, min(168.0, hours))
+
+
+def compute_nodes_connection_hash(nodes: Sequence[VpnNode | dict[str, Any]]) -> str:
+    """Compute canonical SHA-256 hash over enabled non-placeholder node connection parameters."""
+    canonical: list[dict[str, Any]] = []
+    for raw in nodes:
+        d = raw.model_dump(mode="json") if isinstance(raw, VpnNode) else dict(raw)
+        if not bool(d.get("enabled", True)) or is_placeholder_node(d):
+            continue
+        canonical.append(
+            {
+                "tag": str(d.get("tag") or "").strip(),
+                "protocol": str(d.get("protocol") or "").strip().lower(),
+                "server": str(d.get("server") or "").strip().lower(),
+                "server_port": int(d.get("server_port") or 0),
+                "raw_outbound": d.get("raw_outbound") if isinstance(d.get("raw_outbound"), dict) else {},
+            }
+        )
+    canonical.sort(key=lambda item: (item["tag"], item["server"], item["server_port"], item["protocol"]))
+    payload = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+async def _fetch_via_client(
+    url_or_uri: str,
+    *,
+    subscription_id: str,
+    timeout: float,
+    proxy_url: str | None = None,
+) -> tuple[list[VpnNode], float | None]:
+    client_ref: list[httpx.AsyncClient] = []
+
+    async def _guard_request(request: httpx.Request) -> None:
+        is_mock = bool(client_ref and isinstance(getattr(client_ref[0], "_transport", None), httpx.MockTransport))
+        _validate_remote_subscription_url(str(request.url), resolve_dns=not is_mock)
+
+    client_kw: dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": True,
+        "trust_env": False,
+        "event_hooks": {"request": [_guard_request]},
+    }
+    if proxy_url:
+        client_kw["proxy"] = proxy_url
+
+    last_resp: httpx.Response | None = None
+    saw_html_or_empty = False
+    async with httpx.AsyncClient(**client_kw) as client:
+        client_ref.append(client)
+        for user_agent in _SUBSCRIPTION_USER_AGENTS:
+            resp = await client.get(
+                url_or_uri,
+                headers={"User-Agent": user_agent},
+            )
+            last_resp = resp
+            if resp.is_success:
+                body = resp.text or ""
+                if not body.strip():
+                    saw_html_or_empty = True
+                    continue
+                nodes = parse_subscription_payload(body, subscription_id=subscription_id)
+                if nodes:
+                    return nodes, _parse_profile_update_interval(resp.headers)
+                if _looks_like_html_payload(body):
+                    saw_html_or_empty = True
+    if last_resp is not None and not last_resp.is_success:
+        last_resp.raise_for_status()
+    if saw_html_or_empty:
+        raise ValueError("Subscription returned empty or HTML payload without valid nodes")
+    raise ValueError("Subscription payload contained no valid VPN nodes")
+
+
+async def fetch_subscription_with_meta(
+    url_or_uri: str,
+    subscription_id: str = "default",
+    timeout: float = 10.0,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Fetch subscription with metadata, validation, and optional local-proxy fallback on direct error."""
+    unwrapped = _unwrap_subscription_deeplink(url_or_uri)
+    if "\n" in unwrapped or "\r" in unwrapped:
+        return {
+            "nodes": parse_subscription_payload(unwrapped, subscription_id=subscription_id),
+            "profile_update_interval_hours": None,
+            "transport_used": "inline",
+        }
+
+    is_http_url = unwrapped.lower().startswith(("http://", "https://"))
     if is_http_url:
-        parsed_http = urllib.parse.urlsplit(url_or_uri)
+        parsed_http = urllib.parse.urlsplit(unwrapped)
         if "@" in parsed_http.netloc:
-            return parse_subscription_payload(url_or_uri, subscription_id=subscription_id)
+            return {
+                "nodes": parse_subscription_payload(unwrapped, subscription_id=subscription_id),
+                "profile_update_interval_hours": None,
+                "transport_used": "inline",
+            }
+        _validate_remote_subscription_url(unwrapped, resolve_dns=False)
+        direct_exc: Exception | None = None
+        try:
+            nodes, interval_h = await _fetch_via_client(
+                unwrapped,
+                subscription_id=subscription_id,
+                timeout=timeout,
+                proxy_url=None,
+            )
+            return {
+                "nodes": nodes,
+                "profile_update_interval_hours": interval_h,
+                "transport_used": "direct",
+            }
+        except Exception as exc:
+            direct_exc = exc
+            if isinstance(exc, ValueError) and "Blocked" in str(exc):
+                raise
 
-    if is_http_url:
-        _validate_remote_subscription_url(url_or_uri, resolve_dns=False)
-        last_resp: httpx.Response | None = None
-        client_ref: list[httpx.AsyncClient] = []
-
-        async def _guard_request(request: httpx.Request) -> None:
-            is_mock = bool(client_ref and isinstance(getattr(client_ref[0], "_transport", None), httpx.MockTransport))
-            _validate_remote_subscription_url(str(request.url), resolve_dns=not is_mock)
-
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            follow_redirects=True,
-            trust_env=False,
-            event_hooks={"request": [_guard_request]},
-        ) as client:
-            client_ref.append(client)
-            for user_agent in _SUBSCRIPTION_USER_AGENTS:
-                resp = await client.get(
-                    url_or_uri,
-                    headers={"User-Agent": user_agent},
+        if proxy_url:
+            try:
+                nodes, interval_h = await _fetch_via_client(
+                    unwrapped,
+                    subscription_id=subscription_id,
+                    timeout=timeout,
+                    proxy_url=proxy_url,
                 )
-                last_resp = resp
-                if resp.is_success:
-                    nodes = parse_subscription_payload(resp.text, subscription_id=subscription_id)
-                    if nodes:
-                        return nodes
-        if last_resp is not None and not last_resp.is_success:
-            last_resp.raise_for_status()
-        return []
-    return parse_subscription_payload(url_or_uri, subscription_id=subscription_id)
+                return {
+                    "nodes": nodes,
+                    "profile_update_interval_hours": interval_h,
+                    "transport_used": "proxy",
+                }
+            except Exception as proxy_exc:
+                raise proxy_exc from direct_exc
+        assert direct_exc is not None
+        raise direct_exc
+
+    return {
+        "nodes": parse_subscription_payload(unwrapped, subscription_id=subscription_id),
+        "profile_update_interval_hours": None,
+        "transport_used": "inline",
+    }
 
 
-async def refresh_all_subscriptions(storage: Any, timeout: float = 10.0) -> dict[str, int]:
-    """Refresh all stored VPN subscriptions from their original URLs/URIs and update storage."""
+async def fetch_subscription(
+    url_or_uri: str,
+    subscription_id: str = "default",
+    timeout: float = 10.0,
+    proxy_url: str | None = None,
+) -> list[VpnNode]:
+    """Fetch a remote subscription URL (preferring native Sing-box JSON, falling back to Happ/Clash) or parse an inline URI/config."""
+    res = await fetch_subscription_with_meta(
+        url_or_uri,
+        subscription_id=subscription_id,
+        timeout=timeout,
+        proxy_url=proxy_url,
+    )
+    return list(res["nodes"])
+
+
+_ORIG_FETCH_SUBSCRIPTION = fetch_subscription
+
+
+async def refresh_all_subscriptions(
+    storage: Any,
+    timeout: float = 10.0,
+    *,
+    proxy_url: str | None = None,
+    sub_ids: set[str] | None = None,
+    return_details: bool = False,
+) -> dict[str, Any]:
+    """Atomically refresh selected/all VPN subscriptions, preserving manual nodes and detecting param changes."""
     results: dict[str, int] = {}
+    details: dict[str, dict[str, Any]] = {}
+    any_params_changed = False
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
     for sub in storage.get_subscriptions():
-        sub_id = sub["id"]
-        url_or_uri = sub["url_or_uri"]
+        sub_id = str(sub["id"])
+        if sub_ids is not None and sub_id not in sub_ids:
+            continue
+        url_or_uri = str(sub["url_or_uri"] or "")
+        existing_nodes = [old for old in (sub.get("nodes") or []) if isinstance(old, dict)]
         existing_by_tag: dict[str, tuple[int, bool]] = {}
         existing_by_ep: dict[tuple[str, int, str], tuple[int, bool]] = {}
-        for old in sub.get("nodes") or []:
-            if not isinstance(old, dict):
-                continue
+        for old in existing_nodes:
             try:
                 prio = int(old.get("priority") if old.get("priority") is not None else 100)
             except (TypeError, ValueError):
@@ -1925,26 +2111,94 @@ async def refresh_all_subscriptions(storage: Any, timeout: float = 10.0) -> dict
             old_proto = str(old.get("protocol") or "").strip().lower()
             if old_srv and old_port:
                 existing_by_ep[(old_srv, old_port, old_proto)] = (prio, en)
+
+        old_hash = str(sub.get("nodes_hash") or "") or compute_nodes_connection_hash(existing_nodes)
+        interval_h: float | None = sub.get("update_interval_hours")
+        transport_used = "direct"
         try:
-            nodes = await fetch_subscription(url_or_uri, subscription_id=sub_id, timeout=timeout)
-        except Exception:
-            results[sub_id] = 0
-            continue
-        if nodes:
-            for n in nodes:
-                clean_tag = str(n.tag or "").strip()
-                ep_key = (
-                    str(n.server or "").strip().lower(),
-                    int(n.server_port or 0),
-                    str(n.protocol or "").strip().lower(),
+            if fetch_subscription is not _ORIG_FETCH_SUBSCRIPTION:
+                nodes = await fetch_subscription(url_or_uri, subscription_id=sub_id, timeout=timeout)
+            else:
+                meta = await fetch_subscription_with_meta(
+                    url_or_uri,
+                    subscription_id=sub_id,
+                    timeout=timeout,
+                    proxy_url=proxy_url,
                 )
-                matched = existing_by_tag.get(clean_tag) or existing_by_ep.get(ep_key)
-                if matched is not None:
-                    n.priority, n.enabled = matched
-            storage.save_subscription(
-                sub_id=sub_id,
-                url_or_uri=url_or_uri,
-                nodes=[n.model_dump(mode="json") for n in nodes],
+                nodes = list(meta["nodes"])
+                if meta.get("profile_update_interval_hours") is not None:
+                    interval_h = meta["profile_update_interval_hours"]
+                transport_used = str(meta.get("transport_used") or "direct")
+        except Exception as exc:
+            err_msg = str(exc).strip()[:160] or type(exc).__name__
+            if hasattr(storage, "record_subscription_refresh_attempt"):
+                storage.record_subscription_refresh_attempt(sub_id, status=f"error: {err_msg}", attempted_at=now_iso)
+            results[sub_id] = 0
+            details[sub_id] = {"ok": False, "count": 0, "changed": False, "error": err_msg}
+            continue
+
+        if not nodes:
+            if hasattr(storage, "record_subscription_refresh_attempt"):
+                storage.record_subscription_refresh_attempt(sub_id, status="error: empty", attempted_at=now_iso)
+            results[sub_id] = 0
+            details[sub_id] = {"ok": False, "count": 0, "changed": False, "error": "empty"}
+            continue
+
+        nodes = [n for n in nodes if not is_placeholder_node(n)]
+        if hasattr(storage, "purge_placeholder_subscription_nodes"):
+            storage.purge_placeholder_subscription_nodes()
+        if not nodes:
+            if hasattr(storage, "record_subscription_refresh_attempt"):
+                storage.record_subscription_refresh_attempt(sub_id, status="error: empty", attempted_at=now_iso)
+            results[sub_id] = 0
+            details[sub_id] = {"ok": False, "count": 0, "changed": False, "error": "empty"}
+            continue
+
+        for n in nodes:
+            clean_tag = str(n.tag or "").strip()
+            ep_key = (
+                str(n.server or "").strip().lower(),
+                int(n.server_port or 0),
+                str(n.protocol or "").strip().lower(),
             )
+            matched = existing_by_tag.get(clean_tag) or existing_by_ep.get(ep_key)
+            if matched is not None:
+                n.priority, n.enabled = matched
+
+        new_hash = compute_nodes_connection_hash(nodes)
+        params_changed = (not existing_nodes) or (new_hash != old_hash)
+        if params_changed:
+            any_params_changed = True
+            if hasattr(storage, "clear_vpn_node_health_for_tags"):
+                old_by_tag = {str(o.get("tag") or "").strip(): o for o in existing_nodes if o.get("tag")}
+                changed_tags: list[str] = []
+                for n in nodes:
+                    t = str(n.tag or "").strip()
+                    if not t:
+                        continue
+                    prev = old_by_tag.get(t)
+                    if prev is None or compute_nodes_connection_hash([prev]) != compute_nodes_connection_hash([n]):
+                        changed_tags.append(t)
+                if changed_tags:
+                    storage.clear_vpn_node_health_for_tags(changed_tags)
+
+        storage.save_subscription(
+            sub_id=sub_id,
+            url_or_uri=url_or_uri,
+            nodes=[n.model_dump(mode="json") for n in nodes],
+            update_interval_hours=interval_h,
+            last_status="ok",
+            last_attempt_at=now_iso,
+            nodes_hash=new_hash,
+        )
         results[sub_id] = len(nodes)
+        details[sub_id] = {
+            "ok": True,
+            "count": len(nodes),
+            "changed": params_changed,
+            "transport": transport_used,
+            "update_interval_hours": interval_h,
+        }
+    if return_details:
+        return {"counts": results, "changed": any_params_changed, "details": details}
     return results

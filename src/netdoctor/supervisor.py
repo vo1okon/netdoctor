@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -28,11 +29,11 @@ import httpx
 import psutil
 
 from netdoctor import __version__
+from netdoctor.probes import clear_bypass_active_cache
 
 
 DEFAULT_BIN_DIR = Path("bin")
 DEFAULT_LISTS_DIR = Path("lists")
-DEFAULT_PRESETS_DIR = Path("presets")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOG_ROTATE_MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap per log file
 LOG_ROTATE_BACKUP_COUNT = 2
@@ -333,14 +334,29 @@ async def fetch_xray_binary(
     client: httpx.AsyncClient | None = None,
 ) -> Path:
     """Download the pinned XTLS/Xray-core Windows amd64 release binary into bin_dir."""
-    return await _fetch_zip_binary(
-        Path(bin_dir) / "xray.exe",
+    bin_path = Path(bin_dir)
+    xray_exe = await _fetch_zip_binary(
+        bin_path / "xray.exe",
         UPSTREAM_RELEASES["xray"]["direct_archive"],
         "xray.exe",
         force=force,
         timeout=timeout,
         client=client,
     )
+    manifest_file = bin_path / "manifest.json"
+    if manifest_file.is_file() and xray_exe.is_file():
+        try:
+            data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("artifacts"), dict):
+                data["artifacts"]["xray"] = {
+                    "tag": UPSTREAM_RELEASES["xray"]["tag"],
+                    "source": UPSTREAM_RELEASES["xray"]["direct_archive"],
+                    "files": _collect_records("bin", bin_path, [xray_exe]),
+                }
+                _write_bytes_atomic(manifest_file, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    return xray_exe
 
 
 def _sync_blockcheck_fake_bins(bin_dir: Path) -> list[Path]:
@@ -630,6 +646,45 @@ async def fetch_all_bins(
     singbox_preexisted = (bin_dir / "sing-box.exe").exists()
     outdated = get_outdated_pinned_artifacts(bin_dir)
 
+    bak_root = Path(tempfile.mkdtemp(prefix="netdoc-bins-bak-"))
+    snapshot_roots: list[tuple[str, Path]] = [
+        ("bin", bin_dir),
+        ("lists", lists_dir),
+        ("presets", presets_path / "zapret-discord-youtube"),
+    ]
+    pre_existing: dict[tuple[str, str], Path] = {}
+    for root_name, root_dir in snapshot_roots:
+        if root_dir.exists():
+            dst_root = bak_root / root_name
+            for src_file in root_dir.rglob("*"):
+                if src_file.is_file():
+                    rel_posix = src_file.relative_to(root_dir).as_posix()
+                    dst_file = dst_root / rel_posix
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+                    pre_existing[(root_name, rel_posix)] = dst_file
+
+    def _rollback_fetched_trees() -> None:
+        for root_name, root_dir in snapshot_roots:
+            if root_dir.exists():
+                for cur_file in list(root_dir.rglob("*")):
+                    if cur_file.is_file():
+                        rel_posix = cur_file.relative_to(root_dir).as_posix()
+                        if (root_name, rel_posix) not in pre_existing:
+                            try:
+                                cur_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+            for (r_name, rel_posix), bak_file in pre_existing.items():
+                if r_name != root_name:
+                    continue
+                target_file = root_dir / rel_posix
+                try:
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(bak_file, target_file)
+                except OSError:
+                    pass
+
     async def _run(active_client: httpx.AsyncClient) -> dict[str, Any]:
         # Protect pre-existing sing-box.exe unless missing or its manifest tag changed in this release
         singbox_exe = await fetch_singbox_binary(
@@ -760,10 +815,16 @@ async def fetch_all_bins(
             "byedpi": ciadpi_exe,
         }
 
-    if client is not None:
-        return await _run(client)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as own_client:
-        return await _run(own_client)
+    try:
+        if client is not None:
+            return await _run(client)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as own_client:
+            return await _run(own_client)
+    except Exception:
+        _rollback_fetched_trees()
+        raise
+    finally:
+        shutil.rmtree(bak_root, ignore_errors=True)
 
 
 def verify_binaries(
@@ -1468,22 +1529,6 @@ def pick_free_local_port(
     return pref
 
 
-def pick_free_local_ports(
-    count: int,
-    base_port: int,
-    host: str = "127.0.0.1",
-    exclude: set[int] | None = None,
-) -> list[int]:
-    """Pick `count` distinct free local TCP ports starting near `base_port`."""
-    used = set(exclude or ())
-    picked: list[int] = []
-    for idx in range(max(0, int(count))):
-        p = pick_free_local_port(int(base_port) + idx, host=host, exclude=used)
-        used.add(p)
-        picked.append(p)
-    return picked
-
-
 def wait_ports_released(
     ports: Sequence[int],
     timeout: float = 3.0,
@@ -1731,11 +1776,115 @@ def cleanup_foreign_windivert_service(expected_bin_dir: str | Path) -> list[str]
     return cleaned
 
 
+_MANIFEST_INDEX_LOCK = threading.Lock()
+_MANIFEST_INDEX_CACHE: dict[str, tuple[tuple[int, int], dict[str, tuple[str, int | None]]]] = {}
+
+
+def _load_bin_manifest_index(bin_dir: Path) -> tuple[bool, dict[str, tuple[str, int | None]], str]:
+    """Load mtime-cached `(sha256, size)` index for `bin` files from `bin/manifest.json`."""
+    manifest_file = Path(bin_dir).resolve() / "manifest.json"
+    if not manifest_file.is_file():
+        return False, {}, "no_manifest"
+    try:
+        st = manifest_file.stat()
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return True, {}, "invalid_manifest"
+
+    cache_key = str(manifest_file)
+    with _MANIFEST_INDEX_LOCK:
+        cached = _MANIFEST_INDEX_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return True, cached[1], "ok"
+
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return True, {}, "invalid_manifest"
+    if not isinstance(data, dict) or not isinstance(data.get("artifacts"), dict):
+        return True, {}, "invalid_manifest"
+
+    index: dict[str, tuple[str, int | None]] = {}
+    for art in data["artifacts"].values():
+        if not isinstance(art, dict):
+            continue
+        for rec in art.get("files") or []:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("root") or "bin").strip().lower() != "bin":
+                continue
+            rel = str(rec.get("relpath") or "").replace("\\", "/").lstrip("/").lower()
+            sha = str(rec.get("sha256") or "").strip().lower()
+            raw_sz = rec.get("size")
+            try:
+                sz = int(raw_sz) if raw_sz is not None else None
+            except (TypeError, ValueError):
+                sz = None
+            if rel:
+                index[rel] = (sha, sz)
+
+    with _MANIFEST_INDEX_LOCK:
+        if len(_MANIFEST_INDEX_CACHE) > 32:
+            _MANIFEST_INDEX_CACHE.clear()
+        _MANIFEST_INDEX_CACHE[cache_key] = (sig, index)
+    return True, index, "ok"
+
+
+def verify_binary_before_launch(
+    bin_dir: str | Path,
+    exe_path: str | Path,
+    *,
+    script_path: str | Path | None = None,
+) -> tuple[bool, str]:
+    """Verify SHA-256 + size of target executable/script against `bin/manifest.json` (fail-closed on mismatch)."""
+    bin_res = Path(bin_dir).resolve()
+    has_manifest, index, status = _load_bin_manifest_index(bin_res)
+    if not has_manifest:
+        return True, "no_manifest"
+    if status != "ok":
+        return False, status
+
+    targets: list[Path] = [Path(exe_path)]
+    if script_path is not None:
+        targets.append(Path(script_path))
+
+    for cand in targets:
+        try:
+            cand_res = cand.resolve()
+        except OSError:
+            continue
+        if not cand_res.is_relative_to(bin_res):
+            continue
+        rel = cand_res.relative_to(bin_res).as_posix().lower()
+        if rel not in index:
+            continue
+        if not cand_res.is_file():
+            return False, f"missing_file:{rel}"
+        exp_sha, exp_sz = index[rel]
+        if exp_sz is not None:
+            try:
+                if cand_res.stat().st_size != exp_sz:
+                    return False, f"size_mismatch:{rel}"
+            except OSError:
+                return False, f"stat_failed:{rel}"
+        if exp_sha:
+            try:
+                actual_sha = sha256_file(cand_res).lower()
+            except OSError:
+                return False, f"hash_failed:{rel}"
+            if not hmac.compare_digest(actual_sha, exp_sha):
+                return False, f"sha256_mismatch:{rel}"
+    return True, "verified"
+
+
 def validate_singbox_config(bin_dir: str | Path, config_path: str | Path) -> tuple[bool, str]:
     """Validate a sing-box JSON config via `sing-box.exe check -c <config_path>` if binary is present."""
     exe = Path(bin_dir) / "sing-box.exe"
     if not exe.is_file():
         return True, "skipped"
+    ok_bin, bin_err = verify_binary_before_launch(bin_dir, exe)
+    if not ok_bin:
+        return False, f"Binary integrity check failed: {bin_err}"
     try:
         proc = subprocess.run(
             [str(exe), "check", "-c", str(config_path)],
@@ -1757,6 +1906,9 @@ def validate_xray_config(bin_dir: str | Path, config_path: str | Path) -> tuple[
     exe = Path(bin_dir) / "xray.exe"
     if not exe.is_file():
         return True, "skipped"
+    ok_bin, bin_err = verify_binary_before_launch(bin_dir, exe)
+    if not ok_bin:
+        return False, f"Binary integrity check failed: {bin_err}"
     try:
         proc = subprocess.run(
             [str(exe), "run", "-test", "-c", str(config_path)],
@@ -1999,10 +2151,6 @@ class ProcessSupervisor:
             self._meta.update({k: v for k, v in (meta or {}).items() if v is not None})
             self._save_state()
 
-    def get_runtime_meta(self) -> dict[str, Any]:
-        with self._lock:
-            return dict(self._meta)
-
     def _read_persisted_state_unlocked(self) -> dict[str, Any]:
         if not self.state_path.is_file():
             self._adopted = {}
@@ -2082,6 +2230,17 @@ class ProcessSupervisor:
         if exe_path.is_absolute() or "/" in exe or "\\" in exe or exe.lower().endswith(".exe"):
             if not exe_path.is_file() and shutil.which(exe) is None:
                 raise FileNotFoundError(f"Executable not found for '{name}': {exe}")
+        base_cwd = Path(cwd) if cwd is not None else self.bin_dir
+        script_cand: Path | None = None
+        if exe_path.name.lower().startswith("python"):
+            for tok in cmd[1:]:
+                if not tok.startswith("-") and tok.lower().endswith(".py"):
+                    tp = Path(tok)
+                    script_cand = tp if tp.is_absolute() else (base_cwd / tp)
+                    break
+        ok_bin, bin_err = verify_binary_before_launch(self.bin_dir, exe_path, script_path=script_cand)
+        if not ok_bin:
+            raise RuntimeError(f"Binary integrity check failed for '{name}': {bin_err}")
 
         with self._lock:
             if not bypass_storm_guard:
@@ -2225,6 +2384,7 @@ class ProcessSupervisor:
             except (psutil.Error, OSError):
                 self._create_times.pop(name, None)
             self._save_state()
+            clear_bypass_active_cache()
             return proc
 
     def stop_process(self, name: str) -> None:
@@ -2341,6 +2501,7 @@ class ProcessSupervisor:
             finally:
                 # Only suppress re-adoption during stop+save; allow adopting future external CLI launches.
                 self._stopped_names.discard(name)
+                clear_bypass_active_cache()
 
     def stop_all(self) -> None:
         with self._lock:
@@ -2349,6 +2510,7 @@ class ProcessSupervisor:
                 self.stop_process(name)
             self.reset_restart_guard()
             self._save_state()
+            clear_bypass_active_cache()
 
     def start_stack(
         self,

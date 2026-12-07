@@ -289,8 +289,6 @@ class NetdoctorGuiApp(tk.Tk):
         self.selected_preset: dict[str, Any] | None = None
         self.active_preset_id: str = "auto"
         self.active_preset_name: str = "Авто-оркестратор (подбор по доменам)"
-        self.base_preset_id: str = ""
-        self.base_preset_name: str = ""
         self.preset_filter: str = "ALL"
         self._home_preset_label_to_id: dict[str, str] = {}
         self._home_preset_id_to_label: dict[str, str] = {}
@@ -347,10 +345,19 @@ class NetdoctorGuiApp(tk.Tk):
             except tk.TclError:
                 pass
 
-        self._apply_window_chrome(enable_dark=auto_start and not minimized)
+        initial_theme = "dark"
+        if hasattr(self.backend, "get_ui_theme"):
+            try:
+                initial_theme = str(self.backend.get_ui_theme() or "dark").strip().lower()
+            except Exception:
+                initial_theme = "dark"
+        self._apply_window_chrome(enable_dark=(initial_theme != "light"))
         self._build_style()
         self._build_statusbar()
         self._build_shell()
+        if initial_theme == "light" and hasattr(self, "theme_mode_var"):
+            self.theme_mode_var.set("Светлая")
+            self.on_toggle_theme(persist=False)
         self._progress_update()
 
         use_tray = enable_tray if enable_tray is not None else auto_start
@@ -390,10 +397,10 @@ class NetdoctorGuiApp(tk.Tk):
             self._log_job = self.after(self.LOG_INTERVAL_MS, self._log_tick)
             self._realtime_job = self.after(self.REALTIME_INTERVAL_MS, self._realtime_tick)
             self._pulse_job = self.after(70, self._pulse_tick)
-            self._ensure_deps_on_startup()
+            self._ensure_deps_on_startup_async()
             self.after(2500, self._check_updates_on_startup)
             delay_ms = 1500 if (minimized and auto_start_stack) else 350
-            self.after(delay_ms, self._maybe_auto_start_protection)
+            self.after(delay_ms, self._maybe_auto_start_protection_async)
 
     # ---------------------------------------------------------------- window chrome & lifecycle
 
@@ -481,29 +488,34 @@ class NetdoctorGuiApp(tk.Tk):
             except tk.TclError:
                 pass
 
-        if enable_dark and sys.platform == "win32":
-            try:
-                self.update_idletasks()
-                user32 = ctypes.windll.user32
-                user32.GetParent.argtypes = [ctypes.wintypes.HWND]
-                user32.GetParent.restype = ctypes.wintypes.HWND
-                dwmapi = ctypes.windll.dwmapi
-                dwmapi.DwmSetWindowAttribute.argtypes = [
-                    ctypes.wintypes.HWND,
-                    ctypes.wintypes.DWORD,
-                    ctypes.c_void_p,
-                    ctypes.wintypes.DWORD,
-                ]
-                dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-                hwnd = user32.GetParent(self.winfo_id())
-                if hwnd:
-                    val = ctypes.c_int(1)
-                    for attr in (20, 19):
-                        dwmapi.DwmSetWindowAttribute(
-                            hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
-                        )
-            except Exception:  # noqa: BLE001
-                pass
+        if sys.platform == "win32":
+            self._set_win32_dark_titlebar(enable_dark)
+
+    def _set_win32_dark_titlebar(self, enable_dark: bool) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            self.update_idletasks()
+            user32 = ctypes.windll.user32
+            user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+            user32.GetParent.restype = ctypes.wintypes.HWND
+            dwmapi = ctypes.windll.dwmapi
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                ctypes.wintypes.HWND,
+                ctypes.wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            if hwnd:
+                val = ctypes.c_int(1 if enable_dark else 0)
+                for attr in (20, 19):
+                    dwmapi.DwmSetWindowAttribute(
+                        hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+                    )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _is_window_hidden(self) -> bool:
         try:
@@ -873,123 +885,128 @@ class NetdoctorGuiApp(tk.Tk):
 
     # ---------------------------------------------------------------- style & reusable primitives
 
-    def _build_style(self) -> None:
+    def _active_palette(self) -> dict[str, str]:
+        return LIGHT_PALETTE if getattr(self, "_theme_is_light", False) else DARK_PALETTE
+
+    def _build_style(self, pal: dict[str, str] | None = None) -> None:
+        p = pal or self._active_palette()
         style = ttk.Style(self)
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
 
-        style.configure(".", background=BG, foreground=FG, fieldbackground=INPUT, bordercolor=BORDER, font=FONT_UI)
-        style.configure("TFrame", background=BG)
-        style.configure("TLabel", background=BG, foreground=FG)
+        style.configure(".", background=p["BG"], foreground=p["FG"], fieldbackground=p["INPUT"], bordercolor=p["BORDER"], font=FONT_UI)
+        style.configure("TFrame", background=p["BG"])
+        style.configure("TLabel", background=p["BG"], foreground=p["FG"])
 
         # Hidden-tab notebook so left sidebar drives navigation cleanly while preserving ttk.Notebook API
         style.layout("NavHidden.TNotebook", [("Notebook.client", {"sticky": "nswe"})])
         style.layout("NavHidden.TNotebook.Tab", [])
         style.configure(
             "NavHidden.TNotebook",
-            background=BG,
+            background=p["BG"],
             borderwidth=0,
             tabmargins=0,
-            lightcolor=BG,
-            darkcolor=BG,
-            bordercolor=BG,
+            lightcolor=p["BG"],
+            darkcolor=p["BG"],
+            bordercolor=p["BG"],
         )
 
         style.configure(
             "Treeview",
-            background=CARD,
-            fieldbackground=CARD,
-            foreground=FG,
+            background=p["CARD"],
+            fieldbackground=p["CARD"],
+            foreground=p["FG"],
             rowheight=30,
-            bordercolor=BORDER,
+            bordercolor=p["BORDER"],
             borderwidth=0,
-            lightcolor=CARD,
-            darkcolor=CARD,
+            lightcolor=p["CARD"],
+            darkcolor=p["CARD"],
             font=FONT_UI,
         )
         style.configure(
             "Treeview.Heading",
-            background=SIDEBAR_BG,
-            foreground=FG_SOFT,
+            background=p["SIDEBAR_BG"],
+            foreground=p["FG_SOFT"],
             relief="flat",
             font=FONT_SMALL_B,
             padding=(8, 7),
-            bordercolor=BORDER,
-            lightcolor=SIDEBAR_BG,
-            darkcolor=SIDEBAR_BG,
+            bordercolor=p["BORDER"],
+            lightcolor=p["SIDEBAR_BG"],
+            darkcolor=p["SIDEBAR_BG"],
         )
         style.map(
             "Treeview",
-            background=[("selected", SELECT_BG)],
-            foreground=[("selected", "#FFFFFF")],
+            background=[("selected", p["SELECT_BG"])],
+            foreground=[("selected", p["SELECT_FG"])],
         )
-        style.map("Treeview.Heading", background=[("active", INPUT)])
+        style.map("Treeview.Heading", background=[("active", p["INPUT"])])
 
         for orient in ("Vertical", "Horizontal"):
             style.configure(
                 f"{orient}.TScrollbar",
-                background=INPUT,
-                troughcolor=BG,
-                bordercolor=BG,
-                arrowcolor=MUTED,
-                lightcolor=INPUT,
-                darkcolor=INPUT,
+                background=p["INPUT"],
+                troughcolor=p["BG"],
+                bordercolor=p["BG"],
+                arrowcolor=p["MUTED"],
+                lightcolor=p["INPUT"],
+                darkcolor=p["INPUT"],
                 gripcount=0,
             )
-            style.map(f"{orient}.TScrollbar", background=[("active", BORDER_LIGHT)])
+            style.map(f"{orient}.TScrollbar", background=[("active", p["BORDER_LIGHT"])])
 
         style.configure(
             "TCombobox",
-            fieldbackground=INPUT,
-            background=INPUT,
-            foreground=FG,
-            arrowcolor=ACCENT,
-            bordercolor=BORDER,
-            lightcolor=INPUT,
-            darkcolor=INPUT,
-            selectbackground=INPUT,
-            selectforeground=FG,
+            fieldbackground=p["INPUT"],
+            background=p["INPUT"],
+            foreground=p["FG"],
+            arrowcolor=p["ACCENT"],
+            bordercolor=p["BORDER"],
+            lightcolor=p["INPUT"],
+            darkcolor=p["INPUT"],
+            selectbackground=p["INPUT"],
+            selectforeground=p["FG"],
             padding=5,
         )
         style.map(
             "TCombobox",
-            fieldbackground=[("readonly", INPUT)],
-            foreground=[("readonly", FG)],
-            selectbackground=[("readonly", INPUT)],
-            selectforeground=[("readonly", FG)],
+            fieldbackground=[("readonly", p["INPUT"])],
+            foreground=[("readonly", p["FG"])],
+            selectbackground=[("readonly", p["INPUT"])],
+            selectforeground=[("readonly", p["FG"])],
         )
-        style.configure("TPanedwindow", background=BG)
-        style.configure("Sash", sashthickness=6, background=BG, lightcolor=BORDER, darkcolor=BORDER)
+        style.configure("TPanedwindow", background=p["BG"])
+        style.configure("Sash", sashthickness=6, background=p["BG"], lightcolor=p["BORDER"], darkcolor=p["BORDER"])
         style.configure(
             "Horizontal.TProgressbar",
-            background=ACCENT,
-            troughcolor=INPUT,
-            bordercolor=BG,
-            lightcolor=ACCENT,
-            darkcolor=ACCENT,
+            background=p["ACCENT"],
+            troughcolor=p["INPUT"],
+            bordercolor=p["BG"],
+            lightcolor=p["ACCENT"],
+            darkcolor=p["ACCENT"],
         )
 
-        self.option_add("*TCombobox*Listbox.background", INPUT)
-        self.option_add("*TCombobox*Listbox.foreground", FG)
-        self.option_add("*TCombobox*Listbox.selectBackground", SELECT_BG)
-        self.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        self.option_add("*TCombobox*Listbox.background", p["INPUT"])
+        self.option_add("*TCombobox*Listbox.foreground", p["FG"])
+        self.option_add("*TCombobox*Listbox.selectBackground", p["SELECT_BG"])
+        self.option_add("*TCombobox*Listbox.selectForeground", p["SELECT_FG"])
         self.option_add("*TCombobox*Listbox.font", FONT_UI)
 
     @staticmethod
-    def _button_palette(kind: str) -> tuple[str, str, str, str, str]:
+    def _button_palette(kind: str, pal: dict[str, str] | None = None) -> tuple[str, str, str, str, str]:
+        p = pal or DARK_PALETTE
         palettes: dict[str, tuple[str, str, str, str, str]] = {
-            "neutral": (INPUT, FG, INPUT_HOVER, BORDER, BORDER_LIGHT),
-            "ghost": (CARD, FG_SOFT, CARD_ALT, BORDER, BORDER_LIGHT),
-            "primary": (PILL_ACTIVE_BG, "#FFFFFF", PRIMARY_HOVER, PILL_ACTIVE_BORDER, LAVENDER),
-            "pill_active": (PILL_ACTIVE_BG, "#FFFFFF", "#3F3475", PILL_ACTIVE_BORDER, LAVENDER),
-            "hero": (LAVENDER, LAVENDER_DARK, LAVENDER_HOVER, "#9F82F6", "#DDD0FE"),
-            "hero_active": ("#A78BFA", LAVENDER_DARK, "#C4B5FD", CYAN_BORDER, ACCENT),
-            "cyan_ghost": ("#10192E", ACCENT, "#162440", "#1E425E", ACCENT),
-            "success": (OK_BTN, "#FFFFFF", OK_BTN_HOVER, "#0E7490", ACCENT),
-            "danger": (ERR_BTN, ERR_TEXT, ERR_BTN_HOVER, "#7F2642", ERR),
-            "warn": (WARN_BTN, "#FFFFFF", WARN_BTN_HOVER, "#B45309", WARN_TEXT),
+            "neutral": (p["INPUT"], p["FG"], p["INPUT_HOVER"], p["BORDER"], p["BORDER_LIGHT"]),
+            "ghost": (p["CARD"], p["FG_SOFT"], p["CARD_ALT"], p["BORDER"], p["BORDER_LIGHT"]),
+            "primary": (p["PILL_ACTIVE_BG"], p["PRIMARY_FG"], p["PRIMARY_HOVER"], p["PILL_ACTIVE_BORDER"], p["LAVENDER"]),
+            "pill_active": (p["PILL_ACTIVE_BG"], p["PRIMARY_FG"], p["PILL_ACTIVE_HOVER"], p["PILL_ACTIVE_BORDER"], p["LAVENDER"]),
+            "hero": (p["LAVENDER"], p["LAVENDER_DARK"], p["LAVENDER_HOVER"], p["HERO_BORDER"], p["HERO_BORDER_HOVER"]),
+            "hero_active": (p["HERO_ACTIVE_BG"], p["LAVENDER_DARK"], p["HERO_ACTIVE_HOVER"], p["CYAN_BORDER"], p["ACCENT"]),
+            "cyan_ghost": (p["CYAN_GHOST_BG"], p["ACCENT"], p["CYAN_GHOST_HOVER"], p["CYAN_GHOST_BORDER"], p["ACCENT"]),
+            "success": (p["OK_BTN"], "#FFFFFF", p["OK_BTN_HOVER"], p["OK_BTN_HOVER"], p["ACCENT"]),
+            "danger": (p["ERR_BTN"], p["ERR_TEXT"] if p is DARK_PALETTE else "#FFFFFF", p["ERR_BTN_HOVER"], p["ERR"], p["ERR"]),
+            "warn": (p["WARN_BTN"], "#FFFFFF", p["WARN_BTN_HOVER"], p["WARN"], p["WARN_TEXT"]),
         }
         return palettes.get(kind, palettes["neutral"])
 
@@ -1015,8 +1032,9 @@ class NetdoctorGuiApp(tk.Tk):
                     self.activity_bar.step()
 
                 if not self._initial_loaded:
+                    pal = self._active_palette()
                     if hasattr(self, "hero_state_pill"):
-                        self.hero_state_pill.configure(text=f"{spin} ЗАГРУЗКА{dots}", fg=ACCENT, bg=INFO_BG)
+                        self.hero_state_pill.configure(text=f"{spin} ЗАГРУЗКА{dots}", fg=pal["ACCENT"], bg=pal["INFO_BG"])
                     if hasattr(self, "network_label"):
                         self.network_label.configure(text=f"Сеть: определение{dots}")
                 elif self._power_transition == "starting" and hasattr(self, "autopilot_btn"):
@@ -1025,14 +1043,15 @@ class NetdoctorGuiApp(tk.Tk):
                     self.autopilot_btn.configure(text=f"{spin} ОСТАНОВКА{dots}")
 
                 if self.last_snapshot.get("running"):
+                    pal = self._active_palette()
                     wave = 0.5 + 0.5 * math.sin(self._pulse_phase)
-                    glow_col = lerp_hex("#1B8CA3", ACCENT, wave)
+                    glow_col = lerp_hex(pal["GLOW_START"], pal["ACCENT"], wave)
                     if glow_col != getattr(self, "_last_glow_col", None):
                         self._last_glow_col = glow_col
                         if hasattr(self, "hero_state_pill"):
                             self.hero_state_pill.configure(fg=glow_col)
                         if hasattr(self, "_home_zapret_card"):
-                            self._home_zapret_card.configure(highlightbackground=lerp_hex("#1B5A70", CYAN_BORDER, wave))
+                            self._home_zapret_card.configure(highlightbackground=lerp_hex(pal["CARD_GLOW_START"], pal["CYAN_BORDER"], wave))
                         for key, (canvas, oval, _lbl) in self.leds.items():
                             running = bool(((self.last_snapshot.get("processes") or {}).get(key) or {}).get("running"))
                             if running:
@@ -1062,7 +1081,7 @@ class NetdoctorGuiApp(tk.Tk):
         radius: int | None = None,
         tooltip: str | None = None,
     ) -> RoundedButton:
-        pal = self._button_palette(kind)
+        pal = self._button_palette(kind, self._active_palette())
         if radius is None:
             radius = 12 if kind in ("hero", "hero_active") else (11 if kind in ("pill_active", "primary") else 9)
         btn = RoundedButton(
@@ -1076,6 +1095,7 @@ class NetdoctorGuiApp(tk.Tk):
             pady=pady,
             radius=radius,
         )
+        btn._netdoc_kind = kind  # type: ignore[attr-defined]
         if tooltip:
             self.attach_tooltip(btn, tooltip)
         return btn
@@ -1112,10 +1132,11 @@ class NetdoctorGuiApp(tk.Tk):
                 self.attach_tooltip(w, tooltip)
         return row
 
-    @classmethod
-    def _restyle_button(cls, btn: Any, text: str, kind: str) -> None:
-        bg, fg, hover, border, border_hover = cls._button_palette(kind)
-        btn._netdoc_palette = (bg, fg, hover, border, border_hover)  # type: ignore[attr-defined]
+    def _restyle_button(self, btn: Any, text: str, kind: str) -> None:
+        pal_dict = self._active_palette() if hasattr(self, "_theme_is_light") else DARK_PALETTE
+        bg, fg, hover, border, border_hover = self._button_palette(kind, pal_dict)
+        btn._netdoc_kind = kind
+        btn._netdoc_palette = (bg, fg, hover, border, border_hover)
         btn.configure(
             text=text,
             bg=bg,
@@ -1156,7 +1177,7 @@ class NetdoctorGuiApp(tk.Tk):
             padx=10,
             pady=8,
             selectbackground=SELECT_BG,
-            selectforeground="#FFFFFF",
+            selectforeground=DARK_PALETTE["SELECT_FG"],
             state="disabled",
         )
 
@@ -1638,10 +1659,15 @@ class NetdoctorGuiApp(tk.Tk):
                 self._expert_settings_frame.pack_forget()
 
         if persist and hasattr(self.backend, "set_expert_mode"):
-            try:
-                self.backend.set_expert_mode(self._expert_mode)
-            except Exception:
-                pass
+            val = self._expert_mode
+
+            def _save_expert() -> None:
+                try:
+                    self.backend.set_expert_mode(val)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_save_expert, name="gui-expert-save", daemon=True).start()
         self._sync_sidebar_selection()
 
     def _select_tab(self, tab: ttk.Frame) -> None:
@@ -1666,13 +1692,14 @@ class NetdoctorGuiApp(tk.Tk):
                     cur = cur.master  # type: ignore[assignment]
             except tk.TclError:
                 pass
-        bg = CARD if entering else SIDEBAR_BG
-        fg = FG if entering else FG_SOFT
+        pal = self._active_palette()
+        bg = pal["CARD"] if entering else pal["SIDEBAR_BG"]
+        fg = pal["FG"] if entering else pal["FG_SOFT"]
         try:
             row.configure(bg=bg)
             indicator.configure(bg=bg)
             icon_lbl.master.configure(bg=bg)
-            icon_lbl.configure(bg=bg, fg=ACCENT if entering else MUTED)
+            icon_lbl.configure(bg=bg, fg=pal["ACCENT"] if entering else pal["MUTED"])
             text_lbl.configure(bg=bg, fg=fg)
             if not badge_lbl.cget("text"):
                 badge_lbl.configure(bg=bg)
@@ -1680,23 +1707,24 @@ class NetdoctorGuiApp(tk.Tk):
             pass
 
     def _sync_sidebar_selection(self) -> None:
+        pal = self._active_palette()
         try:
             active_key = str(self.notebook.select())
         except tk.TclError:
             active_key = ""
         for tab_key, (row, indicator, icon_lbl, text_lbl, badge_lbl) in self._nav_items.items():
             active = tab_key == active_key
-            bg = PILL_ACTIVE_BG if active else SIDEBAR_BG
+            bg = pal["PILL_ACTIVE_BG"] if active else pal["SIDEBAR_BG"]
             try:
                 row.configure(bg=bg)
-                indicator.configure(bg=ACCENT if active else bg)
+                indicator.configure(bg=pal["ACCENT"] if active else bg)
                 icon_lbl.master.configure(bg=bg)
-                icon_lbl.configure(bg=bg, fg=ACCENT if active else MUTED)
-                text_lbl.configure(bg=bg, fg=FG if active else FG_SOFT, font=FONT_UI_B if active else FONT_UI)
+                icon_lbl.configure(bg=bg, fg=pal["ACCENT"] if active else pal["MUTED"])
+                text_lbl.configure(bg=bg, fg=pal["FG"] if active else pal["FG_SOFT"], font=FONT_UI_B if active else FONT_UI)
                 has_badge = bool(badge_lbl.cget("text"))
                 badge_lbl.configure(
-                    bg=INFO_BG if (active and has_badge) else (INPUT if has_badge else bg),
-                    fg=ACCENT if active else MUTED,
+                    bg=pal["INFO_BG"] if (active and has_badge) else (pal["INPUT"] if has_badge else bg),
+                    fg=pal["ACCENT"] if active else pal["MUTED"],
                 )
             except tk.TclError:
                 pass
@@ -2411,8 +2439,6 @@ class NetdoctorGuiApp(tk.Tk):
         if "active_preset_id" in snap:
             self.active_preset_id = str(snap.get("active_preset_id") or "auto")
             self.active_preset_name = str(snap.get("active_preset_name") or "Авто-оркестратор (подбор по доменам)")
-            self.base_preset_id = str(snap.get("base_preset_id") or "")
-            self.base_preset_name = str(snap.get("base_preset_name") or "")
             self._sync_active_preset_indicators()
         if "zapret_presets_count" in snap:
             self._update_nav_badge(self.tab_presets, str(snap.get("zapret_presets_count") or 0))
@@ -2701,6 +2727,13 @@ class NetdoctorGuiApp(tk.Tk):
         if "orchestrators" in snap and isinstance(snap["orchestrators"], dict):
             self.update_layer_cards(snap["orchestrators"])
 
+        if isinstance(snap.get("vpn_sub_auto_update"), dict) and hasattr(self, "vpn_sub_auto_var"):
+            sau = snap["vpn_sub_auto_update"]
+            self.vpn_sub_auto_var.set(bool(sau.get("enabled", True)))
+            hrs = int(round(float(sau.get("interval_hours") or 6)))
+            if hasattr(self, "vpn_sub_interval_var"):
+                self.vpn_sub_interval_var.set(f"{hrs} ч")
+
         if isinstance(snap.get("vpn_policy"), dict):
             self._vpn_policy = dict(snap["vpn_policy"])
             self._sync_vpn_mode_combo()
@@ -2721,16 +2754,10 @@ class NetdoctorGuiApp(tk.Tk):
             )
         else:
             self.home_preset_mode_pill.configure(text="● Авто-оркестратор", bg=INFO_BG, fg=ACCENT)
-            if self.base_preset_name:
-                self.presets_active_lbl.configure(
-                    text=f"Активный режим: Автоподбор (база: {self.base_preset_name})",
-                    fg=ACCENT,
-                )
-            else:
-                self.presets_active_lbl.configure(
-                    text="Активный режим: Авто-оркестратор (подбор по доменам)",
-                    fg=ACCENT,
-                )
+            self.presets_active_lbl.configure(
+                text="Активный режим: Авто-оркестратор (подбор по доменам)",
+                fg=ACCENT,
+            )
         if self.active_preset_id in self._home_preset_id_to_label:
             self._preset_cb_syncing = True
             try:
@@ -3370,14 +3397,23 @@ class NetdoctorGuiApp(tk.Tk):
             return
         proc_name = str(self.selected_conn.get("process") or "").strip()
         if proc_name:
+            matched_b_id: str | None = None
             try:
-                from netdoctor.core.bundles import load_bundles, match_process_to_bundle
+                cached_bundles = (self.last_snapshot.get("bundles") if isinstance(self.last_snapshot, dict) else None) or []
+                p_low = Path(proc_name.replace("\\", "/")).name.lower()
+                for b in cached_bundles:
+                    if any(Path(str(p).replace("\\", "/")).name.lower() == p_low for p in (b.get("processes") or ())):
+                        matched_b_id = str(b.get("id") or "").strip() or None
+                        break
+                if matched_b_id is None and not cached_bundles:
+                    from netdoctor.core.bundles import load_bundles, match_process_to_bundle
 
-                matched_b = match_process_to_bundle(proc_name, load_bundles())
+                    matched_obj = match_process_to_bundle(proc_name, load_bundles())
+                    matched_b_id = matched_obj.id if matched_obj is not None else None
             except Exception:  # noqa: BLE001
-                matched_b = None
-            if matched_b is not None:
-                self.on_find_best_bypass_bundle(matched_b.id, allow_downshift=False)
+                matched_b_id = None
+            if matched_b_id is not None:
+                self.on_find_best_bypass_bundle(matched_b_id, allow_downshift=False)
                 return
 
         domain = str(self.selected_conn.get("domain") or "")
@@ -3550,6 +3586,7 @@ class NetdoctorGuiApp(tk.Tk):
 
             cb_state = str(node.get("cb_state") or "closed")
             proto_ok = node.get("protocol_ok", True)
+            last_err = str(node.get("last_error") or node.get("probe_result") or "").strip()
             if is_ph:
                 health_txt = "ℹ Служебный (не сервер)"
                 row_tag = "muted"
@@ -3557,13 +3594,22 @@ class NetdoctorGuiApp(tk.Tk):
                 health_txt = "⏸ Отключён"
                 row_tag = "muted"
             elif cb_state == "open":
-                health_txt = "🔴 Карантин (block)" if not proto_ok else "🔴 Карантин"
+                if "x509" in last_err.lower() or "cert" in last_err.lower():
+                    short_err = last_err[:42] + ("…" if len(last_err) > 42 else "")
+                    health_txt = f"🔴 {short_err}"
+                elif not proto_ok:
+                    health_txt = "🔴 Карантин (block)"
+                elif "timeout" in last_err.lower():
+                    health_txt = "🔴 Карантин (таймаут)"
+                else:
+                    health_txt = "🔴 Карантин"
                 row_tag = "bad"
             elif cb_state == "half_open":
                 health_txt = "🟡 Проверка восстановления"
                 row_tag = "warn"
             elif node.get("alive") is False:
-                health_txt = "🟠 Сбой (недоступен)"
+                short_err = last_err[:28] if last_err and last_err != "ok" else "недоступен"
+                health_txt = f"🟠 Сбой ({short_err})"
                 row_tag = "warn"
             elif node.get("alive"):
                 health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
@@ -3600,8 +3646,18 @@ class NetdoctorGuiApp(tk.Tk):
         active_lbl = f" • Активен: {active_vpn_node}" if active_vpn_node else ""
         alive_lbl = f", доступных: {alive_cnt}" if alive_cnt else ""
         ph_lbl = f", служебных: {ph_cnt}" if ph_cnt else ""
+        sub_lbl = ""
+        subs_meta = (self.last_snapshot or {}).get("subscriptions_meta") or []
+        if subs_meta:
+            s0 = subs_meta[0]
+            upd = format_updated(s0.get("updated_at") or "")
+            st_s = str(s0.get("last_status") or "").strip()
+            if st_s.startswith("error:"):
+                sub_lbl = f" • Подписка: ошибка ({upd})"
+            elif upd and upd != "—":
+                sub_lbl = f" • Подписка: {upd}"
         self._vpn_summary_lbl.configure(
-            text=f"Режим: {mode_lbl}{active_lbl} • Серверов: {real_cnt}{alive_lbl}{ph_lbl}"
+            text=f"Режим: {mode_lbl}{active_lbl} • Серверов: {real_cnt}{alive_lbl}{ph_lbl}{sub_lbl}"
         )
         self._sync_vpn_mode_combo()
         self._update_nav_badge(self.tab_vpn, str(len(nodes)))
@@ -3840,11 +3896,14 @@ class NetdoctorGuiApp(tk.Tk):
         else:
             self.set_status("Часть компонентов повреждена или отсутствует", WARN_TEXT)
 
-    def _ensure_deps_on_startup(self) -> None:
+    def _deps_missing_or_outdated(self) -> bool:
         manifest = self.backend.bin_dir / "manifest.json"
         has_outdated = hasattr(self.backend, "has_outdated_pinned_bins") and self.backend.has_outdated_pinned_bins()
         has_missing_py = bool(find_missing_python_deps())
-        if self.backend.has_core_binaries() and manifest.is_file() and not has_outdated and not has_missing_py:
+        return not (self.backend.has_core_binaries() and manifest.is_file() and not has_outdated and not has_missing_py)
+
+    def _ensure_deps_on_startup(self) -> None:
+        if not self._deps_missing_or_outdated():
             return
 
         def done(res: dict[str, Any]) -> None:
@@ -3852,6 +3911,26 @@ class NetdoctorGuiApp(tk.Tk):
             self._format_deps_status(res)
 
         self.run_bg("Автодокачка компонентов", self.backend.ensure_deps, done)
+
+    def _ensure_deps_on_startup_async(self) -> None:
+        def _worker() -> None:
+            try:
+                needed = self._deps_missing_or_outdated()
+            except Exception:  # noqa: BLE001
+                needed = False
+            if not needed or self._closed or self._exiting:
+                return
+
+            def _trigger() -> None:
+                def done(res: dict[str, Any]) -> None:
+                    self.log_console("Автодокачка компонентов:\n" + dumps_pretty(res))
+                    self._format_deps_status(res)
+
+                self.run_bg("Автодокачка компонентов", self.backend.ensure_deps, done)
+
+            self._post(_trigger)
+
+        threading.Thread(target=_worker, name="gui-deps-check", daemon=True).start()
 
     def _apply_update_check_result(self, info: dict[str, Any], *, silent: bool = False) -> None:
         self._last_update_info = dict(info or {})
@@ -3972,6 +4051,7 @@ class NetdoctorGuiApp(tk.Tk):
             "Обновление netdoctor",
             lambda: self.backend.apply_update(
                 download_url=info.get("download_url") or None,
+                expected_sha256=info.get("expected_sha256") or None,
                 target_version=latest or None,
             ),
             done,
@@ -4355,6 +4435,31 @@ class NetdoctorGuiApp(tk.Tk):
 
         threading.Thread(target=runner, name="gui-autostart-chk", daemon=True).start()
 
+    def _maybe_auto_start_protection_async(self) -> None:
+        if self._closed or self._exiting or not _is_admin():
+            return
+
+        def _worker() -> None:
+            try:
+                should_start = self._auto_start_stack or (
+                    hasattr(self.backend, "get_auto_start_protection") and self.backend.get_auto_start_protection()
+                )
+                if not should_start:
+                    return
+                if hasattr(self.backend, "_collect_processes_state"):
+                    procs = self.backend._collect_processes_state()
+                    if bool((procs.get("winws2") or {}).get("running")) or (
+                        bool((procs.get("winws2-tcp") or {}).get("running"))
+                        and bool((procs.get("winws2-udp") or {}).get("running"))
+                    ):
+                        return
+            except Exception:  # noqa: BLE001
+                return
+            if not self._closed and not self._exiting:
+                self._post(self.on_start)
+
+        threading.Thread(target=_worker, name="gui-autostart-chk-run", daemon=True).start()
+
     def _maybe_auto_start_protection(self) -> None:
         if self._closed or self._exiting or not _is_admin():
             return
@@ -4559,8 +4664,6 @@ class NetdoctorGuiApp(tk.Tk):
         def done(data: dict[str, Any]) -> None:
             self.active_preset_id = str(data.get("active_preset_id") or "auto")
             self.active_preset_name = str(data.get("active_preset_name") or "Авто-оркестратор (подбор по доменам)")
-            self.base_preset_id = str(data.get("base_preset_id") or "")
-            self.base_preset_name = str(data.get("base_preset_name") or "")
             self.populate_presets_table(list(data.get("presets") or []))
             self._sync_active_preset_indicators()
 
@@ -4636,15 +4739,11 @@ class NetdoctorGuiApp(tk.Tk):
                 continue
             new_map[pid] = p
             is_active = pid == self.active_preset_id
-            is_base = (not is_active) and bool(self.base_preset_id) and pid == self.base_preset_id
             is_user = not bool(p.get("builtin", True))
             src = "Мой рабочий" if is_user else ("ZDY .bat" if p.get("source") == "builtin_zdy" else "Zapret2")
             if is_active:
                 status_txt = "🔒 АКТИВЕН"
                 tag = "active"
-            elif is_base:
-                status_txt = "⚙ База (Авто)"
-                tag = "featured"
             elif is_user:
                 status_txt = "★ Рабочий" if p.get("is_working") else "Пользователь"
                 tag = "user"
@@ -4712,30 +4811,6 @@ class NetdoctorGuiApp(tk.Tk):
             self.set_status("Выберите пресет в списке выше", WARN_TEXT)
             return
         self.on_select_zapret_preset(str(self.selected_preset["id"]))
-
-    def on_set_base_selected_preset(self) -> None:
-        if not self.selected_preset:
-            self.set_status("Выберите пресет в списке выше", WARN_TEXT)
-            return
-        pid = str(self.selected_preset["id"])
-
-        def done(res: dict[str, Any]) -> None:
-            self.active_preset_id = str(res.get("active_preset_id") or "auto")
-            self.active_preset_name = str(res.get("active_preset_name") or "Авто-оркестратор (подбор по доменам)")
-            self.base_preset_id = str(res.get("base_preset_id") or "")
-            self.base_preset_name = str(res.get("base_preset_name") or "")
-            self._sync_active_preset_indicators()
-            self.populate_presets_table()
-            self.log_console(f"Установлен базовый пресет для Авто-оркестратора: {self.base_preset_name}")
-            if res.get("requires_admin"):
-                msg = str(res.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
-                self.log_console(f"[WARN] {msg}")
-                self.set_status(msg, WARN_TEXT)
-            else:
-                self.set_status(f"Автоподбор + база: {self.base_preset_name}", OK_TEXT)
-            self._after_change()
-
-        self.run_bg(f"Базовый пресет ({pid})", lambda: self.backend.set_base_zapret_preset(pid), done)
 
     def on_load_selected_preset_to_editor(self) -> None:
         if not self.selected_preset:
@@ -4970,33 +5045,38 @@ class NetdoctorGuiApp(tk.Tk):
 
     def on_connect_telegram_proxy(self) -> None:
         """Open tg://proxy?... link to bind Telegram Desktop to local tg-ws-proxy in 1 click and copy backup."""
+        def _finish(info: dict[str, Any]) -> None:
+            url = str(info["url"])
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(url)
+            except tk.TclError:
+                pass
+            opened = False
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                try:
+                    os.startfile(url)  # type: ignore[attr-defined]
+                    opened = True
+                except OSError:
+                    opened = False
+            if not opened:
+                try:
+                    opened = bool(webbrowser.open(url))
+                except Exception:  # noqa: BLE001
+                    opened = False
+            state = "открыто в Telegram Desktop" if opened else "ссылка скопирована в буфер"
+            safe_url = re.sub(r"([?&]secret=)[^&\s]+", r"\1***", url)
+            self.log_console(f"Telegram MTProto прокси (127.0.0.1:{info['port']}): {state} ({safe_url})")
+            self.set_status(
+                f"Telegram прокси {state} (127.0.0.1:{info['port']})",
+                OK_TEXT if info.get("running") else WARN_TEXT,
+            )
+
         cached_tg = self.last_snapshot.get("telegram_proxy") if isinstance(self.last_snapshot, dict) else None
-        info = cached_tg if isinstance(cached_tg, dict) and cached_tg.get("url") else self.backend.get_telegram_proxy_info()
-        url = str(info["url"])
-        try:
-            self.clipboard_clear()
-            self.clipboard_append(url)
-        except tk.TclError:
-            pass
-        opened = False
-        if sys.platform == "win32" and hasattr(os, "startfile"):
-            try:
-                os.startfile(url)  # type: ignore[attr-defined]
-                opened = True
-            except OSError:
-                opened = False
-        if not opened:
-            try:
-                opened = bool(webbrowser.open(url))
-            except Exception:  # noqa: BLE001
-                opened = False
-        state = "открыто в Telegram Desktop" if opened else "ссылка скопирована в буфер"
-        safe_url = re.sub(r"([?&]secret=)[^&\s]+", r"\1***", url)
-        self.log_console(f"Telegram MTProto прокси (127.0.0.1:{info['port']}): {state} ({safe_url})")
-        self.set_status(
-            f"Telegram прокси {state} (127.0.0.1:{info['port']})",
-            OK_TEXT if info.get("running") else WARN_TEXT,
-        )
+        if isinstance(cached_tg, dict) and cached_tg.get("url"):
+            _finish(cached_tg)
+            return
+        self.run_bg("Подключение Telegram прокси", self.backend.get_telegram_proxy_info, _finish)
 
     def on_toggle_dpi_only(self) -> None:
         dpi_only = bool(self.dpi_only_var.get())
@@ -5088,7 +5168,10 @@ class NetdoctorGuiApp(tk.Tk):
             target = cmap.get(raw) or cmap.get(raw.lstrip("● ").lower()) or raw.lstrip("● ").strip()
             allow_downshift = True
             try:
-                cur_bundles = (self.backend.get_bundles_status() or {}).get("bundles") or []
+                last_snap = getattr(self, "last_snapshot", None)
+                cur_bundles = (last_snap.get("bundles") if isinstance(last_snap, dict) else None) or []
+                if not cur_bundles:
+                    cur_bundles = (self.backend.get_bundles_status() or {}).get("bundles") or []
                 t_low = target.lower()
                 matched_b = next(
                     (
@@ -5144,13 +5227,14 @@ class NetdoctorGuiApp(tk.Tk):
         is_explicit_bundle = False
         if raw_target and not low_target.endswith(".exe") and "\\" not in raw_target and "/" not in raw_target:
             try:
-                if hasattr(self.backend, "get_bundles_status"):
-                    raw_status = self.backend.get_bundles_status()
-                    cur_bundles = (raw_status.get("bundles") if isinstance(raw_status, dict) else raw_status) or []
-                elif hasattr(self.backend, "list_bundles"):
-                    cur_bundles = self.backend.list_bundles() or []
-                else:
-                    cur_bundles = []
+                last_snap = getattr(self, "last_snapshot", None)
+                cur_bundles = (last_snap.get("bundles") if isinstance(last_snap, dict) else None) or []
+                if not cur_bundles:
+                    if hasattr(self.backend, "get_bundles_status"):
+                        raw_status = self.backend.get_bundles_status()
+                        cur_bundles = (raw_status.get("bundles") if isinstance(raw_status, dict) else raw_status) or []
+                    elif hasattr(self.backend, "list_bundles"):
+                        cur_bundles = self.backend.list_bundles() or []
                 is_explicit_bundle = any(
                     str(b.get("id") or "").strip().lower() == low_target for b in cur_bundles
                 )
@@ -5217,43 +5301,147 @@ class NetdoctorGuiApp(tk.Tk):
             ACCENT if self._expert_mode else FG_SOFT,
         )
 
-    def on_toggle_theme(self) -> None:
+    def on_toggle_theme(self, *, persist: bool = True) -> None:
+        from netdoctor.ui.widgets import ActivityBar, AnimatedToggle, LiveSparklineCanvas, RoundedButton, RoundedCard
+
         want_light = hasattr(self, "theme_mode_var") and self.theme_mode_var.get() == "Светлая"
         prev_is_light = bool(getattr(self, "_theme_is_light", False))
         if want_light == prev_is_light:
-            self.set_status(f"Тема переключена: {'Светлая' if want_light else 'Тёмная'}", OK_TEXT)
+            if persist:
+                self.set_status(f"Тема переключена: {'Светлая' if want_light else 'Тёмная'}", self._active_palette()["OK_TEXT"])
             return
         prev_pal = LIGHT_PALETTE if prev_is_light else DARK_PALETTE
         pal = LIGHT_PALETTE if want_light else DARK_PALETTE
-        bg_keys = ("BG", "SIDEBAR_BG", "HEADER_BG", "CARD", "CARD_ALT", "CARD_ACTIVE", "INFO_BG", "INPUT", "BORDER")
-        fg_keys = ("FG", "FG_SOFT", "MUTED", "DIM")
+        bg_keys = (
+            "BG",
+            "SIDEBAR_BG",
+            "HEADER_BG",
+            "CARD",
+            "CARD_ALT",
+            "CARD_ACTIVE",
+            "INFO_BG",
+            "INPUT",
+            "INPUT_HOVER",
+            "BORDER",
+            "BORDER_LIGHT",
+            "PILL_ACTIVE_BG",
+            "SELECT_BG",
+            "OK_BG",
+            "WARN_BG",
+            "ERR_BG",
+            "PURPLE_BG",
+        )
+        fg_keys = ("FG", "FG_SOFT", "MUTED", "DIM", "ACCENT", "OK_TEXT", "WARN_TEXT", "ERR_TEXT", "PURPLE", "LAVENDER")
         # Map from previous palette -> target palette so Dark->Light->Dark round-trips cleanly
-        bg_map = {prev_pal[k].lower(): pal[k] for k in bg_keys}
-        fg_map = {prev_pal[k].lower(): pal[k] for k in fg_keys}
+        bg_map = {prev_pal[k].lower(): pal[k] for k in bg_keys if k in prev_pal and k in pal}
+        fg_map = {prev_pal[k].lower(): pal[k] for k in fg_keys if k in prev_pal and k in pal}
 
-        def _repaint(widget: tk.Misc) -> None:
-            try:
-                cur_bg = str(widget.cget("bg")).lower()
-                if cur_bg in bg_map:
-                    widget.configure(bg=bg_map[cur_bg])
-            except tk.TclError:
-                pass
-            try:
-                cur_fg = str(widget.cget("fg")).lower()
-                if cur_fg in fg_map:
-                    widget.configure(fg=fg_map[cur_fg])
-            except tk.TclError:
-                pass
+        def _repaint(widget: tk.Misc, parent_bg: str = pal["BG"]) -> None:
+            cur_parent_bg = parent_bg
+            if isinstance(widget, RoundedButton):
+                kind = getattr(widget, "_netdoc_kind", "neutral")
+                widget.apply_theme(pal, button_palette=self._button_palette(kind, pal), parent_bg=parent_bg)
+            elif isinstance(widget, (AnimatedToggle, ActivityBar, LiveSparklineCanvas)):
+                widget.apply_theme(pal, parent_bg=parent_bg)
+            elif isinstance(widget, RoundedCard):
+                widget.apply_theme(pal, outer_bg=parent_bg)
+                cur_parent_bg = pal["CARD"]
+            else:
+                try:
+                    cur_bg = str(widget.cget("bg")).lower()
+                    if cur_bg in bg_map:
+                        widget.configure(bg=bg_map[cur_bg])
+                        cur_parent_bg = bg_map[cur_bg]
+                    elif cur_bg:
+                        cur_parent_bg = str(widget.cget("bg"))
+                except tk.TclError:
+                    pass
+                try:
+                    cur_fg = str(widget.cget("fg")).lower()
+                    if cur_fg in fg_map:
+                        widget.configure(fg=fg_map[cur_fg])
+                except tk.TclError:
+                    pass
+                for opt, p_key in (("highlightbackground", "BORDER"), ("insertbackground", "ACCENT"), ("selectbackground", "SELECT_BG"), ("selectforeground", "SELECT_FG")):
+                    try:
+                        val = str(widget.cget(opt)).lower()
+                        if opt == "highlightbackground" and val in bg_map:
+                            widget.configure(**{opt: bg_map[val]})
+                        elif val in fg_map or val in bg_map or opt in ("selectbackground", "selectforeground", "insertbackground"):
+                            widget.configure(**{opt: pal[p_key]})
+                    except tk.TclError:
+                        pass
             for ch in widget.winfo_children():
-                _repaint(ch)
+                _repaint(ch, cur_parent_bg)
 
+        self._theme_is_light = want_light
         try:
+            self._build_style(pal)
             self.configure(bg=pal["BG"])
-            _repaint(self)
+            _repaint(self, pal["BG"])
         except tk.TclError:
             pass
-        self._theme_is_light = want_light
-        self.set_status(f"Тема переключена: {'Светлая' if want_light else 'Тёмная'}", OK_TEXT)
+
+        # Refresh Treeview / Text / Menu tags
+        try:
+            if hasattr(self, "domain_tree"):
+                self.domain_tree.tag_configure("dpi", foreground=pal["ACCENT"])
+                self.domain_tree.tag_configure("vpn", foreground=pal["WARN_TEXT"])
+                self.domain_tree.tag_configure("dns", foreground=pal["PURPLE"])
+                self.domain_tree.tag_configure("direct", foreground=pal["OK_TEXT"])
+                self.domain_tree.tag_configure("other", foreground=pal["FG"])
+                self.domain_tree.tag_configure("degraded", foreground=pal["ERR_TEXT"])
+                self.domain_tree.tag_configure("expired", foreground=pal["MUTED"])
+            if hasattr(self, "conn_tree"):
+                self.conn_tree.tag_configure("protected", foreground=pal["ACCENT"])
+                self.conn_tree.tag_configure("needs_fix", foreground=pal["ERR_TEXT"])
+                self.conn_tree.tag_configure("direct", foreground=pal["MUTED"])
+            if hasattr(self, "presets_tree"):
+                self.presets_tree.tag_configure("active", foreground=pal["OK_TEXT"])
+                self.presets_tree.tag_configure("user", foreground=pal["ACCENT"])
+                self.presets_tree.tag_configure("featured", foreground=pal["WARN_TEXT"])
+                self.presets_tree.tag_configure("builtin", foreground=pal["FG_SOFT"])
+            if hasattr(self, "vpn_tree"):
+                self.vpn_tree.tag_configure("ok", foreground=pal["OK_TEXT"])
+                self.vpn_tree.tag_configure("warn", foreground=pal["WARN_TEXT"])
+                self.vpn_tree.tag_configure("bad", foreground=pal["ERR_TEXT"])
+                self.vpn_tree.tag_configure("muted", foreground=pal["MUTED"])
+            if hasattr(self, "realtime_feed"):
+                self.realtime_feed.tag_configure("ok", foreground=pal["OK_TEXT"])
+                self.realtime_feed.tag_configure("muted", foreground=pal["MUTED"])
+            if hasattr(self, "inspector"):
+                self.inspector.tag_configure("h", foreground=pal["ACCENT"])
+                self.inspector.tag_configure("ok", foreground=pal["OK_TEXT"])
+                self.inspector.tag_configure("bad", foreground=pal["ERR_TEXT"])
+                self.inspector.tag_configure("muted", foreground=pal["MUTED"])
+                self.inspector.tag_configure("warn", foreground=pal["WARN_TEXT"])
+                self.inspector.tag_configure("args", foreground=pal["ARGS_TEXT"])
+            for menu_attr in ("_domain_menu", "_conn_menu"):
+                menu_w = getattr(self, menu_attr, None)
+                if menu_w is not None:
+                    menu_w.configure(
+                        bg=pal["CARD_ALT"],
+                        fg=pal["FG"],
+                        activebackground=pal["SELECT_BG"],
+                        activeforeground=pal["SELECT_FG"],
+                    )
+        except tk.TclError:
+            pass
+
+        self._sync_sidebar_selection()
+        self._set_win32_dark_titlebar(not want_light)
+        if persist and hasattr(self.backend, "set_ui_theme"):
+            theme_name = "light" if want_light else "dark"
+
+            def _save_theme() -> None:
+                try:
+                    self.backend.set_ui_theme(theme_name)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_save_theme, name="gui-theme-save", daemon=True).start()
+        if persist:
+            self.set_status(f"Тема переключена: {'Светлая' if want_light else 'Тёмная'}", pal["OK_TEXT"])
 
     def on_run_first_calibration(self) -> None:
         # Capture Tk StringVar on main thread before spawning worker
@@ -5320,8 +5508,13 @@ class NetdoctorGuiApp(tk.Tk):
         self.run_bg("Удаление профиля", lambda: self.backend.remove_custom_bundle(bundle_id), done)
 
     def on_dismiss_bundle_alert(self, key: str) -> None:
-        self.backend.dismiss_bundle_alert(key)
-        self.refresh_async()
+        def _worker() -> None:
+            try:
+                self.backend.dismiss_bundle_alert(key)
+            finally:
+                self._post(self.refresh_async)
+
+        threading.Thread(target=_worker, name="gui-dismiss-alert", daemon=True).start()
 
     def on_set_telegram_mode(self, mode: str) -> None:
         sync_telegram_mode_ui(self, mode)
@@ -5343,6 +5536,26 @@ class NetdoctorGuiApp(tk.Tk):
         if hasattr(self, "telegram_mode_var") and self.telegram_mode_var.get() == target_mode:
             return
         self.on_set_telegram_mode(target_mode)
+
+    def on_vpn_sub_auto_update_changed(self) -> None:
+        if not hasattr(self, "vpn_sub_auto_var") or not hasattr(self, "vpn_sub_interval_var"):
+            return
+        enabled = bool(self.vpn_sub_auto_var.get())
+        raw_h = str(self.vpn_sub_interval_var.get() or "6").split()[0]
+        try:
+            hours = float(raw_h)
+        except ValueError:
+            hours = 6.0
+
+        def _done(_res: dict[str, Any]) -> None:
+            st = "вкл" if enabled else "выкл"
+            self.set_status(f"Автообновление подписок: {st} ({int(hours)} ч)", OK_TEXT)
+
+        self.run_bg(
+            "Настройка автообновления подписок",
+            lambda: self.backend.set_vpn_sub_auto_update_settings(enabled, hours),
+            _done,
+        )
 
 
 # --------------------------------------------------------------------------------------

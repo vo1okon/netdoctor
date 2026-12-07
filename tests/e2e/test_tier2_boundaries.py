@@ -306,10 +306,10 @@ def test_t2_f3_01_unresolvable_hostname_omitted_from_exclude_vpn_ips(
 def test_t2_f3_02_winws2_16kb_config_file_limit_safety(
     e2e_workspace: E2EWorkspace, bin_dir: Path, run_netdoctor
 ) -> None:
-    from netdoctor.config_gen import generate_winws2_config
+    from netdoctor.config_gen import build_winws2_launch_cmd, generate_winws2_tcp_config
     from netdoctor.models import Strategy
 
-    # Construct 30 distinct strategy profiles to stress winws2 args length beyond 16 KB if packed in one preset
+    # Construct 35 distinct strategy profiles to stress winws2 args length beyond 16 KB if packed in one preset
     strategies = {
         f"strat_{i:02d}": Strategy(
             id=f"strat_{i:02d}",
@@ -330,10 +330,11 @@ def test_t2_f3_02_winws2_16kb_config_file_limit_safety(
         )
         for i in range(35)
     ]
-    args, _ = generate_winws2_config(
+    args, _, _ = generate_winws2_tcp_config(
         decisions=decisions,
         strategies=strategies,
         lists_dir=e2e_workspace.lists_dir,
+        configs_dir=e2e_workspace.configs_dir,
         vpn_server_ips=["203.0.113.10"],
     )
     preset_bytes = ("\n".join(args) + "\n").encode("utf-8")
@@ -345,6 +346,7 @@ def test_t2_f3_02_winws2_16kb_config_file_limit_safety(
         )
     else:
         assert len(preset_bytes) < e2e_support.MAX_WINWS2_CONFIG_FILE_BYTES
+    assert callable(build_winws2_launch_cmd)
 
 
 def test_t2_f3_03_empty_db_apply_produces_valid_fallback_configs(
@@ -441,20 +443,23 @@ def test_t2_f3_05_winws2_preset_all_file_tokens_resolve(
 def test_t2_f3_06_duplicate_domains_and_ipv6_vpn_deduplicated_and_valid(
     e2e_workspace: E2EWorkspace, bin_dir: Path, run_netdoctor
 ) -> None:
-    from netdoctor.config_gen import generate_winws2_config
+    from netdoctor.config_gen import generate_winws2_tcp_config
 
     strategies = {s.id: s for s in DEFAULT_STRATEGIES}
     decisions = [
         Decision(network_key="k", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
         Decision(network_key="k", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
     ]
-    _args, hostlists = generate_winws2_config(
+    _args, palette_idx, routes = generate_winws2_tcp_config(
         decisions=decisions,
         strategies=strategies,
         lists_dir=e2e_workspace.lists_dir,
+        configs_dir=e2e_workspace.configs_dir,
         vpn_server_ips=["2001:db8::1", "2001:db8::1"],
     )
-    assert hostlists["tls_multisplit_pos2.txt"] == ["discord.com"]
+    assert routes["discord.com"] == palette_idx["tls_multisplit_pos2"]
+    tsv_lines = [l for l in (e2e_workspace.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8").splitlines() if l.startswith("discord.com\t")]
+    assert len(tsv_lines) == 1
 
     _seed_db(e2e_workspace.db_path, domains=["discord.com"], vpn_servers=["2001:db8::1"])
     res = run_netdoctor(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -26,7 +25,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 8
+CURRENT_DB_VERSION = 9
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -78,6 +77,8 @@ _PRESERVED_FUNCTIONAL_DOMAINS: frozenset[str] = frozenset(
         "chat.openai.com",
         "api.anthropic.com",
         "gemini.google.com",
+        "gemini.gstatic.com",
+        "fonts.gstatic.com",
         "aistudio.google.com",
         "copilot.microsoft.com",
         "steamcontent.com",
@@ -173,12 +174,27 @@ def resolve_probe_host(
 
 _INITIALIZED_DB_SIGNATURES: dict[str, tuple[int, int, int, int, int]] = {}
 _INIT_DB_LOCK = threading.Lock()
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_db_lock(resolved_key: str) -> threading.RLock:
+    """Return a shared re-entrant lock per resolved database path (unique lock for :memory:)."""
+    if not resolved_key:
+        return threading.RLock()
+    with _DB_LOCKS_GUARD:
+        lock = _DB_LOCKS.get(resolved_key)
+        if lock is None:
+            if len(_DB_LOCKS) > 128:
+                _DB_LOCKS.clear()
+            lock = threading.RLock()
+            _DB_LOCKS[resolved_key] = lock
+        return lock
 
 
 class Storage:
     def __init__(self, db_path: str | Path = "netdoctor.db") -> None:
         self.db_path = Path(db_path)
-        self._lock = threading.RLock()
         is_memory = str(db_path) == ":memory:"
         pre_sig: tuple[int, int, int, int, int] | None = None
         resolved_key = ""
@@ -197,6 +213,7 @@ class Storage:
                     )
             except OSError:
                 pre_sig = None
+        self._lock = _get_db_lock(resolved_key)
 
         self.conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -300,7 +317,11 @@ class Storage:
                         id TEXT PRIMARY KEY,
                         url_or_uri TEXT NOT NULL,
                         nodes_json TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        update_interval_hours REAL,
+                        last_status TEXT NOT NULL DEFAULT '',
+                        last_attempt_at TEXT NOT NULL DEFAULT '',
+                        nodes_hash TEXT NOT NULL DEFAULT ''
                     );
 
                     CREATE TABLE IF NOT EXISTS settings (
@@ -527,6 +548,39 @@ class Storage:
                     self.conn.execute("PRAGMA user_version = 8")
                 ver = 8
 
+            if ver < 9:
+                sub_cols_v9 = {
+                    str(r["name"])
+                    for r in self.conn.execute("PRAGMA table_info(subscriptions)").fetchall()
+                }
+                with self.conn:
+                    if sub_cols_v9:
+                        if "update_interval_hours" not in sub_cols_v9:
+                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN update_interval_hours REAL")
+                        if "last_status" not in sub_cols_v9:
+                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
+                        if "last_attempt_at" not in sub_cols_v9:
+                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_attempt_at TEXT NOT NULL DEFAULT ''")
+                        if "nodes_hash" not in sub_cols_v9:
+                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN nodes_hash TEXT NOT NULL DEFAULT ''")
+                    self.conn.execute("PRAGMA user_version = 9")
+                ver = 9
+
+            sub_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(subscriptions)").fetchall()
+            }
+            if sub_cols:
+                with self.conn:
+                    if "update_interval_hours" not in sub_cols:
+                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN update_interval_hours REAL")
+                    if "last_status" not in sub_cols:
+                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
+                    if "last_attempt_at" not in sub_cols:
+                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_attempt_at TEXT NOT NULL DEFAULT ''")
+                    if "nodes_hash" not in sub_cols:
+                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN nodes_hash TEXT NOT NULL DEFAULT ''")
+
             self.conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS strategy_stats (
@@ -557,7 +611,8 @@ class Storage:
                     SELECT network_key, asn, isp
                     FROM networks
                     WHERE kind = ? AND gateway_mac = ? AND asn > 0
-                    ORDER BY last_seen DESC
+                    ORDER BY (SELECT COUNT(*) FROM decisions d WHERE d.network_key = networks.network_key) DESC,
+                             last_seen DESC
                     LIMIT 1
                     """,
                     (target_net.kind.value, target_net.gateway_mac),
@@ -609,11 +664,11 @@ class Storage:
                         self.conn.execute(
                             """
                             INSERT OR IGNORE INTO decisions (
-                                network_key, domain, protocol, layer, strategy_id, fallback_json,
+                                network_key, domain, protocol, layer, strategy_id, probe_host, fallback_json,
                                 ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
                             )
                             SELECT
-                                ?, domain, protocol, layer, strategy_id, fallback_json,
+                                ?, domain, protocol, layer, strategy_id, probe_host, fallback_json,
                                 ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
                             FROM decisions
                             WHERE network_key = ?
@@ -782,6 +837,15 @@ class Storage:
                 updated += cur2.rowcount
         return updated > 0
 
+    def get_pinned_domains(self, network_key: str) -> set[str]:
+        """Return pinned decision domains scoped strictly to the given network_key."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT DISTINCT domain FROM decisions WHERE network_key = ? AND pinned = 1",
+                (network_key,),
+            ).fetchall()
+        return {str(r[0]).strip().lower() for r in rows if r and r[0]}
+
     def get_decisions(self, network_key: str, active_only: bool = True) -> list[Decision]:
         query = "SELECT * FROM decisions WHERE network_key = ?"
         params: list[Any] = [network_key]
@@ -854,25 +918,76 @@ class Storage:
             for r in rows
         ]
 
-    def save_subscription(self, sub_id: str, url_or_uri: str, nodes: list[dict[str, Any]]) -> None:
+    def save_subscription(
+        self,
+        sub_id: str,
+        url_or_uri: str,
+        nodes: list[dict[str, Any]],
+        *,
+        update_interval_hours: float | None = None,
+        last_status: str = "ok",
+        last_attempt_at: str = "",
+        nodes_hash: str = "",
+    ) -> None:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        attempt_ts = last_attempt_at or now
+        eff_hash = nodes_hash
+        if not eff_hash:
+            from netdoctor.vpn import compute_nodes_connection_hash
+
+            eff_hash = compute_nodes_connection_hash(nodes)
         with self._lock, self.conn:
             self.conn.execute(
                 """
-                INSERT INTO subscriptions (id, url_or_uri, nodes_json, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO subscriptions (
+                    id, url_or_uri, nodes_json, updated_at,
+                    update_interval_hours, last_status, last_attempt_at, nodes_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url_or_uri = excluded.url_or_uri,
                     nodes_json = excluded.nodes_json,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    update_interval_hours = COALESCE(excluded.update_interval_hours, subscriptions.update_interval_hours),
+                    last_status = excluded.last_status,
+                    last_attempt_at = excluded.last_attempt_at,
+                    nodes_hash = excluded.nodes_hash
                 """,
-                (sub_id, url_or_uri, json.dumps(nodes), now),
+                (
+                    sub_id,
+                    url_or_uri,
+                    json.dumps(nodes),
+                    now,
+                    update_interval_hours,
+                    last_status,
+                    attempt_ts,
+                    eff_hash,
+                ),
+            )
+
+    def record_subscription_refresh_attempt(
+        self,
+        sub_id: str,
+        *,
+        status: str,
+        attempted_at: str = "",
+    ) -> None:
+        """Record subscription refresh attempt status without overwriting existing cached nodes."""
+        ts = attempted_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE subscriptions SET last_status = ?, last_attempt_at = ? WHERE id = ?",
+                (str(status)[:200], ts, sub_id),
             )
 
     def get_subscriptions(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT id, url_or_uri, nodes_json, updated_at FROM subscriptions ORDER BY id ASC"
+                """
+                SELECT id, url_or_uri, nodes_json, updated_at,
+                       update_interval_hours, last_status, last_attempt_at, nodes_hash
+                FROM subscriptions ORDER BY id ASC
+                """
             ).fetchall()
         return [
             {
@@ -880,9 +995,56 @@ class Storage:
                 "url_or_uri": r["url_or_uri"],
                 "nodes": json.loads(r["nodes_json"]),
                 "updated_at": r["updated_at"],
+                "update_interval_hours": r["update_interval_hours"],
+                "last_status": str(r["last_status"] or ""),
+                "last_attempt_at": str(r["last_attempt_at"] or ""),
+                "nodes_hash": str(r["nodes_hash"] or ""),
             }
             for r in rows
         ]
+
+    def clear_vpn_node_health_for_tags(self, tags: list[str] | tuple[str, ...] | set[str]) -> int:
+        """Reset health/quarantine state for specific node tags (e.g. after subscription params changed)."""
+        clean_tags = [str(t).strip() for t in tags if str(t).strip()]
+        if not clean_tags:
+            return 0
+        placeholders = ",".join("?" for _ in clean_tags)
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                f"""
+                UPDATE vpn_node_health
+                SET cb_state = 'closed',
+                    consecutive_fails = 0,
+                    quarantined_until = '',
+                    protocol_ok = 1,
+                    last_error = ''
+                WHERE node_tag IN ({placeholders})
+                """,
+                clean_tags,
+            )
+        return int(cur.rowcount or 0)
+
+    def get_vpn_sub_auto_update_settings(self) -> dict[str, Any]:
+        """Return VPN subscription auto-update settings (enabled, interval_hours)."""
+        with self._lock:
+            en_raw = self.get_setting("vpn_sub_auto_update_enabled", "1").strip().lower()
+            hours_raw = self.get_setting("vpn_sub_auto_update_hours", "6").strip()
+        enabled = en_raw not in ("0", "false", "no", "off")
+        try:
+            hours = float(hours_raw)
+        except (TypeError, ValueError):
+            hours = 6.0
+        if hours <= 0:
+            hours = 6.0
+        return {"enabled": enabled, "interval_hours": max(1.0, min(168.0, hours))}
+
+    def set_vpn_sub_auto_update_settings(self, enabled: bool, interval_hours: float) -> dict[str, Any]:
+        """Persist VPN subscription auto-update settings."""
+        hours = max(1.0, min(168.0, float(interval_hours or 6.0)))
+        with self._lock:
+            self.set_setting("vpn_sub_auto_update_enabled", "1" if enabled else "0")
+            self.set_setting("vpn_sub_auto_update_hours", str(int(hours) if hours.is_integer() else round(hours, 2)))
+        return {"enabled": bool(enabled), "interval_hours": hours}
 
     def get_all_subscription_nodes(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -2088,10 +2250,42 @@ class Storage:
                         """
                     )
                     reset_quarantine = int(cur_q.rowcount or 0)
+        removed_placeholders = self.purge_placeholder_subscription_nodes()
         return {
             "deleted_vpn_decisions": deleted_vpn,
             "reset_vpn_quarantine": reset_quarantine,
+            "removed_placeholder_nodes": removed_placeholders,
         }
+
+    def purge_placeholder_subscription_nodes(self) -> int:
+        """Remove fake/placeholder info-nodes from persisted subscriptions.nodes_json."""
+        from netdoctor.vpn import is_placeholder_node
+
+        removed = 0
+        with self._lock:
+            existing = {
+                str(r["name"])
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "subscriptions" not in existing:
+                return 0
+            rows = self.conn.execute("SELECT id, nodes_json FROM subscriptions").fetchall()
+            with self.conn:
+                for row in rows:
+                    try:
+                        nodes = json.loads(str(row["nodes_json"] or "[]"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(nodes, list):
+                        continue
+                    kept = [n for n in nodes if not is_placeholder_node(n)]
+                    if len(kept) != len(nodes):
+                        removed += len(nodes) - len(kept)
+                        self.conn.execute(
+                            "UPDATE subscriptions SET nodes_json = ? WHERE id = ?",
+                            (json.dumps(kept, ensure_ascii=False), str(row["id"])),
+                        )
+        return removed
 
     def record_strategy_outcome(self, network_key: str, strategy_id: str, won: bool) -> None:
         """Record a win or attempt for a DPI strategy under a given network_key."""
@@ -2159,6 +2353,149 @@ class Storage:
                         if len(result) >= lim:
                             break
         return result[:lim]
+
+    def get_strategy_args_map(self) -> dict[str, str]:
+        """Return `{strategy_id: args_json}` map under Storage lock."""
+        with self._lock:
+            rows = self.conn.execute("SELECT id, args_json FROM strategies").fetchall()
+            return {str(r[0]): str(r[1]) for r in rows}
+
+    def get_network_row(self, net_key: str | None = None) -> dict[str, Any] | None:
+        """Return the matching (or latest) network metadata row as a plain dict."""
+        with self._lock:
+            if net_key is not None:
+                row = self.conn.execute(
+                    "SELECT network_key, asn, kind, isp FROM networks WHERE network_key = ?",
+                    (net_key,),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT network_key, asn, kind, isp FROM networks ORDER BY last_seen DESC LIMIT 1"
+                ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_latest_decision_network_key(self) -> str | None:
+        """Return the most recently updated `network_key` from `decisions`, if any."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT network_key FROM decisions ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+            return str(row["network_key"]) if row is not None else None
+
+    def query_domain_decision_rows(self, net_key: str) -> list[dict[str, Any]]:
+        """Return joined decision + verdict + strategy rows for `net_key` under Storage lock."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT
+                    d.network_key,
+                    d.domain,
+                    d.probe_host,
+                    d.protocol,
+                    d.layer,
+                    d.strategy_id,
+                    d.fallback_json,
+                    d.ttfb_ms,
+                    d.throughput_kbps,
+                    d.consecutive_fails,
+                    d.status,
+                    d.updated_at,
+                    d.ttl_sec,
+                    d.pinned,
+                    v.verdicts_json,
+                    v.confidence,
+                    v.probes_json,
+                    s.args_json,
+                    s.description AS strategy_description,
+                    s.tier
+                FROM decisions d
+                LEFT JOIN verdicts v
+                    ON v.network_key = d.network_key
+                    AND v.domain = d.domain
+                    AND v.protocol = d.protocol
+                LEFT JOIN strategies s
+                    ON s.id = d.strategy_id
+                WHERE d.network_key = ?
+                ORDER BY d.domain ASC, d.protocol ASC
+                """,
+                (net_key,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_decision_row(self, net_key: str, domain: str, protocol: str) -> dict[str, Any] | None:
+        """Return stored fallback/timing metadata for a `(network_key, domain, protocol)` key."""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT fallback_json, ttfb_ms, throughput_kbps, ttl_sec
+                FROM decisions
+                WHERE network_key = ? AND domain = ? AND protocol = ?
+                """,
+                (net_key, domain, protocol),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def delete_decisions(self, net_key: str, keys: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> int:
+        """Delete multiple `(domain, protocol)` rows for `net_key` atomically under Storage lock."""
+        items = [(net_key, str(dom), str(proto)) for dom, proto in keys if dom and proto]
+        if not items:
+            return 0
+        with self._lock, self.conn:
+            cur = self.conn.executemany(
+                "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
+                items,
+            )
+            return int(cur.rowcount or 0)
+
+    def reset_protocol_block_health_to_half_open(self, node_tags: list[str] | tuple[str, ...]) -> int:
+        """Re-admit nodes previously quarantined for `protocol_block` into `half_open` under Storage lock."""
+        tags = [(str(t).strip(),) for t in node_tags if str(t).strip()]
+        if not tags:
+            return 0
+        with self._lock, self.conn:
+            cur = self.conn.executemany(
+                """
+                UPDATE vpn_node_health
+                SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
+                WHERE node_tag = ? AND cb_state = 'open' AND last_error = 'protocol_block'
+                """,
+                tags,
+            )
+            return int(cur.rowcount or 0)
+
+    def set_vpn_node_cb_state(self, node_tag: str, cb_state: str) -> None:
+        """Update `cb_state` for a single node under Storage lock."""
+        tag = (node_tag or "").strip()
+        if not tag:
+            return
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE vpn_node_health SET cb_state = ? WHERE node_tag = ?",
+                (cb_state, tag),
+            )
+
+    def get_verdicts_signature(self) -> tuple[int, str, int]:
+        """Return `(count, max_checked_at, sum_probes_len)` for cache invalidation under Storage lock."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(checked_at), ''), COALESCE(SUM(length(probes_json)), 0) FROM verdicts"
+            ).fetchone()
+            return (int(row[0]), str(row[1]), int(row[2])) if row else (0, "", 0)
+
+    def list_verdict_probes(self) -> list[tuple[str, str]]:
+        """Return `(domain, probes_json)` pairs from `verdicts` under Storage lock."""
+        with self._lock:
+            rows = self.conn.execute("SELECT domain, probes_json FROM verdicts").fetchall()
+            return [(str(r["domain"]), str(r["probes_json"] or "{}")) for r in rows]
+
+    def list_verdict_jsons(self, network_key: str) -> list[str]:
+        """Return `verdicts_json` strings for `network_key` under Storage lock."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT verdicts_json FROM verdicts WHERE network_key = ?",
+                (network_key,),
+            ).fetchall()
+            return [str(r["verdicts_json"] or "[]") for r in rows]
 
     def close(self) -> None:
         with self._lock:

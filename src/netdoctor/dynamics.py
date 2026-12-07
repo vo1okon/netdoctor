@@ -11,21 +11,31 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from netdoctor.classifier import is_bare_cdn_apex
-from netdoctor.models import Decision, NetworkFingerprint, Protocol, Strategy
+from netdoctor.models import Decision, NetworkFingerprint, Protocol, Strategy, ensure_utc, parse_iso_utc
 from netdoctor.probes import detect_network_fingerprint, probe_dns, probe_tcp, probe_tls
 from netdoctor.selector import DEFAULT_STRATEGIES, _ordered_pool
 from netdoctor.storage import Storage
 
 
+def resolve_winws2_log_path(logs_dir: str | Path) -> Path:
+    """Prefer split-mode `winws2-tcp.log`, falling back to legacy `winws2.log` when present."""
+    base = Path(logs_dir)
+    tcp_log = base / "winws2-tcp.log"
+    legacy_log = base / "winws2.log"
+    if tcp_log.is_file() and (tcp_log.stat().st_size > 0 or not legacy_log.is_file()):
+        return tcp_log
+    if legacy_log.is_file():
+        return legacy_log
+    return tcp_log
+
+
 def is_decision_expired(decision: Decision, now: datetime | None = None) -> bool:
     """Check if a decision's TTL has elapsed."""
-    now_dt = now or datetime.now(timezone.utc)
-    try:
-        updated_dt = datetime.fromisoformat(decision.updated_at)
-        elapsed = (now_dt - updated_dt).total_seconds()
-        return elapsed >= decision.ttl_sec
-    except Exception:
+    now_dt = ensure_utc(now) if now is not None else datetime.now(timezone.utc)
+    updated_dt = parse_iso_utc(decision.updated_at)
+    if updated_dt is None:
         return True
+    return (now_dt - updated_dt).total_seconds() >= decision.ttl_sec
 
 
 def promote_fallback_on_failure(
@@ -40,7 +50,7 @@ def promote_fallback_on_failure(
     3. If no fallbacks remain, escalate layer to 'vpn' only when usable VPN exists; otherwise rotate DPI strategies.
     """
     decision.consecutive_fails += 1
-    decision.updated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    decision.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     if decision.fallback_strategies:
         next_strat = decision.fallback_strategies.pop(0)
@@ -238,14 +248,14 @@ async def run_canary_cycle(
     domains: list[str] | None = None,
     network: NetworkFingerprint | None = None,
     probe_fn: Callable[[str], Awaitable[bool]] | None = None,
-    winws2_log_path: str | Path = Path("logs") / "winws2.log",
+    winws2_log_path: str | Path | None = None,
     downshift_probe_fn: Callable[[str, Strategy], Awaitable[bool]] | None = None,
     vpn_proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Run one dynamic canary/revalidation cycle:
     1. Detect network fingerprint and upsert into storage.
     2. Identify expired decisions (TTL elapsed) and downshift opportunities.
-    3. Inspect winws2.log for circular rotation events.
+    3. Inspect winws2-tcp.log (with winws2.log fallback) for circular rotation events.
     4. Probe active decisions concurrently; on failure, re-verify once before promoting fallback/VPN.
     """
     net = network or await detect_network_fingerprint()
@@ -254,7 +264,15 @@ async def run_canary_cycle(
     expired = get_due_decisions(storage, net)
     expired_keys = {(d.domain.lower(), d.protocol) for d in expired}
     active = storage.get_decisions(net_key, active_only=True)
-    rotations = parse_circular_rotations(Path(winws2_log_path))
+    if winws2_log_path is None:
+        effective_log_path = resolve_winws2_log_path(Path("logs"))
+    else:
+        cand_log = Path(winws2_log_path)
+        if cand_log.name == "winws2.log" and not cand_log.is_file():
+            effective_log_path = resolve_winws2_log_path(cand_log.parent)
+        else:
+            effective_log_path = cand_log
+    rotations = parse_circular_rotations(effective_log_path)
 
     target_filter = {d.lower() for d in domains} if domains else None
     to_check = [
@@ -309,17 +327,23 @@ async def run_canary_cycle(
         if is_expired:
             if chosen_downshift is not None:
                 old_strat = decision.strategy_id
-                decision.layer = "dpi"
-                decision.strategy_id = chosen_downshift.id
+                target_layer = (
+                    "direct"
+                    if chosen_downshift.tier == 0
+                    else ("dns" if chosen_downshift.tier == 1 else "dpi")
+                )
+                decision.layer = target_layer
+                decision.strategy_id = None if target_layer == "direct" else chosen_downshift.id
                 if (
-                    old_strat
+                    target_layer == "dpi"
+                    and old_strat
                     and old_strat != "vpn-select"
                     and old_strat != chosen_downshift.id
                     and old_strat not in decision.fallback_strategies
                 ):
                     decision.fallback_strategies = [old_strat, *decision.fallback_strategies[:1]]
                 downshifted.append(decision.domain)
-            decision.updated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            decision.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             decision.consecutive_fails = 0
             storage.save_decision(decision)
 

@@ -19,7 +19,7 @@ import httpx
 import pytest
 
 from netdoctor.classifier import classify_probes
-from netdoctor.config_gen import generate_singbox_config, generate_winws2_config
+from netdoctor.config_gen import generate_singbox_config, generate_winws2_tcp_config
 from netdoctor.dynamics import is_decision_expired, promote_fallback_on_failure
 from netdoctor.models import (
     Decision,
@@ -267,15 +267,15 @@ def test_config_generators_winws2_and_singbox(tmp_path: Path) -> None:
         "vless://11111111-2222-3333-4444-555555555555@fi1.example.com:443?security=tls#FI-Node2"
     )
 
-    winws_args, hostlists = generate_winws2_config(
+    winws_args, palette_idx, routes = generate_winws2_tcp_config(
         decisions=decisions,
         strategies=strategies,
         lists_dir=tmp_path / "lists",
+        configs_dir=tmp_path / "configs",
         vpn_server_ips=[n.server for n in vpn_nodes],
     )
-    assert "tls_multisplit_pos2.txt" in hostlists
-    assert hostlists["tls_multisplit_pos2.txt"] == ["discord.com"]
-    assert any("circular:fails=1" in a for a in winws_args)
+    assert routes["discord.com"] == palette_idx["tls_multisplit_pos2"]
+    assert any("netdoctor_router" in a for a in winws_args)
 
     sb_cfg = generate_singbox_config(
         decisions=decisions,

@@ -11,18 +11,25 @@ from typing import Any, Callable
 
 from netdoctor.ui.theme import (
     ACCENT,
+    BEAM_TRACK,
     BG,
     BORDER,
     BORDER_LIGHT,
     CARD,
     CARD_ALT,
+    CYAN_BORDER,
+    DARK_PALETTE,
     FG_SOFT,
     FONT_SMALL,
     FONT_SMALL_B,
     FONT_UI_B,
+    GRID_LINE,
     LAVENDER,
     LAVENDER_HOVER,
     PILL_ACTIVE_BORDER,
+    TOGGLE_THUMB_OFF,
+    TOGGLE_TRACK_OFF,
+    TOGGLE_TRACK_ON,
     lerp_hex,
 )
 
@@ -254,18 +261,38 @@ class AnimatedToggle(tk.Canvas):
         self._progress = 1.0 if bool(variable.get()) else 0.0
         self._anim_id: str | None = None
         self._trace_id: str | None = None
+        self._track_off = TOGGLE_TRACK_OFF
+        self._track_on = TOGGLE_TRACK_ON
+        self._border_off = BORDER_LIGHT
+        self._border_on = LAVENDER
+        self._thumb_off = TOGGLE_THUMB_OFF
+        self._thumb_on = LAVENDER
 
         self._draw(self._progress)
         self.bind("<Button-1>", self._on_click)
         self.bind("<Destroy>", self._on_destroy)
         self._trace_id = self.variable.trace_add("write", self._on_var_changed)
 
+    def apply_theme(self, pal: dict[str, str], *, parent_bg: str | None = None) -> None:
+        self._track_off = pal.get("TOGGLE_TRACK_OFF", TOGGLE_TRACK_OFF)
+        self._track_on = pal.get("TOGGLE_TRACK_ON", TOGGLE_TRACK_ON)
+        self._border_off = pal.get("BORDER_LIGHT", BORDER_LIGHT)
+        self._border_on = pal.get("LAVENDER", LAVENDER)
+        self._thumb_off = pal.get("TOGGLE_THUMB_OFF", TOGGLE_THUMB_OFF)
+        self._thumb_on = pal.get("LAVENDER", LAVENDER)
+        if parent_bg:
+            try:
+                super().configure(bg=parent_bg)
+            except tk.TclError:
+                pass
+        self._draw(self._progress)
+
     def _draw(self, t: float) -> None:
         self.delete("all")
         t = max(0.0, min(1.0, t))
-        track_col = lerp_hex("#232846", "#3E3275", t)
-        border_col = lerp_hex(BORDER_LIGHT, LAVENDER, t)
-        thumb_col = lerp_hex("#8590B3", LAVENDER, t)
+        track_col = lerp_hex(self._track_off, self._track_on, t)
+        border_col = lerp_hex(self._border_off, self._border_on, t)
+        thumb_col = lerp_hex(self._thumb_off, self._thumb_on, t)
 
         pad = 2
         r = (self._tog_h - pad * 2) / 2.0
@@ -427,6 +454,24 @@ class RoundedButton(tk.Canvas):
             anc = "center"
         ty = h / 2.0 + (1 if self._pressed else 0)
         self.create_text(tx, ty, text=self._text, fill=self._cur_fg, font=self._font, anchor=anc)
+
+    def apply_theme(
+        self,
+        pal: dict[str, str],
+        *,
+        button_palette: tuple[str, str, str, str, str] | None = None,
+        parent_bg: str | None = None,
+    ) -> None:
+        if button_palette is not None:
+            self._netdoc_palette = button_palette
+            self._cur_bg, self._cur_fg, _hov, self._cur_brd, _bhov = button_palette
+        if parent_bg is not None:
+            self._parent_bg = parent_bg
+            try:
+                super().configure(bg=parent_bg)
+            except tk.TclError:
+                pass
+        self._redraw()
 
     def _tween_to(self, target_bg: str, target_brd: str) -> None:
         if self._tween_id is not None:
@@ -649,6 +694,14 @@ class RoundedCard(tk.Canvas):
             self._redraw()
         return res
 
+    def apply_theme(self, pal: dict[str, str], *, outer_bg: str | None = None) -> None:
+        new_bg = pal.get("CARD", CARD)
+        new_brd = pal.get("BORDER", BORDER)
+        kw: dict[str, Any] = {"bg": new_bg, "highlightbackground": new_brd}
+        if outer_bg is not None:
+            kw["outer_bg"] = outer_bg
+        self.configure(**kw)
+
     config = configure
 
 
@@ -659,7 +712,22 @@ class ActivityBar(tk.Canvas):
         super().__init__(parent, height=3, bg=bg, highlightthickness=0, bd=0)
         self._active = False
         self._pos = 0.0
+        self._border_col = BORDER
+        self._track_col = BEAM_TRACK
+        self._lav_col = LAVENDER
+        self._acc_col = ACCENT
         self.bind("<Configure>", lambda _e: self.redraw())
+
+    def apply_theme(self, pal: dict[str, str], *, parent_bg: str | None = None) -> None:
+        self._border_col = pal.get("BORDER", BORDER)
+        self._track_col = pal.get("BEAM_TRACK", BEAM_TRACK)
+        self._lav_col = pal.get("LAVENDER", LAVENDER)
+        self._acc_col = pal.get("ACCENT", ACCENT)
+        try:
+            super().configure(bg=parent_bg or pal.get("BG", BG))
+        except tk.TclError:
+            pass
+        self.redraw()
 
     def set_active(self, active: bool) -> None:
         if self._active != active:
@@ -678,15 +746,15 @@ class ActivityBar(tk.Canvas):
             return
         self.delete("all")
         if not self._active:
-            self.create_line(0, 1, w, 1, fill=BORDER, width=1)
+            self.create_line(0, 1, w, 1, fill=self._border_col, width=1)
             return
-        self.create_line(0, 1, w, 1, fill="#151932", width=1)
+        self.create_line(0, 1, w, 1, fill=self._track_col, width=1)
         beam_w = max(80, int(w * 0.24))
         x0 = (self._pos - 0.24) * w
         x1 = x0 + beam_w
         mid = (x0 + x1) / 2.0
-        self.create_rectangle(x0, 0, mid, 3, fill=LAVENDER, outline="")
-        self.create_rectangle(mid, 0, x1, 3, fill=ACCENT, outline="")
+        self.create_rectangle(x0, 0, mid, 3, fill=self._lav_col, outline="")
+        self.create_rectangle(mid, 0, x1, 3, fill=self._acc_col, outline="")
 
 
 class LiveSparklineCanvas(tk.Canvas):
@@ -695,10 +763,31 @@ class LiveSparklineCanvas(tk.Canvas):
     def __init__(self, parent: tk.Misc, height: int = 92, bg: str = CARD) -> None:
         super().__init__(parent, height=height, bg=bg, highlightthickness=0, bd=0)
         self._bg = bg
+        self._grid_col = GRID_LINE
+        self._lav_col = LAVENDER
+        self._lav_hov_col = LAVENDER_HOVER
+        self._acc_col = ACCENT
+        self._cyan_brd = CYAN_BORDER
+        self._pill_brd = DARK_PALETTE["PILL_ACTIVE_BORDER"]
         self._total_hist: deque[int] = deque([0] * 32, maxlen=36)
         self._prot_hist: deque[int] = deque([0] * 32, maxlen=36)
         self._pulse = 0.5
         self.bind("<Configure>", lambda _e: self.redraw())
+
+    def apply_theme(self, pal: dict[str, str], *, parent_bg: str | None = None) -> None:
+        new_bg = parent_bg or pal.get("CARD", CARD)
+        self._bg = new_bg
+        self._grid_col = pal.get("GRID_LINE", GRID_LINE)
+        self._lav_col = pal.get("LAVENDER", LAVENDER)
+        self._lav_hov_col = pal.get("LAVENDER_HOVER", LAVENDER_HOVER)
+        self._acc_col = pal.get("ACCENT", ACCENT)
+        self._cyan_brd = pal.get("CYAN_BORDER", CYAN_BORDER)
+        self._pill_brd = pal.get("PILL_ACTIVE_BORDER", self._pill_brd)
+        try:
+            super().configure(bg=new_bg)
+        except tk.TclError:
+            pass
+        self.redraw()
 
     def push_sample(self, total: int, protected: int) -> None:
         self._total_hist.append(max(0, int(total)))
@@ -722,7 +811,7 @@ class LiveSparklineCanvas(tk.Canvas):
 
         for i in range(4):
             y = pad_top + plot_h * (i / 3.0)
-            self.create_line(pad_x, y, pad_x + plot_w, y, fill="#1B203B", width=1)
+            self.create_line(pad_x, y, pad_x + plot_w, y, fill=self._grid_col, width=1)
 
         max_val = max(4, max(self._total_hist, default=0), max(self._prot_hist, default=0))
         n = len(self._total_hist)
@@ -740,14 +829,14 @@ class LiveSparklineCanvas(tk.Canvas):
         tot_pts = _pts(self._total_hist)
         prot_pts = _pts(self._prot_hist)
 
-        self.create_line(*tot_pts, fill=LAVENDER, width=2, smooth=True)
-        self.create_line(*prot_pts, fill=ACCENT, width=2, smooth=True)
+        self.create_line(*tot_pts, fill=self._lav_col, width=2, smooth=True)
+        self.create_line(*prot_pts, fill=self._acc_col, width=2, smooth=True)
 
         bx = pad_x + plot_w + 10
         tot_y = tot_pts[-1]
         prot_y = prot_pts[-1]
-        tot_glow = lerp_hex("#8B74E8", LAVENDER_HOVER, self._pulse)
-        prot_glow = lerp_hex("#22B8CF", ACCENT, self._pulse)
+        tot_glow = lerp_hex(self._pill_brd, self._lav_hov_col, self._pulse)
+        prot_glow = lerp_hex(self._cyan_brd, self._acc_col, self._pulse)
         self.create_rectangle(bx, tot_y, bx + 5, pad_top + plot_h, fill=tot_glow, outline="")
         self.create_rectangle(bx + 7, prot_y, bx + 12, pad_top + plot_h, fill=prot_glow, outline="")
         self.create_oval(tot_pts[-2] - 3, tot_y - 3, tot_pts[-2] + 3, tot_y + 3, fill=tot_glow, outline="")

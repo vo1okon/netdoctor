@@ -138,6 +138,31 @@ def build_settings_tab(app: Any) -> None:
     app.theme_cb.pack(side="right")
     app.theme_cb.bind("<<ComboboxSelected>>", lambda _e: app.on_toggle_theme())
 
+    # 5b. VPN subscription auto-update row
+    sub_auto_row = tk.Frame(basic, bg=CARD)
+    sub_auto_row.pack(fill="x", padx=14, pady=4)
+    app.vpn_sub_auto_var = tk.BooleanVar(value=True)
+    app.vpn_sub_interval_var = tk.StringVar(value="6 ч")
+    app.vpn_sub_interval_cb = ttk.Combobox(
+        sub_auto_row,
+        textvariable=app.vpn_sub_interval_var,
+        values=("1 ч", "3 ч", "6 ч", "12 ч", "24 ч"),
+        state="readonly",
+        width=8,
+    )
+    app.vpn_sub_interval_cb.pack(side="right")
+    app.vpn_sub_interval_cb.bind("<<ComboboxSelected>>", lambda _e: app.on_vpn_sub_auto_update_changed())
+    sub_toggle = app.make_toggle_row(
+        sub_auto_row,
+        "Автообновление VPN-подписок (интервал):",
+        app.vpn_sub_auto_var,
+        command=app.on_vpn_sub_auto_update_changed,
+        bg=CARD,
+        font=FONT_SMALL_B,
+        fg=FG_SOFT,
+    )
+    sub_toggle.pack(side="left", fill="x", expand=True)
+
     # 6. Repair / Flush DNS + Check Updates row
     tools_row = tk.Frame(basic, bg=CARD)
     tools_row.pack(fill="x", padx=14, pady=6)

@@ -18,7 +18,7 @@ from netdoctor.config_gen import (
     TG_WS_PROXY_PROCESSES,
     build_singbox_rulesets_payload,
     generate_singbox_config,
-    generate_winws2_config,
+    generate_winws2_tcp_config,
 )
 from netdoctor.core import app_graph as app_graph_mod
 from netdoctor.core.app_graph import (
@@ -247,19 +247,20 @@ def test_a1_auto_mode_has_no_process_rules_and_no_winws2_black_hole(tmp_path: Pa
         pass_lines = set(pass_file.read_text(encoding="utf-8").splitlines())
         assert "discordapp.net" not in pass_lines
 
-    # Direct call to generate_winws2_config with bundle_dpi_domains containing a layer=vpn domain still includes it!
+    # Direct call to generate_winws2_tcp_config with bundle_dpi_domains containing a layer=vpn domain ignores it when layer=vpn,
+    # while explicit DPI/bundle_dpi_domains on non-vpn domains are routed via dpi_routes.
     strategies = {s.id: s for s in DEFAULT_STRATEGIES}
-    _args, hostlists = generate_winws2_config(
+    _args, _pal, routes_inv = generate_winws2_tcp_config(
         decisions=[
-            Decision(network_key="AS8402:home:test", domain="discordapp.net", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select")
+            Decision(network_key="AS8402:home:test", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2")
         ],
         strategies=strategies,
         lists_dir=tmp_path / "lists_inv",
+        configs_dir=tmp_path / "cfg_inv",
         vpn_server_ips=["198.51.100.11"],
         bundle_dpi_domains=["discordapp.net"],
     )
-    all_dpi_doms = {d for doms in hostlists.values() for d in doms}
-    assert "discordapp.net" in all_dpi_doms
+    assert routes_inv.get("discordapp.net", 0) > 0
 
     # 4. Explicit 'vpn' mode routes the dynamic app group as one piece to vpn-select + dns-vpn
     eng.set_app_route_mode(r"C:\Games\MyGame\game.exe", "vpn")
@@ -625,22 +626,21 @@ def test_a5_reactive_trigger_short_debounce(tmp_path: Path, monkeypatch: pytest.
 
 def test_a6_circular_pass_fails1_retrans3_diverse_strategies_2_to_5(tmp_path: Path) -> None:
     strategies = {s.id: s for s in DEFAULT_STRATEGIES}
-    args, _ = generate_winws2_config(
+    args, pal_idx, _ = generate_winws2_tcp_config(
         decisions=[],
         strategies=strategies,
         lists_dir=tmp_path / "lists_circ",
-        enable_circular_catchall=True,
+        configs_dir=tmp_path / "cfg_circ",
         isp_best_tls="tls_alt1_199_fake_fakedsplit",
     )
     joined = "\n".join(args)
-    assert "--lua-desync=circular:fails=1:time=300:retrans=3:nld=2" in args
+    assert any("netdoctor_router:fails=1:time=300:retrans=3:nld=2" in a for a in args)
     assert "--lua-desync=pass:strategy=1" in args
     for s_idx in range(2, 6):
         assert f":strategy={s_idx}" in joined
-    assert ":strategy=5:final" in joined
+    assert len(pal_idx) >= 4
     assert "hostfakesplit" in joined
     assert "seqovl" in joined
-    assert "tls_vk_kyber" in joined
 
 
 def test_a6_cleanup_poisoned_db_records_migration(tmp_path: Path) -> None:

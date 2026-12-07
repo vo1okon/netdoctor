@@ -20,7 +20,8 @@ from netdoctor.config_gen import (
     build_singbox_rulesets_payload,
     extract_blob_args,
     generate_singbox_config,
-    generate_winws2_config,
+    generate_winws2_tcp_config,
+    generate_winws2_udp_config,
     needs_xray_bridge,
 )
 from netdoctor.core.engine import NetdoctorEngine
@@ -137,33 +138,6 @@ def test_winws2_base_exclude_dpi_auth_domains_and_base_preset_merge(tmp_path: Pa
         st.set_bundle_mode(nk, "ubisoft", "direct_dpi")
         st.set_setting("game_filter", "1")
         st.set_setting("active_zapret_preset_id", "auto")
-        # Seed a base Zapret2 preset with game cloud UDP & Ubisoft hostlist
-        (eng.lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
-        (eng.lists_dir / "zapret2" / "ubisoft.txt").write_text("ubi.com\nubisoft.com\n", encoding="utf-8")
-        (eng.lists_dir / "zapret2" / "ipset-amazon.txt").write_text("18.0.0.0/8\n", encoding="utf-8")
-        (eng.bin_dir / "lua").mkdir(parents=True, exist_ok=True)
-        for lua_name in ("zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"):
-            (eng.bin_dir / "lua" / lua_name).write_text("function pass(ctx) end\nfunction fake(ctx) end\n", encoding="utf-8")
-        st.save_zapret_preset(
-            {
-                "id": "z2_test_base",
-                "name": "Base Test (game filter)",
-                "content": (
-                    "--wf-tcp-out=80,443,1024-65535\n"
-                    "--wf-udp-out=443,1024-65535\n"
-                    "--filter-tcp=80,443-65535\n"
-                    "--hostlist=lists/ubisoft.txt\n"
-                    "--payload=tls_client_hello\n"
-                    "--lua-desync=fake:tcp_ts=-600000:repeats=6\n"
-                    "--new\n"
-                    "--filter-udp=1024-65535\n"
-                    "--ipset=lists/ipset-amazon.txt\n"
-                    "--lua-desync=fake:blob=game_active:repeats=12\n"
-                ),
-                "source": "builtin_z2",
-            }
-        )
-        st.set_setting("base_zapret_preset_id", "z2_test_base")
     finally:
         st.close()
 
@@ -173,7 +147,8 @@ def test_winws2_base_exclude_dpi_auth_domains_and_base_preset_merge(tmp_path: Pa
     udp_args = applied["winws2_udp_args"]
     assert any(a.startswith("--wf-raw-part=") for a in tcp_args)
     assert any(a.startswith("--filter-tcp=") for a in tcp_args)
-    assert "--wf-udp-out=443,19294-19344,50000-50100" in udp_args
+    assert "--wf-udp-out=443,1024-65535" in udp_args
+    assert "--out-range=-d1" in udp_args
     routes_tsv = (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8")
     assert "blocked.example\t" in routes_tsv
     assert "blocked.example\t0" not in routes_tsv
@@ -380,7 +355,8 @@ def test_xray_heal_closed_db_and_start_after_stop_fixes(tmp_path: Path, monkeypa
 
 
 def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> None:
-    from netdoctor.orchestrators import AI_GEOBLOCK_DOMAINS, DnsLayerOrchestrator
+    from netdoctor.classifier import AI_GEOBLOCK_DOMAINS
+    from netdoctor.orchestrators import DnsLayerOrchestrator
 
     cat_map = {s["id"]: s for s in DnsLayerOrchestrator().get_all_dns_servers()}
     srv = RuleSetServer(preferred_port=0)
@@ -426,7 +402,6 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
 
 def test_calibration_clean_ubisoft_mojang_pass_guard_and_cryptography_dep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import netdoctor.core.calibration as cal_mod
-    from netdoctor.config_gen import generate_winws2_config
     from netdoctor.core.bundles import load_bundles
     from netdoctor.models import DnsProbeResult, ProbesSummary, QuicProbeResult, StallProbeResult, TcpProbeResult, TlsProbeResult
 
@@ -460,9 +435,9 @@ def test_calibration_clean_ubisoft_mojang_pass_guard_and_cryptography_dep(tmp_pa
     finally:
         st.close()
 
-    # Subdomain DPI decision prevents parent domain from entering pass_domains.txt
+    # Subdomain DPI decision prevents parent domain from entering pass=0 in dpi_routes
     lists_dir = tmp_path / "lists"
-    generate_winws2_config(
+    _, _, routes = generate_winws2_tcp_config(
         decisions=[
             Decision(
                 network_key="AS1:home:d",
@@ -474,11 +449,11 @@ def test_calibration_clean_ubisoft_mojang_pass_guard_and_cryptography_dep(tmp_pa
         ],
         strategies={s.id: s for s in DEFAULT_STRATEGIES},
         lists_dir=lists_dir,
+        configs_dir=tmp_path / "configs_cal",
         bundle_pass_domains=["mojang.com", "minecraft.net"],
     )
-    pass_lines = (lists_dir / "pass_domains.txt").read_text(encoding="utf-8").splitlines()
-    assert "mojang.com" not in pass_lines
-    assert "minecraft.net" in pass_lines
+    assert routes.get("mojang.com") != 0
+    assert routes.get("minecraft.net") == 0
 
     mc_bundle = next(b for b in load_bundles(Path("configs/bundles.yaml")) if b.id == "minecraft")
     assert mc_bundle.coupling == "storefront"
@@ -600,23 +575,28 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
     import netdoctor.orchestrators as orch_mod
     from datetime import datetime, timezone
 
-    # 1. generate_winws2_config includes Game Cloud UDP (--payload=all, no ip_ttl=6/badsum) & omits blind TCP 1024-65535
+    # 1. split winws2 TCP/UDP omits blind 1024-65535, cloud ipsets, ip_ttl=6 and badsum
     lists_dir = tmp_path / "standalone_lists"
     (lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
     (lists_dir / "zapret2" / "ipset-amazon.txt").write_text("54.115.0.0/16\n", encoding="utf-8")
     (lists_dir / "zapret2" / "ipset-ovh.txt").write_text("51.89.0.0/16\n", encoding="utf-8")
     (lists_dir / "zapret2" / "ipset-cloudflare1.txt").write_text("172.64.0.0/13\n", encoding="utf-8")
-    args, _ = generate_winws2_config(
+    strat_map = {s.id: s for s in DEFAULT_STRATEGIES}
+    tcp_args, _, _ = generate_winws2_tcp_config(
         decisions=[],
-        strategies={s.id: s for s in DEFAULT_STRATEGIES},
+        strategies=strat_map,
         lists_dir=lists_dir,
-        enable_game_udp_dpi=True,
+        configs_dir=tmp_path / "standalone_configs",
     )
-    joined = "\n".join(args)
-    assert "--filter-udp=1024-65535" not in args
-    assert "--filter-tcp=1024-65535" not in args
-    assert "1024-65535" not in next(a for a in args if a.startswith("--wf-tcp-out="))
-    assert "1024-65535" not in next(a for a in args if a.startswith("--wf-udp-out="))
+    udp_args = generate_winws2_udp_config(
+        decisions=[],
+        strategies=strat_map,
+        lists_dir=lists_dir,
+    )
+    joined = "\n".join([*tcp_args, *udp_args])
+    assert "--filter-udp=1024-65535" not in udp_args
+    assert "--filter-tcp=1024-65535" not in tcp_args
+    assert "1024-65535" not in next(a for a in udp_args if a.startswith("--wf-udp-out="))
     assert "ipset-amazon.txt" not in joined
     assert "ip_ttl=6" not in joined
     assert "badsum" not in joined
@@ -642,8 +622,9 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
 
     applied = eng.trigger_apply_configs()
     assert applied["winws2_args"] == []
-    assert "--wf-udp-out=443,19294-19344,50000-50100" in applied["winws2_udp_args"]
-    assert "1024-65535" not in "\n".join(applied["winws2_udp_args"])
+    assert "--wf-udp-out=443,1024-65535" in applied["winws2_udp_args"]
+    assert "--wf-udp-in=19294-19344,50000-50100" in applied["winws2_udp_args"]
+    assert "--out-range=-d1" in applied["winws2_udp_args"]
     assert "discord.com\t" in (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8")
 
     # 3. Healthy lobby/QoS UDP flow must NOT mask active blackholed match-server UDP flow in Clash
@@ -782,29 +763,32 @@ def test_outage_fixes_winws2_mtime_ipv4_tun_bundles_clash_error_and_conn_proxy(
     import netdoctor.orchestrators as orch_mod
     from netdoctor.models import TcpProbeResult
 
-    # 1. Identical generate_winws2_config call preserves pass_domains.txt & exclude_vpn_ips.txt mtimes
+    # 1. Identical generate_winws2_tcp_config call preserves windivert_main_tcp.txt & exclude_vpn_ips.txt mtimes
     lists_dir = tmp_path / "lists_mtime"
+    cfg_dir = tmp_path / "cfg_mtime"
     strats = {s.id: s for s in DEFAULT_STRATEGIES}
-    generate_winws2_config(
+    generate_winws2_tcp_config(
         decisions=[],
         strategies=strats,
         lists_dir=lists_dir,
+        configs_dir=cfg_dir,
         exclude_domains=["example.com"],
         vpn_server_ips=["198.51.100.10"],
     )
-    pass_f = lists_dir / "pass_domains.txt"
+    wf_f = cfg_dir / "windivert_main_tcp.txt"
     ex_f = lists_dir / "exclude_vpn_ips.txt"
     old_ns = time.time_ns() - 10_000_000_000
-    os.utime(pass_f, ns=(old_ns, old_ns))
+    os.utime(wf_f, ns=(old_ns, old_ns))
     os.utime(ex_f, ns=(old_ns, old_ns))
-    generate_winws2_config(
+    generate_winws2_tcp_config(
         decisions=[],
         strategies=strats,
         lists_dir=lists_dir,
+        configs_dir=cfg_dir,
         exclude_domains=["example.com"],
         vpn_server_ips=["198.51.100.10"],
     )
-    assert pass_f.stat().st_mtime_ns == old_ns
+    assert wf_f.stat().st_mtime_ns == old_ns
     assert ex_f.stat().st_mtime_ns == old_ns
 
     # 2. generate_singbox_config(enable_ipv6_tun=False) omits IPv6 TUN address & route excludes and validates

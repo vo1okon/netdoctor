@@ -21,7 +21,7 @@ from netdoctor.config_gen import (
     _VIRTUAL_IFACE_KEYWORDS,
     KNOWN_BLOBS,
     generate_singbox_config,
-    generate_winws2_config,
+    generate_winws2_udp_config,
 )
 from netdoctor.core import calibration as cal_mod
 from netdoctor.core.engine import NetdoctorEngine
@@ -203,11 +203,10 @@ def test_cloud_game_udp_fooling_dns_vpn_and_ipv6_tun(tmp_path: Path) -> None:
     (lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
     (lists_dir / "zapret2" / "ipset-amazon.txt").write_text("18.0.0.0/8\n", encoding="utf-8")
 
-    winws_args, _ = generate_winws2_config(
+    winws_args = generate_winws2_udp_config(
         decisions=[],
         strategies={s.id: s for s in DEFAULT_STRATEGIES},
         lists_dir=lists_dir,
-        enable_game_udp_dpi=True,
     )
     joined_winws = "\n".join(winws_args)
     assert "--filter-udp=1024-65535" not in winws_args

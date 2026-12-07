@@ -629,8 +629,8 @@ def test_gui_minsize_layout_no_clipping_and_dns_alert(tmp_path: Path) -> None:
         bin_dir=tmp_path / "bin",
     )
 
-    # Active broken DoH server (zapret_dns) triggers snapshot dns_alert; switching to comss_dns clears it
-    backend.select_dns_server("zapret_dns")
+    # Active broken DoH server (188.114.97.1) triggers snapshot dns_alert; switching to comss_dns clears it
+    backend.add_custom_dns("Zapret Broken", "188.114.97.1", doh_url="https://188.114.97.1/dns-query")
     (logs_dir / "sing-box.log").write_text(
         "ERROR router: tls: failed to verify certificate: "
         "x509: cannot validate certificate for 188.114.97.1 because it doesn't contain any IP SANs\n",

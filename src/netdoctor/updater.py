@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -10,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import tomllib
 import zipfile
 from datetime import datetime, timezone
@@ -134,6 +137,43 @@ def _pick_release_zip_url(release: dict[str, Any], tag_name: str) -> str:
     return ""
 
 
+def _pick_release_checksum_url(release: dict[str, Any], download_url: str) -> str:
+    assets = release.get("assets") or []
+    zip_name = PurePosixPath(download_url.split("?", 1)[0]).name.lower() if download_url else ""
+    fallback_sum = ""
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").lower()
+        dl = str(asset.get("browser_download_url") or "").strip()
+        if not dl or not _is_trusted_release_url(dl):
+            continue
+        if zip_name and name in (f"{zip_name}.sha256", f"{zip_name}.sha256sum"):
+            return dl
+        if name.endswith((".sha256", ".sha256sum")) or "checksum" in name or "sha256" in name:
+            fallback_sum = fallback_sum or dl
+    return fallback_sum
+
+
+def _parse_expected_sha256(checksum_text: str, filename_hint: str = "") -> str:
+    hint = PurePosixPath(filename_hint.split("?", 1)[0]).name.lower() if filename_hint else ""
+    lines = [line.strip() for line in (checksum_text or "").splitlines() if line.strip() and not line.strip().startswith("#")]
+    single_hex = ""
+    for line in lines:
+        m = re.match(r"^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$", line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        fname = PurePosixPath((m.group(2) or "").strip().replace("\\", "/")).name.lower()
+        if hint and fname == hint:
+            return digest
+        if not fname and len(lines) == 1:
+            return digest
+        if not single_hex:
+            single_hex = digest
+    return single_hex if len(lines) == 1 else ""
+
+
 async def check_for_updates(
     *,
     current_version: str = __version__,
@@ -179,6 +219,8 @@ async def check_for_updates(
         "release_tag": "",
         "release_url": GITHUB_RELEASES_PAGE,
         "download_url": "",
+        "checksum_url": "",
+        "expected_sha256": "",
         "published_at": "",
         "release_notes": "",
         "install_mode": install_mode,
@@ -209,6 +251,17 @@ async def check_for_updates(
         if not latest_version:
             latest_version = current_version
 
+        dl_url = _pick_release_zip_url(data, tag_name)
+        checksum_url = _pick_release_checksum_url(data, dl_url)
+        expected_sha256 = ""
+        if checksum_url:
+            try:
+                cs_resp = await active_client.get(checksum_url, headers={"User-Agent": f"netdoctor/{current_version}"})
+                if cs_resp.is_success and len(cs_resp.content) <= 262_144:
+                    expected_sha256 = _parse_expected_sha256(cs_resp.text, dl_url)
+            except Exception:  # noqa: BLE001
+                expected_sha256 = ""
+
         result = {
             **base_result,
             "ok": True,
@@ -216,7 +269,9 @@ async def check_for_updates(
             "latest_version": latest_version,
             "release_tag": tag_name,
             "release_url": str(data.get("html_url") or GITHUB_RELEASES_PAGE).strip(),
-            "download_url": _pick_release_zip_url(data, tag_name),
+            "download_url": dl_url,
+            "checksum_url": checksum_url,
+            "expected_sha256": expected_sha256,
             "published_at": str(data.get("published_at") or "").strip(),
             "release_notes": str(data.get("body") or "").strip()[:600],
         }
@@ -263,8 +318,24 @@ def _has_build_setuptools(min_major: int = 68) -> bool:
         return False
 
 
+def _resolve_console_python(executable: str | Path | None = None) -> str:
+    """Return an existing console python.exe path, avoiding pythonw.exe/pythonww.exe in pip/CLI calls."""
+    exe = Path(executable or sys.executable)
+    name_low = exe.name.lower()
+    if re.fullmatch(r"pythonw+\d*(?:\.\d+)*\.exe", name_low):
+        candidate = exe.with_name("python.exe")
+        if os.path.exists(candidate):
+            return str(candidate)
+    if os.path.exists(exe):
+        return str(exe)
+    candidate = exe.with_name("python.exe")
+    if os.path.exists(candidate):
+        return str(candidate)
+    return str(exe)
+
+
 def _build_pip_install_cmd(*, no_deps: bool = False) -> list[str]:
-    cmd = [sys.executable, "-m", "pip", "install", "-e", "."]
+    cmd = [_resolve_console_python(), "-m", "pip", "install", "-e", "."]
     if no_deps:
         cmd.append("--no-deps")
     if _has_build_setuptools():
@@ -334,7 +405,7 @@ def ensure_python_deps(
     missing = find_missing_python_deps(resolved)
     if not missing:
         return True, [], ""
-    proc = _run_cmd([sys.executable, "-m", "pip", "install", *missing], cwd=resolved, timeout=timeout)
+    proc = _run_cmd([_resolve_console_python(), "-m", "pip", "install", *missing], cwd=resolved, timeout=timeout)
     if proc.returncode != 0:
         return False, [], _cmd_err(proc)
     return True, missing, ""
@@ -426,7 +497,7 @@ def _run_pip_install(
 def _sync_bins_subprocess(root: Path, bin_dir: Path | None, lists_dir: Path | None, timeout: float) -> tuple[bool, str]:
     if bin_dir is None:
         return True, ""
-    cmd = [sys.executable, "-m", "netdoctor.cli", "fetch-bins", "--bin-dir", str(Path(bin_dir).resolve())]
+    cmd = [_resolve_console_python(), "-m", "netdoctor.cli", "fetch-bins", "--bin-dir", str(Path(bin_dir).resolve())]
     if lists_dir is not None:
         cmd.extend(["--lists-dir", str(Path(lists_dir).resolve())])
     try:
@@ -445,6 +516,7 @@ async def apply_app_update(
     lists_dir: Path | None = None,
     storage: Storage | None = None,
     download_url: str | None = None,
+    expected_sha256: str | None = None,
     target_version: str | None = None,
     timeout: float = 120.0,
     client: httpx.AsyncClient | None = None,
@@ -520,12 +592,18 @@ async def apply_app_update(
 
         bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)
         if not bins_ok:
+            _rollback_git()
+            try:
+                _run_pip_install(_build_pip_install_cmd(no_deps=True), cwd=root, timeout=max(timeout, 60.0))
+            except Exception:  # noqa: BLE001
+                pass
             return {
                 "ok": False,
                 "mode": "git",
+                "rolled_back": True,
                 "old_commit": old_commit,
                 "new_commit": new_commit,
-                "error": f"Код обновлён, но не удалось синхронизировать компоненты bin/: {bins_err}",
+                "error": f"Синхронизация bin/ не удалась ({bins_err}), выполнен откат к {old_commit or 'исходному коммиту'}",
             }
 
         if storage is not None:
@@ -554,21 +632,32 @@ async def apply_app_update(
             "error": "Не указана доверенная ссылка на ZIP-архив релиза.",
         }
 
-    backups: dict[Path, bytes | None] = {}
+    backup_dir = Path(tempfile.mkdtemp(prefix="netdoc-upd-bak-"))
+    backups: dict[Path, Path | None] = {}
+    root_resolved = root.resolve()
 
     def _restore_backups() -> None:
-        for target, old_bytes in backups.items():
+        for target, bak_file in backups.items():
             try:
-                if old_bytes is None:
+                if bak_file is None:
                     target.unlink(missing_ok=True)
-                else:
+                elif bak_file.is_file():
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(old_bytes)
+                    shutil.copy2(bak_file, target)
             except OSError:
                 pass
 
     try:
         archive_bytes = await _download_bytes(url, timeout=timeout, client=client, max_bytes=100 * 1024 * 1024)
+        clean_sha = str(expected_sha256 or "").strip().lower()
+        if clean_sha:
+            actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+            if not hmac.compare_digest(actual_sha, clean_sha):
+                return {
+                    "ok": False,
+                    "mode": "portable",
+                    "error": f"Не совпала контрольная сумма SHA-256 архива обновления ({actual_sha[:12]} != {clean_sha[:12]}).",
+                }
         staged: list[tuple[PurePosixPath, bytes]] = []
         with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
             file_infos = [info for info in zf.infolist() if not info.is_dir()]
@@ -591,11 +680,16 @@ async def apply_app_update(
                     continue
                 staged.append((rel, zf.read(info.filename)))
         updated_files = 0
-        root_resolved = root.resolve()
         for rel, data in staged:
             target = (root_resolved / rel.as_posix()).resolve()
             if target.is_relative_to(root_resolved) and target not in backups:
-                backups[target] = target.read_bytes() if target.is_file() else None
+                if target.is_file():
+                    bak_path = backup_dir / rel.as_posix()
+                    bak_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, bak_path)
+                    backups[target] = bak_path
+                else:
+                    backups[target] = None
             _safe_extract_file(root, rel, data)
             updated_files += 1
         if updated_files == 0:
@@ -607,24 +701,32 @@ async def apply_app_update(
         pip_proc = _run_pip_install(_build_pip_install_cmd(), cwd=root, timeout=max(timeout, 120.0))
         if pip_proc.returncode != 0:
             _restore_backups()
-            return {"ok": False, "mode": "portable", "error": f"pip install failed: {_cmd_err(pip_proc)}"}
+            return {"ok": False, "mode": "portable", "rolled_back": True, "error": f"pip install failed: {_cmd_err(pip_proc)}"}
         deps_ok, py_installed, deps_err = ensure_python_deps(root, timeout=max(timeout, 120.0))
         if not deps_ok:
             _restore_backups()
-            return {"ok": False, "mode": "portable", "error": f"pip deps failed: {deps_err}"}
+            return {"ok": False, "mode": "portable", "rolled_back": True, "error": f"pip deps failed: {deps_err}"}
+
+        bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)
+        if not bins_ok:
+            _restore_backups()
+            try:
+                _sync_editable_metadata_fallback(root, timeout=max(timeout, 60.0))
+            except Exception:  # noqa: BLE001
+                pass
+            return {
+                "ok": False,
+                "mode": "portable",
+                "rolled_back": True,
+                "target_version": target_version or "",
+                "updated_files": 0,
+                "error": f"Синхронизация bin/ не удалась ({bins_err}), выполнен откат файлов релиза",
+            }
     except Exception as exc:  # noqa: BLE001
         _restore_backups()
-        return {"ok": False, "mode": "portable", "error": str(exc)}
-
-    bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)
-    if not bins_ok:
-        return {
-            "ok": False,
-            "mode": "portable",
-            "target_version": target_version or "",
-            "updated_files": updated_files,
-            "error": f"Файлы обновлены, но не удалось синхронизировать компоненты bin/: {bins_err}",
-        }
+        return {"ok": False, "mode": "portable", "rolled_back": True, "error": str(exc)}
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
     if storage is not None:
         storage.set_setting(UPDATE_CACHE_SETTING_KEY, "")

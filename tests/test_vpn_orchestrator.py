@@ -132,11 +132,12 @@ def test_node_classifiers_and_tag_normalization_and_refresh_preservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Auto-select & placeholder detection
-    happ_dummy_auto = _make_node("🇪🇺📶 Автовыбор WIFI", server="rori.net", port=994, sni="exampl.com")
-    divider_node = _make_node("Обход белых списков ↙", server="obid.obed", port=994, sni="exampl.com")
+    happ_dummy_auto = _make_node("🇪🇺📶 Автовыбор WIFI", server="rori.invalid", port=994)
+    divider_node = _make_node("Обход белых списков ↙", server="obid.obed", port=994)
     banner_node = _make_node("Истекает: 12 дн.", server="127.0.0.1", port=443)
     real_provider_auto = _make_node("🇪🇺 Auto-Select Balance", server="auto.vpn.example", port=443, sni="auto.vpn.example")
     regular_node = _make_node("🇩🇪 Germany-1", server="198.51.100.11", port=443, sni="example.com")
+    exampl_sni_node = _make_node("🇩🇪 Germany-2", server="198.51.100.19", port=443, sni="exampl.com")
     tailscale_node = _make_node("ts-exit", server="tailscale", port=443, protocol="tailscale")
 
     assert is_auto_select_node(happ_dummy_auto) is True
@@ -148,6 +149,7 @@ def test_node_classifiers_and_tag_normalization_and_refresh_preservation(
     assert is_placeholder_node(banner_node) is True
     assert is_placeholder_node(real_provider_auto) is False
     assert is_placeholder_node(regular_node) is False
+    assert is_placeholder_node(exampl_sni_node) is False
     assert is_placeholder_node(tailscale_node) is False
 
     # Storage tag normalization + priority overlay + refresh_all_subscriptions preservation
@@ -195,7 +197,7 @@ def test_node_classifiers_and_tag_normalization_and_refresh_preservation(
 
 def test_singbox_config_excludes_placeholders_respects_priority_and_validates(tmp_path: Path) -> None:
     nodes = [
-        VpnNode(**_make_node("DummyAuto", server="rori.net", port=994, sni="exampl.com")),
+        VpnNode(**_make_node("DummyAuto", server="rori.invalid", port=994)),
         VpnNode(**_make_node("DisabledNode", server="198.51.100.30", port=443, enabled=False)),
         VpnNode(**_make_node("PriorityOne", server="198.51.100.31", port=443, priority=1)),
         VpnNode(**_make_node("BackupTwo", server="198.51.100.32", port=443, priority=10)),
@@ -299,7 +301,7 @@ async def test_reconcile_active_node_auto_and_priority_modes(
     st = Storage(db_path)
     try:
         nodes = [
-            _make_node("DummyAuto", server="rori.net", port=994, sni="exampl.com"),
+            _make_node("DummyAuto", server="rori.invalid", port=994),
             _make_node("DE-1", server="198.51.100.11", port=443, region="eu", priority=1),
             _make_node("NL-2", server="198.51.100.12", port=443, region="eu", priority=10),
             _make_node("RU-3", server="198.51.100.13", port=443, region="ru", priority=20),
@@ -384,7 +386,7 @@ def test_rotate_vpn_node_supports_vpn_auto_rejects_placeholders_and_avoids_degra
     st = Storage(db_path)
     try:
         nodes = [
-            _make_node("Divider ↙", server="obid.obed", port=994, sni="exampl.com"),
+            _make_node("Divider ↙", server="obid.obed", port=994),
             _make_node("Node-A", server="198.51.100.41", port=443, region="eu"),
             _make_node("Node-B-Degraded", server="198.51.100.42", port=443, region="eu"),
             _make_node("Node-C-Healthy", server="198.51.100.43", port=443, region="eu"),
@@ -429,7 +431,7 @@ def test_gui_backend_priority_methods_startup_sync_and_gui_rendering(
     st = Storage(db_path)
     try:
         nodes = [
-            _make_node("🇪🇺📶 Автовыбор WIFI", server="rori.net", port=994, sni="exampl.com"),
+            _make_node("🇪🇺📶 Автовыбор WIFI", server="rori.invalid", port=994),
             _make_node("DE-First", server="198.51.100.51", port=443, region="eu"),
             _make_node("NL-Second", server="198.51.100.52", port=443, region="eu"),
         ]
@@ -515,3 +517,50 @@ def test_gui_backend_priority_methods_startup_sync_and_gui_rendering(
         assert any("▶" in v[1] for v in all_vals)
     finally:
         app.on_close()
+
+
+def test_subscription_parser_and_config_gen_strip_fake_and_private_nodes(tmp_path: Path) -> None:
+    from netdoctor.vpn import parse_subscription_payload
+
+    payload = "\n".join(
+        [
+            "vless://11111111-2222-3333-4444-555555555555@1:994?security=tls&sni=example.org#vena=0",
+            "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:443?security=tls#loopback-banner",
+            "vless://11111111-2222-3333-4444-555555555555@10.0.0.5:443?security=tls#rfc1918-10",
+            "vless://11111111-2222-3333-4444-555555555555@192.168.1.1:443?security=tls#rfc1918-192",
+            "vless://11111111-2222-3333-4444-555555555555@172.16.5.4:443?security=tls#rfc1918-172",
+            "vless://11111111-2222-3333-4444-555555555555@169.254.1.2:443?security=tls#linklocal",
+            "vless://11111111-2222-3333-4444-555555555555@obid.obed:994?security=tls#obed-stub",
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.77:443?security=tls&sni=cdn.example.net#Real-Node",
+        ]
+    )
+    parsed = parse_subscription_payload(payload, subscription_id="sub_test")
+    assert [n.server for n in parsed] == ["198.51.100.77"]
+
+    # Even if fake nodes already exist in DB, purge_placeholder_subscription_nodes cleans them
+    # and generate_singbox_config never emits them into outbounds or bypass rules (while preserving Xray 127.0.0.1 bridge).
+    db_path = tmp_path / "clean_sub.db"
+    st = Storage(db_path)
+    try:
+        st.save_subscription(
+            "sub_test",
+            "https://sub.example.net/list",
+            [
+                _make_node("BadOne", server="1", port=994, sni="example.org"),
+                _make_node("BadObed", server="obid.obed", port=994),
+                _make_node("RealNode", server="198.51.100.77", port=443, sni="cdn.example.net"),
+            ],
+        )
+        cfg = generate_singbox_config(
+            decisions=[],
+            vpn_nodes=[VpnNode(**n) for n in st.get_all_subscription_nodes()],
+            xray_bridge_ports={"RealNode": 18100},
+        )
+        ob_tags = {o["tag"]: o for o in cfg["outbounds"]}
+        assert "BadOne" not in ob_tags
+        assert "BadObed" not in ob_tags
+        assert ob_tags["RealNode"]["type"] == "socks" and ob_tags["RealNode"]["server"] == "127.0.0.1"
+        assert st.purge_placeholder_subscription_nodes() == 2
+        assert [n["server"] for n in st.get_all_subscription_nodes()] == ["198.51.100.77"]
+    finally:
+        st.close()

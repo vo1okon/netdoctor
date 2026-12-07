@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from netdoctor.config_gen import KNOWN_BLOBS, generate_singbox_config, generate_winws2_config
+from netdoctor.config_gen import KNOWN_BLOBS, generate_singbox_config, generate_winws2_tcp_config, generate_winws2_udp_config
 from netdoctor.models import Decision, Protocol
 from netdoctor.presets import compile_zapret_preset, parse_bat_to_winws2_text
 from netdoctor.selector import DEFAULT_STRATEGIES, load_strategies_from_yaml
@@ -276,13 +276,20 @@ def test_flowseal_1104_converter_and_new_zapret2_strategies(tmp_path: Path) -> N
     assert "tls_sferum" in KNOWN_BLOBS
 
     strat_map = {s.id: s for s in DEFAULT_STRATEGIES}
-    args, _ = generate_winws2_config(
+    tcp_args, _, _ = generate_winws2_tcp_config(
         decisions=[
             Decision(network_key="k", domain="youtube.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_alt12_1104_sferum_seqovl"),
+        ],
+        strategies=strat_map,
+        lists_dir=tmp_path / "wlists",
+        configs_dir=tmp_path / "wcfg",
+    )
+    udp_args = generate_winws2_udp_config(
+        decisions=[
             Decision(network_key="k", domain="youtube.com", protocol=Protocol.QUIC, layer="dpi", strategy_id="quic_fake_rutube_repeats8"),
         ],
         strategies=strat_map,
         lists_dir=tmp_path / "wlists",
     )
-    assert "--blob=tls_sferum:@files/tls_clienthello_www_sferum_ru.bin" in args
-    assert "--blob=quic_rutube:@files/quic_initial_rutube_ru.bin" in args
+    assert "--blob=tls_sferum:@files/tls_clienthello_www_sferum_ru.bin" in tcp_args
+    assert "--blob=quic_rutube:@files/quic_initial_rutube_ru.bin" in udp_args

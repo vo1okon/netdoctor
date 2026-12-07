@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import StrEnum
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -156,3 +157,25 @@ class VpnNode(BaseModel):
     region: str = "other"
     priority: int = 100
     enabled: bool = True
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    """Return a timezone-aware UTC datetime, treating naive values as UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime (naive -> UTC)."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    if txt.endswith(("Z", "z")):
+        txt = txt[:-1] + "+00:00"
+    txt = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1)[:6]).ljust(6, "0"), txt)
+    try:
+        parsed = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    return ensure_utc(parsed)

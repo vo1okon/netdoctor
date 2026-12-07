@@ -72,7 +72,6 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "enable_game_filter": bool(item.get("enable_game_filter", False)),
                     "recommended_dns": (str(item.get("recommended_dns")).strip() if item.get("recommended_dns") else None),
                     "geo_sensitive": bool(item.get("geo_sensitive", False)),
-                    "smartdns_incompatible": bool(item.get("smartdns_incompatible", False)),
                     "quic_reject": bool(item.get("quic_reject", False)),
                     "domains": domains,
                     "companion_domains": companions,
@@ -126,21 +125,6 @@ def get_companion_domains(domain: str, path: str | Path | None = None) -> tuple[
     return tuple(out)
 
 
-def expand_cluster_domains(domains: Iterable[str], path: str | Path | None = None) -> list[str]:
-    """Expand a sequence of domains with their cluster companions while preserving order."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in domains:
-        low = _clean_dom(raw)
-        if not low:
-            continue
-        for cand in (low, *get_companion_domains(low, path)):
-            if cand and cand not in seen:
-                seen.add(cand)
-                out.append(cand)
-    return out
-
-
 def get_cdn_domain_expansions(path: str | Path | None = None) -> dict[str, tuple[str, ...]]:
     """Build primary_domain -> tuple[companion_domains...] mapping from services.yaml."""
     mapping: dict[str, tuple[str, ...]] = {}
@@ -168,34 +152,12 @@ def get_geo_sensitive_domains(path: str | Path | None = None) -> tuple[str, ...]
     return tuple(out)
 
 
-def get_smartdns_incompatible_domains(path: str | Path | None = None) -> tuple[str, ...]:
-    """Return all domains belonging to clusters marked `smartdns_incompatible: true`."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for cl in load_service_catalog(path).get("clusters") or ():
-        if not cl.get("smartdns_incompatible"):
-            continue
-        for dom in (*cl["domains"], *cl["companion_domains"]):
-            if dom and dom not in seen:
-                seen.add(dom)
-                out.append(dom)
-    return tuple(out)
-
-
-def is_smartdns_incompatible_domain(domain: str, path: str | Path | None = None) -> bool:
-    """Return True if `domain` (or its parent suffix) belongs to a smartdns_incompatible cluster."""
-    low = _clean_dom(domain)
-    if not low:
-        return False
-    return any(low == d or low.endswith("." + d) for d in get_smartdns_incompatible_domains(path))
-
-
 def get_smartdns_eligible_domains(path: str | Path | None = None) -> tuple[str, ...]:
-    """Return geo_sensitive cluster domains eligible for SmartDNS (excluding smartdns_incompatible)."""
+    """Return geo_sensitive cluster domains eligible for SmartDNS."""
     out: list[str] = []
     seen: set[str] = set()
     for cl in load_service_catalog(path).get("clusters") or ():
-        if not cl["geo_sensitive"] or cl.get("smartdns_incompatible"):
+        if not cl["geo_sensitive"]:
             continue
         for dom in (*cl["domains"], *cl["companion_domains"]):
             if dom and dom not in seen:
@@ -288,15 +250,6 @@ def get_default_probe_host(domain: str, path: str | Path | None = None) -> str |
         if hit:
             return hit
     return None
-
-
-def get_cluster_domains(cluster_id: str, path: str | Path | None = None) -> tuple[str, ...]:
-    """Return primary + companion domains for a named cluster id."""
-    cid = str(cluster_id or "").strip().lower()
-    for cl in load_service_catalog(path).get("clusters") or ():
-        if cl["id"] == cid:
-            return tuple(dict.fromkeys([*cl["domains"], *cl["companion_domains"]]))
-    return ()
 
 
 def get_auto_tune_seed_domains(path: str | Path | None = None) -> list[str]:

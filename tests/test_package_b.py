@@ -7,11 +7,10 @@ from typing import Any
 import pytest
 
 from netdoctor.config_gen import (
-    ALLOWED_SECOND_LAYER_BLOBS,
+    KNOWN_BLOBS,
     build_main_tcp_windivert_filter,
     build_second_layer_windivert_filter,
     generate_singbox_config,
-    generate_winws2_config,
     generate_winws2_tcp_config,
     generate_winws2_udp_config,
     sanitize_second_layer_args,
@@ -242,7 +241,7 @@ def test_b1_zero_restart_atomic_hot_reload_and_tcp_udp_split(tmp_path: Path, mon
     )
     assert "blob=fake_default_tls" in sanitized_missing[0]
     assert "seqovl_pattern=0x00" in sanitized_missing[1]
-    assert "fake_default_tls" in ALLOWED_SECOND_LAYER_BLOBS
+    assert "tls_google" in KNOWN_BLOBS
 
     # Stack specs split mode emits winws2-tcp and winws2-udp
     specs = eng._build_stack_specs(

@@ -663,7 +663,7 @@ class AppGraphIndexer:
         with self._lock:
             self._ensure_hydrated(storage)
             wrote = False
-            ts_iso = now_iso or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            ts_iso = now_iso or datetime.now(timezone.utc).isoformat(timespec="seconds")
 
             existing = self._known_apps.get(exe_norm)
             raw_flag = 1 if has_raw_sockets else (existing[4] if existing is not None else 0)
@@ -757,7 +757,7 @@ class AppGraphIndexer:
             if key in self._known_domains:
                 return False
 
-            ts_iso = now_iso or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            ts_iso = now_iso or datetime.now(timezone.utc).isoformat(timespec="seconds")
             if exe_norm not in self._known_apps:
                 self.observe_process(storage, exe_path, now_iso=ts_iso)
 
@@ -838,13 +838,6 @@ class AppGraphIndexer:
                 out.extend(dict(item) for item in buf if float(item["ts"]) >= cutoff)
         out.sort(key=lambda item: float(item["ts"]))
         return out
-
-    def get_dynamic_group(self, storage: Storage, exe_path: str) -> list[dict[str, Any]]:
-        """Resolve an executable's full dynamic group via indexed SELECTs on apps + app_edges."""
-        start = normalize_exe_path(exe_path)
-        if not start:
-            return []
-        return storage.get_app_group(start)
 
     def set_route_mode(
         self,

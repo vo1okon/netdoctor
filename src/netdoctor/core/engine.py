@@ -26,25 +26,25 @@ from typing import Any, Coroutine, TypeVar
 
 import psutil
 
-from netdoctor import __version__
 from netdoctor.clash_api import ClashApiClient
 from netdoctor.classifier import (
+    AI_GEOBLOCK_DOMAINS,
     build_empirical_verdict_report,
     classify_probes,
-    is_bare_cdn_apex,
 )
 from netdoctor.config_gen import (
     CDN_DOMAIN_EXPANSIONS,
     DEFAULT_BYPASS_PROCESSES,
     QUIC_HOSTLIST_DOMAINS,
+    _resolve_winws2_live_args,
     build_dpi_palette,
     build_singbox_rulesets_payload,
+    build_winws2_launch_cmd,
     clear_vpn_dns_cache,
     detect_host_ipv6_available,
     detect_physical_egress_iface,
     detect_physical_egress_route,
     generate_singbox_config,
-    generate_winws2_config,
     generate_winws2_tcp_config,
     generate_winws2_udp_config,
     generate_xray_bridge_config,
@@ -70,9 +70,6 @@ from netdoctor.core.services import (
     get_geo_sensitive_domains,
     get_quic_reject_domains,
     get_service_presets,
-    get_smartdns_eligible_domains,
-    get_smartdns_incompatible_domains,
-    is_smartdns_incompatible_domain,
 )
 from netdoctor.self_exclusion import (
     extract_vpn_node_targets,
@@ -80,12 +77,10 @@ from netdoctor.self_exclusion import (
     is_self_excluded_host,
     is_self_excluded_process,
 )
-from netdoctor.dynamics import promote_fallback_on_failure, run_canary_cycle
+from netdoctor.dynamics import promote_fallback_on_failure, resolve_winws2_log_path, run_canary_cycle
 from netdoctor.models import Decision, ProbesSummary, Protocol, Strategy, VerdictClass, VpnNode
 from netdoctor.paths import resolve_workspace_root
 from netdoctor.orchestrators import (
-    AI_GEOBLOCK_DOMAINS,
-    ANTIGRAVITY_CRITICAL_DOMAINS,
     DNS_CATEGORIES,
     SERVICE_PRESETS,
     DnsLayerOrchestrator,
@@ -93,12 +88,14 @@ from netdoctor.orchestrators import (
     RealtimeConnectionMonitor,
     _INTERNAL_PROXY_PROCESSES,
     _is_external_ip,
+    _is_tls_cert_error,
     _node_has_healthy_connections,
     _parse_clash_conn_age_sec,
     build_unlocker_protection_context,
     is_dns_infra_domain,
     is_geoblock_or_ai_domain,
     parse_windows_hosts_file,
+    scan_singbox_log_for_x509,
 )
 from netdoctor.presets import (
     DEFAULT_EXTERNAL_ZAPRET_DIRS,
@@ -108,11 +105,11 @@ from netdoctor.presets import (
     import_preset_from_file,
     import_presets_from_directory,
     list_all_zapret_presets,
-    merge_winws2_base_preset,
     save_user_zapret_preset,
 )
 from netdoctor.probes import (
     DEFAULT_SERVICE_TEST_TARGETS,
+    clear_bypass_active_cache,
     clear_network_fingerprint_cache,
     detect_bypass_active,
     detect_external_bypass_active,
@@ -657,6 +654,7 @@ class NetdoctorEngine:
 
         self._mixed_port: int = int(persisted_meta.get("mixed_port") or 2080)
         self._vpn_probe_port: int = int(persisted_meta.get("vpn_probe_port") or 2081)
+        self._vpn_ai_probe_port: int = int(persisted_meta.get("vpn_ai_probe_port") or 2082)
         self._byedpi_port: int = int(persisted_meta.get("byedpi_port") or 10809)
         self._xray_base_port: int = 18100
         self._xray_bridge_ports: dict[str, int] = {}
@@ -706,6 +704,10 @@ class NetdoctorEngine:
         self._last_xray_check: tuple[str, int] | None = None
         self._last_xray_config_hash: str = ""
         self._sub_refresh_in_progress: bool = False
+        self._smartdns_check_in_progress: bool = False
+        self._sub_event_cooldowns: dict[str, float] = {}
+        self._last_sub_auto_check_ts: float = 0.0
+        self._singbox_x509_log_offset: int = 0
         self._last_vpn_reconcile_ts: float = 0.0
         self._last_reactive_vpn_trigger_ts: float = 0.0
         self._vpn_reconciling: bool = False
@@ -800,23 +802,6 @@ class NetdoctorEngine:
             return "auto", "Авто-оркестратор (подбор по доменам)", None
         return str(match["id"]), str(match["name"]), match
 
-    def _resolve_base_zapret_preset(
-        self,
-        storage: Storage,
-    ) -> tuple[str, str, dict[str, Any] | None]:
-        pid = storage.get_setting("base_zapret_preset_id", "").strip()
-        if not pid or pid.lower() == "none":
-            return "", "", None
-        all_presets = list_all_zapret_presets(
-            storage,
-            presets_dir=self.presets_dir,
-            zdy_dir=self.zdy_presets_dir,
-        )
-        match = next((p for p in all_presets if p["id"] == pid), None)
-        if match is None:
-            return "", "", None
-        return str(match["id"]), str(match["name"]), match
-
     def _seed_default_strategies(self, storage: Storage) -> None:
         db_key = str(self.db_path)
         db_sig: tuple[Any, ...] | None = None
@@ -829,10 +814,7 @@ class NetdoctorEngine:
         with self._lock:
             if db_sig is not None and self._strategies_seeded_sig == db_sig:
                 return
-        existing_args = {
-            str(r[0]): str(r[1])
-            for r in storage.conn.execute("SELECT id, args_json FROM strategies").fetchall()
-        }
+        existing_args = storage.get_strategy_args_map()
         to_upsert = [
             s for s in DEFAULT_STRATEGIES if existing_args.get(s.id) != json.dumps(s.args_template)
         ]
@@ -848,65 +830,24 @@ class NetdoctorEngine:
         net_key: str | None = None,
     ) -> tuple[str, int, str, str]:
         if net_key is not None:
-            row = storage.conn.execute(
-                "SELECT network_key, asn, kind, isp FROM networks WHERE network_key = ?",
-                (net_key,),
-            ).fetchone()
+            row = storage.get_network_row(net_key)
             if row:
-                return row["network_key"], int(row["asn"]), str(row["kind"]), str(row["isp"] or "")
+                return str(row["network_key"]), int(row["asn"]), str(row["kind"]), str(row["isp"] or "")
             return net_key, 0, "home", ""
 
-        row = storage.conn.execute(
-            "SELECT network_key, asn, kind, isp FROM networks ORDER BY last_seen DESC LIMIT 1"
-        ).fetchone()
+        row = storage.get_network_row()
         if row:
-            return row["network_key"], int(row["asn"]), str(row["kind"]), str(row["isp"] or "")
+            return str(row["network_key"]), int(row["asn"]), str(row["kind"]), str(row["isp"] or "")
 
-        dec_row = storage.conn.execute(
-            "SELECT network_key FROM decisions ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-        if dec_row:
-            return str(dec_row["network_key"]), 12389, "home", ""
+        dec_net_key = storage.get_latest_decision_network_key()
+        if dec_net_key:
+            return dec_net_key, 12389, "home", ""
 
         return DEFAULT_NETWORK_KEY, 12389, "home", ""
 
     def _query_domain_rows(self, storage: Storage, net_key: str) -> list[dict[str, Any]]:
         self._seed_default_strategies(storage)
-        rows = storage.conn.execute(
-            """
-            SELECT
-                d.network_key,
-                d.domain,
-                d.probe_host,
-                d.protocol,
-                d.layer,
-                d.strategy_id,
-                d.fallback_json,
-                d.ttfb_ms,
-                d.throughput_kbps,
-                d.consecutive_fails,
-                d.status,
-                d.updated_at,
-                d.ttl_sec,
-                d.pinned,
-                v.verdicts_json,
-                v.confidence,
-                v.probes_json,
-                s.args_json,
-                s.description AS strategy_description,
-                s.tier
-            FROM decisions d
-            LEFT JOIN verdicts v
-                ON v.network_key = d.network_key
-                AND v.domain = d.domain
-                AND v.protocol = d.protocol
-            LEFT JOIN strategies s
-                ON s.id = d.strategy_id
-            WHERE d.network_key = ?
-            ORDER BY d.domain ASC, d.protocol ASC
-            """,
-            (net_key,),
-        ).fetchall()
+        rows = storage.query_domain_decision_rows(net_key)
 
         dns_map = {s["id"]: s for s in self.orchestrator.dns.get_all_dns_servers(storage)}
         test_stats = storage.get_domain_test_stats(net_key, window=10)
@@ -986,6 +927,19 @@ class NetdoctorEngine:
             vpn_nodes = storage.get_all_subscription_nodes()
             vpn_health_map = storage.get_vpn_node_health_map()
             vpn_policy = storage.get_vpn_selection_policy()
+            vpn_sub_auto_update = storage.get_vpn_sub_auto_update_settings()
+            subs_meta = [
+                {
+                    "id": s["id"],
+                    "url_or_uri": s["url_or_uri"],
+                    "updated_at": s["updated_at"],
+                    "update_interval_hours": s.get("update_interval_hours"),
+                    "last_status": s.get("last_status", ""),
+                    "last_attempt_at": s.get("last_attempt_at", ""),
+                    "nodes_count": len(s.get("nodes") or []),
+                }
+                for s in storage.get_subscriptions()
+            ]
             active_dns = self.orchestrator.dns.get_active_dns(storage)
             base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
             all_dns = self.orchestrator.dns.get_all_dns_servers(storage)
@@ -1002,6 +956,7 @@ class NetdoctorEngine:
             if tun_stack not in ("gvisor", "mixed", "system"):
                 tun_stack = "mixed"
             expert_mode = storage.get_setting("expert_mode", "0") == "1"
+            ui_theme = self.get_ui_theme(storage)
             telegram_mode = self.get_telegram_mode(storage)
             network_profile = storage.get_network_profile(net_key)
             bundles_status = self.get_bundles_status(storage=storage, net_key=net_key)
@@ -1014,20 +969,11 @@ class NetdoctorEngine:
             )
             raw_preset_id = storage.get_setting("active_zapret_preset_id", "auto").strip()
             preset_match = next((p for p in all_zapret_presets if p["id"] == raw_preset_id), None) if raw_preset_id and raw_preset_id != "auto" else None
-            if preset_match is not None:
-                active_preset_id = str(preset_match["id"])
-                active_preset_name = str(preset_match["name"])
-            else:
-                active_preset_id = "auto"
-                active_preset_name = "Авто-оркестратор (подбор по доменам)"
-            raw_base_id = storage.get_setting("base_zapret_preset_id", "").strip()
-            base_match = (
-                next((p for p in all_zapret_presets if p["id"] == raw_base_id), None)
-                if raw_base_id and raw_base_id.lower() != "none"
-                else None
+            active_preset_id, active_preset_name = (
+                (str(preset_match["id"]), str(preset_match["name"]))
+                if preset_match is not None
+                else ("auto", "Авто-оркестратор (подбор по доменам)")
             )
-            base_preset_id = str(base_match["id"]) if base_match is not None else ""
-            base_preset_name = str(base_match["name"]) if base_match is not None else ""
             test_summary = storage.get_overall_test_summary(net_key, window=10)
             desired_setting = storage.get_setting("stack_desired_running", "0") == "1"
         finally:
@@ -1127,6 +1073,8 @@ class NetdoctorEngine:
             "vpn_nodes_count": len(enriched_vpn_nodes),
             "vpn_nodes": enriched_vpn_nodes,
             "vpn_policy": vpn_policy,
+            "vpn_sub_auto_update": vpn_sub_auto_update,
+            "subscriptions_meta": subs_meta,
             "processes": processes,
             "running": any(bool(p.get("running")) for p in processes.values()),
             "orchestrators": orchestrators,
@@ -1149,8 +1097,6 @@ class NetdoctorEngine:
             "unlocker_guard": unlocker_guard,
             "active_preset_id": active_preset_id,
             "active_preset_name": active_preset_name,
-            "base_preset_id": base_preset_id,
-            "base_preset_name": base_preset_name,
             "zapret_mode": "preset" if active_preset_id != "auto" else "auto",
             "zapret_presets_count": len(all_zapret_presets),
             "preset_compile_error": preset_compile_error,
@@ -1159,6 +1105,7 @@ class NetdoctorEngine:
             "test_summary": test_summary,
             "watchdog": watchdog_state,
             "expert_mode": expert_mode,
+            "ui_theme": ui_theme,
             "telegram_mode": telegram_mode,
             "network_profile": network_profile,
             "bundles": bundles_status,
@@ -1289,6 +1236,8 @@ class NetdoctorEngine:
                 item["cb_state"] = h.get("cb_state", "closed")
                 item["consecutive_fails"] = h.get("consecutive_fails", 0)
                 item["protocol_ok"] = bool(h.get("protocol_ok", 1))
+                item["last_error"] = str(h.get("last_error") or "")
+                item["quarantined_until"] = str(h.get("quarantined_until") or "")
                 if h.get("ewma_rtt_ms") is not None and "ping_ms" not in item:
                     item["ping_ms"] = h.get("ewma_rtt_ms")
             cached = cache.get(tag)
@@ -1302,6 +1251,10 @@ class NetdoctorEngine:
                     item["cb_state"] = cached["cb_state"]
                 if "protocol_ok" in cached:
                     item["protocol_ok"] = cached["protocol_ok"]
+                if "last_error" in cached:
+                    item["last_error"] = str(cached.get("last_error") or "")
+                if "quarantined_until" in cached:
+                    item["quarantined_until"] = str(cached.get("quarantined_until") or "")
             merged.append(item)
         return merged
 
@@ -1492,6 +1445,7 @@ class NetdoctorEngine:
                 "best_ping_ms": health.get("best_ping_ms"),
                 "tg_proxy_alive": health.get("tg_proxy_alive"),
             }
+        self._maybe_trigger_sub_refresh_from_probes(nodes, probed)
         return probed
 
     def run_calibration_sync(
@@ -1588,6 +1542,29 @@ class NetdoctorEngine:
             "live_connections": None,
             "orchestrators": orchestrators,
         }
+
+    def get_ui_theme(self, storage: Storage | None = None) -> str:
+        """Return persisted UI theme preference (`dark` or `light`, default `dark`)."""
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            raw = st.get_setting("ui_theme", "dark").strip().lower()
+            return raw if raw in ("dark", "light") else "dark"
+        finally:
+            if own_st:
+                st.close()
+
+    def set_ui_theme(self, theme: str) -> dict[str, str]:
+        """Persist UI theme (`dark` or `light`) in Storage."""
+        clean = (theme or "").strip().lower()
+        if clean not in ("dark", "light"):
+            clean = "dark"
+        st = Storage(self.db_path)
+        try:
+            st.set_setting("ui_theme", clean)
+        finally:
+            st.close()
+        return {"ui_theme": clean}
 
     def get_expert_mode(self, storage: Storage | None = None) -> bool:
         """Return True if Expert Mode is enabled in UI settings (default False)."""
@@ -2009,22 +1986,15 @@ class NetdoctorEngine:
             )
         }
         if purge_conflicts:
-            cleaned_any = False
-            with storage.conn:
-                for d in decisions:
-                    low = d.domain.lower()
-                    if (
-                        not getattr(d, "pinned", False)
-                        and low not in exempt_from_guard
-                        and d.layer in ("dpi", "vpn")
-                        and any(low == pd or low.endswith("." + pd) for pd in prot_doms)
-                    ):
-                        storage.conn.execute(
-                            "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
-                            (net_key, d.domain, d.protocol.value),
-                        )
-                        cleaned_any = True
-            if cleaned_any:
+            conflict_keys = [
+                (d.domain, d.protocol.value)
+                for d in decisions
+                if not getattr(d, "pinned", False)
+                and d.domain.lower() not in exempt_from_guard
+                and d.layer in ("dpi", "vpn")
+                and any(d.domain.lower() == pd or d.domain.lower().endswith("." + pd) for pd in prot_doms)
+            ]
+            if conflict_keys and storage.delete_decisions(net_key, conflict_keys) > 0:
                 decisions = storage.get_decisions(net_key, active_only=True)
 
         exclude_domains = [dom for dom in (guard.get("domains") or ()) if dom.lower() not in exempt_from_guard]
@@ -2055,22 +2025,6 @@ class NetdoctorEngine:
         if _is_admin() and bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
             self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
         return {"ok": True, "route_mode": clean_mode, "updated_exes": updated, "applied": applied}
-
-    def get_app_graph_status(self) -> dict[str, Any]:
-        """Return indexed apps, dynamic VPN groups, and recent RAM failed-socket buffer."""
-        st = Storage(self.db_path)
-        try:
-            apps = st.list_apps()
-            edges = st.get_app_edges()
-            domains = st.get_app_domains()
-        finally:
-            st.close()
-        return {
-            "apps": apps,
-            "edges": edges,
-            "domains": domains,
-            "recent_failed_sockets": self.app_graph.get_recent_failed_sockets(),
-        }
 
     def sync_rulesets_live(self, *, storage: Storage | None = None) -> dict[str, Any]:
         """Update served JSON rule-sets in-place without regenerating or restarting sing-box."""
@@ -2119,11 +2073,7 @@ class NetdoctorEngine:
                 s["id"]: s
                 for s in self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(st))
             }
-            smartdns_eligible = [
-                d
-                for d in (get_smartdns_eligible_domains() or AI_GEOBLOCK_DOMAINS)
-                if not (has_real_vpn and is_smartdns_incompatible_domain(d))
-            ]
+            smartdns_eligible = list(get_geo_sensitive_domains() or AI_GEOBLOCK_DOMAINS)
             payload = build_singbox_rulesets_payload(
                 sb_decs,
                 bypass_domains=bypass_domains,
@@ -2134,7 +2084,7 @@ class NetdoctorEngine:
                 vpn_processes=vpn_procs,
                 telegram_mode=telegram_mode,
                 dns_catalog=dns_catalog_map,
-                smartdns_available=(self._smartdns_healthy is not False),
+                smartdns_available=(self._smartdns_healthy is True),
                 has_usable_vpn=has_real_vpn,
             )
         finally:
@@ -2198,11 +2148,22 @@ class NetdoctorEngine:
         storage = Storage(self.db_path)
         try:
             servers = self.orchestrator.dns.get_all_dns_servers(storage)
-            match = next((s for s in servers if s["id"] == clean_id), None)
+            if clean_id == "smartdns":
+                preferred_sd = (self._active_smartdns_id or storage.get_setting("active_smartdns_id", "")).strip()
+                match = next((s for s in servers if s["id"] == preferred_sd), None)
+                if match is None:
+                    match = next((s for s in servers if str(s.get("category") or "").lower() == "ai_bypass"), None)
+                if match is not None:
+                    clean_id = str(match["id"])
+            else:
+                match = next((s for s in servers if s["id"] == clean_id), None)
             if match is None:
                 raise ValueError(f"Unknown DNS server ID: {clean_id}")
-            storage.set_setting("active_dns_id", clean_id)
-            if str(match.get("category") or "").strip().lower() != "ai_bypass":
+            is_ai_cat = str(match.get("category") or "").strip().lower() == "ai_bypass"
+            if is_ai_cat:
+                storage.set_setting("active_smartdns_id", clean_id)
+            else:
+                storage.set_setting("active_dns_id", clean_id)
                 net_key, _, _, _ = self._resolve_network_info(storage)
                 storage.set_setting(f"base_dns_id:{net_key}", clean_id)
         finally:
@@ -2415,24 +2376,18 @@ class NetdoctorEngine:
             try:
                 net_key = storage.upsert_network(net)
                 has_vpn = storage.has_usable_vpn()
-                roll_targets = [
-                    d for d in target_domains if not (has_vpn and is_smartdns_incompatible_domain(d))
-                ]
                 out_decs: list[Decision] = []
-                if roll_targets:
-                    out_decs.extend(
-                        await self.orchestrator.dns.roll_dns_for_domains_batch(
-                            domains=roll_targets,
-                            network_key=net_key,
-                            storage=storage,
-                        )
+                if target_domains:
+                    rolled_batch = await self.orchestrator.dns.roll_dns_for_domains_batch(
+                        domains=target_domains,
+                        network_key=net_key,
+                        storage=storage,
                     )
-                if has_vpn:
-                    for inc_dom in target_domains:
-                        if is_smartdns_incompatible_domain(inc_dom):
+                    for dec in rolled_batch:
+                        if dec.layer == "dns" and dec.ttfb_ms is None and has_vpn:
                             vpn_dec = Decision(
                                 network_key=net_key,
-                                domain=inc_dom,
+                                domain=dec.domain,
                                 protocol=Protocol.TLS,
                                 layer="vpn",
                                 strategy_id="vpn-ai",
@@ -2441,6 +2396,8 @@ class NetdoctorEngine:
                             )
                             storage.save_decision(vpn_dec)
                             out_decs.append(vpn_dec)
+                        else:
+                            out_decs.append(dec)
                 return out_decs
             finally:
                 storage.close()
@@ -2480,6 +2437,7 @@ class NetdoctorEngine:
 
         prev_healthy = self._smartdns_healthy
         prev_active = self._active_smartdns_id
+        decisions_changed = False
         st = Storage(self.db_path)
         try:
             res = _run_coro_sync(
@@ -2489,6 +2447,57 @@ class NetdoctorEngine:
                 )
             )
             all_srvs = {s["id"]: s for s in self.orchestrator.dns.get_all_dns_servers(st)}
+            if st.has_usable_vpn():
+                net_key = self._resolve_network_info(st)[0]
+                if net_key:
+                    existing_decs = st.get_decisions(net_key, active_only=False)
+                    pinned_tls = {
+                        d.domain.strip().lower()
+                        for d in existing_decs
+                        if d.protocol == Protocol.TLS and getattr(d, "pinned", False)
+                    }
+                    cur_active_tls = {
+                        d.domain.strip().lower(): d
+                        for d in existing_decs
+                        if d.protocol == Protocol.TLS and d.status == "active"
+                    }
+                    for dom in res.get("failed_domains") or ():
+                        clean_d = str(dom or "").strip().lower()
+                        if not clean_d or clean_d in pinned_tls:
+                            continue
+                        cur = cur_active_tls.get(clean_d)
+                        if cur is None or cur.layer != "vpn" or cur.strategy_id != "vpn-ai":
+                            st.save_decision(
+                                Decision(
+                                    network_key=net_key,
+                                    domain=clean_d,
+                                    protocol=Protocol.TLS,
+                                    layer="vpn",
+                                    strategy_id="vpn-ai",
+                                    status="active",
+                                    consecutive_fails=0,
+                                )
+                            )
+                            decisions_changed = True
+                    for dom in res.get("passed_domains") or ():
+                        clean_d = str(dom or "").strip().lower()
+                        if not clean_d or clean_d in pinned_tls:
+                            continue
+                        cur = cur_active_tls.get(clean_d)
+                        if cur is None or cur.layer != "dns" or cur.strategy_id != "smartdns":
+                            st.save_decision(
+                                Decision(
+                                    network_key=net_key,
+                                    domain=clean_d,
+                                    protocol=Protocol.TLS,
+                                    layer="dns",
+                                    strategy_id="smartdns",
+                                    status="active",
+                                    consecutive_fails=0,
+                                    ttfb_ms=res.get("rtt_ms"),
+                                )
+                            )
+                            decisions_changed = True
         finally:
             st.close()
 
@@ -2507,11 +2516,12 @@ class NetdoctorEngine:
             self._active_smartdns_id = new_active
             self._last_smartdns_check_ts = time.monotonic()
 
-        changed = (prev_healthy is not new_healthy) or (prev_active != new_active)
+        changed = (prev_healthy is not new_healthy) or (prev_active != new_active) or decisions_changed
         applied = None
         reload_res = None
         if changed:
             applied = self.trigger_apply_configs()
+            self.flush_windows_dns_cache()
             # Never restart running sing-box TUN on SmartDNS failover tick; live failover uses RuleSetServer.
             reload_res = {"ok": True, "reloaded": False, "skipped": "ruleset_live"}
 
@@ -2905,14 +2915,7 @@ class NetdoctorEngine:
         storage = Storage(self.db_path)
         try:
             net_key, _, _, _ = self._resolve_network_info(storage)
-            existing = storage.conn.execute(
-                """
-                SELECT fallback_json, ttfb_ms, throughput_kbps, ttl_sec
-                FROM decisions
-                WHERE network_key = ? AND domain = ? AND protocol = ?
-                """,
-                (net_key, clean_domain, proto.value),
-            ).fetchone()
+            existing = storage.get_decision_row(net_key, clean_domain, proto.value)
 
             decision = Decision(
                 network_key=net_key,
@@ -2963,7 +2966,6 @@ class NetdoctorEngine:
         storage = Storage(self.db_path)
         try:
             active_id, active_name, _ = self._resolve_active_zapret_preset(storage)
-            base_id, base_name, _ = self._resolve_base_zapret_preset(storage)
             presets = list_all_zapret_presets(
                 storage,
                 presets_dir=self.presets_dir,
@@ -2976,8 +2978,6 @@ class NetdoctorEngine:
         return {
             "active_preset_id": active_id,
             "active_preset_name": active_name,
-            "base_preset_id": base_id,
-            "base_preset_name": base_name,
             "zapret_mode": "preset" if active_id != "auto" else "auto",
             "presets": presets,
             "external_dirs": external_dirs,
@@ -3019,54 +3019,6 @@ class NetdoctorEngine:
             "active_preset_id": clean_id,
             "active_preset_name": active_name,
             "zapret_mode": "preset" if clean_id != "auto" else "auto",
-            "applied": applied,
-            "reload": reload_res,
-        }
-        if reload_res.get("requires_admin"):
-            out["requires_admin"] = True
-            out["reload_warning"] = reload_res.get("error", "")
-        return out
-
-    def set_base_zapret_preset(self, preset_id: str | None) -> dict[str, Any]:
-        """Set or clear the base Zapret2 preset used beneath Auto-Orchestrator per-domain rules."""
-        clean_id = (preset_id or "").strip()
-        storage = Storage(self.db_path)
-        try:
-            if not clean_id or clean_id.lower() in ("none", "auto"):
-                clean_id = ""
-                base_name = ""
-                storage.set_setting("base_zapret_preset_id", "")
-                storage.set_setting("active_zapret_preset_id", "auto")
-            else:
-                all_presets = list_all_zapret_presets(
-                    storage,
-                    presets_dir=self.presets_dir,
-                    zdy_dir=self.zdy_presets_dir,
-                )
-                match = next((p for p in all_presets if p["id"] == clean_id), None)
-                if match is None:
-                    raise ValueError(f"Пресет Zapret2 не найден: {clean_id}")
-                compile_zapret_preset(
-                    str(match["content"]),
-                    bin_dir=self.bin_dir,
-                    lists_dir=self.lists_dir,
-                    game_filter=storage.get_setting("game_filter", "0") == "1",
-                )
-                storage.set_setting("base_zapret_preset_id", clean_id)
-                storage.set_setting("active_zapret_preset_id", "auto")
-                base_name = str(match["name"])
-        finally:
-            storage.close()
-
-        applied = self.trigger_apply_configs()
-        reload_res = self._reload_running_services(winws2=True, singbox=True)
-        out: dict[str, Any] = {
-            "ok": True,
-            "active_preset_id": "auto",
-            "active_preset_name": "Авто-оркестратор (подбор по доменам)",
-            "base_preset_id": clean_id,
-            "base_preset_name": base_name,
-            "zapret_mode": "auto",
             "applied": applied,
             "reload": reload_res,
         }
@@ -3725,11 +3677,7 @@ class NetdoctorEngine:
         def _delete_unverified_temp(dom_to_del: str) -> None:
             st = Storage(self.db_path)
             try:
-                with st.conn:
-                    st.conn.execute(
-                        "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
-                        (net_key, dom_to_del, Protocol.TLS.value),
-                    )
+                st.delete_decisions(net_key, [(dom_to_del, Protocol.TLS.value)])
             finally:
                 st.close()
             self.trigger_apply_configs()
@@ -3901,8 +3849,8 @@ class NetdoctorEngine:
                             winner = cand_dec
                             break
 
-            # Step C: SmartDNS (when stack is not dpi_only and cluster is SmartDNS-compatible)
-            if winner is None and can_dns and not (has_real_vpn and is_smartdns_incompatible_domain(dom)):
+            # Step C: SmartDNS (when stack is not dpi_only)
+            if winner is None and can_dns:
                 if dns_roll_fn is not None:
                     rolled = dns_roll_fn(dom, net_key)
                     dns_dec = _run_coro_sync(rolled) if inspect.isawaitable(rolled) else rolled
@@ -3928,9 +3876,10 @@ class NetdoctorEngine:
                     dns_dec = dns_dec.model_copy(update={"domain": dom, "probe_host": eff_probe_host})
                     _save_and_apply(dns_dec, reload_winws=False, reload_sb=True)
                     res_dns = _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if sb_running else None)
+                    dns_code = res_dns.get("status_code") if res_dns.get("status_code") is not None else res_dns.get("http_status")
                     dns_ok = (
                         bool(res_dns.get("ok"))
-                        and res_dns.get("http_status") not in (403, 451)
+                        and dns_code not in (403, 429, 451)
                         and res_dns.get("stage") != "geo_block"
                     )
                     tried.append(
@@ -3939,7 +3888,7 @@ class NetdoctorEngine:
                             "strategy_id": dns_dec.strategy_id,
                             "ok": dns_ok,
                             "latency_ms": res_dns.get("latency_ms"),
-                            "error": res_dns.get("error", "") or (f"http_{res_dns.get('http_status')}" if not dns_ok and res_dns.get("http_status") in (403, 451) else ""),
+                            "error": res_dns.get("error", "") or (f"http_{dns_code}" if not dns_ok and dns_code in (403, 429, 451) else ""),
                         }
                     )
                     if dns_ok:
@@ -3961,7 +3910,34 @@ class NetdoctorEngine:
                     consecutive_fails=0,
                 )
                 _save_and_apply(vpn_dec, reload_winws=False, reload_sb=True)
-                res_vpn = _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if sb_running else None)
+                proxy_arg = f"http://127.0.0.1:{self._mixed_port}" if sb_running else None
+                res_vpn = _test(proxy_url=proxy_arg)
+                if not res_vpn.get("ok") and vpn_tag == "vpn-ai" and sb_running:
+                    try:
+                        st_ai = Storage(self.db_path)
+                        try:
+                            ai_nodes = st_ai.get_all_subscription_nodes()
+                            if ai_nodes:
+                                ai_rec = _run_coro_sync(
+                                    self.orchestrator.vpn.reconcile_ai_node(
+                                        st_ai,
+                                        ai_nodes,
+                                        clash_client=self.clash_api,
+                                        probe_domain=target_dom,
+                                        proxy_url=(
+                                            f"http://127.0.0.1:{self._vpn_ai_probe_port}"
+                                            if _is_tcp_port_open(self._vpn_ai_probe_port)
+                                            else None
+                                        ),
+                                        timeout=min(timeout, 2.5),
+                                    )
+                                )
+                                if ai_rec.get("action") == "switched":
+                                    res_vpn = _test(proxy_url=proxy_arg)
+                        finally:
+                            st_ai.close()
+                    except Exception:
+                        pass
                 tried.append(
                     {
                         "layer": "vpn",
@@ -4058,18 +4034,6 @@ class NetdoctorEngine:
             "rows": self.get_domain_rows(net_key=net_key),
         }
 
-    @staticmethod
-    def _probe_cloud_32kb_sync(proxy_url: str | None = None, timeout: float = 3.5) -> bool:
-        """Verify >32KB TCP stream completion (catches 16KB TSPU drops invisible to small TLS checks)."""
-        try:
-            import httpx
-
-            with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True, trust_env=False) as client:
-                resp = client.get("https://speed.cloudflare.com/__down?bytes=32768")
-                return resp.status_code == 200 and len(resp.content) >= 32768
-        except Exception:
-            return False
-
     def apply_dpi_route_hot_reload(
         self,
         domain: str,
@@ -4121,20 +4085,6 @@ class NetdoctorEngine:
                     palette.setdefault(strategy_id, canonical_palette[strategy_id])
             self._dpi_palette_index = palette
 
-            has_real_vpn = (
-                st.get_setting("stack_mode", "hybrid").strip().lower() != "dpi_only"
-                and st.has_usable_vpn()
-            )
-            incompat_doms = (
-                {
-                    c
-                    for raw_d in get_smartdns_incompatible_domains()
-                    for c in (raw_d, *get_companion_domains(raw_d))
-                    if c
-                }
-                if has_real_vpn
-                else set()
-            )
             active_decs = st.get_decisions(eff_nk, active_only=True)
             vpn_cluster_doms: set[str] = set()
             for d in active_decs:
@@ -4147,12 +4097,11 @@ class NetdoctorEngine:
                 vpn_cluster_doms.update(get_companion_domains(dom_clean))
 
             def _is_vpn_or_incompat(dom_chk: str) -> bool:
-                if dom_chk in vpn_cluster_doms:
-                    return True
-                return any(dom_chk == inc or dom_chk.endswith("." + inc) for inc in incompat_doms)
+                return dom_chk in vpn_cluster_doms
 
+            prev_routes = dict(self._dpi_routes_cache)
             routes: dict[str, int] = {
-                k: v for k, v in self._dpi_routes_cache.items() if not _is_vpn_or_incompat(k)
+                k: v for k, v in prev_routes.items() if not _is_vpn_or_incompat(k)
             }
             explicit_non_dpi = {
                 (d.domain or "").strip().lower()
@@ -4193,6 +4142,22 @@ class NetdoctorEngine:
         finally:
             if own_st:
                 st.close()
+
+        tsv_path = self.configs_dir / "dpi_routes.tsv"
+        ver_path = self.configs_dir / "dpi_routes.ver"
+        if routes == prev_routes and tsv_path.is_file() and ver_path.is_file():
+            return {
+                "ok": True,
+                "hot_reloaded": False,
+                "restarted": False,
+                "domain": dom_clean,
+                "layer": layer,
+                "strategy_id": strategy_id,
+                "strategy_slot": routes.get(dom_clean, 0),
+                "tsv_path": str(tsv_path),
+                "ver_path": str(ver_path),
+                "version": "",
+            }
 
         tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, routes)
         return {
@@ -4419,10 +4384,27 @@ class NetdoctorEngine:
             if direct_ok:
                 _save_empirical(direct_results, verdicts_override=[VerdictClass.OK], layer="direct", action="none")
                 st_d = Storage(self.db_path)
+                cleared_vpn = 0
                 try:
                     self.app_graph.set_route_mode(st_d, raw, "auto", include_group=True)
+                    stale_vpn_keys = [
+                        (d.domain, d.protocol.value)
+                        for d in st_d.get_decisions(net_key, active_only=False)
+                        if d.layer == "vpn"
+                        and not getattr(d, "pinned", False)
+                        and d.domain.strip().lower() in seen_doms
+                    ]
+                    if stale_vpn_keys:
+                        cleared_vpn = st_d.delete_decisions(net_key, stale_vpn_keys)
                 finally:
                     st_d.close()
+                if prev_route_mode == "vpn" or cleared_vpn > 0:
+                    self.trigger_apply_configs()
+                    if sb_running:
+                        if self.ruleset_server.is_running:
+                            self.sync_rulesets_live()
+                        else:
+                            self.reload_singbox()
                 return {
                     "ok": True,
                     "exe_path": raw,
@@ -4442,7 +4424,6 @@ class NetdoctorEngine:
                 r
                 for r in remaining_failing
                 if (VerdictClass.DNS_POISON in r["verdicts"] or VerdictClass.GEO_BLOCK in r["verdicts"])
-                and not (has_real_vpn and stack_mode != "dpi_only" and is_smartdns_incompatible_domain(r["domain"]))
             ]
             if dns_candidates and stack_mode != "dpi_only":
                 dns_resolved: list[Decision] = []
@@ -4571,6 +4552,13 @@ class NetdoctorEngine:
                     st_dpi.close()
 
                 if not remaining_failing and dpi_winners:
+                    if prev_route_mode == "vpn":
+                        self.trigger_apply_configs()
+                        if sb_running:
+                            if self.ruleset_server.is_running:
+                                self.sync_rulesets_live()
+                            else:
+                                self.reload_singbox()
                     tried.append({"layer": "dpi", "ok": True, "strategies": [d.strategy_id for d in dpi_winners]})
                     return {
                         "ok": True,
@@ -4814,7 +4802,7 @@ class NetdoctorEngine:
         has_udp_stall = has_alert_udp or has_stat_udp
 
         if allow_downshift:
-            ladder = ["direct_clean", "direct_dpi", "vpn"]
+            ladder = ["direct_clean", "direct_dpi", "tcp_vpn_udp_direct", "vpn"]
         else:
             start_idx = BUNDLE_MODES.index(prev_mode) if prev_mode in BUNDLE_MODES else 0
             ladder = list(BUNDLE_MODES[start_idx + 1 :]) or [prev_mode]
@@ -4836,6 +4824,8 @@ class NetdoctorEngine:
             if (
                 cand_mode == "direct_dpi"
                 and not allow_downshift
+                and bundle.category == "game"
+                and self._last_game_udp_dpi
                 and has_udp_stall
                 and has_real_vpn
                 and stack_mode != "dpi_only"
@@ -4889,13 +4879,19 @@ class NetdoctorEngine:
             if exit_ip_changed
             else ""
         )
+        winner_layer_map = {
+            "direct_clean": "direct",
+            "direct_dpi": "dpi",
+            "tcp_vpn_udp_direct": "vpn",
+            "vpn": "vpn",
+        }
         return {
             "ok": winner_mode is not None,
             "bundle_id": bundle.id,
             "bundle_name": bundle.name,
             "prev_mode": prev_mode,
             "mode": final_mode,
-            "winner": {"layer": winner_mode, "mode": winner_mode} if winner_mode else None,
+            "winner": {"layer": winner_layer_map.get(winner_mode, winner_mode), "mode": winner_mode} if winner_mode else None,
             "exit_ip_changed": exit_ip_changed,
             "restart_hint": restart_hint,
             "udp_check": udp_check,
@@ -4950,19 +4946,56 @@ class NetdoctorEngine:
                     if _is_stale_infra(d.domain) and not getattr(d, "pinned", False)
                 ]
                 if stale_infra:
-                    with storage.conn:
-                        for d in stale_infra:
-                            storage.conn.execute(
-                                "DELETE FROM decisions WHERE network_key = ? AND domain = ? AND protocol = ?",
-                                (net_key, d.domain, d.protocol.value),
-                            )
+                    storage.delete_decisions(
+                        net_key,
+                        [(d.domain, d.protocol.value) for d in stale_infra],
+                    )
                 decisions = storage.get_decisions(net_key, active_only=True)
                 if strategy_filter is not None:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
                 vpn_nodes = [VpnNode(**n) for n in raw_vpn_nodes]
                 game_filter = storage.get_setting("game_filter", "0") == "1"
+                raw_active_id = storage.get_setting("active_dns_id", "cloudflare").strip()
                 active_dns = self.orchestrator.dns.get_active_dns(storage)
                 base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
+                active_cat = str(active_dns.get("category") or "").strip().lower()
+                active_id = str(active_dns.get("id") or "").strip()
+                active_doh = str(active_dns.get("doh_url") or "").strip()
+                cached_active = self._cached_dns_pings.get(active_id)
+                needs_doh_validation = (
+                    active_cat != "custom"
+                    and (
+                        active_cat == "ai_bypass"
+                        or raw_active_id != active_id
+                        or not active_doh.startswith("https://")
+                        or not isinstance(cached_active, dict)
+                        or cached_active.get("alive") is not True
+                    )
+                )
+                if needs_doh_validation:
+                    pref_doh = None if (active_cat == "ai_bypass" or raw_active_id != active_id or not active_doh.startswith("https://")) else active_dns
+                    validated_doh = _run_coro_sync(
+                        self.orchestrator.dns.select_live_doh_server(
+                            preferred=pref_doh,
+                            base_dns=base_dns,
+                            storage=storage,
+                            timeout=2.5,
+                        )
+                    )
+                    vid = str(validated_doh.get("id") or "").strip()
+                    if vid:
+                        with self._lock:
+                            self._cached_dns_pings[vid] = dict(validated_doh)
+                    if validated_doh.get("alive") or active_cat == "ai_bypass" or raw_active_id != active_id:
+                        active_dns = validated_doh
+                        should_repair_setting = (
+                            active_cat != "ai_bypass"
+                            or raw_active_id != active_id
+                        )
+                        if vid and vid != raw_active_id and should_repair_setting:
+                            storage.set_setting("active_dns_id", vid)
+                            storage.set_setting(f"base_dns_id:{net_key}", vid)
+                            base_dns = validated_doh
                 stored_active_smartdns_id = storage.get_setting("active_smartdns_id", "").strip()
                 all_dns_servers = self._merge_dns_ping_cache(
                     self.orchestrator.dns.get_all_dns_servers(storage)
@@ -4980,15 +5013,23 @@ class NetdoctorEngine:
                 if tun_stack not in ("gvisor", "mixed", "system"):
                     tun_stack = "mixed"
                 active_preset_id, active_preset_name, active_preset = self._resolve_active_zapret_preset(storage)
-                base_preset_id, base_preset_name, base_preset = self._resolve_base_zapret_preset(storage)
                 vpn_processes = self.get_vpn_processes(storage, net_key=net_key)
                 vpn_policy = storage.get_vpn_selection_policy()
+                preferred_ai_node = storage.get_setting("preferred_ai_node", "").strip() or None
                 health_map = storage.get_vpn_node_health_map()
+                hard_blocked_tags = {
+                    tag
+                    for tag, rec in health_map.items()
+                    if _is_tls_cert_error(str(rec.get("last_error") or ""))
+                }
                 quarantined_tags = {
                     tag
                     for tag, rec in health_map.items()
-                    if str(rec.get("cb_state") or "") == "open"
-                    and not self.orchestrator.vpn._is_quarantine_expired(str(rec.get("quarantined_until") or ""))
+                    if tag in hard_blocked_tags
+                    or (
+                        str(rec.get("cb_state") or "") == "open"
+                        and not self.orchestrator.vpn._is_quarantine_expired(str(rec.get("quarantined_until") or ""))
+                    )
                 }
                 guard = build_unlocker_protection_context(storage=storage, hosts_path=self.hosts_path)
                 decisions, exclude_domains, exclude_ips, extra_procs = self._compute_guard_exclusions(
@@ -5029,14 +5070,9 @@ class NetdoctorEngine:
                 or profile_meta.get("throttle_detected")
                 or any(d.layer == "dpi" and d.status == "active" for d in decisions)
             )
-            z2_lists = self.lists_dir / "zapret2"
-            has_cloud_ipsets = any(
-                (z2_lists / fname).is_file() and (z2_lists / fname).stat().st_size > 0
-                for fname in ("ipset-amazon.txt", "ipset-ovh.txt", "ipset-cloudflare.txt", "ipset-hetzner.txt", "ipset-digitalocean.txt")
-            )
-            enable_game_udp_dpi = bool(compiled_bundles["enable_game_udp_dpi"] or (isp_dpi_active and has_cloud_ipsets))
+            enable_game_udp_first_packet = bool(compiled_bundles["enable_game_udp_dpi"] or game_filter or isp_dpi_active)
             self._last_pass_domains_sig = tuple(bundle_pass_domains)
-            self._last_game_udp_dpi = bool(enable_game_udp_dpi or game_filter)
+            self._last_game_udp_dpi = enable_game_udp_first_packet
             effective_iface = (
                 iface
                 if iface is not None
@@ -5122,16 +5158,7 @@ class NetdoctorEngine:
             winws2_udp_args: list[str] | None = None
             palette_idx: dict[str, int] = {}
             routes_map: dict[str, int] = {}
-            incompat_domains = list(get_smartdns_incompatible_domains()) if has_real_vpn else []
-            geo_sensitive_domains = (
-                [
-                    d
-                    for d in (get_smartdns_eligible_domains() or AI_GEOBLOCK_DOMAINS)
-                    if not is_smartdns_incompatible_domain(d)
-                ]
-                if has_real_vpn
-                else list(get_geo_sensitive_domains() or AI_GEOBLOCK_DOMAINS)
-            )
+            geo_sensitive_domains = list(get_geo_sensitive_domains() or AI_GEOBLOCK_DOMAINS)
             quic_catalog_domains = set(get_quic_reject_domains() or QUIC_HOSTLIST_DOMAINS)
             tcp_exclude_domains = sorted(
                 {
@@ -5140,7 +5167,9 @@ class NetdoctorEngine:
                         d
                         for d in geo_sensitive_domains
                         if not any(
-                            dec.domain.strip().lower() == d and dec.layer in ("dpi", "vpn")
+                            dec.domain.strip().lower() == d
+                            and dec.protocol == Protocol.TLS
+                            and dec.layer in ("dpi", "vpn")
                             for dec in winws_decisions
                         )
                     ),
@@ -5168,7 +5197,6 @@ class NetdoctorEngine:
                     bin_dir=self.bin_dir,
                     dns_infra_ips=dns_infra_ips,
                     dns_infra_domains=dns_infra_domains,
-                    smartdns_incompatible_domains=incompat_domains,
                 )
                 winws2_udp_args = generate_winws2_udp_config(
                     decisions=winws_decisions,
@@ -5179,6 +5207,7 @@ class NetdoctorEngine:
                     exclude_domains=exclude_domains,
                     bin_dir=self.bin_dir,
                     dns_infra_ips=dns_infra_ips,
+                    enable_game_udp_first_packet=enable_game_udp_first_packet,
                 )
                 winws_tcp_file.write_text("\n".join(winws2_tcp_args) + "\n", encoding="utf-8")
                 winws_udp_file.write_text("\n".join(winws2_udp_args) + "\n", encoding="utf-8")
@@ -5213,7 +5242,9 @@ class NetdoctorEngine:
             xray_valid = True
             xray_err = ""
             if stack_mode != "dpi_only" and xray_exe.is_file() and any(needs_xray_bridge(n) for n in vpn_nodes):
-                xray_alloc = self._xray_port_allocator(exclude={self._mixed_port, self._vpn_probe_port, self._byedpi_port})
+                xray_alloc = self._xray_port_allocator(
+                    exclude={self._mixed_port, self._vpn_probe_port, self._vpn_ai_probe_port, self._byedpi_port}
+                )
                 _xcfg, candidate_ports = generate_xray_bridge_config(
                     vpn_nodes,
                     output_path=xray_file,
@@ -5239,16 +5270,7 @@ class NetdoctorEngine:
                         if xray_hash != self._last_xray_config_hash:
                             st_xray_heal = Storage(self.db_path)
                             try:
-                                with st_xray_heal.conn:
-                                    for tag_key in candidate_ports:
-                                        st_xray_heal.conn.execute(
-                                            """
-                                            UPDATE vpn_node_health
-                                            SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
-                                            WHERE node_tag = ? AND cb_state = 'open' AND last_error = 'protocol_block'
-                                            """,
-                                            (tag_key,),
-                                        )
+                                st_xray_heal.reset_protocol_block_health_to_half_open(list(candidate_ports))
                             finally:
                                 st_xray_heal.close()
                             self._last_xray_config_hash = xray_hash
@@ -5281,7 +5303,7 @@ class NetdoctorEngine:
             ]
             probed_ai = [s for s in ai_candidates if "alive" in s or "proxy_valid" in s]
             smartdns_available = (
-                (self._smartdns_healthy is not False)
+                (self._smartdns_healthy is True)
                 and bool(ai_candidates)
                 and (
                     not probed_ai
@@ -5300,7 +5322,6 @@ class NetdoctorEngine:
                 dns_catalog=dns_catalog_map,
                 smartdns_available=smartdns_available,
                 has_usable_vpn=has_real_vpn,
-                smartdns_incompatible_domains=incompat_domains,
             )
             self.ruleset_server.update_rulesets(rulesets_payload)
             self._last_rulesets_payload_hash = hashlib.sha256(
@@ -5341,10 +5362,13 @@ class NetdoctorEngine:
                 tun_interface_name=self._tun_interface_name,
                 mixed_port=self._mixed_port,
                 vpn_probe_port=self._vpn_probe_port,
+                vpn_ai_probe_port=self._vpn_ai_probe_port,
+                preferred_ai_node=preferred_ai_node,
                 byedpi_port=self._byedpi_port,
                 enable_ipv6_tun=detect_host_ipv6_available(),
                 smartdns_available=smartdns_available,
                 preferred_smartdns_id=preferred_smartdns_id,
+                hard_blocked_tags=hard_blocked_tags,
             )
             self._xray_bridge_ports = dict(xray_bridge_ports)
             sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()
@@ -5377,8 +5401,6 @@ class NetdoctorEngine:
                 "dpi_palette": palette_idx,
                 "active_preset_id": active_preset_id,
                 "active_preset_name": active_preset_name,
-                "base_preset_id": base_preset_id,
-                "base_preset_name": base_preset_name,
                 "zapret_mode": "preset" if active_preset_id != "auto" else "auto",
                 "preset_compile_error": preset_error,
                 "tun_stack": tun_stack,
@@ -5447,6 +5469,8 @@ class NetdoctorEngine:
         allocated.add(self._mixed_port)
         self._vpn_probe_port = pick_free_local_port(2081, exclude=allocated)
         allocated.add(self._vpn_probe_port)
+        self._vpn_ai_probe_port = pick_free_local_port(2082, exclude=allocated)
+        allocated.add(self._vpn_ai_probe_port)
 
         raw_addr = (self.clash_api.controller_addr or "127.0.0.1:19090").strip()
         clash_host, clash_port = "127.0.0.1", 19090
@@ -5502,6 +5526,7 @@ class NetdoctorEngine:
             "ruleset_port": self.ruleset_server.port or self.ruleset_server.preferred_port,
             "mixed_port": self._mixed_port,
             "vpn_probe_port": self._vpn_probe_port,
+            "vpn_ai_probe_port": self._vpn_ai_probe_port,
             "byedpi_port": self._byedpi_port,
             "tg_ws_port": self.get_tg_ws_port(),
             "xray_ports": sorted(set(self._xray_bridge_ports.values())),
@@ -5607,8 +5632,6 @@ class NetdoctorEngine:
             sock.close()
 
     def _build_winws2_cmd(self, winws_args: list[str]) -> list[str]:
-        from netdoctor.cli import _resolve_winws2_live_args, build_winws2_launch_cmd
-
         bin_path = self.bin_dir.resolve()
         lists_path = self.lists_dir.resolve()
         configs_path = self.configs_dir.resolve()
@@ -5734,64 +5757,231 @@ class NetdoctorEngine:
             except Exception:  # noqa: BLE001
                 return None
 
-    def _refresh_stale_subscriptions_if_needed(self, max_age_sec: float = 3600.0) -> bool:
-        """Refresh HTTP(S) VPN subscriptions on startup when cached nodes are older than max_age_sec."""
+    def _active_proxy_url_for_sub_fetch(self) -> str | None:
+        procs = self._collect_processes_state()
+        if bool((procs.get("sing-box") or {}).get("running")) and _is_tcp_port_open(self._mixed_port):
+            return f"http://127.0.0.1:{self._mixed_port}"
+        return None
+
+    def _maybe_trigger_sub_refresh_from_probes(
+        self,
+        nodes: list[dict[str, Any]],
+        probed: list[dict[str, Any]],
+    ) -> None:
+        if not probed or not nodes:
+            return
+        real_by_sub: dict[str, list[str]] = {}
+        for n in nodes:
+            if not n.get("enabled", True) or is_placeholder_node(n):
+                continue
+            t = str(n.get("tag") or "").strip()
+            if not t:
+                continue
+            sid = str(n.get("subscription_id") or "default")
+            real_by_sub.setdefault(sid, []).append(t)
+
+        probed_by_tag = {str(p.get("tag") or "").strip(): p for p in probed if str(p.get("tag") or "").strip()}
+        trigger_subs: set[str] = set()
+        for sid, tags in real_by_sub.items():
+            items = [probed_by_tag[t] for t in tags if t in probed_by_tag]
+            if not items:
+                continue
+            if any(_is_tls_cert_error(str(p.get("probe_result") or p.get("last_error") or "")) for p in items):
+                trigger_subs.add(sid)
+                continue
+            non_transient = [p for p in items if str(p.get("probe_result") or "") != "transient_timeout"]
+            if len(non_transient) >= 2:
+                fails = sum(1 for p in non_transient if not p.get("alive"))
+                if (fails / len(non_transient)) > 0.5:
+                    trigger_subs.add(sid)
+        if trigger_subs:
+            self.schedule_event_subscription_refresh(trigger_subs, reason="x509_or_degraded")
+
+    def refresh_subscriptions_auto(
+        self,
+        force_sub_ids: set[str] | None = None,
+        *,
+        reason: str = "scheduled",
+        event_cooldown_sec: float = 1800.0,
+        timeout: float = 8.0,
+    ) -> dict[str, Any]:
+        """Auto-refresh HTTP(S) VPN subscriptions on schedule or cooldown-gated events with Zero-Restart."""
         try:
             storage = Storage(self.db_path)
         except Exception:  # noqa: BLE001
-            return False
+            return {"ok": False, "refreshed": False, "changed": False, "reason": "db_error"}
         try:
+            settings = storage.get_vpn_sub_auto_update_settings()
+            if reason == "scheduled" and not settings["enabled"]:
+                return {"ok": True, "refreshed": False, "changed": False, "skipped": "disabled"}
+
             subs = storage.get_subscriptions()
             if not subs:
-                return False
+                return {"ok": True, "refreshed": False, "changed": False, "skipped": "no_subs"}
+
             now_utc = datetime.now(timezone.utc)
-            needs_refresh = False
+            now_mono = time.monotonic()
+            default_hours = float(settings["interval_hours"] or 6.0)
+            target_sub_ids: set[str] = set()
+
             for sub in subs:
+                sub_id = str(sub["id"])
                 url = str(sub.get("url_or_uri") or "").strip().lower()
                 if not url.startswith(("http://", "https://")):
                     continue
-                raw_ts = str(sub.get("updated_at") or "").strip()
-                if not raw_ts:
-                    needs_refresh = True
-                    break
-                try:
-                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    age_sec = (now_utc - dt.astimezone(timezone.utc)).total_seconds()
-                except ValueError:
-                    age_sec = max_age_sec
-                if age_sec >= max_age_sec:
-                    needs_refresh = True
-                    break
-            if not needs_refresh:
-                return False
-            results = _run_coro_sync(refresh_all_subscriptions(storage, timeout=5.0))
-            return any(count > 0 for count in results.values())
-        except Exception:  # noqa: BLE001
-            return False
+                if force_sub_ids is not None:
+                    if sub_id not in force_sub_ids:
+                        continue
+                    with self._lock:
+                        last_ev_ts = self._sub_event_cooldowns.get(sub_id, 0.0)
+                    if last_ev_ts > 0 and (now_mono - last_ev_ts) < event_cooldown_sec:
+                        continue
+                    raw_att = str(sub.get("last_attempt_at") or "").strip()
+                    if raw_att:
+                        try:
+                            att_dt = datetime.fromisoformat(raw_att.replace("Z", "+00:00"))
+                            if att_dt.tzinfo is None:
+                                att_dt = att_dt.replace(tzinfo=timezone.utc)
+                            if (now_utc - att_dt.astimezone(timezone.utc)).total_seconds() < event_cooldown_sec:
+                                continue
+                        except ValueError:
+                            pass
+                    target_sub_ids.add(sub_id)
+                else:
+                    eff_hours = float(sub.get("update_interval_hours") or default_hours)
+                    max_age_sec = max(1.0, eff_hours) * 3600.0
+                    raw_ts = str(sub.get("updated_at") or "").strip()
+                    if not raw_ts:
+                        target_sub_ids.add(sub_id)
+                        continue
+                    try:
+                        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        age_sec = (now_utc - dt.astimezone(timezone.utc)).total_seconds()
+                    except ValueError:
+                        age_sec = max_age_sec
+                    if age_sec >= max_age_sec:
+                        target_sub_ids.add(sub_id)
+
+            if not target_sub_ids:
+                return {"ok": True, "refreshed": False, "changed": False, "skipped": "fresh_or_cooldown"}
+
+            if force_sub_ids is not None:
+                with self._lock:
+                    for sid in target_sub_ids:
+                        self._sub_event_cooldowns[sid] = now_mono
+
+            proxy_url = self._active_proxy_url_for_sub_fetch()
+            res = _run_coro_sync(
+                refresh_all_subscriptions(
+                    storage,
+                    timeout=timeout,
+                    proxy_url=proxy_url,
+                    sub_ids=target_sub_ids,
+                    return_details=True,
+                )
+            )
+            counts = dict(res.get("counts") or {})
+            changed = bool(res.get("changed"))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "refreshed": False, "changed": False, "error": str(exc)}
         finally:
             storage.close()
 
-    def _schedule_stale_subscription_refresh(self) -> None:
-        """Refresh stale HTTP(S) subscriptions asynchronously after bypass startup."""
-        if self._sub_refresh_in_progress:
+        if changed and self._desired_running and not self._stopping:
+            clear_vpn_dns_cache()
+            self.trigger_apply_configs()
+            self._reload_running_services(singbox=True)
+        return {
+            "ok": True,
+            "refreshed": any(c > 0 for c in counts.values()),
+            "changed": changed,
+            "counts": counts,
+        }
+
+    def _refresh_stale_subscriptions_if_needed(self, max_age_sec: float = 21600.0) -> bool:
+        """Backward-compatible wrapper around `refresh_subscriptions_auto`."""
+        res = self.refresh_subscriptions_auto(reason="scheduled")
+        return bool(res.get("changed"))
+
+    def schedule_event_subscription_refresh(
+        self,
+        sub_ids: set[str] | list[str] | tuple[str, ...],
+        *,
+        reason: str = "x509_or_degraded",
+    ) -> None:
+        """Trigger cooldown-gated background subscription refresh on x509 or >50% sub degradation."""
+        clean_ids = {str(s).strip() for s in sub_ids if str(s).strip()}
+        if not clean_ids:
             return
-        self._sub_refresh_in_progress = True
+        with self._lock:
+            if self._sub_refresh_in_progress:
+                return
+            self._sub_refresh_in_progress = True
 
         def _worker() -> None:
             try:
-                if self._refresh_stale_subscriptions_if_needed() and self._desired_running and not self._stopping:
-                    self.trigger_apply_configs()
-                    self._reload_running_services(singbox=True)
+                self.refresh_subscriptions_auto(force_sub_ids=clean_ids, reason=reason, event_cooldown_sec=1800.0)
             except Exception:  # noqa: BLE001
                 pass
             finally:
-                self._sub_refresh_in_progress = False
+                with self._lock:
+                    self._sub_refresh_in_progress = False
+
+        threading.Thread(
+            target=_worker,
+            name="netdoctor-sub-event-refresh",
+            daemon=True,
+        ).start()
+
+    def _schedule_stale_subscription_refresh(self) -> None:
+        """Refresh stale HTTP(S) subscriptions asynchronously after bypass startup."""
+        with self._lock:
+            if self._sub_refresh_in_progress:
+                return
+            self._sub_refresh_in_progress = True
+
+        def _worker() -> None:
+            try:
+                self._refresh_stale_subscriptions_if_needed()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with self._lock:
+                    self._sub_refresh_in_progress = False
 
         threading.Thread(
             target=_worker,
             name="netdoctor-sub-refresh",
+            daemon=True,
+        ).start()
+
+    def _schedule_smartdns_failover_check(self) -> None:
+        """Probe SmartDNS pool asynchronously so watchdog ticks never block for seconds."""
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._stopping
+                or self._smartdns_check_in_progress
+                or (self._smartdns_healthy is not None and (now - self._last_smartdns_check_ts) < 120.0)
+            ):
+                return
+            self._smartdns_check_in_progress = True
+
+        def _worker() -> None:
+            try:
+                if not self._stopping:
+                    self.check_and_failover_smartdns_sync(min_interval_sec=120.0)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with self._lock:
+                    self._smartdns_check_in_progress = False
+
+        threading.Thread(
+            target=_worker,
+            name="netdoctor-smartdns-check",
             daemon=True,
         ).start()
 
@@ -6015,6 +6205,7 @@ class NetdoctorEngine:
             self._stopping = False
             self._shutting_down = False
 
+            clear_bypass_active_cache()
             if not force and detect_bypass_active():
                 return {
                     "ok": False,
@@ -6050,6 +6241,7 @@ class NetdoctorEngine:
 
             cleanup_stale_wf_probe_files(self.configs_dir)
             clear_vpn_dns_cache()
+            clear_network_fingerprint_cache()
             # Auto-recover from total-quarantine protocol_block deadlocks on stack start.
             try:
                 st_heal = Storage(self.db_path)
@@ -6067,17 +6259,10 @@ class NetdoctorEngine:
                         if active_states and all(
                             str(r.get("cb_state") or "") == "open"
                             and str(r.get("last_error") or "") == "protocol_block"
+                            and not _is_tls_cert_error(str(r.get("last_error") or ""))
                             for r in active_states
                         ):
-                            with st_heal.conn:
-                                st_heal.conn.executemany(
-                                    """
-                                    UPDATE vpn_node_health
-                                    SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
-                                    WHERE node_tag = ? AND cb_state = 'open' AND last_error = 'protocol_block'
-                                    """,
-                                    [(t,) for t in real_tags],
-                                )
+                            st_heal.reset_protocol_block_health_to_half_open(real_tags)
                 finally:
                     st_heal.close()
             except Exception:  # noqa: BLE001
@@ -6190,6 +6375,7 @@ class NetdoctorEngine:
             if hasattr(sup, "set_runtime_meta"):
                 sup.set_runtime_meta(self._runtime_meta_snapshot())
             self._supervisor = sup
+            clear_bypass_active_cache()
             self._desired_running = True
             self._record_winws2_hashes(applied)
             self._last_winws2_reload_ts = time.monotonic()
@@ -6306,6 +6492,8 @@ class NetdoctorEngine:
                     self._wait_wintun_gone(self._tun_interface_name)
                 return stopped
         finally:
+            clear_network_fingerprint_cache()
+            clear_bypass_active_cache()
             self._stopping = False
             self._shutting_down = False
 
@@ -6861,38 +7049,39 @@ class NetdoctorEngine:
 
         if winws_running:
             cur_gw = self._detect_local_gateway_ip()
-            prev_gw = self._last_gateway_ip
-            if cur_gw:
-                if not prev_gw:
-                    self._last_gateway_ip = cur_gw
-                    self._gw_change_pending = ""
-                elif cur_gw == prev_gw:
-                    self._gw_change_pending = ""
-                elif self._gw_change_pending != cur_gw:
-                    # Require 2 consecutive ticks seeing the new gateway to ignore transient adapter/VPN blips
-                    self._gw_change_pending = cur_gw
-                else:
-                    if _aborted_by_stop():
-                        return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
-                    self._gw_change_pending = ""
-                    self._last_gateway_ip = cur_gw
-                    network_changed = True
-                    clear_vpn_dns_cache()
-                    clear_network_fingerprint_cache()
-                    self.flush_windows_dns_cache()
-                    if sb_running and stack_mode != "dpi_only":
+            with self._lock:
+                prev_gw = self._last_gateway_ip
+                if cur_gw:
+                    if not prev_gw:
+                        self._last_gateway_ip = cur_gw
+                        self._gw_change_pending = ""
+                    elif cur_gw == prev_gw:
+                        self._gw_change_pending = ""
+                    elif self._gw_change_pending != cur_gw:
+                        # Require 2 consecutive ticks seeing the new gateway to ignore transient adapter/VPN blips
+                        self._gw_change_pending = cur_gw
+                    else:
                         if _aborted_by_stop():
                             return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
-                        sb_net_res = self.reload_singbox()
-                        if sb_net_res.get("ok") and "sing-box" not in restarted:
-                            restarted.append("sing-box")
-                    if _aborted_by_stop():
-                        return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
-                    w_net_res = self.reload_winws2(force=True)
-                    if w_net_res.get("ok"):
-                        for svc_name in (w_net_res.get("services") or ["winws2"]):
-                            if svc_name not in restarted:
-                                restarted.append(svc_name)
+                        self._gw_change_pending = ""
+                        self._last_gateway_ip = cur_gw
+                        network_changed = True
+                        clear_vpn_dns_cache()
+                        clear_network_fingerprint_cache()
+                        self.flush_windows_dns_cache()
+                        if sb_running and stack_mode != "dpi_only":
+                            if _aborted_by_stop():
+                                return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
+                            sb_net_res = self.reload_singbox()
+                            if sb_net_res.get("ok") and "sing-box" not in restarted:
+                                restarted.append("sing-box")
+                        if _aborted_by_stop():
+                            return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
+                        w_net_res = self.reload_winws2(force=True)
+                        if w_net_res.get("ok"):
+                            for svc_name in (w_net_res.get("services") or ["winws2"]):
+                                if svc_name not in restarted:
+                                    restarted.append(svc_name)
             # Cap oversized runtime winws2 logs when idle (start_process rotates >2MB to .prev.log)
             try:
                 oversized_winws = any(
@@ -6927,13 +7116,11 @@ class NetdoctorEngine:
                     if not self._active_working_connections(service="sing-box"):
                         self.reconcile_vpn_health(min_interval_sec=0.0)
                 if sb_running and stack_mode != "dpi_only":
-                    try:
-                        sd_res = self.check_and_failover_smartdns_sync(min_interval_sec=120.0)
-                        if sd_res.get("changed") and isinstance(sd_res.get("reload"), dict) and sd_res["reload"].get("reloaded"):
-                            if "sing-box" not in restarted:
-                                restarted.append("sing-box")
-                    except Exception:  # noqa: BLE001
-                        pass
+                    self._schedule_smartdns_failover_check()
+                now_sub_chk = time.monotonic()
+                if (now_sub_chk - self._last_sub_auto_check_ts) >= 300.0:
+                    self._last_sub_auto_check_ts = now_sub_chk
+                    self._schedule_stale_subscription_refresh()
             return {
                 "checked": True,
                 "healthy": True,
@@ -7021,13 +7208,14 @@ class NetdoctorEngine:
             except Exception:  # noqa: BLE001
                 fallback_switched_to = None
 
+        now_after_reload = time.monotonic()
         with self._lock:
             self._watchdog_restarts += 1
-            self._watchdog_timestamps.append(now)
+            self._watchdog_timestamps.append(now_after_reload)
             self._last_crash_at = _now_iso()
             self._last_crash_reason = crash_reason if res.get("ok") else str(res.get("error") or crash_reason)
             backoff_sec = min(60.0, float(2 ** min(len(self._watchdog_timestamps), 6)))
-            self._watchdog_next_retry_ts = now + (5.0 if res.get("ok") else backoff_sec)
+            self._watchdog_next_retry_ts = now_after_reload + (5.0 if res.get("ok") else backoff_sec)
             restarts_total = self._watchdog_restarts
 
         if res.get("ok"):
@@ -7572,12 +7760,46 @@ class NetdoctorEngine:
                     return {"ok": True, "skipped": "singbox_stopped"}
                 self._vpn_reconciling = True
 
+            x509_rebuild_needed = False
+            x509_log_subs: set[str] = set()
+            nodes: list[dict[str, Any]] = []
             try:
                 storage = Storage(self.db_path)
                 try:
                     nodes = storage.get_all_subscription_nodes()
                     if not nodes:
                         return {"ok": True, "action": "no_nodes", "selected": None, "probed": []}
+
+                    # Catch any outbound failing x509 in real sing-box traffic and quarantine immediately.
+                    bad_x509_tags, new_off = scan_singbox_log_for_x509(
+                        self.logs_dir / "sing-box.log",
+                        self._singbox_x509_log_offset,
+                    )
+                    self._singbox_x509_log_offset = new_off
+                    if bad_x509_tags:
+                        hmap_now = storage.get_vpn_node_health_map()
+                        node_by_tag_all = {
+                            str(n.get("tag") or "").strip(): n
+                            for n in nodes
+                            if str(n.get("tag") or "").strip()
+                        }
+                        for bad_tag in bad_x509_tags:
+                            n_obj = node_by_tag_all.get(bad_tag)
+                            if n_obj is None:
+                                continue
+                            prev_rec = hmap_now.get(bad_tag) or {}
+                            if str(prev_rec.get("cb_state") or "") != "open" or not _is_tls_cert_error(str(prev_rec.get("last_error") or "")):
+                                self.orchestrator.vpn.record_node_result(
+                                    storage,
+                                    n_obj,
+                                    ok=False,
+                                    protocol_ok=False,
+                                    error="tls_x509: certificate verify failed in live traffic",
+                                    live_peers_exist=True,
+                                )
+                                x509_rebuild_needed = True
+                            x509_log_subs.add(str(n_obj.get("subscription_id") or "default"))
+
                     res = _run_coro_sync(
                         self.orchestrator.vpn.reconcile_active_node(
                             storage,
@@ -7587,10 +7809,47 @@ class NetdoctorEngine:
                             force=force,
                         )
                     )
+                    ai_probe_dom = next(
+                        (
+                            d.domain
+                            for d in storage.get_decisions(self._resolve_network_info(storage)[0], active_only=True)
+                            if d.layer == "vpn" and d.strategy_id == "vpn-ai" and d.domain
+                        ),
+                        None,
+                    )
+                    if ai_probe_dom is None and self._smartdns_healthy is not True:
+                        geo_doms = get_geo_sensitive_domains()
+                        ai_probe_dom = geo_doms[0] if geo_doms else "chatgpt.com"
+                    if ai_probe_dom:
+                        try:
+                            ai_proxy = (
+                                f"http://127.0.0.1:{self._vpn_ai_probe_port}"
+                                if _is_tcp_port_open(self._vpn_ai_probe_port)
+                                else None
+                            )
+                            res["ai_node"] = _run_coro_sync(
+                                self.orchestrator.vpn.reconcile_ai_node(
+                                    storage,
+                                    nodes,
+                                    clash_client=self.clash_api,
+                                    probe_domain=ai_probe_dom,
+                                    proxy_url=ai_proxy,
+                                    timeout=2.2,
+                                )
+                            )
+                        except Exception:
+                            pass
                 finally:
                     storage.close()
 
                 probed_list = res.get("probed") or []
+                if any(_is_tls_cert_error(str(p.get("probe_result") or p.get("last_error") or "")) for p in probed_list):
+                    x509_rebuild_needed = True
+                ai_res = res.get("ai_node") if isinstance(res.get("ai_node"), dict) else {}
+                if ai_res.get("x509_detected_subs"):
+                    x509_log_subs.update(str(s) for s in ai_res["x509_detected_subs"])
+                    x509_rebuild_needed = True
+
                 with self._lock:
                     self._last_vpn_reconcile_ts = time.monotonic()
                     for p in probed_list:
@@ -7605,6 +7864,8 @@ class NetdoctorEngine:
                                     "cb_state": p.get("cb_state"),
                                     "protocol_ok": p.get("protocol_ok"),
                                     "tunnel_verified": p.get("tunnel_verified"),
+                                    "last_error": str(p.get("last_error") or ""),
+                                    "quarantined_until": str(p.get("quarantined_until") or ""),
                                 }
                             )
                             self._cached_vpn_nodes[tag] = cached_item
@@ -7614,6 +7875,11 @@ class NetdoctorEngine:
                         if sel_p is not None:
                             self._cached_vpn_health["best_ping_ms"] = sel_p.get("ping_ms")
                     self._cached_vpn_health["pending_node"] = res.get("pending_node")
+                if x509_rebuild_needed and self._desired_running and not self._stopping:
+                    self.reload_singbox_if_changed(min_interval_sec=5.0, defer_if_active=True, reason="vpn_x509")
+                if x509_log_subs:
+                    self.schedule_event_subscription_refresh(x509_log_subs, reason="x509")
+                self._maybe_trigger_sub_refresh_from_probes(nodes, probed_list)
                 return res
             finally:
                 with self._lock:
@@ -7889,7 +8155,13 @@ class NetdoctorEngine:
         finally:
             storage.close()
 
-    def apply_update(self, *, download_url: str | None = None, target_version: str | None = None) -> dict[str, Any]:
+    def apply_update(
+        self,
+        *,
+        download_url: str | None = None,
+        expected_sha256: str | None = None,
+        target_version: str | None = None,
+    ) -> dict[str, Any]:
         """Stop running bypass services, apply the app update, and sync pinned binaries."""
         try:
             self.stop_services()
@@ -7903,6 +8175,7 @@ class NetdoctorEngine:
                     lists_dir=self.lists_dir,
                     storage=storage,
                     download_url=download_url,
+                    expected_sha256=expected_sha256,
                     target_version=target_version,
                 )
             )
@@ -7920,21 +8193,23 @@ class NetdoctorEngine:
             replace_pid=os.getpid(),
         )
 
-    def trigger_revalidate(self) -> dict[str, Any]:
+    def trigger_revalidate(self, *, domains: list[str] | None = None) -> dict[str, Any]:
         """Run one canary/TTL revalidation cycle against stored decisions."""
         storage = Storage(self.db_path)
         try:
             sig = inspect.signature(run_canary_cycle)
+            kw: dict[str, Any] = {}
             if "winws2_log_path" in sig.parameters:
-                coro = run_canary_cycle(storage, winws2_log_path=self.logs_dir / "winws2.log")
-            else:
-                coro = run_canary_cycle(storage)
+                kw["winws2_log_path"] = resolve_winws2_log_path(self.logs_dir)
+            if domains is not None and "domains" in sig.parameters:
+                kw["domains"] = domains
+            coro = run_canary_cycle(storage, **kw)
             res = _run_coro_sync(coro)
         finally:
             storage.close()
         if res.get("promoted") or res.get("downshifted"):
             self.trigger_apply_configs()
-            self._reload_running_services(winws2=False, singbox=True, domain_only=True)
+            self._reload_running_services(winws2=True, singbox=True, domain_only=True)
         return res
 
     def add_vpn_subscription(self, url_or_uri: str, sub_id: str = "default") -> int:
@@ -7967,15 +8242,32 @@ class NetdoctorEngine:
         self._reload_running_services(winws2=True, singbox=True)
         return len(nodes)
 
-    def refresh_vpn_subscriptions(self) -> dict[str, int]:
-        """Refresh all stored VPN subscriptions and regenerate sing-box/exclude configs."""
+    def get_vpn_sub_auto_update_settings(self) -> dict[str, Any]:
+        """Return VPN subscription auto-update settings."""
         storage = Storage(self.db_path)
         try:
-            results = _run_coro_sync(refresh_all_subscriptions(storage))
+            return storage.get_vpn_sub_auto_update_settings()
         finally:
             storage.close()
 
-        if any(count > 0 for count in results.values()):
+    def set_vpn_sub_auto_update_settings(self, enabled: bool, interval_hours: float) -> dict[str, Any]:
+        """Persist VPN subscription auto-update settings."""
+        storage = Storage(self.db_path)
+        try:
+            return storage.set_vpn_sub_auto_update_settings(enabled, interval_hours)
+        finally:
+            storage.close()
+
+    def refresh_vpn_subscriptions(self) -> dict[str, int]:
+        """Refresh all stored VPN subscriptions and regenerate sing-box/exclude configs ONLY if params changed."""
+        proxy_url = self._active_proxy_url_for_sub_fetch()
+        storage = Storage(self.db_path)
+        try:
+            res = _run_coro_sync(refresh_all_subscriptions(storage, proxy_url=proxy_url, return_details=True))
+        finally:
+            storage.close()
+        results = dict(res.get("counts") or {})
+        if res.get("changed"):
             clear_vpn_dns_cache()
             self.trigger_apply_configs()
             self._reload_running_services(winws2=True, singbox=True)

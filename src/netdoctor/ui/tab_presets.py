@@ -103,9 +103,6 @@ def build_presets_tab(app: Any) -> None:
         act_bar, "✔ Включить выбранный", app.on_activate_selected_preset, "hero", font=FONT_SMALL_B, padx=10, pady=4
     ).pack(side="left", padx=(0, 6))
     app.make_button(
-        act_bar, "База для Авто", app.on_set_base_selected_preset, "cyan_ghost", font=FONT_SMALL_B, padx=10, pady=4
-    ).pack(side="left", padx=(0, 6))
-    app.make_button(
         act_bar, "▶ Проверить пресет", app.on_test_selected_preset, "primary", font=FONT_SMALL_B, padx=10, pady=4
     ).pack(side="left", padx=(0, 6))
     app.make_button(

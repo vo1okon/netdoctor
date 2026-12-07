@@ -42,10 +42,7 @@ from netdoctor.models import (
     TlsProbeResult,
     VerdictClass,
 )
-from netdoctor.orchestrators import (
-    ANTIGRAVITY_CRITICAL_DOMAINS,
-    RealtimeConnectionMonitor,
-)
+from netdoctor.orchestrators import RealtimeConnectionMonitor
 from netdoctor.probes import SrcPortAllocator
 from netdoctor.self_exclusion import PROTECTED_UNLOCKER_PROCESSES, TG_WS_PROXY_PROCESSES
 from netdoctor.selector import (
@@ -274,9 +271,6 @@ async def test_second_layer_windivert_blobs_syndata_plan_b_and_grace_window(tmp_
 
 
 def test_unlocker_guard_process_scoped_dns_ipv4_only_and_no_controld_free(tmp_path: Path) -> None:
-    # Consumer AI services must not be permanently bypassed by IDE Unlocker Guard
-    for consumer_dom in ("gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com", "ai.google.dev"):
-        assert consumer_dom not in ANTIGRAVITY_CRITICAL_DOMAINS
     assert is_geoblock_or_ai_domain("chatgpt.com")
     assert "chatgpt.com" in get_geo_sensitive_domains()
 
@@ -635,7 +629,7 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 8
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 9
         assert st2.set_app_route_mode(r"c:\games\r6s\rainbowsix.exe", "tcp_vpn_udp_direct") is True
         assert [a["exe_path"] for a in st2.get_tcp_vpn_apps()] == [r"c:\games\r6s\rainbowsix.exe"]
         st2.set_bundle_mode(nk, "ubisoft", "tcp_vpn_udp_direct")

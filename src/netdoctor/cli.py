@@ -7,7 +7,6 @@ import json
 import signal
 import sys
 import time
-import urllib.parse
 from pathlib import Path
 
 import typer
@@ -17,21 +16,14 @@ from rich.table import Table
 from netdoctor import __version__
 from netdoctor.classifier import classify_probes
 from netdoctor.config_gen import (
+    _resolve_winws2_live_args,
+    build_winws2_launch_cmd,
     detect_physical_egress_iface,
-    generate_singbox_config,
-    generate_winws2_config,
-    to_cygwin_safe_path,
 )
 from netdoctor.core.engine import NetdoctorEngine, elevate_gui, launch_gui_detached
-from netdoctor.dynamics import run_canary_cycle
 from netdoctor.gui import _has_console_window, launch_gui
-from netdoctor.models import Protocol, VerdictClass, VpnNode
+from netdoctor.models import Protocol, VerdictClass
 from netdoctor.paths import resolve_app_paths
-from netdoctor.orchestrators import (
-    DnsLayerOrchestrator,
-    VpnLayerOrchestrator,
-    build_unlocker_protection_context,
-)
 from netdoctor.probes import detect_bypass_active, detect_network_fingerprint, run_domain_probes
 from netdoctor.tray import terminate_pid_gracefully
 from netdoctor.selector import (
@@ -53,7 +45,7 @@ from netdoctor.supervisor import (
     verify_binaries,
 )
 from netdoctor.updater import apply_app_update, check_for_updates
-from netdoctor.vpn import fetch_subscription, has_usable_vpn_nodes, refresh_all_subscriptions
+from netdoctor.vpn import fetch_subscription, refresh_all_subscriptions
 
 app = typer.Typer(help="netdoctor: adaptive censorship circumvention orchestrator")
 console = Console()
@@ -241,69 +233,6 @@ def cmd_sub_add(
     asyncio.run(_run())
 
 
-def _resolve_winws2_live_args(
-    winws_args: list[str],
-    lists_path: Path,
-    debug_log: bool = False,
-    bin_path: Path | None = None,
-) -> list[str]:
-    """Rewrite list/blob paths to Cygwin-safe paths (relative or 8.3 short paths) so winws2.exe handles Cyrillic paths cleanly."""
-    resolved_args: list[str] = ["--debug=1"] if debug_log else []
-    path_prefixes = ("--hostlist=", "--hostlist-exclude=", "--ipset=", "--ipset-exclude=")
-    for tok in winws_args:
-        matched_prefix = next((p for p in path_prefixes if tok.startswith(p)), None)
-        if matched_prefix is not None:
-            raw_val = tok[len(matched_prefix) :]
-            p = Path(raw_val)
-            if not p.is_absolute():
-                if p.exists():
-                    p = p.resolve()
-                elif (lists_path / p.name).exists():
-                    p = (lists_path / p.name).resolve()
-                elif (lists_path / "zapret2" / p.name).exists():
-                    p = (lists_path / "zapret2" / p.name).resolve()
-                else:
-                    p = p.resolve()
-            safe_str = to_cygwin_safe_path(p, base_dir=bin_path)
-            resolved_args.append(f"{matched_prefix}{safe_str}")
-        elif tok.startswith("--blob=") and ":@" in tok:
-            head, raw_ref = tok.split(":@", 1)
-            bp = Path(raw_ref)
-            if bp.is_absolute() and bp.exists():
-                resolved_args.append(f"{head}:@{to_cygwin_safe_path(bp, base_dir=bin_path)}")
-            else:
-                resolved_args.append(tok)
-        elif tok.startswith("--wf-raw-part=@"):
-            raw_ref = tok[len("--wf-raw-part=@") :]
-            bp = Path(raw_ref)
-            if bp.is_absolute() and bp.exists():
-                resolved_args.append(f"--wf-raw-part=@{to_cygwin_safe_path(bp, base_dir=bin_path)}")
-            else:
-                resolved_args.append(tok)
-        else:
-            resolved_args.append(tok)
-    return resolved_args
-
-
-def build_winws2_launch_cmd(
-    winws2_exe: Path,
-    live_args: list[str],
-    *,
-    configs_dir: Path | None = None,
-    bin_path: Path | None = None,
-    at_file_threshold: int = 6000,
-) -> list[str]:
-    """Build argv for winws2.exe, transparently switching to `@config` file for large Zapret2 presets (>6KB)."""
-    total_chars = sum(len(a) + 1 for a in live_args)
-    if configs_dir is not None and total_chars > at_file_threshold:
-        configs_dir.mkdir(parents=True, exist_ok=True)
-        at_file = configs_dir / "winws2_live_at.txt"
-        at_file.write_text("\n".join(live_args) + "\n", encoding="utf-8")
-        safe_at = to_cygwin_safe_path(at_file, base_dir=bin_path)
-        return [str(winws2_exe), f"@{safe_at}"]
-    return [str(winws2_exe), *live_args]
-
-
 @app.command("apply")
 def cmd_apply(
     db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
@@ -333,16 +262,7 @@ def cmd_apply(
         bin_dir=bin_dir,
         logs_dir=logs_dir,
     )
-    st_flags = Storage(db_path)
-    try:
-        stack_mode = st_flags.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
-        byedpi_fallback = st_flags.get_setting("byedpi_fallback", "0") == "1"
-        winws2_debug_log = st_flags.get_setting("winws2_debug_log", "0") == "1"
-        telegram_mode = backend.get_telegram_mode(st_flags)
-        tg_secret = backend.get_tg_ws_secret(st_flags)
-    finally:
-        st_flags.close()
-
+    stack_mode = backend.get_stack_mode()
     ruleset_started = False
     if not no_start and stack_mode != "dpi_only":
         backend.ruleset_server.start()
@@ -381,7 +301,7 @@ def cmd_apply(
         lists_path = Path(lists_dir).resolve()
         logs_path = Path(logs_dir).resolve()
 
-        stop_persisted_supervisor(logs_dir=Path(logs_dir), bin_dir=bin_path)
+        stop_persisted_supervisor(logs_dir=logs_path, bin_dir=bin_path)
 
         if not force and detect_bypass_active():
             console.print(
@@ -407,84 +327,14 @@ def cmd_apply(
             console.print(f"[red]Invalid sing-box.json: {applied.get('singbox_check_error')}[/red]")
             raise typer.Exit(code=1)
 
-        specs: list[tuple[str, list[str], Path | None]] = []
-
-        if profile is None or telegram_mode == "mtproto":
-            tg_script = bin_path / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
-            tg_exe = bin_path / "tg-ws-proxy" / "TgWsProxy_windows.exe"
-            if telegram_mode == "mtproto" and tg_script.is_file():
-                specs.append(
-                    (
-                        "tg-ws-proxy",
-                        [
-                            sys.executable,
-                            "-u",
-                            str(tg_script),
-                            "--host",
-                            "127.0.0.1",
-                            "--port",
-                            "10808",
-                            "--secret",
-                            tg_secret,
-                        ],
-                        tg_script.parent.parent,
-                    )
-                )
-            elif telegram_mode == "mtproto" and tg_exe.is_file():
-                specs.append(("tg-ws-proxy", [str(tg_exe)], tg_exe.parent))
-
-        ciadpi_exe = bin_path / "ciadpi.exe"
-        if byedpi_fallback and ciadpi_exe.is_file():
-            specs.append(
-                (
-                    "byedpi",
-                    [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", "10809", "--disorder", "1", "--tlsrec", "1+s"],
-                    bin_path,
-                )
-            )
-
-        if winws_tcp_args is not None or winws_udp_args is not None:
-            if winws_tcp_args:
-                live_tcp_args = _resolve_winws2_live_args(
-                    list(winws_tcp_args), lists_path, debug_log=winws2_debug_log, bin_path=bin_path
-                )
-                specs.append(
-                    (
-                        "winws2-tcp",
-                        build_winws2_launch_cmd(winws2_exe, live_tcp_args, configs_dir=cfg_path, bin_path=bin_path),
-                        bin_path,
-                    )
-                )
-            if winws_udp_args:
-                live_udp_args = _resolve_winws2_live_args(
-                    list(winws_udp_args), lists_path, debug_log=winws2_debug_log, bin_path=bin_path
-                )
-                specs.append(
-                    (
-                        "winws2-udp",
-                        build_winws2_launch_cmd(winws2_exe, live_udp_args, configs_dir=cfg_path, bin_path=bin_path),
-                        bin_path,
-                    )
-                )
-        elif winws_args:
-            live_winws_args = _resolve_winws2_live_args(
-                winws_args,
-                lists_path,
-                debug_log=winws2_debug_log,
-                bin_path=bin_path,
-            )
-            specs.append(
-                (
-                    "winws2",
-                    build_winws2_launch_cmd(winws2_exe, live_winws_args, configs_dir=cfg_path, bin_path=bin_path),
-                    bin_path,
-                )
-            )
-        if stack_mode != "dpi_only":
-            xray_exe = bin_path / "xray.exe"
-            if xray_bridge_cnt > 0 and xray_exe.is_file() and xray_file is not None and xray_file.is_file():
-                specs.append(("xray", [str(xray_exe), "run", "-c", str(xray_file.resolve())], bin_path))
-            specs.append(("sing-box", [str(singbox_exe), "run", "-c", str(singbox_file.resolve())], bin_path))
+        specs = backend._build_stack_specs(
+            winws_args=winws_args,
+            singbox_file=singbox_file,
+            xray_file=xray_file,
+            xray_bridge_count=xray_bridge_cnt,
+            winws2_tcp_args=winws_tcp_args,
+            winws2_udp_args=winws_udp_args,
+        )
 
         sup = ProcessSupervisor(bin_dir=bin_path, logs_dir=logs_path)
         stop_requested = False
@@ -689,7 +539,24 @@ def cmd_status(
         console.print(f"[red]Database error: {exc}[/red]")
         raise typer.Exit(code=1)
     try:
-        rows = storage.conn.execute("SELECT * FROM decisions ORDER BY updated_at DESC").fetchall()
+        net_row = storage.get_network_row()
+        net_key = str(net_row["network_key"]) if net_row else (storage.get_latest_decision_network_key() or "")
+        if net_key:
+            decisions = storage.get_decisions(net_key, active_only=False)
+            rows = [
+                {
+                    "network_key": d.network_key,
+                    "domain": d.domain,
+                    "protocol": d.protocol.value,
+                    "layer": d.layer,
+                    "strategy_id": d.strategy_id,
+                    "throughput_kbps": d.throughput_kbps,
+                    "updated_at": d.updated_at,
+                }
+                for d in sorted(decisions, key=lambda x: x.updated_at, reverse=True)
+            ]
+        else:
+            rows = []
         nodes = storage.get_all_subscription_nodes()
     except Exception as exc:
         console.print(f"[red]Database error: {exc}[/red]")
@@ -764,43 +631,30 @@ def cmd_daemon(
 ) -> None:
     """Run periodic canary checks, TTL expiry detection, and fallback promotion."""
 
-    async def _run() -> None:
-        cycle = 0
-        while iterations == 0 or cycle < iterations:
-            cycle += 1
-            storage = Storage(db_path)
-            try:
-                summary = await run_canary_cycle(storage, domains=domain)
-            except Exception as exc:  # noqa: BLE001
-                if iterations != 0:
-                    raise
-                console.print(f"[yellow]Canary cycle {cycle} error:[/yellow] {exc}")
-                await asyncio.sleep(interval)
-                continue
-            finally:
-                storage.close()
-            console.print(
-                f"[cyan]Canary cycle {cycle}:[/cyan] net={summary['network_key']}, "
-                f"checked={len(summary['checked'])}, promoted={summary['promoted']}, expired={summary['expired']}"
-            )
-            if summary.get("promoted") or summary.get("downshifted"):
-                try:
-                    eng = NetdoctorEngine(
-                        db_path=db_path,
-                        configs_dir=configs_dir,
-                        lists_dir=lists_dir,
-                        bin_dir=bin_dir,
-                        logs_dir=logs_dir,
-                    )
-                    eng.trigger_apply_configs()
-                    if _is_admin():
-                        eng._reload_running_services(winws2=True, singbox=True)
-                except Exception as exc:  # noqa: BLE001
-                    console.print(f"[yellow]Config reload note:[/yellow] {exc}")
-            if iterations == 0 or cycle < iterations:
-                await asyncio.sleep(interval)
-
-    asyncio.run(_run())
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=configs_dir,
+        lists_dir=lists_dir,
+        bin_dir=bin_dir,
+        logs_dir=logs_dir,
+    )
+    cycle = 0
+    while iterations == 0 or cycle < iterations:
+        cycle += 1
+        try:
+            summary = eng.trigger_revalidate(domains=domain)
+        except Exception as exc:  # noqa: BLE001
+            if iterations != 0:
+                raise
+            console.print(f"[yellow]Canary cycle {cycle} error:[/yellow] {exc}")
+            time.sleep(interval)
+            continue
+        console.print(
+            f"[cyan]Canary cycle {cycle}:[/cyan] net={summary['network_key']}, "
+            f"checked={len(summary['checked'])}, promoted={summary['promoted']}, expired={summary['expired']}"
+        )
+        if iterations == 0 or cycle < iterations:
+            time.sleep(interval)
 
 
 @app.command("cleanup-db")

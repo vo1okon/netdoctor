@@ -105,6 +105,17 @@ async def test_t3_02_f2_x_f3_fake_censor_diag_and_sub_add_propagate_to_configs(
         net_key = storage.upsert_network(net)
         storage.upsert_strategies(DEFAULT_STRATEGIES)
         storage.save_verdict(net_key, report, protocol=Protocol.TLS)
+        from netdoctor.selector import CandidateEvaluation
+
+        async def _fake_dpi_eval(_dom: str, _ip: str, strat: Any) -> CandidateEvaluation:
+            ok = strat.id == "tls_multisplit_pos2"
+            return CandidateEvaluation(
+                strategy=strat,
+                success_rate=1.0 if ok else 0.0,
+                throughput_kbps=2500.0 if ok else 0.0,
+                ttfb_ms=25.0 if ok else 9999.0,
+            )
+
         decision = await select_best_strategy(
             network_key=net_key,
             domain="discord.com",
@@ -112,6 +123,7 @@ async def test_t3_02_f2_x_f3_fake_censor_diag_and_sub_add_propagate_to_configs(
             verdicts=report.verdicts,
             candidates=DEFAULT_STRATEGIES,
             protocol=Protocol.TLS,
+            evaluator=_fake_dpi_eval,
         )
         storage.save_decision(decision)
     finally:

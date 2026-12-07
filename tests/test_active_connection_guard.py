@@ -23,7 +23,8 @@ import netdoctor.orchestrators as orch_mod
 from netdoctor.config_gen import (
     DEFAULT_GAME_PROCESSES,
     generate_singbox_config,
-    generate_winws2_config,
+    generate_winws2_tcp_config,
+    generate_winws2_udp_config,
     generate_xray_bridge_config,
     needs_xray_bridge,
 )
@@ -508,23 +509,28 @@ def test_winws2_tcp_filter_excludes_game_ports_and_active_direct_domains(tmp_pat
     strat_map: dict[str, Strategy] = {s.id: s for s in DEFAULT_STRATEGIES}
     (lists_dir / "zapret2").mkdir(parents=True, exist_ok=True)
     (lists_dir / "zapret2" / "ipset-amazon.txt").write_text("54.0.0.0/8\n", encoding="utf-8")
-    args, _ = generate_winws2_config(
+    cfg_dir = tmp_path / "configs"
+    tcp_args, _, routes = generate_winws2_tcp_config(
         decisions,
         strat_map,
         lists_dir=lists_dir,
-        game_filter=True,
+        configs_dir=cfg_dir,
+    )
+    udp_args = generate_winws2_udp_config(
+        decisions,
+        strat_map,
+        lists_dir=lists_dir,
     )
 
-    tcp_out = next(a for a in args if a.startswith("--wf-tcp-out="))
-    udp_out = next(a for a in args if a.startswith("--wf-udp-out="))
-    assert "1024-65535" not in tcp_out
+    tcp_filter = (cfg_dir / "windivert_main_tcp.txt").read_text(encoding="utf-8")
+    udp_out = next(a for a in udp_args if a.startswith("--wf-udp-out="))
+    assert "1024-65535" not in tcp_filter
     assert "1024-65535" not in udp_out
-    assert "--filter-udp=1024-65535" not in args
+    assert "--filter-udp=1024-65535" not in udp_args
+    assert any("--wf-raw-part=" in a for a in tcp_args)
 
-    excl_text = (lists_dir / "exclude_unlocker_domains.txt").read_text(encoding="utf-8")
-    excl_lines = {line.strip() for line in excl_text.splitlines() if line.strip()}
-    assert "api.hypixel.net" in excl_lines
-    assert "stale.example" not in excl_lines
+    assert routes.get("api.hypixel.net") == 0
+    assert "stale.example" not in routes
 
 
 def test_xray_bridge_config_and_singbox_mtu_and_scoped_sniff(tmp_path: Path) -> None:
@@ -779,8 +785,8 @@ def test_watchdog_gateway_change_two_tick_debounce(
         lambda: {"winws2": {"running": True}, "sing-box": {"running": True}, "tg-ws-proxy": {"running": True}},
     )
     reloads: list[str] = []
-    monkeypatch.setattr(backend, "reload_singbox", lambda iface=None: (reloads.append("sing-box"), {"ok": True})[1])
-    monkeypatch.setattr(backend, "reload_winws2", lambda iface=None: (reloads.append("winws2"), {"ok": True})[1])
+    monkeypatch.setattr(backend, "reload_singbox", lambda iface=None, **_kw: (reloads.append("sing-box"), {"ok": True})[1])
+    monkeypatch.setattr(backend, "reload_winws2", lambda iface=None, **_kw: (reloads.append("winws2"), {"ok": True})[1])
 
     cur_gw = "11:10.0.0.1"
     monkeypatch.setattr(backend, "_detect_local_gateway_ip", lambda: cur_gw)
@@ -906,8 +912,8 @@ def test_auto_heal_noop_decision_does_not_reload(
     fake_now[0] += 20.0
     mon.cooldown_until.clear()
     res = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
-    assert len(res["healed"]) == 1
-    assert res["healed"][0]["layer"] == "vpn"
+    assert res["healed"] == []
+    assert mon.cooldown_until["telegram.org"] > 0
     assert reloads == []
 
 
@@ -1721,7 +1727,7 @@ def test_auto_heal_promotes_stalled_nonweb_process_to_vpn_per_network(
             "download": 0,
             "start": old_ts,
             "chains": ["direct"],
-            "metadata": {"network": "udp", "destinationIP": "198.51.100.70", "destinationPort": "6015", "processPath": r"C:\Games\AnyGame.exe"},
+            "metadata": {"network": "tcp", "destinationIP": "198.51.100.70", "destinationPort": "6015", "processPath": r"C:\Games\AnyGame.exe"},
         },
         {
             "id": "game-u2",
@@ -1729,7 +1735,7 @@ def test_auto_heal_promotes_stalled_nonweb_process_to_vpn_per_network(
             "download": 0,
             "start": old_ts,
             "chains": ["direct"],
-            "metadata": {"network": "udp", "destinationIP": "198.51.100.71", "destinationPort": "6016", "processPath": r"C:\Games\AnyGame.exe"},
+            "metadata": {"network": "tcp", "destinationIP": "198.51.100.71", "destinationPort": "6016", "processPath": r"C:\Games\AnyGame.exe"},
         },
         {
             "id": "br-1",
@@ -1946,7 +1952,7 @@ def test_reconcile_active_node_preserves_growing_rx_game_session(
 
             async def measure_node_delay(self, tag: str, **_kw: Any) -> dict[str, Any]:
                 if tag == "NodeA":
-                    return {"ok": False, "delay_ms": None, "error": "x509 fail"}
+                    return {"ok": False, "delay_ms": None, "error": "timeout"}
                 return {"ok": True, "delay_ms": 40.0, "error": None}
 
             async def select_outbound(self, selector: str, target: str) -> bool:

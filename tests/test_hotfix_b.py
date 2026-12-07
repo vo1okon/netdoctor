@@ -22,7 +22,6 @@ from netdoctor.config_gen import (
     DEFAULT_BYPASS_PROCESSES,
     build_main_tcp_windivert_filter,
     generate_singbox_config,
-    generate_winws2_config,
     generate_winws2_tcp_config,
     generate_winws2_udp_config,
 )
@@ -134,13 +133,10 @@ def test_h1_split_winws2_tcp_udp_no_monolith_and_watchdog(tmp_path: Path, monkey
     assert "1024-65535" not in udp_joined
     assert "ipset-amazon.txt" not in udp_joined and "ipset-ovh.txt" not in udp_joined and "ipset-cloudflare.txt" not in udp_joined
 
-    # Legacy helper must also never emit 1024-65535 or cloud UDP ipsets
-    leg_args, _ = generate_winws2_config(
-        [], {s.id: s for s in DEFAULT_STRATEGIES}, tmp_path / "lists", game_filter=True, enable_game_udp_dpi=True
-    )
-    leg_joined = " ".join(leg_args)
-    assert "1024-65535" not in leg_joined
-    assert "ipset-amazon.txt" not in leg_joined
+    # Monolith legacy generator must be completely removed
+    import netdoctor.config_gen as cfg_mod
+
+    assert not hasattr(cfg_mod, "generate_winws2_config")
 
     # _build_stack_specs in auto mode emits ONLY winws2-tcp and winws2-udp (never monolithic winws2)
     specs = eng._build_stack_specs(

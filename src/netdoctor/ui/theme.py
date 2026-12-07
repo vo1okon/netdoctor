@@ -7,6 +7,8 @@ import re
 from datetime import datetime
 from typing import Any
 
+from netdoctor.models import parse_iso_utc
+
 # Dark palette (default — Deep Obsidian Indigo, Electric Cyan & Periwinkle Lavender)
 DARK_PALETTE: dict[str, str] = {
     "BG": "#090A14",
@@ -33,7 +35,25 @@ DARK_PALETTE: dict[str, str] = {
     "PILL_ACTIVE_BORDER": "#8B74E8",
     "PRIMARY_BG": "#352B66",
     "PRIMARY_HOVER": "#453882",
+    "PRIMARY_FG": "#FFFFFF",
     "SELECT_BG": "#2C2654",
+    "SELECT_FG": "#FFFFFF",
+    "TOGGLE_TRACK_OFF": "#232846",
+    "TOGGLE_TRACK_ON": "#3E3275",
+    "TOGGLE_THUMB_OFF": "#8590B3",
+    "GRID_LINE": "#1B203B",
+    "BEAM_TRACK": "#151932",
+    "CYAN_GHOST_BG": "#10192E",
+    "CYAN_GHOST_HOVER": "#162440",
+    "CYAN_GHOST_BORDER": "#1E425E",
+    "GLOW_START": "#1B8CA3",
+    "CARD_GLOW_START": "#1B5A70",
+    "PILL_ACTIVE_HOVER": "#3F3475",
+    "HERO_BORDER": "#9F82F6",
+    "HERO_BORDER_HOVER": "#DDD0FE",
+    "HERO_ACTIVE_BG": "#A78BFA",
+    "HERO_ACTIVE_HOVER": "#C4B5FD",
+    "ARGS_TEXT": "#93C5FD",
     "OK": "#22D3EE",
     "OK_TEXT": "#38E2F7",
     "OK_BG": "#102837",
@@ -78,7 +98,25 @@ LIGHT_PALETTE: dict[str, str] = {
     "PILL_ACTIVE_BORDER": "#7C3AED",
     "PRIMARY_BG": "#E0E7FF",
     "PRIMARY_HOVER": "#C7D2FE",
+    "PRIMARY_FG": "#1E1B4B",
     "SELECT_BG": "#DBEAFE",
+    "SELECT_FG": "#0F172A",
+    "TOGGLE_TRACK_OFF": "#CBD5E1",
+    "TOGGLE_TRACK_ON": "#C4B5FD",
+    "TOGGLE_THUMB_OFF": "#64748B",
+    "GRID_LINE": "#E2E8F0",
+    "BEAM_TRACK": "#E2E8F0",
+    "CYAN_GHOST_BG": "#E0F2FE",
+    "CYAN_GHOST_HOVER": "#BAE6FD",
+    "CYAN_GHOST_BORDER": "#38BDF8",
+    "GLOW_START": "#0284C7",
+    "CARD_GLOW_START": "#38BDF8",
+    "PILL_ACTIVE_HOVER": "#DDD6FE",
+    "HERO_BORDER": "#7C3AED",
+    "HERO_BORDER_HOVER": "#6D28D9",
+    "HERO_ACTIVE_BG": "#7C3AED",
+    "HERO_ACTIVE_HOVER": "#6D28D9",
+    "ARGS_TEXT": "#0369A1",
     "OK": "#0891B2",
     "OK_TEXT": "#0E7490",
     "OK_BG": "#E0F7FA",
@@ -124,7 +162,25 @@ PILL_ACTIVE_BG = DARK_PALETTE["PILL_ACTIVE_BG"]
 PILL_ACTIVE_BORDER = DARK_PALETTE["PILL_ACTIVE_BORDER"]
 PRIMARY_BG = DARK_PALETTE["PRIMARY_BG"]
 PRIMARY_HOVER = DARK_PALETTE["PRIMARY_HOVER"]
+PRIMARY_FG = DARK_PALETTE["PRIMARY_FG"]
 SELECT_BG = DARK_PALETTE["SELECT_BG"]
+SELECT_FG = DARK_PALETTE["SELECT_FG"]
+TOGGLE_TRACK_OFF = DARK_PALETTE["TOGGLE_TRACK_OFF"]
+TOGGLE_TRACK_ON = DARK_PALETTE["TOGGLE_TRACK_ON"]
+TOGGLE_THUMB_OFF = DARK_PALETTE["TOGGLE_THUMB_OFF"]
+GRID_LINE = DARK_PALETTE["GRID_LINE"]
+BEAM_TRACK = DARK_PALETTE["BEAM_TRACK"]
+CYAN_GHOST_BG = DARK_PALETTE["CYAN_GHOST_BG"]
+CYAN_GHOST_HOVER = DARK_PALETTE["CYAN_GHOST_HOVER"]
+CYAN_GHOST_BORDER = DARK_PALETTE["CYAN_GHOST_BORDER"]
+GLOW_START = DARK_PALETTE["GLOW_START"]
+CARD_GLOW_START = DARK_PALETTE["CARD_GLOW_START"]
+PILL_ACTIVE_HOVER = DARK_PALETTE["PILL_ACTIVE_HOVER"]
+HERO_BORDER = DARK_PALETTE["HERO_BORDER"]
+HERO_BORDER_HOVER = DARK_PALETTE["HERO_BORDER_HOVER"]
+HERO_ACTIVE_BG = DARK_PALETTE["HERO_ACTIVE_BG"]
+HERO_ACTIVE_HOVER = DARK_PALETTE["HERO_ACTIVE_HOVER"]
+ARGS_TEXT = DARK_PALETTE["ARGS_TEXT"]
 
 OK = DARK_PALETTE["OK"]
 OK_TEXT = DARK_PALETTE["OK_TEXT"]
@@ -239,12 +295,6 @@ VERDICT_EXPLANATIONS: dict[str, str] = {
     "unknown": "Таймаут или неизвестная сетевая ошибка",
 }
 
-BUNDLE_MODE_LABELS: dict[str, str] = {
-    "direct_clean": "Напрямую (чистый)",
-    "direct_dpi": "Напрямую + DPI",
-    "vpn": "Через VPN",
-}
-
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DOH_CERT_ERR_RE = re.compile(
     r"cannot validate certificate for ([0-9a-fA-F:.]+) because it doesn't contain any IP SANs",
@@ -283,10 +333,10 @@ def normalize_domain(text: str) -> str:
 def format_updated(value: Any) -> str:
     if not value:
         return ""
-    try:
-        return datetime.fromisoformat(str(value)).strftime("%m-%d %H:%M:%S")
-    except ValueError:
-        return str(value)[:19]
+    parsed = parse_iso_utc(str(value))
+    if parsed is not None:
+        return parsed.astimezone().strftime("%m-%d %H:%M:%S")
+    return str(value)[:19]
 
 
 def _num(value: Any, digits: int = 0) -> str:

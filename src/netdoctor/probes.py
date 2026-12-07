@@ -22,7 +22,7 @@ from typing import Any, Sequence
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from netdoctor.classifier import is_bare_cdn_apex, is_geoblock_or_ai_domain
+from netdoctor.classifier import is_geoblock_or_ai_domain
 import dns.asyncresolver
 import dns.message
 import dns.name
@@ -36,6 +36,15 @@ _PROBE_CACHE_LOCK = threading.Lock()
 _GW_MAC_CACHE: dict[str, tuple[str, float]] = {}
 _NETWORK_FP_CACHE: tuple[str, float, Any] | None = None
 _DEPRIORITIZED_SYSTEM_NS: dict[str, float] = {}
+_BYPASS_CACHE_TTL_SEC = 1.5
+_BYPASS_ACTIVE_CACHE: tuple[float, bool, tuple[int, ...], frozenset[int]] | None = None
+
+
+def clear_bypass_active_cache() -> None:
+    """Invalidate cached `detect_bypass_active` state."""
+    global _BYPASS_ACTIVE_CACHE
+    with _PROBE_CACHE_LOCK:
+        _BYPASS_ACTIVE_CACHE = None
 
 
 class SrcPortAllocator:
@@ -76,11 +85,6 @@ def clear_network_fingerprint_cache() -> None:
         _GW_MAC_CACHE.clear()
         _NETWORK_FP_CACHE = None
 
-
-def clear_dns_probe_cache() -> None:
-    """Invalidate deprioritized system DNS resolver cache."""
-    with _PROBE_CACHE_LOCK:
-        _DEPRIORITIZED_SYSTEM_NS.clear()
 
 from netdoctor.config_gen import detect_physical_egress_iface
 from netdoctor.models import (
@@ -137,19 +141,6 @@ def is_stub_ip(ip_str: str) -> bool:
         return True
 
 
-def is_dns_ip_mismatch(dns_res: DnsProbeResult) -> bool:
-    """Return True if system DNS and DoH both succeeded with non-empty IPs sharing no /24 IPv4 prefix."""
-    if dns_res.system != "ok" or dns_res.doh != "ok":
-        return False
-    if not dns_res.system_ips or not dns_res.doh_ips:
-        return False
-    sys_prefixes = {".".join(ip.split(".")[:3]) for ip in dns_res.system_ips if "." in ip}
-    doh_prefixes = {".".join(ip.split(".")[:3]) for ip in dns_res.doh_ips if "." in ip}
-    if sys_prefixes and doh_prefixes:
-        return sys_prefixes.isdisjoint(doh_prefixes)
-    return set(dns_res.system_ips).isdisjoint(set(dns_res.doh_ips))
-
-
 _BYPASS_PROCESS_NAMES: frozenset[str] = frozenset(
     {
         "winws.exe",
@@ -176,25 +167,73 @@ _BYPASS_TUN_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def detect_bypass_active() -> bool:
+def detect_bypass_active(*, use_cache: bool = True) -> bool:
     """Check if winws/winws2, sing-box, ciadpi, xray, or an active (UP) VPN/TUN adapter is running."""
-    for proc in psutil.process_iter(["name"]):
+    global _BYPASS_ACTIVE_CACHE
+    now = time.monotonic()
+    if use_cache:
+        with _PROBE_CACHE_LOCK:
+            cached = _BYPASS_ACTIVE_CACHE
+        if cached is not None and (now - cached[0]) < _BYPASS_CACHE_TTL_SEC:
+            _, cached_res, cached_pids, cached_seen_pids = cached
+            if cached_res:
+                if cached_pids:
+                    if any(psutil.pid_exists(p) for p in cached_pids):
+                        return True
+                else:
+                    return True
+            else:
+                try:
+                    cur_pids = frozenset(psutil.pids())
+                except Exception:
+                    cur_pids = cached_seen_pids
+                new_pids = cur_pids - cached_seen_pids
+                if not new_pids:
+                    return False
+                matched_new: list[int] = []
+                for pid in new_pids:
+                    try:
+                        pname = psutil.Process(pid).name().lower()
+                        if pname in _BYPASS_PROCESS_NAMES:
+                            matched_new.append(pid)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error):
+                        continue
+                if matched_new:
+                    with _PROBE_CACHE_LOCK:
+                        _BYPASS_ACTIVE_CACHE = (now, True, tuple(matched_new), cur_pids)
+                    return True
+                with _PROBE_CACHE_LOCK:
+                    _BYPASS_ACTIVE_CACHE = (cached[0], False, (), cur_pids)
+                return False
+
+    seen_pids: set[int] = set()
+    hit_pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
+            pid = proc.info.get("pid")
+            if isinstance(pid, int):
+                seen_pids.add(pid)
             name = (proc.info.get("name") or "").lower()
-            if name in _BYPASS_PROCESS_NAMES:
-                return True
+            if name in _BYPASS_PROCESS_NAMES and isinstance(pid, int):
+                hit_pids.append(pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-    try:
-        for iface_name, stats in psutil.net_if_stats().items():
-            if stats.isup:
-                low_name = iface_name.lower()
-                if any(kw in low_name for kw in _BYPASS_TUN_KEYWORDS):
-                    return True
-    except Exception:
-        pass
-    return False
+    detected = bool(hit_pids)
+    if not detected:
+        try:
+            for iface_name, stats in psutil.net_if_stats().items():
+                if stats.isup:
+                    low_name = iface_name.lower()
+                    if any(kw in low_name for kw in _BYPASS_TUN_KEYWORDS):
+                        detected = True
+                        break
+        except Exception:
+            pass
+
+    with _PROBE_CACHE_LOCK:
+        _BYPASS_ACTIVE_CACHE = (time.monotonic(), detected, tuple(hit_pids), frozenset(seen_pids))
+    return detected
 
 
 def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
@@ -343,6 +382,87 @@ def _detect_default_gateway_mac(gw_ip: str | None = None) -> str:
     return ""
 
 
+async def _fetch_cloudflare_meta_physical(phys_idx: int, timeout: float) -> dict[str, Any] | None:
+    """Fetch https://speed.cloudflare.com/meta bound to the physical egress NIC (bypassing TUN)."""
+    candidate_ips: list[str] = []
+    try:
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo,
+            "speed.cloudflare.com",
+            443,
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+        )
+        for _fam, _tp, _pr, _cn, sockaddr in infos:
+            ip = str(sockaddr[0]).split("%", 1)[0]
+            if _is_public_routable_ip(ip) and ip not in candidate_ips:
+                candidate_ips.append(ip)
+    except OSError:
+        pass
+    for fallback_ip in ("1.1.1.1", "104.16.132.229"):
+        if fallback_ip not in candidate_ips:
+            candidate_ips.append(fallback_ip)
+
+    ctx = ssl.create_default_context()
+    req = (
+        b"GET /meta HTTP/1.1\r\n"
+        b"Host: speed.cloudflare.com\r\n"
+        b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n"
+        b"Referer: https://speed.cloudflare.com/\r\n"
+        b"Accept: application/json\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+    for ip in candidate_ips[:3]:
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await _open_physical_connection(
+                ip,
+                443,
+                timeout=timeout,
+                ssl_ctx=ctx,
+                server_hostname="speed.cloudflare.com",
+                iface_idx=phys_idx,
+            )
+            writer.write(req)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            raw = await asyncio.wait_for(reader.read(65536), timeout=timeout)
+            head_bytes, sep, body = raw.partition(b"\r\n\r\n")
+            if not sep:
+                continue
+            head_text = head_bytes.decode("latin-1", errors="ignore")
+            status_line = head_text.splitlines()[0] if head_text else ""
+            if " 200 " not in status_line:
+                continue
+            if "transfer-encoding: chunked" in head_text.lower():
+                decoded = bytearray()
+                pos = 0
+                while pos < len(body):
+                    eol = body.find(b"\r\n", pos)
+                    if eol < 0:
+                        break
+                    size_hex = body[pos:eol].split(b";", 1)[0].strip()
+                    chunk_len = int(size_hex, 16)
+                    pos = eol + 2
+                    if chunk_len == 0:
+                        break
+                    decoded.extend(body[pos : pos + chunk_len])
+                    pos += chunk_len + 2
+                body = bytes(decoded)
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(data, dict) and data.get("asn") is not None:
+                return data
+        except Exception:
+            continue
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+    return None
+
+
 async def detect_network_fingerprint(timeout: float = 3.0, *, use_cache: bool = True) -> NetworkFingerprint:
     """Detect current network ASN and kind without leaking sensitive browsing data."""
     global _NETWORK_FP_CACHE
@@ -362,26 +482,34 @@ async def detect_network_fingerprint(timeout: float = 3.0, *, use_cache: bool = 
     fp = default_fp
     ttl_sec = 15.0
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            resp = await client.get(
-                "https://speed.cloudflare.com/meta",
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                    "Referer": "https://speed.cloudflare.com/",
-                },
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                asn = int(data.get("asn") or 0)
-                isp = str(data.get("asOrganization") or "unknown")
-                kind = (
-                    NetworkKind.MOBILE
-                    if any(m in isp.lower() for m in ("mobile", "mts", "megafon", "vimpelcom", "tele2", "yota"))
-                    else NetworkKind.HOME
+        data: dict[str, Any] | None = None
+        if os.name == "nt" and phys_idx is not None and int(phys_idx) > 0:
+            data = await _fetch_cloudflare_meta_physical(int(phys_idx), timeout)
+        # Never fall back to plain httpx when bypass/TUN is active, or we would record the VPN exit ASN as ISP.
+        if data is None and (os.name != "nt" or phys_idx is None) and not detect_bypass_active():
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                resp = await client.get(
+                    "https://speed.cloudflare.com/meta",
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                        "Referer": "https://speed.cloudflare.com/",
+                    },
                 )
-                fp = NetworkFingerprint(asn=asn, kind=kind, isp=isp, gateway_mac=gw_mac)
-                if asn > 0:
-                    ttl_sec = 120.0
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        data = parsed
+        if isinstance(data, dict):
+            asn = int(data.get("asn") or 0)
+            isp = str(data.get("asOrganization") or "unknown")
+            kind = (
+                NetworkKind.MOBILE
+                if any(m in isp.lower() for m in ("mobile", "mts", "megafon", "vimpelcom", "tele2", "yota"))
+                else NetworkKind.HOME
+            )
+            fp = NetworkFingerprint(asn=asn, kind=kind, isp=isp, gateway_mac=gw_mac)
+            if asn > 0:
+                ttl_sec = 120.0
     except Exception:
         pass
 

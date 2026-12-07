@@ -748,3 +748,39 @@ def test_portable_relpath_and_auto_python_deps_install(
     assert ok_fb is True and "0.3.3" in msg_fb
     assert (site_dir / "__editable__.netdoctor-0.3.3.pth").read_text(encoding="utf-8").strip() == str((tmp_path / "src").resolve())
     assert "Version: 0.3.3" in (site_dir / "netdoctor-0.3.3.dist-info" / "METADATA").read_text(encoding="utf-8")
+
+
+def test_updater_resolves_console_python_from_pythonw_and_never_pythonww(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import netdoctor.updater as updater_mod
+
+    scripts_dir = tmp_path / ".venv" / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    py_exe = scripts_dir / "python.exe"
+    pyw_exe = scripts_dir / "pythonw.exe"
+    py_exe.write_bytes(b"")
+    pyw_exe.write_bytes(b"")
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "netdoctor"\nversion = "0.3.5"\ndependencies = ["httpx>=0.27.0"]\n',
+        encoding="utf-8",
+    )
+
+    for fake_sys_exe in (pyw_exe, scripts_dir / "pythonww.exe"):
+        monkeypatch.setattr(updater_mod.sys, "executable", str(fake_sys_exe))
+        pip_cmd = updater_mod._build_pip_install_cmd(no_deps=True)
+        assert pip_cmd[0].lower().endswith("\\scripts\\python.exe")
+        assert "pythonww" not in pip_cmd[0].lower()
+
+        seen_cmds: list[list[str]] = []
+        monkeypatch.setattr(updater_mod, "find_missing_python_deps", lambda _root=None: ["httpx>=0.27.0"])
+        monkeypatch.setattr(
+            updater_mod,
+            "_run_cmd",
+            lambda cmd, *, cwd, timeout=120.0: (seen_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))[1],
+        )
+        ok, _installed, _err = updater_mod.ensure_python_deps(tmp_path)
+        assert ok is True
+        assert seen_cmds and seen_cmds[0][0].lower().endswith("\\scripts\\python.exe")
+        assert "pythonww" not in seen_cmds[0][0].lower()

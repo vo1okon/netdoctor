@@ -55,9 +55,9 @@ def _seed_hybrid_db(db_path: Path, *, with_vpn: bool = True) -> str:
 
 def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     catalog = {s["id"]: s for s in orch_mod.BUILTIN_DNS_CATALOG}
-    for dead_id in ("comss_east", "comss_west", "zapret_dns", "astracat", "geohide", "geohide_us", "dns_ai", "xbox_dns"):
+    for dead_id in ("comss_east", "comss_west", "zapret_dns", "astracat", "geohide", "geohide_us", "dns_ai", "xbox_dns", "bezmezhau"):
         assert dead_id not in catalog
-    assert {"comss_dns", "malw_link", "malw_link_2", "bezmezhau", "geohide_eu"} <= set(catalog)
+    assert {"comss_dns", "malw_link", "malw_link_2", "geohide_eu"} <= set(catalog)
 
     orch = orch_mod.DnsLayerOrchestrator()
 
@@ -211,7 +211,7 @@ def test_db_migration_v8_normalizes_legacy_smartdns_decisions(tmp_path: Path) ->
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 8
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 9
         decs = {d.domain: d for d in st2.get_decisions(nk)}
         assert decs["chatgpt.com"].strategy_id == "smartdns"
         assert decs["chatgpt.com"].fallback_strategies == []
@@ -270,3 +270,81 @@ def test_tcp_vpn_udp_direct_cli_ruleset_server_and_singbox_check(tmp_path: Path)
     if sb_exe.is_file():
         proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
         assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
+
+
+def test_live_doh_failover_independent_cache_and_gstatic_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from netdoctor.storage import normalize_domain_etld1
+
+    assert normalize_domain_etld1("fonts.gstatic.com") == "fonts.gstatic.com"
+    assert normalize_domain_etld1("gemini.gstatic.com") == "gemini.gstatic.com"
+
+    orch = orch_mod.DnsLayerOrchestrator()
+
+    async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
+        if "cloudflare-dns.com" in doh_url and "security." in doh_url:
+            return True, 12.0
+        return False, None
+
+    monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
+    chosen = asyncio.run(orch.select_live_doh_server(preferred=None, timeout=2.0))
+    assert chosen["id"] == "cf_security"
+    assert chosen["ip"] == "1.1.1.2"
+    assert chosen["alive"] is True
+
+    # Calibrated live base_dns (e.g. yandex_safe) must win over cf_security/cloudflare even if both are alive
+    async def fake_probe_both_alive(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
+        if "yandex.net" in doh_url:
+            return True, 35.0
+        if "cloudflare-dns.com" in doh_url:
+            return True, 12.0
+        return False, None
+
+    monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_both_alive)
+    yandex_base = next(s for s in orch.get_all_dns_servers() if s["id"] == "yandex_safe")
+    chosen_base = asyncio.run(orch.select_live_doh_server(preferred=None, base_dns=yandex_base, timeout=2.0))
+    assert chosen_base["id"] == "yandex_safe"
+    assert chosen_base["alive"] is True
+    monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
+
+    # Engine with poisoned active_dns_id='bezmezhau' replaces it with live DoH and enables independent_cache
+    db_path = tmp_path / "doh_heal.db"
+    nk = _seed_hybrid_db(db_path, with_vpn=True)
+    st = Storage(db_path)
+    try:
+        st.set_setting("active_dns_id", "bezmezhau")
+        st.save_decision(Decision(network_key=nk, domain="custom-site.example", protocol=Protocol.TLS, layer="dns", strategy_id="dns:google"))
+    finally:
+        st.close()
+
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+    monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", fake_probe_doh)
+    flushed: list[bool] = []
+    monkeypatch.setattr(eng, "flush_windows_dns_cache", lambda: (flushed.append(True), {"ok": True})[1])
+    eng.trigger_apply_configs()
+
+    sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
+    assert sb_cfg["dns"].get("independent_cache") is True
+    assert sb_cfg["dns"]["servers"][0]["tag"] == "dns-doh"
+    assert sb_cfg["dns"]["servers"][0]["server"] == "1.1.1.2"
+
+    # dns-smartdns / rs-smartdns rule must precede ordinary per-domain dns-google rule
+    dns_rules = sb_cfg["dns"]["rules"]
+    idx_smart = next(i for i, r in enumerate(dns_rules) if r.get("server") in ("dns-smartdns", "dns-doh") and r.get("rule_set") == ["rs-smartdns"] or "chatgpt.com" in (r.get("domain_suffix") or []))
+    idx_per_dns = next(i for i, r in enumerate(dns_rules) if r.get("server") == "dns-google")
+    assert idx_smart < idx_per_dns
+
+    # Failover flushes Windows DNS cache so stale proxy IPs do not leak
+    async def dead_sd(_dom: str, srv: dict[str, Any]) -> dict[str, Any]:
+        return {"dns_id": srv["id"], "name": srv["name"], "ip": srv["ip"], "category": srv.get("category"), "ok": False, "proxy_valid": False}
+
+    eng.check_and_failover_smartdns_sync(force=True, probe_fn=dead_sd)
+    assert len(flushed) >= 1

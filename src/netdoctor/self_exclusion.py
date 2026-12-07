@@ -164,7 +164,9 @@ def is_self_excluded_process(
 
 
 def extract_vpn_node_targets(vpn_nodes: Iterable[Any]) -> tuple[set[str], set[str]]:
-    """Extract (hostnames, ips) of all VPN nodes (including WireGuard peer endpoints) from subscriptions."""
+    """Extract (hostnames, ips) of real VPN server/peer endpoints from subscriptions."""
+    from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, is_placeholder_node
+
     hosts: set[str] = set()
     ips: set[str] = set()
 
@@ -173,11 +175,20 @@ def extract_vpn_node_targets(vpn_nodes: Iterable[Any]) -> tuple[set[str], set[st
         if not s or s in ("127.0.0.1", "::1", "localhost"):
             return
         if _is_ip_or_cidr(s):
-            ips.add(s.strip("[]"))
+            ip_clean = s.strip("[]")
+            try:
+                addr = ipaddress.ip_address(ip_clean.split("/", 1)[0])
+                if any(addr in net for net in _NON_ROUTABLE_IP_NETS):
+                    return
+            except ValueError:
+                pass
+            ips.add(ip_clean)
         elif "." in s:
             hosts.add(s)
 
     for node in vpn_nodes or ():
+        if is_placeholder_node(node):
+            continue
         if isinstance(node, dict):
             _add_target(node.get("server"))
             raw_ob = node.get("raw_outbound")
@@ -197,7 +208,7 @@ def is_self_excluded_host(
     vpn_hosts: Iterable[str] = (),
     vpn_ips: Iterable[str] = (),
 ) -> bool:
-    """Return True if host_or_ip matches any excluded VPN node domain or IP."""
+    """Return True if host_or_ip matches any excluded VPN node domain/subdomain or IP."""
     clean = str(host_or_ip or "").strip().lower().rstrip(".").strip("[]")
     if not clean:
         return False
@@ -205,7 +216,9 @@ def is_self_excluded_host(
         return True
     for vh in vpn_hosts:
         v = str(vh or "").strip().lower().rstrip(".")
-        if v and (clean == v or clean.endswith("." + v)):
+        if not v:
+            continue
+        if clean == v or clean.endswith("." + v):
             return True
     return False
 

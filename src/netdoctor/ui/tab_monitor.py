@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any
 
 from netdoctor.ui.theme import (
     ACCENT,
+    ARGS_TEXT,
     BG,
     BORDER,
     BORDER_LIGHT,
@@ -426,7 +428,7 @@ def build_inspector(app: Any, parent: tk.Misc) -> tk.Frame:
     app.inspector.tag_configure("bad", foreground=ERR_TEXT)
     app.inspector.tag_configure("muted", foreground=MUTED)
     app.inspector.tag_configure("warn", foreground=WARN_TEXT)
-    app.inspector.tag_configure("args", foreground="#93C5FD")
+    app.inspector.tag_configure("args", foreground=ARGS_TEXT)
     app.inspector.configure(state="normal")
     app.inspector.insert(
         "1.0",
@@ -855,18 +857,29 @@ def render_bundles_subview(app: Any, status_payload: dict[str, Any] | None = Non
 
 def _on_select_bundle_mode(app: Any, bundle_id: str, bundle_name: str, mode: str, is_game: bool) -> None:
     if mode == "vpn" and is_game and hasattr(app, "backend") and hasattr(app.backend, "check_vpn_udp_reachability"):
-        try:
-            chk = app.backend.check_vpn_udp_reachability()
-        except Exception:
-            chk = {"ok": True}
-        if not chk.get("ok"):
-            reason = str(chk.get("reason") or "Нет активного UDP-маршрута VPN")
-            proceed = messagebox.askyesno(
-                "Предупреждение VPN для игры",
-                f"{reason}\n\nВсё равно перевести и закрепить «{bundle_name}» через VPN?",
-            )
-            if not proceed:
-                return
+        def _apply_checked(chk: dict[str, Any]) -> None:
+            if not chk.get("ok"):
+                reason = str(chk.get("reason") or "Нет активного UDP-маршрута VPN")
+                proceed = messagebox.askyesno(
+                    "Предупреждение VPN для игры",
+                    f"{reason}\n\nВсё равно перевести и закрепить «{bundle_name}» через VPN?",
+                )
+                if not proceed:
+                    return
+            app.on_set_bundle_mode(bundle_id, mode, pinned=True)
+
+        def _worker() -> None:
+            try:
+                chk = app.backend.check_vpn_udp_reachability()
+            except Exception:
+                chk = {"ok": True}
+            if hasattr(app, "_post"):
+                app._post(_apply_checked, chk)
+            else:
+                app.after(0, lambda c=chk: _apply_checked(c))
+
+        threading.Thread(target=_worker, name="gui-vpn-udp-chk", daemon=True).start()
+        return
     app.on_set_bundle_mode(bundle_id, mode, pinned=True)
 
 

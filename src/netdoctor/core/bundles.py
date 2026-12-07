@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,6 @@ from pydantic import BaseModel, Field
 from netdoctor.paths import resolve_workspace_root
 
 BUNDLE_MODES: tuple[str, ...] = ("direct_clean", "direct_dpi", "vpn", "tcp_vpn_udp_direct")
-CLOUD_GAMING_BEACONS: tuple[str, ...] = ("aws.amazon.com", "cloudflare.com", "ovh.com")
 
 _CANDIDATE_ROOT = Path(__file__).resolve().parents[3]
 _REPO_ROOT = _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "configs").is_dir() else resolve_workspace_root()
@@ -59,50 +59,89 @@ def _clean_domain_list(items: list[str] | tuple[str, ...]) -> list[str]:
     return out
 
 
+_BUNDLES_CACHE_LOCK = threading.Lock()
+_BUNDLES_YAML_CACHE: dict[str, tuple[tuple[int, int], list[AppBundle]]] = {}
+
+
+def clear_bundles_cache() -> None:
+    """Invalidate the cached `configs/bundles.yaml` entries."""
+    with _BUNDLES_CACHE_LOCK:
+        _BUNDLES_YAML_CACHE.clear()
+
+
 def load_bundles(
     bundles_path: str | Path | None = None,
     storage: Any | None = None,
 ) -> list[AppBundle]:
-    """Load built-in bundles from configs/bundles.yaml and merge user custom bundles from Storage."""
+    """Load built-in bundles from configs/bundles.yaml (mtime-cached) and merge user custom bundles from Storage."""
     p = Path(bundles_path) if bundles_path is not None else DEFAULT_BUNDLES_PATH
     if not p.is_file():
         alt = _REPO_ROOT / "configs" / "bundles.yaml"
         if alt.is_file():
             p = alt
 
-    bundles: list[AppBundle] = []
+    builtin_bundles: list[AppBundle] = []
     seen_ids: set[str] = set()
     if p.is_file():
         try:
-            raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-            items = raw.get("bundles") if isinstance(raw, dict) else raw
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    bid = str(item.get("id") or "").strip().lower()
-                    if not bid or bid in seen_ids:
-                        continue
-                    seen_ids.add(bid)
-                    def_mode = str(item.get("default_mode") or "direct_clean").strip().lower()
-                    if def_mode not in BUNDLE_MODES:
-                        def_mode = "direct_clean"
-                    bundles.append(
-                        AppBundle(
-                            id=bid,
-                            name=str(item.get("name") or bid).strip(),
-                            category=str(item.get("category") or "game").strip() or "game",
-                            coupling=str(item.get("coupling") or "tight").strip().lower() or "tight",
-                            default_mode=def_mode,
-                            processes=_clean_proc_list(item.get("processes") or []),
-                            auth_domains=_clean_domain_list(item.get("auth_domains") or []),
-                            download_cdn_domains=_clean_domain_list(item.get("download_cdn_domains") or []),
-                            path_patterns=[str(x).strip() for x in (item.get("path_patterns") or []) if str(x).strip()],
-                            builtin=True,
+            rp = p.resolve()
+            st = rp.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+            cache_key = str(rp)
+        except OSError:
+            sig = None
+            cache_key = ""
+
+        cached_list: list[AppBundle] | None = None
+        if sig is not None and cache_key:
+            with _BUNDLES_CACHE_LOCK:
+                hit = _BUNDLES_YAML_CACHE.get(cache_key)
+                if hit is not None and hit[0] == sig:
+                    cached_list = hit[1]
+
+        if cached_list is None:
+            parsed: list[AppBundle] = []
+            try:
+                raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+                items = raw.get("bundles") if isinstance(raw, dict) else raw
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        bid = str(item.get("id") or "").strip().lower()
+                        if not bid or bid in seen_ids:
+                            continue
+                        seen_ids.add(bid)
+                        def_mode = str(item.get("default_mode") or "direct_clean").strip().lower()
+                        if def_mode not in BUNDLE_MODES:
+                            def_mode = "direct_clean"
+                        parsed.append(
+                            AppBundle(
+                                id=bid,
+                                name=str(item.get("name") or bid).strip(),
+                                category=str(item.get("category") or "game").strip() or "game",
+                                coupling=str(item.get("coupling") or "tight").strip().lower() or "tight",
+                                default_mode=def_mode,
+                                processes=_clean_proc_list(item.get("processes") or []),
+                                auth_domains=_clean_domain_list(item.get("auth_domains") or []),
+                                download_cdn_domains=_clean_domain_list(item.get("download_cdn_domains") or []),
+                                path_patterns=[str(x).strip() for x in (item.get("path_patterns") or []) if str(x).strip()],
+                                builtin=True,
+                            )
                         )
-                    )
-        except Exception:
-            pass
+            except Exception:
+                parsed = []
+            if sig is not None and cache_key and parsed:
+                with _BUNDLES_CACHE_LOCK:
+                    if len(_BUNDLES_YAML_CACHE) > 16:
+                        _BUNDLES_YAML_CACHE.clear()
+                    _BUNDLES_YAML_CACHE[cache_key] = (sig, parsed)
+            cached_list = parsed
+
+        builtin_bundles = [b.model_copy(deep=True) for b in cached_list]
+        seen_ids = {b.id for b in builtin_bundles}
+
+    bundles: list[AppBundle] = list(builtin_bundles)
 
     if storage is not None and hasattr(storage, "get_setting"):
         import json
@@ -149,7 +188,17 @@ def expand_running_bundle_processes(bundles: list[AppBundle]) -> dict[str, dict[
             proc_to_bundle.setdefault(p.lower(), b)
 
     has_path_patterns = any(b.path_patterns for b in bundles)
-    attrs = ["pid", "ppid", "name", "exe"] if has_path_patterns else ["pid", "ppid", "name"]
+    ppid_map_fn = getattr(getattr(psutil, "_psplatform", None), "ppid_map", None)
+    ppid_by_pid: dict[int, int] = {}
+    if callable(ppid_map_fn):
+        try:
+            ppid_by_pid = dict(ppid_map_fn() or {})
+        except Exception:
+            ppid_by_pid = {}
+    if ppid_by_pid:
+        attrs = ["pid", "name", "exe"] if has_path_patterns else ["pid", "name"]
+    else:
+        attrs = ["pid", "ppid", "name", "exe"] if has_path_patterns else ["pid", "ppid", "name"]
     pid_info: dict[int, tuple[int, str, str]] = {}
     try:
         for proc in psutil.process_iter(attrs):
@@ -157,7 +206,7 @@ def expand_running_bundle_processes(bundles: list[AppBundle]) -> dict[str, dict[
             pid = int(info.get("pid") or 0)
             if pid <= 0:
                 continue
-            ppid = int(info.get("ppid") or 0)
+            ppid = int(info["ppid"]) if info.get("ppid") is not None else int(ppid_by_pid.get(pid, 0))
             name = str(info.get("name") or "").strip()
             exe = str(info.get("exe") or "").strip()
             if not exe and name:

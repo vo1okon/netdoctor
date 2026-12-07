@@ -12,7 +12,7 @@ from netdoctor.core.services import (
     get_companion_domains,
     get_geo_seed_domains,
     get_geo_sensitive_domains,
-    is_smartdns_incompatible_domain,
+    load_service_catalog,
 )
 from netdoctor.models import (
     Decision,
@@ -25,7 +25,6 @@ from netdoctor.orchestrators import DnsLayerOrchestrator
 from netdoctor.probes import (
     detect_bypass_active,
     detect_network_fingerprint,
-    run_domain_probes,
     run_fast_triage_probes,
 )
 from netdoctor.selector import (
@@ -254,36 +253,71 @@ async def calibrate_network(
                     )
 
     if geo_block_detected:
-        ai_layer, ai_strategy = "dns", "smartdns"
-        if probe_fn is None and str(cur_active.get("category") or "").strip().lower() != "ai_bypass":
-            try:
-                rolled = await dns_orchestrator.roll_dns_for_domain(
-                    "chatgpt.com",
-                    net_key,
-                    storage=storage,
-                    timeout=min(timeout, 2.0),
-                )
-                if isinstance(rolled, Decision) and rolled.layer == "dns" and rolled.strategy_id and rolled.ttfb_ms is not None:
-                    ai_layer, ai_strategy = "dns", rolled.strategy_id
-                elif storage.has_usable_vpn():
-                    ai_layer, ai_strategy = "vpn", "vpn-ai"
-            except Exception:
-                if storage.has_usable_vpn():
-                    ai_layer, ai_strategy = "vpn", "vpn-ai"
         has_vpn_geo = storage.has_usable_vpn()
+        geo_clusters = [
+            cl for cl in (load_service_catalog().get("clusters") or ())
+            if cl.get("geo_sensitive") and cl.get("domains")
+        ]
+        cluster_decisions: dict[str, tuple[str, str]] = {}
+        if probe_fn is None and str(cur_active.get("category") or "").strip().lower() != "ai_bypass" and geo_clusters:
+            async def _probe_geo_cluster(cl: dict[str, Any]) -> tuple[str, tuple[str, str]]:
+                cid = str(cl.get("id") or "")
+                lead_dom = str(cl["domains"][0])
+                try:
+                    rolled = await dns_orchestrator.roll_dns_for_domain(
+                        lead_dom,
+                        net_key,
+                        storage=storage,
+                        timeout=min(timeout, 2.0),
+                    )
+                    if isinstance(rolled, Decision) and rolled.layer == "dns" and rolled.strategy_id and rolled.ttfb_ms is not None:
+                        return cid, ("dns", rolled.strategy_id)
+                except Exception:
+                    pass
+                if has_vpn_geo:
+                    return cid, ("vpn", "vpn-ai")
+                return cid, ("dns", "smartdns")
+
+            results_geo = await asyncio.gather(*(_probe_geo_cluster(cl) for cl in geo_clusters))
+            cluster_decisions = dict(results_geo)
+
+        seeded_geo: set[str] = set()
+        for cl in geo_clusters:
+            cid = str(cl.get("id") or "")
+            eff_layer, eff_strat = cluster_decisions.get(cid, ("dns", "smartdns"))
+            for ai_dom in cl["domains"]:
+                if ai_dom in seeded_geo:
+                    continue
+                seeded_geo.add(ai_dom)
+                if (ai_dom, Protocol.TLS) not in existing_pinned:
+                    existing_ai = [
+                        d for d in storage.get_decisions(net_key, active_only=False)
+                        if d.domain == ai_dom and d.protocol == Protocol.TLS
+                    ]
+                    if not existing_ai:
+                        storage.save_decision(
+                            Decision(
+                                network_key=net_key,
+                                domain=ai_dom,
+                                protocol=Protocol.TLS,
+                                layer=eff_layer,
+                                strategy_id=eff_strat,
+                            )
+                        )
         for ai_dom in get_geo_seed_domains():
-            if (ai_dom, Protocol.TLS) not in existing_pinned:
-                existing_ai = [d for d in storage.get_decisions(net_key, active_only=False) if d.domain == ai_dom and d.protocol == Protocol.TLS]
+            if ai_dom not in seeded_geo and (ai_dom, Protocol.TLS) not in existing_pinned:
+                existing_ai = [
+                    d for d in storage.get_decisions(net_key, active_only=False)
+                    if d.domain == ai_dom and d.protocol == Protocol.TLS
+                ]
                 if not existing_ai:
-                    eff_layer = "vpn" if (has_vpn_geo and is_smartdns_incompatible_domain(ai_dom)) else ai_layer
-                    eff_strat = "vpn-ai" if eff_layer == "vpn" else ai_strategy
                     storage.save_decision(
                         Decision(
                             network_key=net_key,
                             domain=ai_dom,
                             protocol=Protocol.TLS,
-                            layer=eff_layer,
-                            strategy_id=eff_strat,
+                            layer="dns",
+                            strategy_id="smartdns",
                         )
                     )
 

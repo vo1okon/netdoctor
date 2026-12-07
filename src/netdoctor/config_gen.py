@@ -27,7 +27,6 @@ from netdoctor.core.services import (
     get_cdn_domain_expansions,
     get_companion_domains,
     get_quic_reject_domains,
-    get_smartdns_incompatible_domains,
 )
 from netdoctor.self_exclusion import (
     DEFAULT_BYPASS_PROCESSES,
@@ -441,15 +440,6 @@ def extract_blob_args(args: list[str], bin_dir: str | Path | None = None) -> lis
     return [f"--blob={name}:{_resolve_blob_value(name, files_dir, validate_files)}" for name in sorted(needed)]
 
 
-def _uses_known_file_blob(strat: Strategy) -> bool:
-    for tok in strat.args_template:
-        for match in _BLOB_REF_RE.finditer(tok):
-            name = match.group(1)
-            if name in KNOWN_BLOBS and KNOWN_BLOBS[name].startswith("@"):
-                return True
-    return False
-
-
 def _is_ip_address(value: str) -> bool:
     clean = (value or "").strip().strip("[]")
     if not clean:
@@ -615,384 +605,6 @@ def resolve_vpn_ips(raw_servers: list[str] | None) -> list[str]:
     return sorted(resolved)
 
 
-def generate_winws2_config(
-    decisions: list[Decision],
-    strategies: dict[str, Strategy],
-    lists_dir: str | Path = "lists",
-    vpn_server_ips: list[str] | None = None,
-    enable_circular_catchall: bool = True,
-    iface: int | str | None = None,
-    game_filter: bool = False,
-    exclude_domains: list[str] | None = None,
-    expand_cdn_domains: bool = False,
-    enable_tcp_in: bool = False,
-    enable_telegram_ipset: bool = True,
-    isp_best_tls: str | None = None,
-    bundle_pass_domains: list[str] | None = None,
-    enable_game_udp_dpi: bool = False,
-    dns_infra_ips: list[str] | None = None,
-    dns_infra_domains: list[str] | None = None,
-    bundle_dpi_domains: Iterable[str] | None = None,
-    bin_dir: str | Path | None = None,
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Generate winws2 command-line arguments and write hostlist files per winning strategy.
-
-    Returns (args_list, hostlists_map).
-    """
-    lists_path = Path(lists_dir)
-    lists_path.mkdir(parents=True, exist_ok=True)
-
-    excluded_set = sorted(
-        {
-            d.strip().lower()
-            for d in [*(exclude_domains or []), *(dns_infra_domains or [])]
-            if d and d.strip()
-        }
-    )
-    bundle_dpi_set = {d.strip().lower() for d in (bundle_dpi_domains or []) if d and d.strip()}
-    bundle_pass_set = {d.strip().lower() for d in (bundle_pass_domains or []) if d and d.strip()} - bundle_dpi_set
-
-    def _is_excluded_domain(dom: str) -> bool:
-        low = dom.strip().lower()
-        return any(low == ex or low.endswith("." + ex) for ex in excluded_set)
-
-    # Group domains by (protocol, strategy_id), skipping unlocker/hosts-excluded domains and no-op strategies (e.g. quic_fallback_tcp).
-    # Invariant: winws2 NEVER drops domains from DPI profiles solely because of legacy layer='vpn' rows in decisions
-    # (real VPN traffic exits to exclude_vpn_ips.txt and is untouched by winws2).
-    grouped: dict[tuple[Protocol, str], list[str]] = {}
-    dpi_tls_covered: set[str] = set()
-    for d in decisions:
-        if d.layer == "dpi" and d.strategy_id and d.strategy_id in strategies and not _is_excluded_domain(d.domain):
-            strat = strategies[d.strategy_id]
-            if not strat.args_template:
-                continue
-            key = (d.protocol, d.strategy_id)
-            grouped.setdefault(key, []).append(d.domain)
-            if d.protocol == Protocol.TLS:
-                dpi_tls_covered.add(d.domain.strip().lower())
-
-    def _pick_best_tls_strategy() -> str | None:
-        if isp_best_tls and isp_best_tls in strategies and strategies[isp_best_tls].args_template:
-            return isp_best_tls
-        if "tls_alt1_199_fake_fakedsplit" in strategies and strategies["tls_alt1_199_fake_fakedsplit"].args_template:
-            return "tls_alt1_199_fake_fakedsplit"
-        if "tls_multisplit_pos2" in strategies and strategies["tls_multisplit_pos2"].args_template:
-            return "tls_multisplit_pos2"
-        return next((sid for sid, s in strategies.items() if s.protocol == Protocol.TLS and s.args_template), None)
-
-    # Wire explicit DPI domains into active TLS DPI profile (never dropped because of layer='vpn')
-    pending_bundle_dpi = sorted(
-        d
-        for d in bundle_dpi_set
-        if d not in dpi_tls_covered and not _is_excluded_domain(d)
-    )
-    if pending_bundle_dpi:
-        bundle_tls_id = _pick_best_tls_strategy()
-        if bundle_tls_id is not None:
-            grouped.setdefault((Protocol.TLS, bundle_tls_id), []).extend(pending_bundle_dpi)
-
-    # Stage 1 fallback profile when DB has no active DPI decisions yet
-    if not grouped:
-        fallback_strat_id = _pick_best_tls_strategy()
-        if fallback_strat_id is not None:
-            grouped[(Protocol.TLS, fallback_strat_id)] = [
-                "discord.com",
-                "discordapp.com",
-                "discord.gg",
-                "discord.media",
-                "discordapp.net",
-                "youtube.com",
-                "googlevideo.com",
-                "ytimg.com",
-            ]
-
-    args: list[str] = [
-        "--lua-init=@lua/zapret-lib.lua",
-        "--lua-init=@lua/zapret-antidpi.lua",
-        "--lua-init=@lua/zapret-auto.lua",
-        "--ctrack-disable=0",
-        "--ipcache-lifetime=8400",
-        "--ipcache-hostname=1",
-        "--wf-tcp-out=80,443,2053,2083,2087,2096,5222,8443",
-    ]
-    if enable_tcp_in or enable_circular_catchall:
-        args.append("--wf-tcp-in=80,443")
-    args.append("--wf-udp-out=443,19294-19344,50000-50100")
-    if iface is not None:
-        args.append(f"--wf-iface={iface}")
-
-    # Always generate exclude_vpn_ips.txt with resolved IP/CIDR entries (VPN servers + DNS infra)
-    combined_exclude_ips = [*(vpn_server_ips or []), *(dns_infra_ips or [])]
-    resolved_vpn_ips = resolve_vpn_ips(combined_exclude_ips)
-    exclude_ipset_path = lists_path / "exclude_vpn_ips.txt"
-    if resolved_vpn_ips:
-        _write_text_if_changed(exclude_ipset_path, "\n".join(resolved_vpn_ips) + "\n")
-    else:
-        _write_text_if_changed(exclude_ipset_path, "# No VPN server IPs configured\n")
-
-    vpn_hostnames: set[str] = set()
-    for raw_srv in vpn_server_ips or []:
-        srv_clean = (raw_srv or "").strip().lower()
-        if srv_clean and "." in srv_clean and "/" not in srv_clean and not _is_ip_address(srv_clean):
-            vpn_hostnames.add(srv_clean)
-
-    dpi_domains = {
-        d.domain.strip().lower()
-        for d in decisions
-        if d.layer == "dpi" and d.status == "active" and d.domain and d.domain.strip()
-    }
-    direct_domains = {
-        d.domain.strip().lower()
-        for d in decisions
-        if d.layer == "direct" and d.status == "active" and d.domain and d.domain.strip()
-    } - dpi_domains
-    dns_domains = {
-        d.domain.strip().lower()
-        for d in decisions
-        if d.layer == "dns" and d.status == "active" and d.domain and d.domain.strip()
-    } - dpi_domains
-    def _has_subdomain_match(parent: str, targets: set[str]) -> bool:
-        return any(t == parent or t.endswith("." + parent) for t in targets)
-
-    effective_bundle_pass = {
-        p for p in bundle_pass_set if not _has_subdomain_match(p, dpi_domains | bundle_dpi_set)
-    }
-    # Keep layer="dns" domains excluded from winws2 catch-all so SmartDNS proxies receive clean TLS.
-    catchall_excluded_domains = sorted(
-        (set(excluded_set) | vpn_hostnames | direct_domains | dns_domains | effective_bundle_pass) - bundle_dpi_set
-    )
-    exclude_hostlist_path: Path | None = None
-    if catchall_excluded_domains:
-        exclude_hostlist_path = lists_path / "exclude_unlocker_domains.txt"
-        _write_text_if_changed(exclude_hostlist_path, "\n".join(catchall_excluded_domains) + "\n")
-
-    hostlists_map: dict[str, list[str]] = {}
-    profile_count = 0
-
-    # Explicit pass guard for direct_clean bundle auth domains, DNS infrastructure, and VPN servers
-    pass_domains = sorted((set(excluded_set) | effective_bundle_pass) | vpn_hostnames)
-    if pass_domains:
-        pass_list_path = lists_path / "pass_domains.txt"
-        _write_text_if_changed(pass_list_path, "\n".join(pass_domains) + "\n")
-        args.extend(
-            [
-                "--filter-tcp=80,443,2053,2083,2087,2096,5222,8443",
-                f"--hostlist={pass_list_path.as_posix()}",
-                "--lua-desync=pass",
-                "--new",
-                "--filter-udp=443",
-                f"--hostlist={pass_list_path.as_posix()}",
-                "--payload=quic_initial",
-                "--lua-desync=pass",
-            ]
-        )
-        profile_count += 2
-
-    for (proto, strat_id), domains in sorted(grouped.items(), key=lambda x: x[0][1]):
-        strat = strategies[strat_id]
-        if not strat.args_template:
-            continue
-
-        expanded_domains: set[str] = set()
-        for dom in domains:
-            clean_dom = dom.strip()
-            if not clean_dom:
-                continue
-            expanded_domains.add(clean_dom)
-            if expand_cdn_domains:
-                for extra_dom in CDN_DOMAIN_EXPANSIONS.get(clean_dom.lower(), ()):
-                    if not _is_excluded_domain(extra_dom):
-                        expanded_domains.add(extra_dom)
-
-        unique_domains = sorted(expanded_domains)
-        if not unique_domains:
-            continue
-
-        list_filename = f"{strat_id}.txt"
-        list_file = lists_path / list_filename
-        _write_text_if_changed(list_file, "\n".join(unique_domains) + "\n")
-        hostlists_map[list_filename] = unique_domains
-
-        if profile_count > 0:
-            args.append("--new")
-
-        has_custom_payload = any(tok.startswith("--payload=") for tok in strat.args_template)
-        uses_syndata = any("syndata" in tok for tok in strat.args_template)
-
-        if proto == Protocol.TLS:
-            args.extend(
-                [
-                    "--filter-tcp=80,443,2053,2083,2087,2096,8443",
-                    "--filter-l7=tls",
-                    f"--hostlist={list_file.as_posix()}",
-                ]
-            )
-            if not has_custom_payload:
-                args.append("--payload=all" if uses_syndata else "--payload=tls_client_hello")
-        elif proto == Protocol.QUIC:
-            args.extend(
-                [
-                    "--filter-udp=443",
-                    "--filter-l7=quic",
-                    f"--hostlist={list_file.as_posix()}",
-                ]
-            )
-        else:
-            args.extend(
-                [
-                    "--filter-tcp=80",
-                    "--filter-l7=http",
-                    f"--hostlist={list_file.as_posix()}",
-                ]
-            )
-
-        if resolved_vpn_ips:
-            args.append(f"--ipset-exclude={exclude_ipset_path.as_posix()}")
-
-        args.extend(strat.args_template)
-        profile_count += 1
-
-    tg_ipset_path = lists_path / "ipset-telegram.txt"
-    if not tg_ipset_path.is_file() or tg_ipset_path.stat().st_size == 0:
-        _write_text_if_changed(tg_ipset_path, "\n".join(TELEGRAM_CIDRS) + "\n")
-
-    # Dedicated Telegram MTProto / Web IPSET profile (disabled when tg-ws-proxy MTProto mode is active)
-    if enable_telegram_ipset:
-        if profile_count > 0:
-            args.append("--new")
-        args.extend(
-            [
-                "--filter-tcp=80,443,5222",
-                f"--ipset={tg_ipset_path.as_posix()}",
-                "--payload=all",
-            ]
-        )
-        if resolved_vpn_ips:
-            args.append(f"--ipset-exclude={exclude_ipset_path.as_posix()}")
-        args.extend(
-            [
-                "--lua-desync=fake:blob=fake_stun_as_tls:tcp_ts=-600000:repeats=6",
-                "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6",
-                "--lua-desync=fakedsplit:pattern=0x00:tcp_ts=-600000:repeats=6",
-                "--lua-desync=fake:blob=tls_max:tcp_ts=-600000:repeats=6",
-            ]
-        )
-        profile_count += 1
-
-    # Add circular catch-all: strategy=1 is pass (zero harm for direct), fails=1/retrans=3,
-    # and strategy=2..5 are diverse strong strategies (isp_best_tls, hostfakesplit, seqovl, kyber).
-    if enable_circular_catchall:
-        tls_candidates = [
-            s
-            for s in strategies.values()
-            if s.protocol == Protocol.TLS
-            and s.tier in (2, 3)
-            and s.args_template
-            and all(tok.startswith("--lua-desync=") for tok in s.args_template)
-        ]
-        if tls_candidates:
-            def _has_tok(s: Strategy, kw: str) -> bool:
-                return kw in s.id.lower() or kw in s.family.lower() or any(kw in t.lower() for t in s.args_template)
-
-            tls_candidates.sort(
-                key=lambda s: (
-                    0 if (isp_best_tls and s.id == isp_best_tls) else 1,
-                    0 if ("fake" not in s.family and "fake" not in " ".join(s.args_template)) else 1,
-                    s.tier,
-                    s.id,
-                )
-            )
-            chosen_cands: list[Strategy] = []
-            seen_ids: set[str] = set()
-            seen_families: set[str] = set()
-
-            def _add_cand(cand: Strategy | None) -> None:
-                if cand is None or cand.id in seen_ids:
-                    return
-                chosen_cands.append(cand)
-                seen_ids.add(cand.id)
-                seen_families.add(cand.family)
-
-            # strategy=2: isp_best_tls (or best default TLS strategy)
-            if isp_best_tls and isp_best_tls in strategies:
-                best_s = strategies[isp_best_tls]
-                if best_s.protocol == Protocol.TLS and best_s.args_template and all(
-                    tok.startswith("--lua-desync=") for tok in best_s.args_template
-                ):
-                    _add_cand(best_s)
-            if not chosen_cands:
-                _add_cand(tls_candidates[0])
-
-            # strategy=3..5: diverse strong strategies covering hostfakesplit, seqovl, and kyber
-            for kw in ("hostfakesplit", "seqovl", "kyber"):
-                if len(chosen_cands) >= 4:
-                    break
-                match = next((c for c in tls_candidates if c.id not in seen_ids and _has_tok(c, kw)), None)
-                _add_cand(match)
-
-            for cand in tls_candidates:
-                if len(chosen_cands) >= 4:
-                    break
-                if cand.id not in seen_ids and cand.family not in seen_families:
-                    _add_cand(cand)
-            for cand in tls_candidates:
-                if len(chosen_cands) >= 4:
-                    break
-                _add_cand(cand)
-
-            if profile_count > 0:
-                args.append("--new")
-            args.extend(
-                [
-                    "--filter-tcp=443",
-                    "--filter-l7=tls",
-                    "--payload=tls_client_hello",
-                ]
-            )
-            if resolved_vpn_ips:
-                args.append(f"--ipset-exclude={exclude_ipset_path.as_posix()}")
-            if not enable_telegram_ipset:
-                args.append(f"--ipset-exclude={tg_ipset_path.as_posix()}")
-            if exclude_hostlist_path is not None:
-                args.append(f"--hostlist-exclude={exclude_hostlist_path.as_posix()}")
-            args.append("--lua-desync=circular:fails=1:time=300:retrans=3:nld=2")
-            args.append("--lua-desync=pass:strategy=1")
-            total_steps = 1 + len(chosen_cands)
-            for idx, cand in enumerate(chosen_cands, start=2):
-                is_last = idx == total_steps
-                suffix = f":strategy={idx}" + (":final" if is_last else "")
-                for base_arg in cand.args_template:
-                    args.append(f"{base_arg}{suffix}")
-            profile_count += 1
-
-    # Discord voice / STUN UDP profile — strictly bounded to voice ports (NEVER 1024-65535)
-    if profile_count > 0:
-        args.append("--new")
-    args.extend(
-        [
-            "--filter-udp=19294-19344,50000-50100",
-            "--filter-l7=discord,stun",
-        ]
-    )
-    if resolved_vpn_ips:
-        args.append(f"--ipset-exclude={exclude_ipset_path.as_posix()}")
-    args.append("--lua-desync=fake:blob=discord_active:repeats=6")
-    profile_count += 1
-
-    blob_args = extract_blob_args(args, bin_dir=bin_dir)
-    if blob_args:
-        insert_idx = sum(1 for a in args if a.startswith("--lua-init="))
-        args[insert_idx:insert_idx] = blob_args
-
-    return args, hostlists_map
-
-
-ALLOWED_SECOND_LAYER_BLOBS: tuple[str, ...] = (
-    "fake_default_tls",
-    "0x00",
-    "tls_clienthello_www_google_com.bin",
-    "quic_initial_www_google_com.bin",
-)
 _BUILTIN_LUA_BLOBS: frozenset[str] = frozenset(
     {"fake_default_tls", "fake_default_quic", "fake_default_http", "fake_default_udp"}
 )
@@ -1339,7 +951,6 @@ def generate_winws2_tcp_config(
     bin_dir: str | Path = "bin",
     dns_infra_ips: list[str] | None = None,
     dns_infra_domains: list[str] | None = None,
-    smartdns_incompatible_domains: list[str] | None = None,
 ) -> tuple[list[str], dict[str, int], dict[str, int]]:
     """Generate zero-restart winws2-tcp args (TCP 80/443, Lua hot-reload router, no SrcPort 62000-62999)."""
     lists_path = Path(lists_dir)
@@ -1350,17 +961,6 @@ def generate_winws2_tcp_config(
 
     palette_strats, palette_index = build_dpi_palette(strategies, isp_best_tls=isp_best_tls)
 
-    raw_incompat = (
-        get_smartdns_incompatible_domains()
-        if smartdns_incompatible_domains is None
-        else smartdns_incompatible_domains
-    )
-    incompat_doms = {
-        c
-        for raw_d in raw_incompat
-        for c in ((raw_d or "").strip().lower(), *get_companion_domains((raw_d or "").strip().lower()))
-        if c
-    }
     vpn_cluster_doms: set[str] = set()
     for d in decisions:
         dom = (d.domain or "").strip().lower()
@@ -1368,15 +968,13 @@ def generate_winws2_tcp_config(
             vpn_cluster_doms.add(dom)
             vpn_cluster_doms.update(get_companion_domains(dom))
 
-    def _is_vpn_or_incompat(dom: str) -> bool:
-        if dom in vpn_cluster_doms:
-            return True
-        return any(dom == inc or dom.endswith("." + inc) for inc in incompat_doms)
+    def _is_vpn_dom(dom: str) -> bool:
+        return dom in vpn_cluster_doms
 
     routes: dict[str, int] = {}
     for d in decisions:
         dom = (d.domain or "").strip().lower()
-        if not dom or _is_vpn_or_incompat(dom):
+        if not dom or _is_vpn_dom(dom):
             continue
         if d.layer == "dpi" and d.status == "active" and d.strategy_id in palette_index:
             routes[dom] = palette_index[d.strategy_id]
@@ -1389,15 +987,15 @@ def generate_winws2_tcp_config(
     excl_low = {d.strip().lower() for d in (exclude_domains or ()) if d and d.strip()}
     for dom in exclude_domains or ():
         d_clean = (dom or "").strip().lower()
-        if d_clean and not _is_vpn_or_incompat(d_clean):
+        if d_clean and not _is_vpn_dom(d_clean):
             routes.setdefault(d_clean, 0)
     for dom in dns_infra_domains or ():
         d_clean = (dom or "").strip().lower()
-        if d_clean and not _is_vpn_or_incompat(d_clean):
+        if d_clean and not _is_vpn_dom(d_clean):
             routes.setdefault(d_clean, 0)
     for dom in bundle_pass_domains or ():
         b_dom = (dom or "").strip().lower()
-        if not b_dom or _is_vpn_or_incompat(b_dom):
+        if not b_dom or _is_vpn_dom(b_dom):
             continue
         # Never shadow active subdomain DPI routes with parent pass=0.
         if any((r_dom == b_dom or r_dom.endswith("." + b_dom)) and r_sid > 0 for r_dom, r_sid in routes.items()):
@@ -1406,14 +1004,14 @@ def generate_winws2_tcp_config(
     default_dpi_idx = next(iter(palette_index.values()), 1)
     for dom in bundle_dpi_domains or ():
         d_clean = (dom or "").strip().lower()
-        if d_clean and not _is_vpn_or_incompat(d_clean):
+        if d_clean and not _is_vpn_dom(d_clean):
             routes.setdefault(d_clean, default_dpi_idx)
     # Generically propagate active DPI slots to cluster companions (without service-specific hacks)
     for dom, sid in list(routes.items()):
         if sid > 0:
             for comp_dom in get_companion_domains(dom):
                 if (
-                    not _is_vpn_or_incompat(comp_dom)
+                    not _is_vpn_dom(comp_dom)
                     and routes.get(comp_dom, 0) == 0
                     and comp_dom not in excl_low
                 ):
@@ -1533,8 +1131,9 @@ def generate_winws2_udp_config(
     exclude_domains: list[str] | None = None,
     bin_dir: str | Path = "bin",
     dns_infra_ips: list[str] | None = None,
+    enable_game_udp_first_packet: bool = False,
 ) -> list[str]:
-    """Generate isolated winws2-udp args (Discord voice + QUIC only; raw game ports excluded)."""
+    """Generate isolated winws2-udp args (Discord voice + QUIC, plus optional first-packet-only game UDP)."""
     lists_path = Path(lists_dir)
     lists_path.mkdir(parents=True, exist_ok=True)
 
@@ -1553,7 +1152,7 @@ def generate_winws2_udp_config(
         "--ctrack-disable=0",
         "--ipcache-lifetime=8400",
         "--ipcache-hostname=1",
-        "--wf-udp-out=443,19294-19344,50000-50100",
+        "--wf-udp-out=443,1024-65535" if enable_game_udp_first_packet else "--wf-udp-out=443,19294-19344,50000-50100",
         "--wf-udp-in=19294-19344,50000-50100",
     ]
     if iface is not None:
@@ -1616,6 +1215,19 @@ def generate_winws2_udp_config(
             "--lua-desync=pass:strategy=7",
         ]
     )
+
+    if enable_game_udp_first_packet:
+        args.append("--new")
+        args.append("--filter-udp=1024-65535")
+        if exclude_arg:
+            args.append(exclude_arg)
+        args.extend(
+            [
+                "--out-range=-d1",
+                "--payload=all",
+                "--lua-desync=fake:blob=game_active:ip_ttl=5:ip6_ttl=5:repeats=4:payload=~empty,quic_initial,wireguard_initiation,dht,discord_ip_discovery,stun",
+            ]
+        )
 
     blob_args = extract_blob_args(args, bin_dir=bin_dir)
     if blob_args:
@@ -2048,22 +1660,16 @@ def parse_process_list(raw: str | None) -> list[str]:
     return out
 
 
-_BUNDLE_GAME_PROCS_CACHE: frozenset[str] | None = None
-
-
 def _get_bundle_game_processes_low() -> frozenset[str]:
-    global _BUNDLE_GAME_PROCS_CACHE
-    if _BUNDLE_GAME_PROCS_CACHE is None:
-        from netdoctor.core.bundles import load_bundles
+    from netdoctor.core.bundles import load_bundles
 
-        _BUNDLE_GAME_PROCS_CACHE = frozenset(
-            Path(str(p).strip().replace("\\", "/")).name.lower()
-            for b in load_bundles()
-            if b.category == "game"
-            for p in b.processes
-            if p
-        )
-    return _BUNDLE_GAME_PROCS_CACHE
+    return frozenset(
+        Path(str(p).strip().replace("\\", "/")).name.lower()
+        for b in load_bundles()
+        if b.category == "game"
+        for p in b.processes
+        if p
+    )
 
 
 def is_game_process(proc_name: str, extra_processes: Iterable[str] = ()) -> bool:
@@ -2118,7 +1724,7 @@ def generate_xray_bridge_config(
     port_allocator: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Build Xray-core local SOCKS5 bridge config for VLESS Reality/xhttp nodes and return (config, {tag: port})."""
-    used_tags: set[str] = {"direct", "vpn-auto", "vpn-select", "vpn-ai"}
+    used_tags: set[str] = {"direct", "vpn-auto", "vpn-select", "vpn-ai", "vpn-ai-auto"}
     if enable_byedpi:
         used_tags.add("byedpi-out")
 
@@ -2296,32 +1902,11 @@ def _collect_singbox_domain_buckets(
     smartdns_domains: list[str] | None = None,
     quic_blocked_domains: list[str] | None = None,
     catalog_map: dict[str, dict[str, Any]] | None = None,
-    smartdns_incompatible_domains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute consistent domain buckets for both ruleset payloads and sing-box config."""
     def _is_bypassed(dom: str) -> bool:
         low = _norm_domain(dom)
         return any(low == b or low.endswith("." + b) for b in bypass_list)
-
-    raw_incompat = (
-        get_smartdns_incompatible_domains()
-        if smartdns_incompatible_domains is None
-        else smartdns_incompatible_domains
-    )
-    incompat_set: set[str] = set()
-    for raw_inc in raw_incompat:
-        inc = _norm_domain(raw_inc)
-        if not inc or _is_bypassed(inc):
-            continue
-        incompat_set.add(inc)
-        for comp in get_companion_domains(inc):
-            clean_c = _norm_domain(comp)
-            if clean_c and not _is_bypassed(clean_c):
-                incompat_set.add(clean_c)
-
-    def _is_incompat(dom: str) -> bool:
-        low = _norm_domain(dom)
-        return bool(incompat_set) and any(low == t or low.endswith("." + t) for t in incompat_set)
 
     from netdoctor.orchestrators import BUILTIN_DNS_CATALOG, _LEGACY_SMARTDNS_IDS
 
@@ -2351,7 +1936,7 @@ def _collect_singbox_domain_buckets(
     explicit_smartdns_hosts: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
-        if not norm_dom or _is_bypassed(norm_dom) or _is_incompat(norm_dom):
+        if not norm_dom or _is_bypassed(norm_dom):
             continue
         if d.layer == "dns" and isinstance(d.strategy_id, str):
             if d.strategy_id == "smartdns" or (
@@ -2360,7 +1945,7 @@ def _collect_singbox_domain_buckets(
             ):
                 for cand in (norm_dom, *get_companion_domains(norm_dom)):
                     clean_c = _norm_domain(cand)
-                    if clean_c and not _is_bypassed(clean_c) and not _is_incompat(clean_c) and clean_c not in explicit_per_dns_raw:
+                    if clean_c and not _is_bypassed(clean_c) and clean_c not in explicit_per_dns_raw:
                         explicit_smartdns_hosts.add(clean_c)
             elif d.strategy_id.startswith("dns:"):
                 dns_id = d.strategy_id.split(":", 1)[1].strip()
@@ -2373,7 +1958,6 @@ def _collect_singbox_domain_buckets(
                         if (
                             clean_c
                             and not _is_bypassed(clean_c)
-                            and not _is_incompat(clean_c)
                             and clean_c not in explicit_smartdns_input
                             and clean_c not in explicit_per_dns_raw
                             and clean_c not in bucket
@@ -2381,11 +1965,6 @@ def _collect_singbox_domain_buckets(
                             bucket.append(clean_c)
 
     if per_dns_domains:
-        per_dns_domains = {
-            dns_id: [d for d in doms if not _is_incompat(d)]
-            for dns_id, doms in per_dns_domains.items()
-        }
-        per_dns_domains = {k: v for k, v in per_dns_domains.items() if v}
         for dns_id, doms in per_dns_domains.items():
             if isinstance(eff_cat.get(dns_id), dict):
                 per_dns_override_hosts.update(doms)
@@ -2397,7 +1976,7 @@ def _collect_singbox_domain_buckets(
         norm_dom = _norm_domain(d.domain)
         if d.layer == "vpn" and d.protocol != Protocol.QUIC and norm_dom and not _is_bypassed(norm_dom):
             expanded = [norm_dom, *get_companion_domains(norm_dom)]
-            if _is_incompat(norm_dom) or d.strategy_id == "vpn-ai":
+            if d.strategy_id == "vpn-ai":
                 target_bucket = vpn_ai_set
             elif d.strategy_id == "byedpi-out" and enable_byedpi:
                 target_bucket = byedpi_set
@@ -2408,27 +1987,29 @@ def _collect_singbox_domain_buckets(
                 if clean_cand and not _is_bypassed(clean_cand):
                     target_bucket.add(clean_cand)
 
-    if incompat_set:
-        vpn_ai_set.update(incompat_set)
-        vpn_select_set = {d for d in vpn_select_set if not _is_incompat(d)}
-        byedpi_set = {d for d in byedpi_set if not _is_incompat(d)}
-
     direct_domains_set = {
         _norm_domain(d.domain)
         for d in decisions
-        if d.layer == "direct" and d.status == "active" and _norm_domain(d.domain) and not _is_incompat(d.domain)
+        if d.layer == "direct" and d.status == "active" and _norm_domain(d.domain)
     }
     all_vpn_route_domains = vpn_select_set | vpn_ai_set | byedpi_set
+    if per_dns_domains and all_vpn_route_domains:
+        per_dns_domains = {
+            dns_id: [d for d in doms if d not in all_vpn_route_domains]
+            for dns_id, doms in per_dns_domains.items()
+        }
+        per_dns_domains = {k: v for k, v in per_dns_domains.items() if v}
+        per_dns_override_hosts -= all_vpn_route_domains
 
     smartdns_catalog_set: set[str] = set()
     for raw_sd in smartdns_domains or []:
         sd = _norm_domain(raw_sd)
-        if not sd or _is_bypassed(sd) or _is_incompat(sd):
+        if not sd or _is_bypassed(sd):
             continue
         smartdns_catalog_set.add(sd)
         for comp in get_companion_domains(sd):
             clean_c = _norm_domain(comp)
-            if clean_c and not _is_bypassed(clean_c) and not _is_incompat(clean_c):
+            if clean_c and not _is_bypassed(clean_c):
                 smartdns_catalog_set.add(clean_c)
 
     effective_smartdns_hosts = sorted(
@@ -2442,20 +2023,19 @@ def _collect_singbox_domain_buckets(
     doh_set: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
-        if d.layer in ("dns", "dpi", "vpn") and norm_dom and not _is_bypassed(norm_dom) and not _is_incompat(norm_dom):
+        if d.layer in ("dns", "dpi", "vpn") and norm_dom and not _is_bypassed(norm_dom):
             for cand in (norm_dom, *get_companion_domains(norm_dom)):
                 clean_c = _norm_domain(cand)
                 if (
                     clean_c
                     and not _is_bypassed(clean_c)
-                    and not _is_incompat(clean_c)
                     and clean_c not in per_dns_override_hosts
                     and clean_c not in smart_all_set
                     and clean_c not in direct_domains_set
                 ):
                     doh_set.add(clean_c)
     for dom in all_vpn_route_domains:
-        if dom not in per_dns_override_hosts and dom not in smart_all_set and not _is_bypassed(dom) and not _is_incompat(dom):
+        if dom not in per_dns_override_hosts and dom not in smart_all_set and not _is_bypassed(dom):
             doh_set.add(dom)
 
     quic_reject_set: set[str] = set()
@@ -2501,15 +2081,9 @@ def build_singbox_rulesets_payload(
     dns_catalog: dict[str, dict[str, Any]] | None = None,
     smartdns_available: bool = True,
     has_usable_vpn: bool = True,
-    smartdns_incompatible_domains: list[str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Build JSON rule lists for sing-box remote HTTP rule_set endpoints (ETag zero-downtime updates)."""
     bypass_list = sorted({_norm_domain(d) for d in (bypass_domains or []) if _norm_domain(d)})
-    eff_incompat = (
-        smartdns_incompatible_domains
-        if smartdns_incompatible_domains is not None
-        else ([] if not has_usable_vpn else None)
-    )
     buckets = _collect_singbox_domain_buckets(
         decisions,
         bypass_list=bypass_list,
@@ -2517,7 +2091,6 @@ def build_singbox_rulesets_payload(
         smartdns_domains=smartdns_domains,
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=dns_catalog,
-        smartdns_incompatible_domains=eff_incompat,
     )
     vpn_select_set: set[str] = buckets["vpn_select_set"]
     vpn_ai_set: set[str] = buckets["vpn_ai_set"]
@@ -2649,6 +2222,9 @@ def generate_singbox_config(
     enable_ipv6_tun: bool = True,
     smartdns_available: bool = True,
     preferred_smartdns_id: str | None = None,
+    hard_blocked_tags: set[str] | None = None,
+    vpn_ai_probe_port: int | None = None,
+    preferred_ai_node: str | None = None,
 ) -> dict[str, Any]:
     """Generate sing-box 1.12+/1.14+ JSON configuration with safe mixed TUN, Split-DNS, AppBundles, and zero-downtime HTTP rule_sets."""
     vpn_nodes = vpn_nodes or []
@@ -2690,7 +2266,6 @@ def generate_singbox_config(
         smartdns_domains=smartdns_domains,
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=catalog_map,
-        smartdns_incompatible_domains=(list(get_smartdns_incompatible_domains()) if has_usable_vpn else []),
     )
     per_dns_domains: dict[str, list[str]] = buckets["per_dns_domains"]
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]
@@ -2823,14 +2398,32 @@ def generate_singbox_config(
         )
 
     # 1. DNS configuration (Split-DNS by default: dns.final == "dns-local")
-    primary_dns_entry = _build_singbox_dns_server_entry(
-        tag="dns-doh",
-        server=primary_server,
-        dns_type=dns_type,
-        doh_path=primary_path,
-        tls_sni=primary_tls_sni,
-        server_port=primary_port,
-    )
+    # Never place an ai_bypass SmartDNS server into dns-doh.
+    primary_dns_entry: dict[str, Any] | None = None
+    if primary_is_smartdns:
+        cand_list: list[dict[str, Any]] = []
+        if isinstance(base_dns, dict):
+            cand_list.append(base_dns)
+        cand_list.extend(catalog_map.values())
+        for cand_srv in cand_list:
+            if (
+                isinstance(cand_srv, dict)
+                and str(cand_srv.get("category") or "").strip().lower() != "ai_bypass"
+                and not cand_srv.get("doh_broken")
+                and str(cand_srv.get("doh_url") or "").strip().startswith("https://")
+            ):
+                primary_dns_entry = _build_catalog_dns_entry(cand_srv, "dns-doh", allow_broken_doh=False)
+                if primary_dns_entry is not None:
+                    break
+    if primary_dns_entry is None:
+        primary_dns_entry = _build_singbox_dns_server_entry(
+            tag="dns-doh",
+            server=primary_server,
+            dns_type=dns_type,
+            doh_path=primary_path,
+            tls_sni=primary_tls_sni,
+            server_port=primary_port,
+        )
     dns_servers: list[dict[str, Any]] = [
         primary_dns_entry,
         {"type": "local", "tag": "dns-local"},
@@ -2991,6 +2584,7 @@ def generate_singbox_config(
 
     fallback_per_dns_domains: list[str] = []
     dead_smartdns_per_dns_domains: list[str] = []
+    per_dns_rules: list[dict[str, Any]] = []
     if per_dns_domains:
         cat_lookup = catalog_map or {}
         for dns_id in sorted(per_dns_domains):
@@ -3015,7 +2609,7 @@ def generate_singbox_config(
                 continue
 
             dns_servers.append(srv_entry)
-            dns_rules.append(
+            per_dns_rules.append(
                 {
                     "domain_suffix": sorted(set(per_dns_domains[dns_id])),
                     "server": tag,
@@ -3025,22 +2619,6 @@ def generate_singbox_config(
     if fallback_per_dns_domains:
         doh_domains = sorted(set(doh_domains).union(fallback_per_dns_domains))
 
-    dead_smartdns_route_domains: list[str] = []
-    if dead_smartdns_per_dns_domains:
-        clean_dead_sd = sorted(set(dead_smartdns_per_dns_domains))
-        if smartdns_server_tag:
-            dns_rules.append(
-                {
-                    "domain_suffix": clean_dead_sd,
-                    "server": smartdns_server_tag,
-                    "strategy": "ipv4_only",
-                }
-            )
-        else:
-            if has_usable_vpn and vpn_dns_tag != "dns-local":
-                dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": clean_dead_sd, "server": vpn_dns_tag}))
-            dead_smartdns_route_domains = clean_dead_sd
-
     vpn_dns_set = vpn_select_set | vpn_ai_set
     vpn_dns_domains = sorted(vpn_dns_set)
 
@@ -3048,14 +2626,11 @@ def generate_singbox_config(
         if vpn_dns_tag != "dns-local":
             dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-vpn"], "server": vpn_dns_tag}))
             dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-vpn-ai"], "server": vpn_dns_tag}))
-        if fallback_per_dns_domains:
-            dns_rules.append({"domain_suffix": sorted(set(fallback_per_dns_domains)), "server": "dns-doh"})
         # Never bind rs-smartdns to dns-doh; use dns-smartdns or fall back to VPN DNS + vpn-ai route.
         if smartdns_server_tag:
             dns_rules.append({"rule_set": ["rs-smartdns"], "server": smartdns_server_tag, "strategy": "ipv4_only"})
         elif has_usable_vpn and vpn_dns_tag != "dns-local":
             dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-smartdns"], "server": vpn_dns_tag}))
-        dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
     else:
         if vpn_dns_domains and vpn_dns_tag != "dns-local":
             dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": vpn_dns_domains, "server": vpn_dns_tag}))
@@ -3077,6 +2652,31 @@ def generate_singbox_config(
                         }
                     )
                 )
+
+    dead_smartdns_route_domains: list[str] = []
+    if dead_smartdns_per_dns_domains:
+        clean_dead_sd = sorted(set(dead_smartdns_per_dns_domains))
+        if smartdns_server_tag:
+            dns_rules.append(
+                {
+                    "domain_suffix": clean_dead_sd,
+                    "server": smartdns_server_tag,
+                    "strategy": "ipv4_only",
+                }
+            )
+        else:
+            if has_usable_vpn and vpn_dns_tag != "dns-local":
+                dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": clean_dead_sd, "server": vpn_dns_tag}))
+            dead_smartdns_route_domains = clean_dead_sd
+
+    # Emit ordinary per-domain DNS rules strictly AFTER vpn and dns-smartdns rules.
+    dns_rules.extend(per_dns_rules)
+
+    if use_remote_rulesets:
+        if fallback_per_dns_domains:
+            dns_rules.append({"domain_suffix": sorted(set(fallback_per_dns_domains)), "server": "dns-doh"})
+        dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
+    else:
         smart_inline_set = set(effective_smartdns_hosts) | set(dead_smartdns_per_dns_domains)
         non_vpn_doh = [
             d
@@ -3095,6 +2695,7 @@ def generate_singbox_config(
         "servers": dns_servers,
         "rules": dns_rules,
         "final": "dns-local",
+        "independent_cache": True,
     }
 
     # 2. Inbounds (safe mixed TUN + MTU 1380 by default, IPv6 enabled only when host has global IPv6)
@@ -3142,12 +2743,21 @@ def generate_singbox_config(
                 "listen_port": int(vpn_probe_port),
             }
         )
+        if vpn_ai_probe_port is not None and int(vpn_ai_probe_port) > 0:
+            inbounds.append(
+                {
+                    "type": "mixed",
+                    "tag": "vpn-ai-probe-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": int(vpn_ai_probe_port),
+                }
+            )
 
     # 3. Outbounds & WireGuard endpoints (no fake tg-ws-out direct stub)
     outbounds: list[dict[str, Any]] = [
         {"type": "direct", "tag": "direct"},
     ]
-    used_tags: set[str] = {"direct", "vpn-auto", "vpn-select", "vpn-ai"}
+    used_tags: set[str] = {"direct", "vpn-auto", "vpn-select", "vpn-ai", "vpn-ai-auto"}
     if enable_byedpi:
         used_tags.add("byedpi-out")
         outbounds.append(
@@ -3177,7 +2787,7 @@ def generate_singbox_config(
         unique_tag = _unique_tag(raw_tag, used_tags)
         enabled = bool(getattr(node, "enabled", True))
         placeholder = is_placeholder_node(node)
-        if not enabled:
+        if not enabled or placeholder:
             continue
 
         sub_id = _sanitize_tag_part(node.subscription_id or "default")
@@ -3246,15 +2856,19 @@ def generate_singbox_config(
         node_entries.append(_NodeEntry(unique_tag, sub_id, region, prio, enabled, placeholder, orig_idx))
 
     quarantined = set(quarantined_tags or ())
+    hard_blocked = set(hard_blocked_tags or ())
     eligible_entries = [e for e in node_entries if e.enabled and not e.is_placeholder]
-    eligible_tags = [e.tag for e in eligible_entries]
-    active_entries = [e for e in eligible_entries if e.tag not in quarantined]
+    active_entries = [
+        e for e in eligible_entries if e.tag not in quarantined and e.tag not in hard_blocked
+    ]
     if not active_entries:
-        active_entries = list(eligible_entries)
+        # When all eligible nodes are soft-quarantined, allow fallback to non-hard-blocked nodes;
+        # hard x509-broken nodes are never re-admitted into active selector groups.
+        active_entries = [e for e in eligible_entries if e.tag not in hard_blocked]
     active_entries.sort(key=lambda e: (e.priority, e.orig_idx))
     active_tags = [e.tag for e in active_entries]
 
-    if eligible_entries:
+    if active_entries:
         grouped_ut: dict[tuple[str, str], list[str]] = {}
         for e in active_entries:
             grouped_ut.setdefault((e.sub_id, e.region), []).append(e.tag)
@@ -3299,13 +2913,25 @@ def generate_singbox_config(
         outbounds.append(
             {
                 "type": "urltest",
-                "tag": "vpn-ai",
+                "tag": "vpn-ai-auto",
                 "outbounds": ai_targets,
                 "url": "https://www.gstatic.com/generate_204",
                 "interval": "1m",
                 "tolerance": 100,
                 "idle_timeout": "30m",
                 "interrupt_exist_connections": False,
+            }
+        )
+        ai_default = "vpn-ai-auto"
+        pref_ai = (preferred_ai_node or "").strip()
+        if pref_ai and pref_ai in ai_targets and pref_ai not in quarantined:
+            ai_default = pref_ai
+        outbounds.append(
+            {
+                "type": "selector",
+                "tag": "vpn-ai",
+                "outbounds": ["vpn-ai-auto", *ai_targets, "direct"],
+                "default": ai_default,
             }
         )
 
@@ -3325,7 +2951,7 @@ def generate_singbox_config(
             {
                 "type": "selector",
                 "tag": "vpn-select",
-                "outbounds": ["vpn-auto", *ut_group_tags, *eligible_tags, "direct"],
+                "outbounds": ["vpn-auto", *ut_group_tags, *active_tags, "direct"],
                 "default": default_outbound,
             }
         )
@@ -3537,16 +3163,6 @@ def generate_singbox_config(
                     "download_detour": "direct",
                 }
             )
-        route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
-        if has_usable_vpn:
-            route_rules.append({"inbound": ["vpn-probe-in"], "outbound": "vpn-select"})
-        route_rules.append({"rule_set": ["rs-vpn-ai"], "outbound": "vpn-ai"})
-        if smartdns_server_tag is None and has_usable_vpn:
-            route_rules.append({"rule_set": ["rs-smartdns"], "outbound": "vpn-ai"})
-        if dead_smartdns_route_domains and has_usable_vpn:
-            route_rules.append({"domain_suffix": dead_smartdns_route_domains, "outbound": "vpn-ai"})
-        if enable_byedpi:
-            route_rules.append({"rule_set": ["rs-byedpi"], "outbound": "byedpi-out"})
         route_rules.append(
             {
                 "rule_set": ["rs-quic-reject"],
@@ -3555,7 +3171,28 @@ def generate_singbox_config(
                 "action": "reject",
             }
         )
+        route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
+        if has_usable_vpn:
+            route_rules.append({"inbound": ["vpn-probe-in"], "outbound": "vpn-select"})
+            if vpn_ai_probe_port is not None and int(vpn_ai_probe_port) > 0:
+                route_rules.append({"inbound": ["vpn-ai-probe-in"], "outbound": "vpn-ai"})
+        route_rules.append({"rule_set": ["rs-vpn-ai"], "outbound": "vpn-ai"})
+        if smartdns_server_tag is None and has_usable_vpn:
+            route_rules.append({"rule_set": ["rs-smartdns"], "outbound": "vpn-ai"})
+        if dead_smartdns_route_domains and has_usable_vpn:
+            route_rules.append({"domain_suffix": dead_smartdns_route_domains, "outbound": "vpn-ai"})
+        if enable_byedpi:
+            route_rules.append({"rule_set": ["rs-byedpi"], "outbound": "byedpi-out"})
     else:
+        if quic_reject_domains:
+            route_rules.append(
+                {
+                    "domain_suffix": quic_reject_domains,
+                    "network": "udp",
+                    "port": 443,
+                    "action": "reject",
+                }
+            )
         if vpn_select_domains:
             route_rules.append({"domain_suffix": vpn_select_domains, "outbound": "vpn-select"})
         if str(telegram_mode or "mtproto").strip().lower() == "transparent" and (
@@ -3564,6 +3201,8 @@ def generate_singbox_config(
             route_rules.append({"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"})
         if has_usable_vpn:
             route_rules.append({"inbound": ["vpn-probe-in"], "outbound": "vpn-select"})
+            if vpn_ai_probe_port is not None and int(vpn_ai_probe_port) > 0:
+                route_rules.append({"inbound": ["vpn-ai-probe-in"], "outbound": "vpn-ai"})
         if vpn_ai_domains:
             route_rules.append({"domain_suffix": vpn_ai_domains, "outbound": "vpn-ai"})
         if smartdns_server_tag is None and has_usable_vpn:
@@ -3574,15 +3213,6 @@ def generate_singbox_config(
             route_rules.append({"domain_suffix": dead_smartdns_route_domains, "outbound": "vpn-ai"})
         if byedpi_domains:
             route_rules.append({"domain_suffix": byedpi_domains, "outbound": "byedpi-out"})
-        if quic_reject_domains:
-            route_rules.append(
-                {
-                    "domain_suffix": quic_reject_domains,
-                    "network": "udp",
-                    "port": 443,
-                    "action": "reject",
-                }
-            )
 
     route_block: dict[str, Any] = {
         "auto_detect_interface": True,
@@ -3623,3 +3253,66 @@ def generate_singbox_config(
         out_file.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return config
+
+
+def _resolve_winws2_live_args(
+    winws_args: list[str],
+    lists_path: Path,
+    debug_log: bool = False,
+    bin_path: Path | None = None,
+) -> list[str]:
+    """Rewrite list/blob paths to Cygwin-safe paths (relative or 8.3 short paths) so winws2.exe handles Cyrillic paths cleanly."""
+    resolved_args: list[str] = ["--debug=1"] if debug_log else []
+    path_prefixes = ("--hostlist=", "--hostlist-exclude=", "--ipset=", "--ipset-exclude=")
+    for tok in winws_args:
+        matched_prefix = next((p for p in path_prefixes if tok.startswith(p)), None)
+        if matched_prefix is not None:
+            raw_val = tok[len(matched_prefix) :]
+            p = Path(raw_val)
+            if not p.is_absolute():
+                if p.exists():
+                    p = p.resolve()
+                elif (lists_path / p.name).exists():
+                    p = (lists_path / p.name).resolve()
+                elif (lists_path / "zapret2" / p.name).exists():
+                    p = (lists_path / "zapret2" / p.name).resolve()
+                else:
+                    p = p.resolve()
+            safe_str = to_cygwin_safe_path(p, base_dir=bin_path)
+            resolved_args.append(f"{matched_prefix}{safe_str}")
+        elif tok.startswith("--blob=") and ":@" in tok:
+            head, raw_ref = tok.split(":@", 1)
+            bp = Path(raw_ref)
+            if bp.is_absolute() and bp.exists():
+                resolved_args.append(f"{head}:@{to_cygwin_safe_path(bp, base_dir=bin_path)}")
+            else:
+                resolved_args.append(tok)
+        elif tok.startswith("--wf-raw-part=@"):
+            raw_ref = tok[len("--wf-raw-part=@") :]
+            bp = Path(raw_ref)
+            if bp.is_absolute() and bp.exists():
+                resolved_args.append(f"--wf-raw-part=@{to_cygwin_safe_path(bp, base_dir=bin_path)}")
+            else:
+                resolved_args.append(tok)
+        else:
+            resolved_args.append(tok)
+    return resolved_args
+
+
+def build_winws2_launch_cmd(
+    winws2_exe: Path,
+    live_args: list[str],
+    *,
+    configs_dir: Path | None = None,
+    bin_path: Path | None = None,
+    at_file_threshold: int = 6000,
+) -> list[str]:
+    """Build argv for winws2.exe, transparently switching to `@config` file for large Zapret2 presets (>6KB)."""
+    total_chars = sum(len(a) + 1 for a in live_args)
+    if configs_dir is not None and total_chars > at_file_threshold:
+        configs_dir.mkdir(parents=True, exist_ok=True)
+        at_file = configs_dir / "winws2_live_at.txt"
+        at_file.write_text("\n".join(live_args) + "\n", encoding="utf-8")
+        safe_at = to_cygwin_safe_path(at_file, base_dir=bin_path)
+        return [str(winws2_exe), f"@{safe_at}"]
+    return [str(winws2_exe), *live_args]
