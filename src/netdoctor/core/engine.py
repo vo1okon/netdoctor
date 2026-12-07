@@ -95,7 +95,9 @@ from netdoctor.orchestrators import (
     _parse_clash_conn_age_sec,
     build_unlocker_protection_context,
     is_dns_infra_domain,
+    is_filtered_dns_server,
     is_geoblock_or_ai_domain,
+    is_smartdns_server,
     parse_windows_hosts_file,
     scan_singbox_log_for_x509,
 )
@@ -168,6 +170,7 @@ from netdoctor.vpn import (
     has_usable_vpn_nodes,
     infer_node_region,
     is_auto_select_node,
+    is_geo_ru_tainted,
     is_placeholder_node,
     refresh_all_subscriptions,
 )
@@ -1240,6 +1243,9 @@ class NetdoctorEngine:
                 item["protocol_ok"] = bool(h.get("protocol_ok", 1))
                 item["last_error"] = str(h.get("last_error") or "")
                 item["quarantined_until"] = str(h.get("quarantined_until") or "")
+                item["effective_geo"] = str(h.get("effective_geo") or h.get("egress_country") or "")
+                item["geo_ru_tainted"] = is_geo_ru_tainted(h)
+                item["geo_checked_at"] = str(h.get("geo_checked_at") or "")
                 if h.get("ewma_rtt_ms") is not None and "ping_ms" not in item:
                     item["ping_ms"] = h.get("ewma_rtt_ms")
             cached = cache.get(tag)
@@ -1257,6 +1263,12 @@ class NetdoctorEngine:
                     item["last_error"] = str(cached.get("last_error") or "")
                 if "quarantined_until" in cached:
                     item["quarantined_until"] = str(cached.get("quarantined_until") or "")
+                if "effective_geo" in cached:
+                    item["effective_geo"] = str(cached.get("effective_geo") or "")
+                if "geo_ru_tainted" in cached:
+                    item["geo_ru_tainted"] = bool(cached["geo_ru_tainted"])
+                if "geo_checked_at" in cached:
+                    item["geo_checked_at"] = str(cached.get("geo_checked_at") or "")
             merged.append(item)
         return merged
 
@@ -1379,13 +1391,29 @@ class NetdoctorEngine:
         """Measure TCP + in-tunnel latency (when Clash API active) across VPN nodes, persist health, and steer away from dead/stale nodes."""
         proc_state = self._collect_processes_state()
         clash_client = self.clash_api if bool((proc_state.get("sing-box") or {}).get("running")) else None
+        probe_proxy_url = f"http://127.0.0.1:{self._vpn_probe_port}" if clash_client is not None else None
+        geo_changed = False
         storage = Storage(self.db_path)
         try:
             nodes = storage.get_all_subscription_nodes()
+            prev_geo_tainted = {
+                tag: is_geo_ru_tainted(rec)
+                for tag, rec in storage.get_vpn_node_health_map().items()
+            }
             health = _run_coro_sync(
-                self.orchestrator.vpn.check_health(nodes, clash_client=clash_client, storage=storage)
+                self.orchestrator.vpn.check_health(
+                    nodes,
+                    clash_client=clash_client,
+                    storage=storage,
+                    vpn_probe_proxy_url=probe_proxy_url,
+                    force_geo=True,
+                )
             )
             probed = list(health.get("nodes") or [])
+            for p_node in probed:
+                ptag = str(p_node.get("tag") or "").strip()
+                if ptag and bool(p_node.get("geo_ru_tainted")) != bool(prev_geo_tainted.get(ptag, False)):
+                    geo_changed = True
             if clash_client is not None and probed:
                 proxies = clash_client.get_proxies_sync()
                 sel_now, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-select")
@@ -1402,7 +1430,7 @@ class NetdoctorEngine:
                     and not active_entry.get("is_placeholder")
                     and active_entry.get("enabled", True)
                 )
-                def _is_ru_auto_excluded(node_item: dict[str, Any]) -> bool:
+                def _is_ru_by_tag_excluded(node_item: dict[str, Any]) -> bool:
                     raw_reg = str(node_item.get("region") or "").strip().lower()
                     reg = (
                         raw_reg
@@ -1424,14 +1452,18 @@ class NetdoctorEngine:
                         and ((bool(policy.get("priority_node")) and t == policy["priority_node"]) or pr < 100)
                     )
 
-                alive_real = [
+                alive_non_ru_tag = [
                     n
                     for n in probed
                     if n.get("alive")
                     and not n.get("is_placeholder")
                     and n.get("enabled", True)
-                    and not _is_ru_auto_excluded(n)
+                    and not _is_ru_by_tag_excluded(n)
                 ]
+                alive_real = (
+                    [n for n in alive_non_ru_tag if policy["mode"] == "priority" or not is_geo_ru_tainted(n)]
+                    or alive_non_ru_tag
+                )
                 if alive_real:
                     top_cand = alive_real[0]
                     top_tag = str(top_cand.get("tag") or "").strip()
@@ -1473,6 +1505,9 @@ class NetdoctorEngine:
                 "tg_proxy_alive": health.get("tg_proxy_alive"),
             }
         self._maybe_trigger_sub_refresh_from_probes(nodes, probed)
+        if geo_changed:
+            self.trigger_apply_configs()
+            self._reload_running_services(singbox=True)
         return probed
 
     def run_calibration_sync(
@@ -2169,7 +2204,7 @@ class NetdoctorEngine:
             if own_st:
                 st.close()
 
-    def select_dns_server(self, dns_id: str) -> dict[str, Any]:
+    def select_dns_server(self, dns_id: str, *, _selection_mode: str = "manual") -> dict[str, Any]:
         """Select a built-in or custom DNS server, persist it, and regenerate sing-box.json."""
         clean_id = dns_id.strip()
         storage = Storage(self.db_path)
@@ -2179,18 +2214,19 @@ class NetdoctorEngine:
                 preferred_sd = (self._active_smartdns_id or storage.get_setting("active_smartdns_id", "")).strip()
                 match = next((s for s in servers if s["id"] == preferred_sd), None)
                 if match is None:
-                    match = next((s for s in servers if str(s.get("category") or "").lower() == "ai_bypass"), None)
+                    match = next((s for s in servers if is_smartdns_server(s)), None)
                 if match is not None:
                     clean_id = str(match["id"])
             else:
                 match = next((s for s in servers if s["id"] == clean_id), None)
             if match is None:
                 raise ValueError(f"Unknown DNS server ID: {clean_id}")
-            is_ai_cat = str(match.get("category") or "").strip().lower() == "ai_bypass"
+            is_ai_cat = is_smartdns_server(match)
             if is_ai_cat:
                 storage.set_setting("active_smartdns_id", clean_id)
             else:
                 storage.set_setting("active_dns_id", clean_id)
+                storage.set_setting("dns_selection_mode", _selection_mode)
                 net_key, _, _, _ = self._resolve_network_info(storage)
                 storage.set_setting(f"base_dns_id:{net_key}", clean_id)
         finally:
@@ -2300,7 +2336,8 @@ class NetdoctorEngine:
             candidates = [s for s in all_probed if s.get("category") == category]
         candidates.sort(key=lambda s: s["ping_ms"] if s.get("ping_ms") is not None else 99999.0)
         best = candidates[0] if candidates else all_probed[0]
-        selected = self.select_dns_server(best["id"])
+        sel_mode = "manual" if is_filtered_dns_server(best) else "auto"
+        selected = self.select_dns_server(best["id"], _selection_mode=sel_mode)
         selected["ping_ms"] = best.get("ping_ms")
         selected["alive"] = best.get("alive")
         return selected
@@ -2331,6 +2368,7 @@ class NetdoctorEngine:
             if selected is not None:
                 sel_id = str(selected["id"])
                 storage.set_setting(f"base_dns_id:{net_key}", sel_id)
+                storage.set_setting("dns_selection_mode", "auto")
                 if not active_is_smart:
                     storage.set_setting("active_dns_id", sel_id)
         finally:
@@ -2506,22 +2544,26 @@ class NetdoctorEngine:
                                 )
                             )
                             decisions_changed = True
+                    domain_providers = res.get("domain_providers") or {}
+                    provider_rtts = res.get("provider_rtts") or {}
                     for dom in res.get("passed_domains") or ():
                         clean_d = str(dom or "").strip().lower()
                         if not clean_d or clean_d in pinned_tls:
                             continue
+                        prov_id = str(domain_providers.get(clean_d) or res.get("active_id") or "").strip()
+                        target_sid = f"smartdns:{prov_id}" if prov_id else "smartdns"
                         cur = cur_active_tls.get(clean_d)
-                        if cur is None or cur.layer != "dns" or cur.strategy_id != "smartdns":
+                        if cur is None or cur.layer != "dns" or cur.strategy_id != target_sid:
                             st.save_decision(
                                 Decision(
                                     network_key=net_key,
                                     domain=clean_d,
                                     protocol=Protocol.TLS,
                                     layer="dns",
-                                    strategy_id="smartdns",
+                                    strategy_id=target_sid,
                                     status="active",
                                     consecutive_fails=0,
-                                    ttfb_ms=res.get("rtt_ms"),
+                                    ttfb_ms=provider_rtts.get(prov_id) if prov_id in provider_rtts else res.get("rtt_ms"),
                                 )
                             )
                             decisions_changed = True
@@ -2841,7 +2883,8 @@ class NetdoctorEngine:
             if selected_dns is not None:
                 sel_id = str(selected_dns["id"])
                 storage.set_setting(f"base_dns_id:{net_key}", sel_id)
-                if (not active_is_smart) or active_is_weak_non_doh:
+                storage.set_setting("dns_selection_mode", "auto")
+                if (not active_is_smart) or active_is_weak_non_doh or is_filtered_dns_server(active_dns):
                     storage.set_setting("active_dns_id", sel_id)
             has_vpn_nodes = bool(storage.get_all_subscription_nodes())
         finally:
@@ -4958,16 +5001,22 @@ class NetdoctorEngine:
                 vpn_nodes = [VpnNode(**n) for n in raw_vpn_nodes]
                 game_filter = storage.get_setting("game_filter", "0") == "1"
                 raw_active_id = storage.get_setting("active_dns_id", "cloudflare").strip()
+                dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
+                is_manual_dns = dns_mode == "manual"
                 active_dns = self.orchestrator.dns.get_active_dns(storage)
                 base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
                 active_cat = str(active_dns.get("category") or "").strip().lower()
                 active_id = str(active_dns.get("id") or "").strip()
                 active_doh = str(active_dns.get("doh_url") or "").strip()
+                active_filtered_blocked = (not is_manual_dns) and is_filtered_dns_server(active_dns)
+                if not is_manual_dns and is_filtered_dns_server(base_dns):
+                    base_dns = None
                 cached_active = self._cached_dns_pings.get(active_id)
                 needs_doh_validation = (
                     active_cat != "custom"
                     and (
-                        active_cat == "ai_bypass"
+                        is_smartdns_server(active_dns)
+                        or active_filtered_blocked
                         or raw_active_id != active_id
                         or not active_doh.startswith("https://")
                         or not isinstance(cached_active, dict)
@@ -4975,23 +5024,35 @@ class NetdoctorEngine:
                     )
                 )
                 if needs_doh_validation:
-                    pref_doh = None if (active_cat == "ai_bypass" or raw_active_id != active_id or not active_doh.startswith("https://")) else active_dns
+                    pref_doh = (
+                        None
+                        if (
+                            is_smartdns_server(active_dns)
+                            or active_filtered_blocked
+                            or raw_active_id != active_id
+                            or not active_doh.startswith("https://")
+                        )
+                        else active_dns
+                    )
                     validated_doh = _run_coro_sync(
                         self.orchestrator.dns.select_live_doh_server(
                             preferred=pref_doh,
                             base_dns=base_dns,
                             storage=storage,
                             timeout=2.5,
+                            allow_filtered_preferred=is_manual_dns,
                         )
                     )
                     vid = str(validated_doh.get("id") or "").strip()
                     if vid:
                         with self._lock:
                             self._cached_dns_pings[vid] = dict(validated_doh)
-                    if validated_doh.get("alive") or active_cat == "ai_bypass" or raw_active_id != active_id:
+                    orig_active_is_smartdns = is_smartdns_server(active_dns)
+                    if validated_doh.get("alive") or orig_active_is_smartdns or active_filtered_blocked or raw_active_id != active_id:
                         active_dns = validated_doh
                         should_repair_setting = (
-                            active_cat != "ai_bypass"
+                            not orig_active_is_smartdns
+                            or active_filtered_blocked
                             or raw_active_id != active_id
                         )
                         if vid and vid != raw_active_id and should_repair_setting:
@@ -5031,6 +5092,9 @@ class NetdoctorEngine:
                         str(rec.get("cb_state") or "") == "open"
                         and not self.orchestrator.vpn._is_quarantine_expired(str(rec.get("quarantined_until") or ""))
                     )
+                }
+                geo_ru_tainted_tags = {
+                    tag for tag, rec in health_map.items() if is_geo_ru_tainted(rec)
                 }
                 guard = build_unlocker_protection_context(storage=storage, hosts_path=self.hosts_path)
                 decisions, exclude_domains, exclude_ips, extra_procs = self._compute_guard_exclusions(
@@ -5386,6 +5450,7 @@ class NetdoctorEngine:
                 hard_blocked_tags=hard_blocked_tags,
                 resolved_vpn_ips=resolved_vpn_only_ips,
                 xray_config_path=active_xray_path,
+                geo_ru_tainted_tags=geo_ru_tainted_tags,
             )
             self._xray_bridge_ports = dict(xray_bridge_ports)
             sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()

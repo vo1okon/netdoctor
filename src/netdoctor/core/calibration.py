@@ -83,6 +83,7 @@ async def calibrate_network(
     cur_active = dns_orchestrator.get_active_dns(storage)
     if base_dns_id:
         storage.set_setting(f"base_dns_id:{net_key}", base_dns_id)
+        storage.set_setting("dns_selection_mode", "auto")
         if str(cur_active.get("category") or "").strip().lower() != "ai_bypass":
             storage.set_setting("active_dns_id", base_dns_id)
 

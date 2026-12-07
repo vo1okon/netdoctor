@@ -56,6 +56,50 @@ _NON_ROUTABLE_IP_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
     ipaddress.ip_network("fc00::/7"),
 )
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_YOUTUBE_GL_RE = re.compile(r'"INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})"')
+
+
+def is_geo_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
+    """Return True if cached Google GeoIP marks a node as RU."""
+    if not isinstance(health_rec, dict):
+        return False
+    if health_rec.get("geo_ru_tainted"):
+        return True
+    eff = str(health_rec.get("effective_geo") or health_rec.get("egress_country") or "").strip().upper()
+    return eff == "RU"
+
+
+async def probe_google_geo_via_proxy(proxy_url: str, timeout: float = 4.0) -> str | None:
+    """Empirically detect Google's country assignment (INNERTUBE_CONTEXT_GL) through `proxy_url`."""
+    if not proxy_url:
+        return None
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            timeout=timeout,
+            follow_redirects=True,
+            trust_env=False,
+        ) as client:
+            async with client.stream(
+                "GET",
+                "https://www.youtube.com/?hl=en",
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"},
+            ) as resp:
+                if resp.status_code >= 400:
+                    return None
+                buf = ""
+                async for chunk in resp.aiter_text():
+                    buf += chunk
+                    m = _YOUTUBE_GL_RE.search(buf)
+                    if m:
+                        return m.group(1).upper()
+                    if len(buf) >= 262144:
+                        break
+                    if len(buf) > 128:
+                        buf = buf[-128:]
+    except Exception:
+        return None
+    return None
 
 
 def is_auto_select_node(node_or_tag: VpnNode | dict[str, Any] | str) -> bool:

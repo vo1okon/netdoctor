@@ -8,6 +8,7 @@ from ctypes import wintypes
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -40,6 +41,8 @@ from netdoctor.self_exclusion import (
 )
 from netdoctor.models import Decision, Protocol, Strategy, VpnNode
 from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, infer_node_region, is_placeholder_node
+
+_log = logging.getLogger(__name__)
 
 KNOWN_BLOBS: dict[str, str] = {
     "quic_google": "@files/quic_initial_www_google_com.bin",
@@ -1975,12 +1978,31 @@ def _collect_singbox_domain_buckets(
     per_dns_domains: dict[str, list[str]] = {}
     per_dns_override_hosts: set[str] = set()
     explicit_smartdns_hosts: set[str] = set()
+    smartdns_provider_domains: dict[str, list[str]] = {}
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
         if not norm_dom or _is_bypassed(norm_dom):
             continue
         if d.layer == "dns" and isinstance(d.strategy_id, str):
-            if d.strategy_id == "smartdns" or (
+            if d.strategy_id.startswith("smartdns:"):
+                prov_id = d.strategy_id.split(":", 1)[1].strip()
+                if prov_id:
+                    bucket = smartdns_provider_domains.setdefault(prov_id, [])
+                    for cand in (norm_dom, *get_companion_domains(norm_dom)):
+                        clean_c = _norm_domain(cand)
+                        if (
+                            clean_c
+                            and not _is_bypassed(clean_c)
+                            and clean_c not in explicit_per_dns_raw
+                            and clean_c not in bucket
+                        ):
+                            bucket.append(clean_c)
+                else:
+                    for cand in (norm_dom, *get_companion_domains(norm_dom)):
+                        clean_c = _norm_domain(cand)
+                        if clean_c and not _is_bypassed(clean_c) and clean_c not in explicit_per_dns_raw:
+                            explicit_smartdns_hosts.add(clean_c)
+            elif d.strategy_id == "smartdns" or (
                 d.strategy_id.startswith("dns:")
                 and _is_smartdns_provider(d.strategy_id.split(":", 1)[1].strip())
             ):
@@ -2047,13 +2069,27 @@ def _collect_singbox_domain_buckets(
             if clean_c and not _is_bypassed(clean_c):
                 smartdns_catalog_set.add(clean_c)
 
+    excluded_from_smart = per_dns_override_hosts | direct_domains_set | all_vpn_route_domains
+    clean_provider_domains: dict[str, list[str]] = {}
+    provider_assigned_hosts: set[str] = set()
+    for prov_id in sorted(smartdns_provider_domains):
+        filtered = sorted(
+            {
+                h
+                for h in smartdns_provider_domains[prov_id]
+                if h not in excluded_from_smart and h not in provider_assigned_hosts
+            }
+        )
+        if filtered:
+            clean_provider_domains[prov_id] = filtered
+            provider_assigned_hosts.update(filtered)
+
     effective_smartdns_hosts = sorted(
         (explicit_smartdns_hosts | smartdns_catalog_set)
-        - per_dns_override_hosts
-        - direct_domains_set
-        - all_vpn_route_domains
+        - excluded_from_smart
+        - provider_assigned_hosts
     )
-    smart_all_set = set(effective_smartdns_hosts) | explicit_smartdns_hosts
+    smart_all_set = set(effective_smartdns_hosts) | explicit_smartdns_hosts | provider_assigned_hosts
 
     doh_set: set[str] = set()
     for d in decisions:
@@ -2083,7 +2119,7 @@ def _collect_singbox_domain_buckets(
                 clean_c = _norm_domain(cand)
                 if clean_c and not _is_bypassed(clean_c):
                     quic_reject_set.add(clean_c)
-    for qd in [*(quic_blocked_domains or []), *effective_smartdns_hosts]:
+    for qd in [*(quic_blocked_domains or []), *effective_smartdns_hosts, *provider_assigned_hosts]:
         q_clean = _norm_domain(str(qd or ""))
         if q_clean and not _is_bypassed(q_clean):
             quic_reject_set.add(q_clean)
@@ -2093,6 +2129,7 @@ def _collect_singbox_domain_buckets(
         "per_dns_override_hosts": per_dns_override_hosts,
         "explicit_smartdns_hosts": explicit_smartdns_hosts,
         "effective_smartdns_hosts": effective_smartdns_hosts,
+        "smartdns_provider_domains": clean_provider_domains,
         "vpn_select_set": vpn_select_set,
         "byedpi_set": byedpi_set,
         "all_vpn_route_domains": all_vpn_route_domains,
@@ -2130,10 +2167,31 @@ def build_singbox_rulesets_payload(
     byedpi_set: set[str] = buckets["byedpi_set"]
     doh_domains: list[str] = buckets["doh_domains"]
     smart_doms: list[str] = buckets["effective_smartdns_hosts"]
+    smart_provider_doms: dict[str, list[str]] = buckets["smartdns_provider_domains"]
     quic_reject_set: set[str] = buckets["quic_reject_set"]
     if not smartdns_available and has_usable_vpn and smart_doms:
         vpn_select_set = vpn_select_set | set(smart_doms)
         smart_doms = []
+
+    from netdoctor.orchestrators import BUILTIN_DNS_CATALOG
+
+    eff_cat = dns_catalog if dns_catalog is not None else {s["id"]: s for s in BUILTIN_DNS_CATALOG}
+    provider_rulesets: dict[str, list[dict[str, Any]]] = {}
+    for prov_id, doms in smart_provider_doms.items():
+        srv = eff_cat.get(prov_id)
+        prov_ok = (
+            smartdns_available
+            and isinstance(srv, dict)
+            and not srv.get("doh_broken")
+            and srv.get("alive") is not False
+            and srv.get("proxy_valid") is not False
+        )
+        if prov_ok:
+            provider_rulesets[f"rs-smartdns-{prov_id}"] = [{"domain_suffix": doms}]
+        else:
+            provider_rulesets[f"rs-smartdns-{prov_id}"] = []
+            if has_usable_vpn:
+                vpn_select_set = vpn_select_set | set(doms)
 
     br = bundle_rules or {}
     bundles_direct_rules: list[dict[str, Any]] = []
@@ -2202,7 +2260,7 @@ def build_singbox_rulesets_payload(
     ):
         rs_vpn_rules.append({"ip_cidr": list(TELEGRAM_CIDRS)})
 
-    return {
+    payload: dict[str, list[dict[str, Any]]] = {
         "rs-doh": [{"domain_suffix": doh_domains}] if doh_domains else [],
         "rs-smartdns": [{"domain_suffix": smart_doms}] if smart_doms else [],
         "rs-vpn": rs_vpn_rules,
@@ -2213,6 +2271,8 @@ def build_singbox_rulesets_payload(
         "rs-bundles-tcp-vpn": bundles_tcp_vpn_rules,
         "rs-bundles-dns-vpn": bundles_dns_vpn_rules,
     }
+    payload.update(provider_rulesets)
+    return payload
 
 
 def generate_singbox_config(
@@ -2257,6 +2317,7 @@ def generate_singbox_config(
     hard_blocked_tags: set[str] | None = None,
     resolved_vpn_ips: list[str] | None = None,
     xray_config_path: str | Path | None = None,
+    geo_ru_tainted_tags: set[str] | tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate sing-box 1.12+/1.14+ JSON configuration with safe mixed TUN, Split-DNS, AppBundles, and zero-downtime HTTP rule_sets."""
     vpn_nodes = vpn_nodes or []
@@ -2311,6 +2372,7 @@ def generate_singbox_config(
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]
     explicit_smartdns_hosts: set[str] = buckets["explicit_smartdns_hosts"]
     effective_smartdns_hosts: list[str] = buckets["effective_smartdns_hosts"]
+    smartdns_provider_domains: dict[str, list[str]] = buckets["smartdns_provider_domains"]
     vpn_select_set: set[str] = buckets["vpn_select_set"]
     byedpi_set: set[str] = buckets["byedpi_set"]
     vpn_select_domains = sorted(vpn_select_set)
@@ -2436,23 +2498,34 @@ def generate_singbox_config(
         )
 
     # 1. DNS configuration (Split-DNS by default: dns.final == "dns-local")
-    # Never place an ai_bypass SmartDNS server into dns-doh.
+    # Never place an ai_bypass/smartdns or (when unfiltered exists) filtered server into dns-doh automatically.
+    from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
+
     primary_dns_entry: dict[str, Any] | None = None
     if primary_is_smartdns:
         cand_list: list[dict[str, Any]] = []
         if isinstance(base_dns, dict):
             cand_list.append(base_dns)
         cand_list.extend(catalog_map.values())
-        for cand_srv in cand_list:
-            if (
-                isinstance(cand_srv, dict)
-                and str(cand_srv.get("category") or "").strip().lower() != "ai_bypass"
-                and not cand_srv.get("doh_broken")
-                and str(cand_srv.get("doh_url") or "").strip().startswith("https://")
-            ):
-                primary_dns_entry = _build_catalog_dns_entry(cand_srv, "dns-doh", allow_broken_doh=False)
-                if primary_dns_entry is not None:
-                    break
+        unfiltered_cands = [
+            c for c in cand_list
+            if isinstance(c, dict)
+            and not is_smartdns_server(c)
+            and not is_filtered_dns_server(c)
+            and not c.get("doh_broken")
+            and str(c.get("doh_url") or "").strip().startswith("https://")
+        ]
+        fallback_cands = [
+            c for c in cand_list
+            if isinstance(c, dict)
+            and not is_smartdns_server(c)
+            and not c.get("doh_broken")
+            and str(c.get("doh_url") or "").strip().startswith("https://")
+        ]
+        for cand_srv in [*unfiltered_cands, *fallback_cands]:
+            primary_dns_entry = _build_catalog_dns_entry(cand_srv, "dns-doh", allow_broken_doh=False)
+            if primary_dns_entry is not None:
+                break
     if primary_dns_entry is None:
         primary_dns_entry = _build_singbox_dns_server_entry(
             tag="dns-doh",
@@ -2580,7 +2653,9 @@ def generate_singbox_config(
             )
 
     smartdns_server_tag: str | None = None
-    if smartdns_available and (effective_smartdns_hosts or use_remote_rulesets):
+    smartdns_provider_tags: dict[str, str] = {}
+    dead_smartdns_provider_domains: list[str] = []
+    if smartdns_available and (effective_smartdns_hosts or smartdns_provider_domains or use_remote_rulesets):
         cat_map = catalog_map or {}
 
         def _is_smart_cand_ok(cand: Any) -> bool:
@@ -2591,18 +2666,29 @@ def generate_singbox_config(
                 and cand.get("proxy_valid") is not False
             )
 
+        for prov_id in sorted(smartdns_provider_domains):
+            prov_srv = cat_map.get(prov_id)
+            if _is_smart_cand_ok(prov_srv):
+                prov_tag = f"dns-smartdns-{prov_id}"
+                prov_entry = _build_catalog_dns_entry(prov_srv, prov_tag, allow_broken_doh=False)
+                if prov_entry is not None:
+                    dns_servers.append(prov_entry)
+                    smartdns_provider_tags[prov_id] = prov_tag
+                    continue
+            dead_smartdns_provider_domains.extend(smartdns_provider_domains[prov_id])
+
         smart_cand: dict[str, Any] | None = None
         pref_clean = (preferred_smartdns_id or "").strip()
         if pref_clean:
             pref_entry = cat_map.get(pref_clean)
-            if _is_smart_cand_ok(pref_entry) and str(pref_entry.get("category") or "").strip().lower() == "ai_bypass":
+            if _is_smart_cand_ok(pref_entry) and is_smartdns_server(pref_entry):
                 smart_cand = pref_entry
 
         if smart_cand is None:
             ai_cands = [
                 s
                 for s in cat_map.values()
-                if str(s.get("category") or "").strip().lower() == "ai_bypass" and _is_smart_cand_ok(s)
+                if is_smartdns_server(s) and _is_smart_cand_ok(s)
             ]
             ai_cands.sort(
                 key=lambda s: (
@@ -2619,9 +2705,12 @@ def generate_singbox_config(
             if smart_entry is not None:
                 dns_servers.append(smart_entry)
                 smartdns_server_tag = "dns-smartdns"
+    elif smartdns_provider_domains:
+        for doms in smartdns_provider_domains.values():
+            dead_smartdns_provider_domains.extend(doms)
 
     fallback_per_dns_domains: list[str] = []
-    dead_smartdns_per_dns_domains: list[str] = []
+    dead_smartdns_per_dns_domains: list[str] = list(dead_smartdns_provider_domains)
     per_dns_rules: list[dict[str, Any]] = []
     if per_dns_domains:
         cat_lookup = catalog_map or {}
@@ -2663,6 +2752,8 @@ def generate_singbox_config(
     if use_remote_rulesets:
         if vpn_dns_tag != "dns-local":
             dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-vpn"], "server": vpn_dns_tag}))
+        for prov_id, prov_tag in smartdns_provider_tags.items():
+            dns_rules.append({"rule_set": [f"rs-smartdns-{prov_id}"], "server": prov_tag, "strategy": "ipv4_only"})
         # Never bind rs-smartdns to dns-doh; use dns-smartdns or fall back to VPN DNS + vpn-select route.
         if smartdns_server_tag:
             dns_rules.append({"rule_set": ["rs-smartdns"], "server": smartdns_server_tag, "strategy": "ipv4_only"})
@@ -2671,6 +2762,10 @@ def generate_singbox_config(
     else:
         if vpn_dns_domains and vpn_dns_tag != "dns-local":
             dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": vpn_dns_domains, "server": vpn_dns_tag}))
+        for prov_id, prov_tag in smartdns_provider_tags.items():
+            prov_doms = smartdns_provider_domains.get(prov_id) or []
+            if prov_doms:
+                dns_rules.append({"domain_suffix": prov_doms, "server": prov_tag, "strategy": "ipv4_only"})
         if effective_smartdns_hosts:
             if smartdns_server_tag:
                 dns_rules.append(
@@ -2714,7 +2809,11 @@ def generate_singbox_config(
             dns_rules.append({"domain_suffix": sorted(set(fallback_per_dns_domains)), "server": "dns-doh"})
         dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
     else:
-        smart_inline_set = set(effective_smartdns_hosts) | set(dead_smartdns_per_dns_domains)
+        smart_inline_set = (
+            set(effective_smartdns_hosts)
+            | set(dead_smartdns_per_dns_domains)
+            | {h for pid in smartdns_provider_tags for h in smartdns_provider_domains.get(pid, ())}
+        )
         non_vpn_doh = [
             d
             for d in doh_domains
@@ -2902,6 +3001,7 @@ def generate_singbox_config(
 
     quarantined = set(quarantined_tags or ())
     hard_blocked = set(hard_blocked_tags or ())
+    geo_ru_tainted = set(geo_ru_tainted_tags or ())
     eligible_entries = [e for e in node_entries if e.enabled and not e.is_placeholder]
     active_entries = [
         e for e in eligible_entries if e.tag not in quarantined and e.tag not in hard_blocked
@@ -2921,12 +3021,13 @@ def generate_singbox_config(
 
         ut_group_tags: list[str] = []
         for (sub_id, region), g_tags in grouped_ut.items():
+            clean_g_tags = [t for t in g_tags if t not in geo_ru_tainted] or g_tags
             ut_tag = _unique_tag(f"ut-{sub_id}-{region}", used_tags)
             outbounds.append(
                 {
                     "type": "urltest",
                     "tag": ut_tag,
-                    "outbounds": g_tags,
+                    "outbounds": clean_g_tags,
                     "url": "https://www.gstatic.com/generate_204",
                     "interval": "1m",
                     "tolerance": 100,
@@ -2936,11 +3037,19 @@ def generate_singbox_config(
             )
             ut_group_tags.append(ut_tag)
 
-        non_ru_node_tags = [e.tag for e in active_entries if e.region != "ru"]
+        non_ru_by_tag_active = [e.tag for e in active_entries if e.region != "ru"]
+        non_ru_node_tags = [t for t in non_ru_by_tag_active if t not in geo_ru_tainted]
+        if not non_ru_node_tags and non_ru_by_tag_active:
+            _log.warning("All active non-RU-by-tag VPN nodes are Google-GeoIP tainted as RU; falling back to all active non-RU-by-tag nodes for vpn-auto.")
+            non_ru_node_tags = non_ru_by_tag_active
         if not non_ru_node_tags:
-            non_ru_node_tags = [
+            eligible_non_ru = [
                 e.tag for e in eligible_entries if e.region != "ru" and e.tag not in hard_blocked
             ]
+            non_ru_node_tags = [t for t in eligible_non_ru if t not in geo_ru_tainted]
+            if not non_ru_node_tags and eligible_non_ru:
+                _log.warning("All eligible non-RU-by-tag VPN nodes are Google-GeoIP tainted as RU; falling back to eligible non-RU-by-tag nodes for vpn-auto.")
+                non_ru_node_tags = eligible_non_ru
         if non_ru_node_tags:
             outbounds.append(
                 {
@@ -3156,6 +3265,7 @@ def generate_singbox_config(
         rs_tags = [
             "rs-doh",
             "rs-smartdns",
+            *(f"rs-smartdns-{pid}" for pid in smartdns_provider_tags),
             "rs-vpn",
             "rs-quic-reject",
             "rs-bundles-vpn",

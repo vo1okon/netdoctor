@@ -84,13 +84,19 @@ class RuleSetServer:
         """Update in-memory rule_set documents and return {tag: etag}."""
         etags: dict[str, str] = {}
         with self._lock:
+            seen_tags: set[str] = set()
             for tag, rules in rulesets.items():
                 clean_tag = str(tag or "").strip().removesuffix(".json")
                 if not clean_tag:
                     continue
+                seen_tags.add(clean_tag)
                 body, etag = _encode_ruleset_payload(list(rules or []))
                 self._rulesets[clean_tag] = (body, etag)
                 etags[clean_tag] = etag
+            for existing_tag in list(self._rulesets):
+                if existing_tag.startswith("rs-smartdns-") and existing_tag not in seen_tags:
+                    body, etag = _encode_ruleset_payload([])
+                    self._rulesets[existing_tag] = (body, etag)
         return etags
 
     def get_ruleset_bytes(self, tag: str) -> tuple[bytes, str] | None:

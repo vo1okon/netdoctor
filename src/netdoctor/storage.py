@@ -25,7 +25,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 10
+CURRENT_DB_VERSION = 11
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -350,6 +350,9 @@ class Storage:
                         protocol_ok INTEGER NOT NULL DEFAULT 1,
                         egress_ip TEXT DEFAULT '',
                         egress_country TEXT DEFAULT '',
+                        effective_geo TEXT NOT NULL DEFAULT '',
+                        geo_ru_tainted INTEGER NOT NULL DEFAULT 0,
+                        geo_checked_at TEXT NOT NULL DEFAULT '',
                         target_caps_json TEXT DEFAULT '{}',
                         last_error TEXT DEFAULT '',
                         last_checked_at TEXT NOT NULL DEFAULT ''
@@ -572,6 +575,22 @@ class Storage:
                     self.conn.execute("PRAGMA user_version = 10")
                 ver = 10
 
+            if ver < 11:
+                vnh_cols_v11 = {
+                    str(r["name"])
+                    for r in self.conn.execute("PRAGMA table_info(vpn_node_health)").fetchall()
+                }
+                with self.conn:
+                    if vnh_cols_v11:
+                        if "effective_geo" not in vnh_cols_v11:
+                            self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN effective_geo TEXT NOT NULL DEFAULT ''")
+                        if "geo_ru_tainted" not in vnh_cols_v11:
+                            self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_ru_tainted INTEGER NOT NULL DEFAULT 0")
+                        if "geo_checked_at" not in vnh_cols_v11:
+                            self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_checked_at TEXT NOT NULL DEFAULT ''")
+                    self.conn.execute("PRAGMA user_version = 11")
+                ver = 11
+
             sub_cols = {
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(subscriptions)").fetchall()
@@ -606,6 +625,18 @@ class Storage:
             if dec_cols and "probe_host" not in dec_cols:
                 with self.conn:
                     self.conn.execute("ALTER TABLE decisions ADD COLUMN probe_host TEXT NOT NULL DEFAULT ''")
+            vnh_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(vpn_node_health)").fetchall()
+            }
+            if vnh_cols:
+                with self.conn:
+                    if "effective_geo" not in vnh_cols:
+                        self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN effective_geo TEXT NOT NULL DEFAULT ''")
+                    if "geo_ru_tainted" not in vnh_cols:
+                        self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_ru_tainted INTEGER NOT NULL DEFAULT 0")
+                    if "geo_checked_at" not in vnh_cols:
+                        self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_checked_at TEXT NOT NULL DEFAULT ''")
 
     def upsert_network(self, net: NetworkFingerprint) -> str:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -1026,6 +1057,9 @@ class Storage:
                     consecutive_fails = 0,
                     quarantined_until = '',
                     protocol_ok = 1,
+                    effective_geo = '',
+                    geo_ru_tainted = 0,
+                    geo_checked_at = '',
                     last_error = ''
                 WHERE node_tag IN ({placeholders})
                 """,
@@ -1126,7 +1160,13 @@ class Storage:
         ewma_rtt_ms = float(ewma_raw) if ewma_raw is not None else None
         protocol_ok = 1 if record.get("protocol_ok", True) else 0
         egress_ip = str(record.get("egress_ip") or "")
-        egress_country = str(record.get("egress_country") or "")
+        effective_geo = str(record.get("effective_geo") or record.get("egress_country") or "").strip().upper()
+        egress_country = str(record.get("egress_country") or effective_geo).strip().upper()
+        if "geo_ru_tainted" in record:
+            geo_ru_tainted = 1 if record.get("geo_ru_tainted") else 0
+        else:
+            geo_ru_tainted = 1 if effective_geo == "RU" else 0
+        geo_checked_at = str(record.get("geo_checked_at") or "")
         if "target_caps_json" in record and isinstance(record["target_caps_json"], str):
             target_caps_json = record["target_caps_json"]
         elif isinstance(record.get("target_caps"), dict):
@@ -1146,10 +1186,10 @@ class Storage:
                 """
                 INSERT INTO vpn_node_health (
                     node_tag, subscription_id, cb_state, consecutive_fails, quarantined_until,
-                    ewma_rtt_ms, protocol_ok, egress_ip, egress_country, target_caps_json,
-                    last_error, last_checked_at
+                    ewma_rtt_ms, protocol_ok, egress_ip, egress_country, effective_geo,
+                    geo_ru_tainted, geo_checked_at, target_caps_json, last_error, last_checked_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(node_tag) DO UPDATE SET
                     subscription_id = excluded.subscription_id,
                     cb_state = excluded.cb_state,
@@ -1159,6 +1199,9 @@ class Storage:
                     protocol_ok = excluded.protocol_ok,
                     egress_ip = excluded.egress_ip,
                     egress_country = excluded.egress_country,
+                    effective_geo = excluded.effective_geo,
+                    geo_ru_tainted = excluded.geo_ru_tainted,
+                    geo_checked_at = excluded.geo_checked_at,
                     target_caps_json = excluded.target_caps_json,
                     last_error = excluded.last_error,
                     last_checked_at = excluded.last_checked_at
@@ -1173,6 +1216,9 @@ class Storage:
                     protocol_ok,
                     egress_ip,
                     egress_country,
+                    effective_geo,
+                    geo_ru_tainted,
+                    geo_checked_at,
                     target_caps_json,
                     last_error,
                     last_checked_at,
@@ -1192,6 +1238,7 @@ class Storage:
             except (json.JSONDecodeError, TypeError):
                 parsed_caps = {}
             tag = str(r["node_tag"])
+            eff_geo = str(r["effective_geo"] or r["egress_country"] or "").strip().upper()
             out[tag] = {
                 "node_tag": tag,
                 "subscription_id": str(r["subscription_id"] or "default"),
@@ -1201,7 +1248,10 @@ class Storage:
                 "ewma_rtt_ms": r["ewma_rtt_ms"],
                 "protocol_ok": bool(r["protocol_ok"]),
                 "egress_ip": str(r["egress_ip"] or ""),
-                "egress_country": str(r["egress_country"] or ""),
+                "egress_country": str(r["egress_country"] or eff_geo),
+                "effective_geo": eff_geo,
+                "geo_ru_tainted": bool(r["geo_ru_tainted"]) or eff_geo == "RU",
+                "geo_checked_at": str(r["geo_checked_at"] or ""),
                 "target_caps_json": raw_caps,
                 "target_caps": parsed_caps,
                 "last_error": str(r["last_error"] or ""),

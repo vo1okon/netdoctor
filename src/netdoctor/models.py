@@ -76,6 +76,7 @@ class StallProbeResult(BaseModel):
     location: str | None = None
     content_length: int | None = None
     eof_clean: bool = False
+    cf_challenge: bool = False
 
 
 class QuicProbeResult(BaseModel):

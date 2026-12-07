@@ -131,6 +131,19 @@ def silence_proactor_connection_reset(loop: asyncio.AbstractEventLoop | None = N
     active_loop.set_exception_handler(_handler)
 
 
+def ips_overlap_or_same_subnet24(ips_a: Sequence[str] | set[str], ips_b: Sequence[str] | set[str]) -> bool:
+    """Return True if two IP collections share any exact IP or IPv4 /24 prefix."""
+    set_a = {str(ip).strip() for ip in (ips_a or ()) if str(ip).strip()}
+    set_b = {str(ip).strip() for ip in (ips_b or ()) if str(ip).strip()}
+    if not set_a or not set_b:
+        return False
+    if not set_a.isdisjoint(set_b):
+        return True
+    p24_a = {".".join(ip.split(".")[:3]) for ip in set_a if ip.count(".") == 3}
+    p24_b = {".".join(ip.split(".")[:3]) for ip in set_b if ip.count(".") == 3}
+    return bool(p24_a and p24_b and not p24_a.isdisjoint(p24_b))
+
+
 def is_stub_ip(ip_str: str) -> bool:
     if ip_str in KNOWN_STUB_IPS:
         return True
@@ -883,10 +896,12 @@ _GEO_BLOCK_LOCATION_MARKERS: tuple[str, ...] = (
 
 
 def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
-    """Extract HTTP status, Content-Length, Location, ISP block, and geo-block signals from response head."""
+    """Extract HTTP status, Content-Length, Location, ISP block, geo-block, and CF challenge signals."""
     http_status: int | None = None
     content_length: int | None = None
     location: str | None = None
+    server_hdr = ""
+    cf_mitigated = ""
     header_len = 0
     body_bytes = b""
     if raw_head:
@@ -915,6 +930,10 @@ def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
                 content_length = int(vs)
             elif kl == "location":
                 location = vs
+            elif kl == "server":
+                server_hdr = vs.lower()
+            elif kl == "cf-mitigated":
+                cf_mitigated = vs.lower()
 
     loc_low = (location or "").lower()
     body_low = body_bytes.decode("utf-8", errors="ignore").lower()
@@ -927,6 +946,12 @@ def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
         or any(m in body_low for m in _GEO_BLOCK_BODY_MARKERS)
         or ("access denied" in body_low and ("country" in body_low or "region" in body_low))
     )
+    cf_challenge = (
+        http_status == 403
+        and not geo_block
+        and not isp_block
+        and (bool(cf_mitigated) or "cloudflare" in server_hdr or "just a moment" in body_low)
+    )
     return {
         "http_status": http_status,
         "content_length": content_length,
@@ -934,6 +959,7 @@ def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
         "header_len": header_len,
         "isp_block": isp_block,
         "geo_block": geo_block,
+        "cf_challenge": cf_challenge,
     }
 
 
@@ -1013,6 +1039,7 @@ async def probe_stall(
         header_len = int(meta["header_len"] or 0)
         isp_block = bool(meta["isp_block"])
         geo_block = bool(meta["geo_block"])
+        cf_challenge = bool(meta.get("cf_challenge", False))
 
         if isp_block:
             return StallProbeResult(
@@ -1024,6 +1051,7 @@ async def probe_stall(
                 location=location,
                 content_length=content_length,
                 eof_clean=eof_clean,
+                cf_challenge=cf_challenge,
             )
 
         body_received = max(0, total_read - header_len) if header_len > 0 else 0
@@ -1046,6 +1074,7 @@ async def probe_stall(
                     location=location,
                     content_length=content_length,
                     eof_clean=eof_clean,
+                    cf_challenge=cf_challenge,
                 )
             return StallProbeResult(
                 result="ok",
@@ -1056,6 +1085,7 @@ async def probe_stall(
                 location=location,
                 content_length=content_length,
                 eof_clean=eof_clean,
+                cf_challenge=cf_challenge,
             )
 
         if total_read < expected_min_bytes:
@@ -1067,6 +1097,7 @@ async def probe_stall(
                 location=location,
                 content_length=content_length,
                 eof_clean=eof_clean,
+                cf_challenge=cf_challenge,
             )
         if min_kbps > 0 and kbps < min_kbps:
             return StallProbeResult(
@@ -1078,6 +1109,7 @@ async def probe_stall(
                 location=location,
                 content_length=content_length,
                 eof_clean=eof_clean,
+                cf_challenge=cf_challenge,
             )
         return StallProbeResult(
             result="ok",
@@ -1088,6 +1120,7 @@ async def probe_stall(
             location=location,
             content_length=content_length,
             eof_clean=eof_clean,
+            cf_challenge=cf_challenge,
         )
     except asyncio.TimeoutError:
         meta = _parse_http_head_meta(bytes(raw_head))
@@ -1099,6 +1132,7 @@ async def probe_stall(
             isp_block_detected=bool(meta["isp_block"]),
             location=meta["location"],
             content_length=meta["content_length"],
+            cf_challenge=bool(meta.get("cf_challenge", False)),
         )
     except (ConnectionResetError, ssl.SSLError, OSError):
         return StallProbeResult(result="reset", bytes_read=total_read)

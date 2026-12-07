@@ -61,7 +61,7 @@ def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.Monke
 
     orch = orch_mod.DnsLayerOrchestrator()
 
-    # Reject direct Cloudflare egress IPs even if TCP/TLS succeed
+    # Reject IPs overlapping or in same /24 as real DoH baseline even if TCP/TLS succeed
     monkeypatch.setattr(
         orch_mod,
         "probe_dns",
@@ -79,7 +79,7 @@ def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.Monke
         lambda *a, **kw: asyncio.sleep(0, result=StallProbeResult(result="ok", bytes_read=4096, http_status=200)),
     )
     res_cf = asyncio.run(
-        orch.probe_dns_server_for_domain("chatgpt.com", catalog["comss_dns"], baseline_ips={"172.64.155.209"})
+        orch.probe_dns_server_for_domain("chatgpt.com", catalog["comss_dns"], baseline_ips={"8.6.112.5"})
     )
     assert res_cf["ok"] is False
     assert res_cf["proxy_valid"] is False
@@ -161,8 +161,8 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
 
     sb1 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     srvs1 = {s["tag"]: s for s in sb1["dns"]["servers"]}
-    assert srvs1["dns-smartdns"]["server"] == "179.254.166.171"
-    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("server") == "dns-smartdns" for r in sb1["dns"]["rules"])
+    assert srvs1["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
+    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("server") == "dns-smartdns-malw_link" for r in sb1["dns"]["rules"])
 
     # Phase 2: ALL SmartDNS fail -> dns-smartdns removed, rs-smartdns routes via dns-vpn + vpn-select
     async def probe_all_dead(domain: str, srv: dict[str, Any]) -> dict[str, Any]:
@@ -211,7 +211,7 @@ def test_db_migration_v8_normalizes_legacy_smartdns_decisions(tmp_path: Path) ->
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 10
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 11
         decs = {d.domain: d for d in st2.get_decisions(nk)}
         assert decs["chatgpt.com"].strategy_id == "smartdns"
         assert decs["chatgpt.com"].fallback_strategies == []
@@ -283,32 +283,39 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     orch = orch_mod.DnsLayerOrchestrator()
 
     async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
-        if "cloudflare-dns.com" in doh_url and "security." in doh_url:
-            return True, 12.0
+        # Even if filtered cf_security responds faster, auto-selection must skip filtered servers and pick unfiltered DoH.
+        if "security.cloudflare-dns.com" in doh_url:
+            return True, 5.0
+        if "doh.dns.sb" in doh_url:
+            return True, 18.0
         return False, None
 
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
     chosen = asyncio.run(orch.select_live_doh_server(preferred=None, timeout=2.0))
-    assert chosen["id"] == "cf_security"
-    assert chosen["ip"] == "1.1.1.2"
+    assert chosen["id"] == "dnssb"
+    assert chosen["ip"] == "185.222.222.222"
     assert chosen["alive"] is True
 
-    # Calibrated live base_dns (e.g. yandex_safe) must win over cf_security/cloudflare even if both are alive
+    # Auto mode must also reject filtered base_dns (e.g. yandex_safe), while manual mode (allow_filtered_preferred=True) permits it.
     async def fake_probe_both_alive(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
-        if "yandex.net" in doh_url:
-            return True, 35.0
-        if "cloudflare-dns.com" in doh_url:
-            return True, 12.0
+        if "safe.dot.dns.yandex.net" in doh_url:
+            return True, 8.0
+        if "doh.dns.sb" in doh_url:
+            return True, 18.0
         return False, None
 
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_both_alive)
-    yandex_base = next(s for s in orch.get_all_dns_servers() if s["id"] == "yandex_safe")
-    chosen_base = asyncio.run(orch.select_live_doh_server(preferred=None, base_dns=yandex_base, timeout=2.0))
-    assert chosen_base["id"] == "yandex_safe"
-    assert chosen_base["alive"] is True
+    yandex_safe = next(s for s in orch.get_all_dns_servers() if s["id"] == "yandex_safe")
+    chosen_auto = asyncio.run(orch.select_live_doh_server(preferred=yandex_safe, base_dns=yandex_safe, timeout=2.0))
+    assert chosen_auto["id"] == "dnssb"
+    chosen_manual = asyncio.run(
+        orch.select_live_doh_server(preferred=yandex_safe, base_dns=yandex_safe, timeout=2.0, allow_filtered_preferred=True)
+    )
+    assert chosen_manual["id"] == "yandex_safe"
+    assert chosen_manual["alive"] is True
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
 
-    # Engine with poisoned active_dns_id='bezmezhau' replaces it with live DoH and enables independent_cache
+    # Engine with poisoned active_dns_id='bezmezhau' replaces it with clean unfiltered live DoH and enables independent_cache
     db_path = tmp_path / "doh_heal.db"
     nk = _seed_hybrid_db(db_path, with_vpn=True)
     st = Storage(db_path)
@@ -334,7 +341,7 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     assert sb_cfg["dns"].get("independent_cache") is True
     assert sb_cfg["dns"]["servers"][0]["tag"] == "dns-doh"
-    assert sb_cfg["dns"]["servers"][0]["server"] == "1.1.1.2"
+    assert sb_cfg["dns"]["servers"][0]["server"] == "185.222.222.222"
 
     # dns-smartdns / rs-smartdns rule must precede ordinary per-domain dns-google rule
     dns_rules = sb_cfg["dns"]["rules"]

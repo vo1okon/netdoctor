@@ -1420,7 +1420,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
         s["tag"] == "dns-vpn" and s["server"] == "9.9.9.9" and s.get("detour") == "vpn-select"
         for s in sb_cfg["dns"]["servers"]
     )
-    assert not any(s.get("server") == "1.1.1.1" for s in sb_cfg["dns"]["servers"])
+    assert any(s["tag"] == "dns-doh" and s.get("server") != "141.133.184.24" for s in sb_cfg["dns"]["servers"])
     assert {"process_name": ["RainbowSix.exe", "upc.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
 
     # When base_dns is None and VPN is present, VPN DNS falls back to tunneled dns-vpn (detour: vpn-select)
@@ -1435,7 +1435,8 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     )
     dns_vpn_srv = next(s for s in sb_fallback_dns["dns"]["servers"] if s["tag"] == "dns-vpn")
     assert dns_vpn_srv["detour"] == "vpn-select"
-    assert not any(s.get("server") == "1.1.1.1" for s in sb_fallback_dns["dns"]["servers"])
+    assert dns_vpn_srv["server"] == "9.9.9.9"
+    assert not any(s.get("server") == "141.133.184.24" for s in sb_fallback_dns["dns"]["servers"])
     assert {"process_name": ["AnyGame.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_fallback_dns["dns"]["rules"]
 
     rules = sb_cfg["route"]["rules"]
@@ -1654,6 +1655,7 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
     assert "comss_dns" not in probed_ids
     assert "adguard_family" not in probed_ids
     assert "yandex_family" not in probed_ids
+    assert "quad9" not in probed_ids
     assert roll["selected"] is not None and roll["selected"]["id"] == "dnssb"
 
     # Soft bias must NEVER push a 550ms server ahead of a fast 40ms working server when clean servers fail
@@ -1676,6 +1678,11 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
         logs_dir=tmp_path / "logs",
     )
     monkeypatch.setattr(backend.orchestrator.dns, "roll_base_dns", lambda *_a, **_kw: asyncio.sleep(0, result=roll))
+    monkeypatch.setattr(
+        backend.orchestrator.dns,
+        "select_live_doh_server",
+        lambda *_a, **_kw: asyncio.sleep(0, result=dict(roll["selected"])),
+    )
     monkeypatch.setattr(backend, "flush_windows_dns_cache", lambda: {"ok": True, "output": "ok"})
     res = backend.roll_base_dns_sync()
     assert res["ok"] is True
@@ -1683,7 +1690,7 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
     assert res["selected"]["id"] == "dnssb"
     assert backend._cached_dns_pings["dnssb"]["ping_ms"] == 50.0
     assert backend._cached_dns_pings["libredns"]["ping_ms"] == 550.0
-    assert backend._cached_dns_pings["quad9"]["alive"] is False
+    assert backend._cached_dns_pings["gcore"]["alive"] is False
     snap = backend.get_status_snapshot()
     assert snap["active_dns_id"] == "comss_dns"
     assert snap["base_dns_id"] == "dnssb"

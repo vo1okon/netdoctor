@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import ipaddress
+import logging
 import os
 import re
 import socket
@@ -64,6 +65,7 @@ from netdoctor.probes import (
     detect_bypass_active,
     detect_network_fingerprint,
     detect_physical_egress_iface,
+    ips_overlap_or_same_subnet24,
     is_stub_ip,
     probe_dns,
     probe_domain_connectivity,
@@ -87,7 +89,15 @@ from netdoctor.selector import (
 _ORIG_LIVE_WINWS2_EVAL = live_winws2_strategy_evaluator
 from netdoctor.storage import Storage, normalize_domain_etld1, resolve_probe_host
 from netdoctor.supervisor import _is_admin
-from netdoctor.vpn import infer_node_region, is_auto_select_node, is_placeholder_node
+from netdoctor.vpn import (
+    infer_node_region,
+    is_auto_select_node,
+    is_geo_ru_tainted,
+    is_placeholder_node,
+    probe_google_geo_via_proxy,
+)
+
+_log = logging.getLogger(__name__)
 
 _LOCAL_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -767,7 +777,11 @@ def _dns(
     doh_url: str = "",
     *,
     doh_broken: bool = False,
+    role: str | None = None,
+    filtered: bool | None = None,
 ) -> dict[str, Any]:
+    eff_role = role if role is not None else ("smartdns" if category == "ai_bypass" else "standard")
+    eff_filtered = bool(filtered) if filtered is not None else (category == "security")
     return {
         "id": dns_id,
         "name": name,
@@ -778,49 +792,70 @@ def _dns(
         "doh_url": doh_url,
         "builtin": True,
         "doh_broken": doh_broken,
+        "role": eff_role,
+        "filtered": eff_filtered,
     }
+
+
+def is_smartdns_server(srv: dict[str, Any] | None) -> bool:
+    """Return True if DNS catalog entry has role 'smartdns' (or legacy category 'ai_bypass')."""
+    if not isinstance(srv, dict):
+        return False
+    role = str(srv.get("role") or "").strip().lower()
+    if role:
+        return role == "smartdns"
+    return str(srv.get("category") or "").strip().lower() == "ai_bypass"
+
+
+def is_filtered_dns_server(srv: dict[str, Any] | None) -> bool:
+    """Return True if DNS catalog entry applies content/malware/ad filtering."""
+    if not isinstance(srv, dict):
+        return False
+    if "filtered" in srv:
+        return bool(srv["filtered"])
+    return str(srv.get("category") or "").strip().lower() == "security"
 
 
 BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
     # Популярные (3)
-    _dns("cloudflare", "Cloudflare", "1.1.1.1", "Быстрый и приватный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://1.1.1.1/dns-query"),
-    _dns("google", "Google DNS", "8.8.8.8", "Надёжный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://8.8.8.8/dns-query"),
-    _dns("yandex", "Яндекс DNS", "77.88.8.8", "Российский, быстрый", "popular", ["IPv6", "DoH"], "https://common.dot.dns.yandex.net/dns-query"),
-    # Безопасные (10)
-    _dns("quad9", "Quad9", "9.9.9.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query"),
-    _dns("adguard", "AdGuard", "94.140.14.14", "Без рекламы", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://dns.adguard-dns.com/dns-query"),
-    _dns("adguard_family", "AdGuard Семейный", "94.140.14.15", "Без рекламы и 18+", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://family.adguard-dns.com/dns-query"),
-    _dns("opendns", "OpenDNS", "208.67.222.222", "Фильтрация", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://doh.opendns.com/dns-query"),
-    _dns("yandex_safe", "Яндекс Безопасный", "77.88.8.88", "Антивирус, российский", "security", ["IPv6", "DoH"], "https://safe.dot.dns.yandex.net/dns-query"),
-    _dns("yandex_family", "Яндекс Семейный", "77.88.8.7", "Без 18+, российский", "security", ["IPv6", "DoH"], "https://family.dot.dns.yandex.net/dns-query"),
-    _dns("bizone", "BI.ZONE", "185.191.32.7", "Антивирус, российский", "security", ["IPv6"], ""),
-    _dns("dns4eu_protective", "DNS4EU Защитный", "86.54.11.1", "Антивирус, Евросоюз", "security", ["DNSSEC", "IPv6", "DoH"], "https://protective.joindns4.eu/dns-query"),
-    _dns("cleanbrowsing", "CleanBrowsing", "185.228.168.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://doh.cleanbrowsing.org/doh/security-filter/"),
-    _dns("controld_adblock", "Control D Без рекламы", "76.76.2.2", "Без рекламы и слежки", "security", ["IPv6", "DoH"], "https://freedns.controld.com/p2"),
-    _dns("cf_security", "Cloudflare Security", "1.1.1.2", "Защита от вредоносных сайтов", "security", ["DNSSEC", "IPv6", "DoH"], "https://security.cloudflare-dns.com/dns-query"),
-    _dns("nextdns", "NextDNS", "45.90.28.0", "Настраиваемая защита и DoH", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.nextdns.io"),
+    _dns("cloudflare", "Cloudflare", "1.1.1.1", "Быстрый и приватный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://1.1.1.1/dns-query", role="standard", filtered=False),
+    _dns("google", "Google DNS", "8.8.8.8", "Надёжный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://8.8.8.8/dns-query", role="standard", filtered=False),
+    _dns("yandex", "Яндекс DNS", "77.88.8.8", "Российский, быстрый", "popular", ["IPv6", "DoH"], "https://common.dot.dns.yandex.net/dns-query", role="standard", filtered=False),
+    # Безопасные (12) — фильтрующие резолверы (исключаются из автовыбора dns-doh)
+    _dns("quad9", "Quad9", "9.9.9.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query", role="standard", filtered=True),
+    _dns("adguard", "AdGuard", "94.140.14.14", "Без рекламы", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://dns.adguard-dns.com/dns-query", role="standard", filtered=True),
+    _dns("adguard_family", "AdGuard Семейный", "94.140.14.15", "Без рекламы и 18+", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://family.adguard-dns.com/dns-query", role="standard", filtered=True),
+    _dns("opendns", "OpenDNS", "208.67.222.222", "Фильтрация", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://doh.opendns.com/dns-query", role="standard", filtered=True),
+    _dns("yandex_safe", "Яндекс Безопасный", "77.88.8.88", "Антивирус, российский", "security", ["IPv6", "DoH"], "https://safe.dot.dns.yandex.net/dns-query", role="standard", filtered=True),
+    _dns("yandex_family", "Яндекс Семейный", "77.88.8.7", "Без 18+, российский", "security", ["IPv6", "DoH"], "https://family.dot.dns.yandex.net/dns-query", role="standard", filtered=True),
+    _dns("bizone", "BI.ZONE", "185.191.32.7", "Антивирус, российский", "security", ["IPv6"], "", role="standard", filtered=True),
+    _dns("dns4eu_protective", "DNS4EU Защитный", "86.54.11.1", "Антивирус, Евросоюз", "security", ["DNSSEC", "IPv6", "DoH"], "https://protective.joindns4.eu/dns-query", role="standard", filtered=True),
+    _dns("cleanbrowsing", "CleanBrowsing", "185.228.168.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://doh.cleanbrowsing.org/doh/security-filter/", role="standard", filtered=True),
+    _dns("controld_adblock", "Control D Без рекламы", "76.76.2.2", "Без рекламы и слежки", "security", ["IPv6", "DoH"], "https://freedns.controld.com/p2", role="standard", filtered=True),
+    _dns("cf_security", "Cloudflare Security", "1.1.1.2", "Защита от вредоносных сайтов", "security", ["DNSSEC", "IPv6", "DoH"], "https://security.cloudflare-dns.com/dns-query", role="standard", filtered=True),
+    _dns("nextdns", "NextDNS", "45.90.28.0", "Настраиваемая защита и DoH", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.nextdns.io", role="standard", filtered=True),
     # Малоизвестные (16) — реже попадают под блокировки
-    _dns("dnssb", "Dns.SB", "185.222.222.222", "Без цензуры", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://doh.dns.sb/dns-query"),
-    _dns("dnsdoh_art", "dnsdoh.art", "194.180.189.33", "Без рекламы и записи", "uncommon", ["DNSSEC", "DoH"], "https://dnsdoh.art/dns-query"),
-    _dns("controld_free", "Control D", "76.76.2.0", "Без фильтров и записи", "uncommon", ["IPv6", "DoH"], "https://freedns.controld.com/p0"),
-    _dns("dns4eu", "DNS4EU", "86.54.11.100", "Без фильтров, Евросоюз", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://unfiltered.joindns4.eu/dns-query"),
-    _dns("gcore", "Gcore", "95.85.95.85", "Быстрый, без записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://dns.gcorelabs.com/dns-query"),
-    _dns("dnswatch", "DNS.Watch", "84.200.69.80", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6"], ""),
-    _dns("ultradns", "UltraDNS", "64.6.64.6", "Надёжный, без фильтров", "uncommon", ["DNSSEC", "IPv6"], ""),
-    _dns("cznic", "CZ.NIC", "193.17.47.1", "Без фильтров, Чехия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://odvr.nic.cz/doh"),
-    _dns("cira", "CIRA Canadian Shield", "149.112.121.10", "Без фильтров, Канада", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://private.canadianshield.cira.ca/dns-query"),
-    _dns("freifunk_munich", "Freifunk München", "5.1.66.255", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://doh.ffmuc.net/dns-query"),
-    _dns("stormycloud", "StormyCloud", "23.128.248.2", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6"], ""),
-    _dns("dnsforge", "dnsforge.de", "176.9.93.198", "Без рекламы и записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://dnsforge.de/dns-query"),
-    _dns("surfshark_dns", "Surfshark DNS", "194.169.169.169", "Без записи запросов", "uncommon", ["DNSSEC", "IPv6"], ""),
-    _dns("wikimedia_dns", "Wikimedia DNS", "185.71.138.138", "Без фильтров, Википедия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://wikimedia-dns.org/dns-query"),
-    _dns("rethinkdns", "RethinkDNS", "104.21.83.62", "Без цензуры, быстрый DoH", "uncommon", ["DNSSEC", "DoH"], "https://sky.rethinkdns.com/dns-query"),
-    _dns("libredns", "LibreDNS", "116.202.176.26", "Без цензуры и логов, Греция", "uncommon", ["DNSSEC", "DoH"], "https://doh.libredns.gr/dns-query"),
-    # Для ИИ (4) — живые SmartDNS-серверы сообщества
-    _dns("comss_dns", "Comss DNS", "91.107.124.176", "Нейросети и сайты, без рекламы", "ai_bypass", ["DoH"], "https://dns.comss.one/dns-query"),
-    _dns("malw_link", "Malw.link", "179.254.166.171", "SmartDNS прокси для ИИ и сайтов", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query"),
-    _dns("malw_link_2", "Malw.link (резерв)", "164.5.224.81", "Резервный DoH/SmartDNS узел Malw.link", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query"),
-    _dns("geohide_eu", "GeoHide EU", "5.175.161.3", "SmartDNS прокси EU (UDP/53)", "ai_bypass", ["SmartDNS"], ""),
+    _dns("dnssb", "Dns.SB", "185.222.222.222", "Без цензуры", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://doh.dns.sb/dns-query", role="standard", filtered=False),
+    _dns("dnsdoh_art", "dnsdoh.art", "194.180.189.33", "Без рекламы и записи", "uncommon", ["DNSSEC", "DoH"], "https://dnsdoh.art/dns-query", role="standard", filtered=True),
+    _dns("controld_free", "Control D", "76.76.2.0", "Без фильтров и записи", "uncommon", ["IPv6", "DoH"], "https://freedns.controld.com/p0", role="standard", filtered=False),
+    _dns("dns4eu", "DNS4EU", "86.54.11.100", "Без фильтров, Евросоюз", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://unfiltered.joindns4.eu/dns-query", role="standard", filtered=False),
+    _dns("gcore", "Gcore", "95.85.95.85", "Быстрый, без записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://dns.gcorelabs.com/dns-query", role="standard", filtered=False),
+    _dns("dnswatch", "DNS.Watch", "84.200.69.80", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
+    _dns("ultradns", "UltraDNS", "64.6.64.6", "Надёжный, без фильтров", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
+    _dns("cznic", "CZ.NIC", "193.17.47.1", "Без фильтров, Чехия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://odvr.nic.cz/doh", role="standard", filtered=False),
+    _dns("cira", "CIRA Canadian Shield", "149.112.121.10", "Без фильтров, Канада", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://private.canadianshield.cira.ca/dns-query", role="standard", filtered=False),
+    _dns("freifunk_munich", "Freifunk München", "5.1.66.255", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://doh.ffmuc.net/dns-query", role="standard", filtered=False),
+    _dns("stormycloud", "StormyCloud", "23.128.248.2", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
+    _dns("dnsforge", "dnsforge.de", "176.9.93.198", "Без рекламы и записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://dnsforge.de/dns-query", role="standard", filtered=True),
+    _dns("surfshark_dns", "Surfshark DNS", "194.169.169.169", "Без записи запросов", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
+    _dns("wikimedia_dns", "Wikimedia DNS", "185.71.138.138", "Без фильтров, Википедия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://wikimedia-dns.org/dns-query", role="standard", filtered=False),
+    _dns("rethinkdns", "RethinkDNS", "104.21.83.62", "Без цензуры, быстрый DoH", "uncommon", ["DNSSEC", "DoH"], "https://sky.rethinkdns.com/dns-query", role="standard", filtered=False),
+    _dns("libredns", "LibreDNS", "116.202.176.26", "Без цензуры и логов, Греция", "uncommon", ["DNSSEC", "DoH"], "https://doh.libredns.gr/dns-query", role="standard", filtered=False),
+    # Для ИИ (4) — пул SmartDNS SNI-прокси
+    _dns("comss_dns", "Comss DNS", "91.107.124.176", "Нейросети и сайты, без рекламы", "ai_bypass", ["DoH"], "https://dns.comss.one/dns-query", role="smartdns", filtered=False),
+    _dns("malw_link", "Malw.link", "179.254.166.171", "SmartDNS прокси для ИИ и сайтов", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query", role="smartdns", filtered=False),
+    _dns("malw_link_2", "Malw.link (резерв)", "164.5.224.81", "Резервный DoH/SmartDNS узел Malw.link", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query", role="smartdns", filtered=False),
+    _dns("geohide_eu", "GeoHide EU", "5.175.161.3", "SmartDNS прокси EU (UDP/53)", "ai_bypass", ["SmartDNS"], "", role="smartdns", filtered=False),
 ]
 
 _LEGACY_SMARTDNS_IDS: frozenset[str] = frozenset(
@@ -841,27 +876,7 @@ _LEGACY_SMARTDNS_IDS: frozenset[str] = frozenset(
     }
 )
 
-_KNOWN_DIRECT_EGRESS_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
-    ipaddress.ip_network("8.6.112.0/24"),
-    ipaddress.ip_network("8.47.69.0/24"),
-    ipaddress.ip_network("104.16.0.0/12"),
-    ipaddress.ip_network("172.64.0.0/13"),
-    ipaddress.ip_network("162.158.0.0/15"),
-    ipaddress.ip_network("188.114.96.0/22"),
-    ipaddress.ip_network("142.250.0.0/15"),
-    ipaddress.ip_network("172.217.0.0/16"),
-    ipaddress.ip_network("64.233.160.0/19"),
-    ipaddress.ip_network("216.58.192.0/19"),
-)
 
-
-def _is_known_direct_egress_ip(ip_str: str) -> bool:
-    """Return True if `ip_str` belongs to standard direct CDN/cloud ranges rather than a SmartDNS proxy."""
-    try:
-        addr = ipaddress.ip_address((ip_str or "").strip())
-    except ValueError:
-        return False
-    return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _KNOWN_DIRECT_EGRESS_NETWORKS)
 
 _DNS_INFRA_EXPLICIT: tuple[str, ...] = (
     "dns.google",
@@ -1037,10 +1052,15 @@ class DnsLayerOrchestrator:
     )
 
     def get_all_dns_servers(self, storage: Storage | None = None) -> list[dict[str, Any]]:
-        """Return built-in 36 DNS servers plus user-defined custom DNS entries."""
+        """Return built-in 35 DNS servers plus user-defined custom DNS entries with role/filtered metadata."""
         servers = [dict(item) for item in BUILTIN_DNS_CATALOG]
         if storage is not None:
-            servers.extend(storage.get_custom_dns_list())
+            for item in storage.get_custom_dns_list():
+                entry = dict(item)
+                cat = str(entry.get("category") or "").strip().lower()
+                entry.setdefault("role", "smartdns" if cat == "ai_bypass" else "standard")
+                entry.setdefault("filtered", cat == "security")
+                servers.append(entry)
         return servers
 
     def get_active_dns(self, storage: Storage | None = None) -> dict[str, Any]:
@@ -1065,7 +1085,7 @@ class DnsLayerOrchestrator:
         if not base_id:
             return None
         for s in servers:
-            if s["id"] == base_id and str(s.get("category") or "").lower() != "ai_bypass":
+            if s["id"] == base_id and not is_smartdns_server(s):
                 return s
         return None
 
@@ -1145,32 +1165,38 @@ class DnsLayerOrchestrator:
         base_dns: dict[str, Any] | None = None,
         storage: Storage | None = None,
         timeout: float = 2.5,
+        allow_filtered_preferred: bool = False,
     ) -> dict[str, Any]:
-        """Validate DoH upstream with a real HTTPS DNS query and auto-failover to a working DoH server."""
+        """Validate DoH upstream with a real HTTPS DNS query and auto-failover to a clean unfiltered standard DoH server."""
         all_servers = self.get_all_dns_servers(storage)
 
-        def _is_eligible_doh(srv: dict[str, Any] | None) -> bool:
+        def _is_eligible_doh(srv: dict[str, Any] | None, *, allow_filtered: bool = False) -> bool:
             if not isinstance(srv, dict):
                 return False
-            cat = str(srv.get("category") or "").strip().lower()
             doh_url = str(srv.get("doh_url") or "").strip()
             return (
-                cat != "ai_bypass"
+                not is_smartdns_server(srv)
+                and (allow_filtered or not is_filtered_dns_server(srv))
                 and not srv.get("doh_broken")
                 and doh_url.startswith("https://")
             )
 
         ordered: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        raw_candidates: list[dict[str, Any] | None] = [
-            preferred,
-            base_dns,
-            *all_servers,
-        ]
-        for cand in raw_candidates:
-            if not _is_eligible_doh(cand):
+        if _is_eligible_doh(preferred, allow_filtered=allow_filtered_preferred):
+            assert preferred is not None
+            pid = str(preferred.get("id") or preferred.get("ip") or "")
+            seen_ids.add(pid)
+            ordered.append(dict(preferred))
+        if _is_eligible_doh(base_dns, allow_filtered=allow_filtered_preferred):
+            assert base_dns is not None
+            bid = str(base_dns.get("id") or base_dns.get("ip") or "")
+            if bid not in seen_ids:
+                seen_ids.add(bid)
+                ordered.append(dict(base_dns))
+        for cand in all_servers:
+            if not _is_eligible_doh(cand, allow_filtered=False):
                 continue
-            assert cand is not None
             cid = str(cand.get("id") or cand.get("ip") or "")
             if cid in seen_ids:
                 continue
@@ -1190,7 +1216,7 @@ class DnsLayerOrchestrator:
         async with httpx.AsyncClient(http2=True, verify=ssl_ctx, timeout=timeout, limits=limits, trust_env=False) as client:
             probed_ids: set[str] = set()
             for first_cand in (preferred, base_dns):
-                if not _is_eligible_doh(first_cand):
+                if not _is_eligible_doh(first_cand, allow_filtered=allow_filtered_preferred):
                     continue
                 assert first_cand is not None
                 fc_id = str(first_cand.get("id") or first_cand.get("ip") or "")
@@ -1231,7 +1257,11 @@ class DnsLayerOrchestrator:
                 out["ping_ms"] = win_rtt
                 return out
 
-        offline_pick = dict(preferred) if _is_eligible_doh(preferred) else dict(fallback_default)
+        offline_pick = (
+            dict(preferred)
+            if _is_eligible_doh(preferred, allow_filtered=allow_filtered_preferred)
+            else dict(fallback_default)
+        )
         offline_pick["alive"] = False
         offline_pick["ping_ms"] = None
         return offline_pick
@@ -1243,21 +1273,27 @@ class DnsLayerOrchestrator:
         timeout: float = 1.8,
         category: str | None = None,
     ) -> dict[str, Any]:
-        """Concurrently test ordinary non-SmartDNS resolvers via real DoH/DNS resolution and pick the fastest working."""
+        """Concurrently test ordinary unfiltered standard resolvers via real DoH/DNS resolution and pick the fastest."""
         all_servers = self.get_all_dns_servers(storage)
         allowed_cats = ("popular", "security", "uncommon", "custom")
         if category and category in allowed_cats:
             pool = [s for s in all_servers if s.get("category") == category and not s.get("doh_broken")]
             if not pool:
-                pool = [s for s in all_servers if s.get("category") in allowed_cats and not s.get("doh_broken")]
+                pool = [
+                    s
+                    for s in all_servers
+                    if not is_smartdns_server(s)
+                    and not is_filtered_dns_server(s)
+                    and not s.get("doh_broken")
+                ]
         else:
             pool = [
                 s
                 for s in all_servers
                 if s.get("category") in allowed_cats
+                and not is_smartdns_server(s)
+                and not is_filtered_dns_server(s)
                 and not s.get("doh_broken")
-                and not str(s.get("id") or "").endswith("_family")
-                and "18+" not in str(s.get("description") or "").lower()
             ]
         if not pool:
             raise RuntimeError("Нет доступных кандидатов обычного DNS для проверки")
@@ -1479,6 +1515,30 @@ class DnsLayerOrchestrator:
                 "proxy_valid": False,
             }
 
+        base_ips_set = {str(ip).strip() for ip in (baseline_ips or ()) if str(ip).strip()}
+        is_proxy_ip = bool(base_ips_set) and not ips_overlap_or_same_subnet24(resolved_ips, base_ips_set)
+
+        clean_dom = domain.strip().lower().strip(".")
+        is_ai_service = any(clean_dom == d or clean_dom.endswith("." + d) for d in _AI_SERVICE_DOMAINS)
+        needs_proxy_check = require_proxy_validation or is_ai_service
+        needs_https_probe = needs_proxy_check or min_https_bytes > 0
+
+        # Differential filter: if SmartDNS returned same IP or same /24 as real DoH, it does not proxy this domain.
+        if needs_proxy_check and base_ips_set and not is_proxy_ip:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "dns_id": srv["id"],
+                "name": srv["name"],
+                "ip": dns_ip,
+                "category": srv.get("category"),
+                "ok": False,
+                "doh_ok": doh_ok,
+                "resolved_ips": resolved_ips,
+                "rtt_ms": elapsed_ms,
+                "is_proxy_ip": False,
+                "proxy_valid": False,
+            }
+
         if has_https_doh and not doh_has_domain_sni and not doh_ok:
             tcp_res, doh_check = await asyncio.gather(
                 probe_tcp(resolved_ips[0], port=443, timeout=timeout),
@@ -1495,52 +1555,43 @@ class DnsLayerOrchestrator:
             )
             tls_ok = tls_status == "ok"
 
-        base_p16 = {".".join(ip.split(".")[:2]) for ip in (baseline_ips or ()) if "." in ip}
-        res_p16 = {".".join(ip.split(".")[:2]) for ip in resolved_ips if "." in ip}
-        if base_p16 and res_p16:
-            is_proxy_ip = res_p16.isdisjoint(base_p16)
-        else:
-            is_proxy_ip = bool(baseline_ips and set(resolved_ips).isdisjoint(baseline_ips))
-
-        direct_egress_hit = _is_known_direct_egress_ip(resolved_ips[0])
-        if direct_egress_hit:
-            is_proxy_ip = False
-
-        clean_dom = domain.strip().lower().strip(".")
-        is_ai_service = any(clean_dom == d or clean_dom.endswith("." + d) for d in _AI_SERVICE_DOMAINS)
-        needs_proxy_check = require_proxy_validation or is_ai_service
-        needs_https_probe = needs_proxy_check or min_https_bytes > 0
         proxy_valid = False
         if tls_ok and needs_https_probe:
-            if needs_proxy_check and (direct_egress_hit or (baseline_ips and not is_proxy_ip)):
-                tls_ok = False
-            else:
-                try:
-                    req_bytes = max(1, int(min_https_bytes))
-                    stall_res = await probe_stall(
-                        resolved_ips[0],
-                        sni=domain,
-                        expected_min_bytes=req_bytes,
-                        timeout=min(timeout, 2.5 if min_https_bytes > 0 else 2.0),
-                    )
-                    loc_low = str(getattr(stall_res, "location", "") or "").lower()
-                    bytes_read = int(getattr(stall_res, "bytes_read", 0) or 0)
-                    if (
-                        stall_res.result in ("reset", "timeout", "stall")
-                        or (min_https_bytes > 0 and bytes_read < min_https_bytes)
-                        or stall_res.http_status in (403, 429, 451)
-                        or "/sorry" in loc_low
-                        or getattr(stall_res, "geo_block_detected", False)
-                    ):
-                        tls_ok = False
-                    elif needs_proxy_check:
-                        proxy_valid = True
-                    else:
-                        proxy_valid = bool(is_proxy_ip and not direct_egress_hit)
-                except Exception:
+            try:
+                req_bytes = max(1, int(min_https_bytes))
+                stall_res = await probe_stall(
+                    resolved_ips[0],
+                    sni=domain,
+                    expected_min_bytes=req_bytes,
+                    timeout=min(timeout, 2.5 if min_https_bytes > 0 else 2.0),
+                )
+                loc_low = str(getattr(stall_res, "location", "") or "").lower()
+                bytes_read = int(getattr(stall_res, "bytes_read", 0) or 0)
+                status = stall_res.http_status
+                cf_chal = bool(getattr(stall_res, "cf_challenge", False))
+                geo_redirect = "/sorry" in loc_low or "/faq" in loc_low or "unsupported" in loc_low
+                http_rejected = (
+                    status in (429, 451)
+                    or (status == 403 and not cf_chal)
+                    or (status not in (200, 301, 302, 401, 403, 404))
+                )
+                if (
+                    stall_res.result in ("reset", "timeout", "stall")
+                    or (min_https_bytes > 0 and bytes_read < min_https_bytes)
+                    or getattr(stall_res, "isp_block_detected", False)
+                    or getattr(stall_res, "geo_block_detected", False)
+                    or geo_redirect
+                    or http_rejected
+                ):
                     tls_ok = False
+                elif needs_proxy_check:
+                    proxy_valid = True
+                else:
+                    proxy_valid = bool(is_proxy_ip)
+            except Exception:
+                tls_ok = False
         elif tls_ok:
-            proxy_valid = bool(is_proxy_ip and not direct_egress_hit)
+            proxy_valid = bool(is_proxy_ip)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {
@@ -1564,6 +1615,95 @@ class DnsLayerOrchestrator:
         except ValueError:
             return False
 
+    def _pick_clean_doh_url(self, storage: Storage | None = None) -> str:
+        """Pick an unfiltered standard DoH URL for empirical SmartDNS baseline resolution."""
+        for cand in (self.get_base_dns(storage), *self.get_all_dns_servers(storage)):
+            if (
+                isinstance(cand, dict)
+                and not is_smartdns_server(cand)
+                and not is_filtered_dns_server(cand)
+                and not cand.get("doh_broken")
+            ):
+                u = str(cand.get("doh_url") or "").strip()
+                if u.startswith("https://"):
+                    return u
+        return "https://1.1.1.1/dns-query"
+
+    async def probe_smartdns_pool_for_domain(
+        self,
+        domain: str,
+        *,
+        storage: Storage | None = None,
+        baseline_ips: set[str] | None = None,
+        doh_url: str | None = None,
+        probe_fn: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        timeout: float = 2.0,
+    ) -> dict[str, Any]:
+        """Run differential SmartDNS pool probe for `domain` and return winning provider or VPN escalation."""
+        clean_dom = domain.strip().lower()
+        all_servers = self.get_all_dns_servers(storage)
+        pool = [s for s in all_servers if is_smartdns_server(s) and not s.get("doh_broken")]
+        if baseline_ips is None and probe_fn is None:
+            try:
+                clean_doh = doh_url or self._pick_clean_doh_url(storage)
+                base_res = await probe_dns(clean_dom, doh_url=clean_doh, timeout=min(timeout, 1.5))
+                baseline_ips = set(base_res.doh_ips or base_res.system_ips or [])
+            except Exception:
+                baseline_ips = set()
+
+        sem = asyncio.Semaphore(8)
+
+        async def _eval(srv: dict[str, Any]) -> dict[str, Any]:
+            async with sem:
+                if probe_fn is not None:
+                    res = dict(await probe_fn(clean_dom, srv))
+                else:
+                    res = await self.probe_dns_server_for_domain(
+                        clean_dom,
+                        srv,
+                        baseline_ips=baseline_ips,
+                        timeout=timeout,
+                        require_proxy_validation=True,
+                    )
+                res.setdefault("dns_id", srv["id"])
+                res.setdefault("doh_broken", bool(srv.get("doh_broken", False)))
+                return res
+
+        results = await asyncio.gather(*(_eval(s) for s in pool)) if pool else []
+        passing = [
+            r for r in results
+            if r.get("ok") and r.get("proxy_valid", True) and not r.get("doh_broken", False)
+        ]
+        if passing:
+            passing.sort(
+                key=lambda r: (
+                    0 if r.get("doh_ok", True) else 1,
+                    0 if r.get("is_proxy_ip") else 1,
+                    r.get("rtt_ms") if r.get("rtt_ms") is not None else 9999.0,
+                    str(r.get("dns_id") or ""),
+                )
+            )
+            winner = passing[0]
+            pid = str(winner["dns_id"])
+            return {
+                "ok": True,
+                "provider_id": pid,
+                "layer": "dns",
+                "strategy_id": f"smartdns:{pid}",
+                "fallback_strategies": [f"smartdns:{r['dns_id']}" for r in passing[1:3]],
+                "rtt_ms": winner.get("rtt_ms"),
+                "results": results,
+            }
+        return {
+            "ok": False,
+            "provider_id": None,
+            "layer": "vpn",
+            "strategy_id": "vpn-select",
+            "fallback_strategies": [],
+            "rtt_ms": None,
+            "results": results,
+        }
+
     async def roll_dns_for_domain(
         self,
         domain: str,
@@ -1582,9 +1722,9 @@ class DnsLayerOrchestrator:
         if candidate_categories is not None:
             pool = [s for s in all_servers if s.get("category") in candidate_categories]
         elif is_ai:
-            pool = [s for s in all_servers if s.get("category") in ("ai_bypass", "custom")]
+            pool = [s for s in all_servers if is_smartdns_server(s) or s.get("category") == "custom"]
         else:
-            pool = [s for s in all_servers if s.get("category") in ("custom", "uncommon", "popular", "security")]
+            pool = [s for s in all_servers if not is_smartdns_server(s)]
 
         if not pool:
             pool = all_servers
@@ -1592,7 +1732,8 @@ class DnsLayerOrchestrator:
         baseline_ips: set[str] = set()
         if probe_fn is None and is_ai:
             try:
-                base_dns = await probe_dns(clean_domain, timeout=min(timeout, 1.5))
+                clean_doh = self._pick_clean_doh_url(storage)
+                base_dns = await probe_dns(clean_domain, doh_url=clean_doh, timeout=min(timeout, 1.5))
                 baseline_ips = set(base_dns.doh_ips or base_dns.system_ips or [])
             except Exception:
                 baseline_ips = set()
@@ -1632,15 +1773,16 @@ class DnsLayerOrchestrator:
                     )
                 )
                 winner = passing[0]
+                win_id = str(winner["dns_id"])
                 if storage is not None:
-                    storage.set_setting("active_smartdns_id", str(winner["dns_id"]))
+                    storage.set_setting("active_smartdns_id", win_id)
                 return Decision(
                     network_key=network_key,
                     domain=clean_domain,
                     protocol=Protocol.TLS,
                     layer="dns",
-                    strategy_id="smartdns",
-                    fallback_strategies=[],
+                    strategy_id=f"smartdns:{win_id}",
+                    fallback_strategies=[f"smartdns:{r['dns_id']}" for r in passing[1:3]],
                     ttfb_ms=winner.get("rtt_ms"),
                 )
 
@@ -1704,12 +1846,12 @@ class DnsLayerOrchestrator:
         timeout: float = 2.5,
         probe_domains: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Validate SmartDNS pool per geo_sensitive cluster/domain with live proxy checks."""
+        """Validate SmartDNS pool per geo_sensitive cluster/domain with empirical differential proxy checks."""
         all_servers = self.get_all_dns_servers(storage)
         pool = [
             s
             for s in all_servers
-            if str(s.get("category") or "").strip().lower() == "ai_bypass" and not s.get("doh_broken")
+            if is_smartdns_server(s) and not s.get("doh_broken")
         ]
 
         cluster_targets: list[tuple[str, tuple[str, ...]]] = []
@@ -1735,11 +1877,12 @@ class DnsLayerOrchestrator:
                     cluster_targets = [(fallback_doms[0], (fallback_doms[0],))]
 
         baseline_cache: dict[str, set[str]] = {}
+        clean_doh_url = self._pick_clean_doh_url(storage)
 
         async def _get_baseline(dom: str) -> set[str]:
             if dom not in baseline_cache:
                 try:
-                    base_dns = await probe_dns(dom, timeout=min(timeout, 1.5))
+                    base_dns = await probe_dns(dom, doh_url=clean_doh_url, timeout=min(timeout, 1.5))
                     baseline_cache[dom] = set(base_dns.doh_ips or base_dns.system_ips or [])
                 except Exception:
                     baseline_cache[dom] = set()
@@ -1768,63 +1911,69 @@ class DnsLayerOrchestrator:
             return bool(r.get("ok") and r.get("proxy_valid", True) and not r.get("doh_broken", False))
 
         results: list[dict[str, Any]] = []
-        winner_srv: dict[str, Any] | None = None
-        winner_res: dict[str, Any] | None = None
         passed_domains: list[str] = []
         failed_domains: list[str] = []
+        domain_providers: dict[str, str] = {}
+        provider_rtts: dict[str, float | None] = {}
+        provider_counts: dict[str, int] = {}
 
         if not pool or not cluster_targets:
             for _lead, doms in cluster_targets:
                 failed_domains.extend(doms)
         else:
-            lead_idx = 0
-            while lead_idx < len(cluster_targets):
-                lead_dom, doms = cluster_targets[lead_idx]
-                batch = await asyncio.gather(*(_eval_server(lead_dom, s) for s in pool))
+            batches = await asyncio.gather(
+                *(
+                    asyncio.gather(*(_eval_server(lead_dom, s) for s in pool))
+                    for lead_dom, _doms in cluster_targets
+                )
+            )
+            for (_lead_dom, doms), batch in zip(cluster_targets, batches):
                 results.extend(batch)
                 passing = [r for r in batch if _is_passing(r)]
                 if passing:
                     passing.sort(
                         key=lambda r: (
                             0 if r.get("doh_ok", True) else 1,
+                            0 if r.get("is_proxy_ip") else 1,
                             r.get("rtt_ms") if r.get("rtt_ms") is not None else 9999.0,
                             str(r.get("dns_id") or ""),
                         )
                     )
-                    winner_res = passing[0]
-                    win_id = str(winner_res.get("dns_id") or "")
-                    winner_srv = next((s for s in pool if str(s.get("id") or "") == win_id), None)
+                    win = passing[0]
+                    win_id = str(win.get("dns_id") or "").strip()
+                    for d in doms:
+                        domain_providers[d] = win_id
                     passed_domains.extend(doms)
-                    lead_idx += 1
-                    break
-                failed_domains.extend(doms)
-                lead_idx += 1
-
-            if winner_srv is not None and lead_idx < len(cluster_targets):
-                remaining = cluster_targets[lead_idx:]
-                rem_results = await asyncio.gather(
-                    *(_eval_server(lead_dom, winner_srv) for lead_dom, _ in remaining)
-                )
-                for (_lead_dom, doms), r in zip(remaining, rem_results):
-                    results.append(r)
-                    if _is_passing(r):
-                        passed_domains.extend(doms)
-                    else:
-                        failed_domains.extend(doms)
+                    provider_counts[win_id] = provider_counts.get(win_id, 0) + len(doms)
+                    if win_id not in provider_rtts or (
+                        win.get("rtt_ms") is not None
+                        and (provider_rtts[win_id] is None or float(win["rtt_ms"]) < float(provider_rtts[win_id]))
+                    ):
+                        provider_rtts[win_id] = win.get("rtt_ms")
+                else:
+                    failed_domains.extend(doms)
 
         passed_unique = list(dict.fromkeys(passed_domains))
         failed_unique = list(dict.fromkeys(d for d in failed_domains if d not in set(passed_unique)))
-        if winner_res is not None and passed_unique:
-            active_id = str(winner_res["dns_id"])
+        if passed_unique and provider_counts:
+            active_id = max(
+                provider_counts,
+                key=lambda pid: (
+                    provider_counts[pid],
+                    -(float(provider_rtts[pid]) if provider_rtts.get(pid) is not None else 9999.0),
+                ),
+            )
             if storage is not None:
                 storage.set_setting("active_smartdns_id", active_id)
             return {
                 "ok": True,
                 "active_id": active_id,
-                "rtt_ms": winner_res.get("rtt_ms"),
+                "rtt_ms": provider_rtts.get(active_id),
                 "fallback_to_vpn": False,
                 "passed_domains": passed_unique,
                 "failed_domains": failed_unique,
+                "domain_providers": domain_providers,
+                "provider_rtts": provider_rtts,
                 "results": results,
             }
 
@@ -1837,6 +1986,8 @@ class DnsLayerOrchestrator:
             "fallback_to_vpn": True,
             "passed_domains": [],
             "failed_domains": failed_unique,
+            "domain_providers": {},
+            "provider_rtts": {},
             "results": results,
         }
 
@@ -2154,6 +2305,7 @@ class VpnLayerOrchestrator:
     """Layer 4 orchestrator: probes VPN nodes (TCP + Clash API tunnel), tracks quarantine & sticky rotation."""
 
     QUARANTINE_BACKOFF_SEC: tuple[int, ...] = (60, 180, 600, 1800)
+    GEO_CHECK_TTL_SEC: float = 21600.0
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -2161,6 +2313,27 @@ class VpnLayerOrchestrator:
         self._last_switch_ts: float = 0.0
         self._pending_optimal_node: str | None = None
         self._pending_from_active_session: bool = False
+
+    @classmethod
+    def _is_geo_check_needed(
+        cls,
+        health_rec: dict[str, Any] | None,
+        *,
+        force: bool = False,
+        ttl_sec: float | None = None,
+    ) -> bool:
+        if force or not isinstance(health_rec, dict):
+            return True
+        eff_geo = str(health_rec.get("effective_geo") or health_rec.get("egress_country") or "").strip().upper()
+        checked_at = str(health_rec.get("geo_checked_at") or "").strip()
+        if not eff_geo or not checked_at:
+            return True
+        dt = parse_iso_utc(checked_at)
+        if dt is None:
+            return True
+        ttl = cls.GEO_CHECK_TTL_SEC if ttl_sec is None else float(ttl_sec)
+        age_sec = (datetime.now(timezone.utc) - ensure_utc(dt)).total_seconds()
+        return age_sec > ttl
 
     @staticmethod
     def _is_quarantine_expired(quarantined_until: str, now_dt: datetime | None = None) -> bool:
@@ -2183,6 +2356,9 @@ class VpnLayerOrchestrator:
         error: str = "",
         transient: bool = False,
         live_peers_exist: bool = True,
+        effective_geo: str | None = None,
+        geo_ru_tainted: bool | None = None,
+        geo_checked_at: str | None = None,
     ) -> dict[str, Any]:
         """Update Circuit Breaker state (`closed` / `open` / `half_open`) and EWMA RTT in Storage.
 
@@ -2251,6 +2427,19 @@ class VpnLayerOrchestrator:
                 else:
                     last_error = error or "probe_failed"
 
+        new_geo = (effective_geo or "").strip().upper()
+        persisted_geo = new_geo or str(existing.get("effective_geo") or existing.get("egress_country") or "").strip().upper()
+        if geo_ru_tainted is not None:
+            persisted_tainted = bool(geo_ru_tainted)
+        elif new_geo:
+            persisted_tainted = new_geo == "RU"
+        else:
+            persisted_tainted = is_geo_ru_tainted(existing)
+        persisted_geo_at = (
+            str(geo_checked_at or now_iso)
+            if (new_geo or geo_ru_tainted is not None)
+            else str(existing.get("geo_checked_at") or "")
+        )
         record = {
             "node_tag": tag,
             "subscription_id": sub_id,
@@ -2260,7 +2449,10 @@ class VpnLayerOrchestrator:
             "ewma_rtt_ms": ewma_rtt,
             "protocol_ok": 1 if effective_proto_ok else 0,
             "egress_ip": str(existing.get("egress_ip") or ""),
-            "egress_country": str(existing.get("egress_country") or ""),
+            "egress_country": persisted_geo,
+            "effective_geo": persisted_geo,
+            "geo_ru_tainted": 1 if persisted_tainted else 0,
+            "geo_checked_at": persisted_geo_at,
             "target_caps": dict(existing.get("target_caps") or {}),
             "last_error": last_error,
             "last_checked_at": now_iso,
@@ -2331,7 +2523,7 @@ class VpnLayerOrchestrator:
         pref = (preferred_tag or "").strip()
         excl = (exclude_tag or "").strip()
 
-        scored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        scored: list[tuple[tuple[Any, ...], dict[str, Any], bool]] = []
         for idx, n in enumerate(nodes):
             if not isinstance(n, dict) or not n.get("enabled", True) or is_placeholder_node(n):
                 continue
@@ -2372,6 +2564,7 @@ class VpnLayerOrchestrator:
             explicit_ru_allowed = clean_mode == "priority" and ((bool(pref) and tag == pref) or priority < 100)
             if region == "ru" and not explicit_ru_allowed:
                 continue
+            geo_tainted = is_geo_ru_tainted(p) or is_geo_ru_tainted(h) or is_geo_ru_tainted(n)
 
             raw_rtt = (
                 p.get("ping_ms")
@@ -2400,7 +2593,14 @@ class VpnLayerOrchestrator:
                     idx,
                     tag,
                 )
-            scored.append((key, n))
+            scored.append((key, n, bool(geo_tainted and not explicit_ru_allowed)))
+
+        if clean_mode == "auto":
+            clean_scored = [item for item in scored if not item[2]]
+            if clean_scored:
+                scored = clean_scored
+            elif scored:
+                _log.warning("All non-RU VPN candidates are Google-GeoIP tainted as RU; falling back to all non-RU-by-tag nodes.")
 
         scored.sort(key=lambda item: item[0])
         return [item[1] for item in scored]
@@ -2486,8 +2686,12 @@ class VpnLayerOrchestrator:
         clash_client: ClashApiClient | None = None,
         storage: Storage | None = None,
         control_host_check_fn: Any | None = None,
+        *,
+        vpn_probe_proxy_url: str | None = None,
+        geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
+        force_geo: bool = False,
     ) -> list[dict[str, Any]]:
-        """Measure TCP handshake latency and, when Clash API is reachable, real in-tunnel delay + Quorum/3-Strike CB."""
+        """Measure TCP/tunnel latency, Google GeoIP (cached by TTL), and Quorum/3-Strike CB."""
         if not nodes:
             return []
 
@@ -2660,6 +2864,72 @@ class VpnLayerOrchestrator:
                 channel_outage = True
 
         live_peers_exist = alive_count > 0 and not channel_outage
+
+        # Empirical Google GeoIP check for live non-RU-by-tag nodes (cached by TTL; soft fallback on error).
+        geo_results: dict[str, str] = {}
+        geo_targets = [
+            e
+            for e in probed
+            if e.get("alive")
+            and not e.get("_skip_cb_record")
+            and self._node_region(e) != "ru"
+            and self._is_geo_check_needed(e.get("_prev_health"), force=force_geo)
+        ]
+        if geo_targets and (geo_probe_fn is not None or (clash_available and vpn_probe_proxy_url)):
+            if geo_probe_fn is not None:
+                async def _run_custom_geo(e: dict[str, Any]) -> tuple[str, str | None]:
+                    t = str(e.get("tag") or "").strip()
+                    try:
+                        code = await geo_probe_fn(e)
+                    except Exception:
+                        code = None
+                    clean_code = str(code or "").strip().upper()
+                    return t, clean_code if len(clean_code) == 2 and clean_code.isalpha() else None
+
+                for g_tag, g_code in await asyncio.gather(*(_run_custom_geo(e) for e in geo_targets)):
+                    if g_tag and g_code:
+                        geo_results[g_tag] = g_code
+            elif clash_client is not None and vpn_probe_proxy_url:
+                orig_sel, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-select")
+                has_live_conns = False
+                if not force_geo:
+                    try:
+                        raw_conns = (await clash_client.get_connections()).get("connections") or []
+                        has_live_conns = any(
+                            _node_has_healthy_connections([c for c in raw_conns if isinstance(c, dict)], active_leaf or "")
+                        )
+                    except Exception:
+                        has_live_conns = False
+                geo_timeout = min(max(timeout, 3.0), 5.0)
+                switched_away = False
+                try:
+                    for e in geo_targets:
+                        t = str(e.get("tag") or "").strip()
+                        raw_t = str(e.get("tag") or "")
+                        c_tag = raw_t if raw_t in proxies else (t if t in proxies else None)
+                        if not c_tag:
+                            continue
+                        if c_tag == active_leaf:
+                            code = await probe_google_geo_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                        elif force_geo or not has_live_conns:
+                            ok_sw = await clash_client.select_outbound("vpn-select", c_tag)
+                            if not ok_sw:
+                                continue
+                            switched_away = True
+                            code = await probe_google_geo_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                        else:
+                            code = None
+                        clean_code = str(code or "").strip().upper()
+                        if len(clean_code) == 2 and clean_code.isalpha():
+                            geo_results[t] = clean_code
+                finally:
+                    if switched_away and orig_sel:
+                        try:
+                            await clash_client.select_outbound("vpn-select", orig_sel)
+                        except Exception:
+                            pass
+
+        geo_now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         for enriched in probed:
             skip_cb_record = bool(enriched.pop("_skip_cb_record", False))
             prev_cb = str(enriched.pop("_prev_cb", "closed"))
@@ -2671,6 +2941,7 @@ class VpnLayerOrchestrator:
                 enriched["probe_result"] = "transient_timeout"
                 enriched["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
 
+            new_geo = geo_results.get(db_tag)
             if storage is not None and db_tag and not skip_cb_record:
                 if prev_cb == "half_open" and not is_transient_fail:
                     storage.set_vpn_node_cb_state(db_tag, "half_open")
@@ -2685,6 +2956,8 @@ class VpnLayerOrchestrator:
                     error=str(enriched.get("probe_result") or ""),
                     transient=is_transient_fail,
                     live_peers_exist=live_peers_exist,
+                    effective_geo=new_geo,
+                    geo_checked_at=geo_now_iso if new_geo else None,
                 )
                 enriched["cb_state"] = rec["cb_state"]
                 enriched["consecutive_fails"] = rec["consecutive_fails"]
@@ -2692,15 +2965,33 @@ class VpnLayerOrchestrator:
                 enriched["protocol_ok"] = bool(rec["protocol_ok"])
                 enriched["last_error"] = rec["last_error"]
                 enriched["quarantined_until"] = rec["quarantined_until"]
+                enriched["effective_geo"] = str(rec.get("effective_geo") or "")
+                enriched["geo_ru_tainted"] = bool(rec.get("geo_ru_tainted"))
+                enriched["geo_checked_at"] = str(rec.get("geo_checked_at") or "")
             else:
+                eff_geo = new_geo or str(prev_health.get("effective_geo") or prev_health.get("egress_country") or "").strip().upper()
                 enriched["cb_state"] = prev_cb
                 enriched["consecutive_fails"] = int(prev_health.get("consecutive_fails") or 0)
                 enriched["ewma_rtt_ms"] = prev_health.get("ewma_rtt_ms")
                 enriched["last_error"] = str(prev_health.get("last_error") or "")
                 enriched["quarantined_until"] = str(prev_health.get("quarantined_until") or "")
+                enriched["effective_geo"] = eff_geo
+                enriched["geo_ru_tainted"] = (eff_geo == "RU") if new_geo else is_geo_ru_tainted(prev_health)
+                enriched["geo_checked_at"] = geo_now_iso if new_geo else str(prev_health.get("geo_checked_at") or "")
 
         sel_mode = str(policy.get("mode") or "auto")
         pref_node = str(policy.get("priority_node") or "").strip()
+        all_non_ru_tainted = (
+            sel_mode != "priority"
+            and any(self._node_region(n) != "ru" and not n.get("is_placeholder") and n.get("enabled", True) for n in probed)
+            and not any(
+                self._node_region(n) != "ru"
+                and not n.get("is_placeholder")
+                and n.get("enabled", True)
+                and not is_geo_ru_tainted(n)
+                for n in probed
+            )
+        )
 
         def _probed_sort_key(n: dict[str, Any]) -> tuple[Any, ...]:
             tag = str(n.get("tag") or "").strip()
@@ -2708,6 +2999,7 @@ class VpnLayerOrchestrator:
             prio = int(n.get("priority") if n.get("priority") is not None else 100)
             fails = int(n.get("consecutive_fails") or 0)
             is_ru = 1 if self._node_region(n) == "ru" else 0
+            is_geo_tainted = 1 if (not all_non_ru_tainted and is_geo_ru_tainted(n)) else 0
             base = (
                 1 if n.get("is_placeholder") else 0,
                 0 if n.get("enabled", True) else 1,
@@ -2721,11 +3013,11 @@ class VpnLayerOrchestrator:
                     *base,
                     0 if (pref_node and tag == pref_node) else 1,
                     prio,
-                    0 if is_explicit else is_ru,
+                    0 if is_explicit else (is_ru or is_geo_tainted),
                     ping,
                     tag,
                 )
-            return (*base, is_ru, ping, prio, tag)
+            return (*base, is_ru, is_geo_tainted, ping, prio, tag)
 
         probed.sort(key=_probed_sort_key)
         return probed
@@ -3347,9 +3639,23 @@ class VpnLayerOrchestrator:
         auto_info = proxies.get("vpn-auto") if isinstance(proxies.get("vpn-auto"), dict) else None
         auto_leaf = str(auto_info["now"]).strip() if (auto_info and auto_info.get("now")) else None
 
-        active_is_ru = bool(
-            active_leaf and active_leaf in node_by_tag and self._node_region(node_by_tag[active_leaf]) == "ru"
+        has_clean_non_ru_geo = any(
+            self._node_region(n) != "ru"
+            and not is_geo_ru_tainted(health_map.get(str(n.get("tag") or "").strip()))
+            for n in real_nodes
         )
+
+        def _is_auto_ru_excluded(node_tag: str) -> bool:
+            n_obj = node_by_tag.get(node_tag)
+            if n_obj is None:
+                return False
+            if self._node_region(n_obj) == "ru":
+                return True
+            if has_clean_non_ru_geo and is_geo_ru_tainted(health_map.get(node_tag)):
+                return True
+            return False
+
+        active_is_ru = bool(active_leaf and _is_auto_ru_excluded(active_leaf))
         active_alive = False
         if active_leaf and active_leaf in node_by_tag and active_leaf in proxies and not active_is_ru:
             active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
@@ -3374,7 +3680,7 @@ class VpnLayerOrchestrator:
                 auto_leaf
                 and auto_leaf in node_by_tag
                 and auto_leaf in proxies
-                and self._node_region(node_by_tag[auto_leaf]) != "ru"
+                and not _is_auto_ru_excluded(auto_leaf)
             ):
                 auto_probe = await _probe_via_clash(node_by_tag[auto_leaf])
                 auto_alive = bool(auto_probe.get("alive"))
@@ -3543,10 +3849,22 @@ class VpnLayerOrchestrator:
         tg_port: int = 10808,
         clash_client: ClashApiClient | None = None,
         storage: Storage | None = None,
+        *,
+        vpn_probe_proxy_url: str | None = None,
+        geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
+        force_geo: bool = False,
     ) -> dict[str, Any]:
         """Probe all VPN pool nodes and tg-ws-proxy concurrently to pick fastest healthy node."""
         probed_nodes, tg_info = await asyncio.gather(
-            self.probe_vpn_nodes(nodes, timeout=timeout, clash_client=clash_client, storage=storage),
+            self.probe_vpn_nodes(
+                nodes,
+                timeout=timeout,
+                clash_client=clash_client,
+                storage=storage,
+                vpn_probe_proxy_url=vpn_probe_proxy_url,
+                geo_probe_fn=geo_probe_fn,
+                force_geo=force_geo,
+            ),
             self.check_tg_proxy(port=tg_port, timeout=min(timeout, 0.8)),
         )
         alive_nodes = [n for n in probed_nodes if n.get("alive") and n.get("cb_state") != "open"]
@@ -5104,7 +5422,7 @@ class RealtimeConnectionMonitor:
                                         if VerdictClass.DNS_POISON in report.verdicts
                                         else [VerdictClass.GEO_BLOCK]
                                     )
-                                    dns_label = "SmartDNS" if new_dec.strategy_id == "smartdns" else "DNS"
+                                    dns_label = "SmartDNS" if str(new_dec.strategy_id or "").startswith("smartdns") else "DNS"
                                     action = f"{dns_label} ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
                                 elif is_transport_stall:
                                     # Transport stall did not pass >16KB HTTPS via DNS: continue ladder to DPI or VPN.

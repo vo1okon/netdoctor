@@ -513,10 +513,11 @@ def test_per_domain_dns_rolling_and_singbox_rules(
         )
         by_dom = {d.domain: d for d in decisions}
         assert by_dom["chatgpt.com"].layer == "dns"
-        assert by_dom["chatgpt.com"].strategy_id == "smartdns"
-        assert by_dom["claude.ai"].strategy_id == "smartdns"
-        assert by_dom["grok.com"].strategy_id == "smartdns"
-        assert st.get_setting("active_smartdns_id") in ("malw_link", "malw_link_2", "geohide_eu")
+        assert by_dom["chatgpt.com"].strategy_id.startswith("smartdns:")
+        assert by_dom["claude.ai"].strategy_id.startswith("smartdns:")
+        assert by_dom["grok.com"].strategy_id.startswith("smartdns:")
+        winner_sd = st.get_setting("active_smartdns_id")
+        assert winner_sd in ("malw_link", "malw_link_2", "geohide_eu")
     finally:
         st.close()
 
@@ -532,16 +533,18 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     backend.trigger_apply_configs()
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     server_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
-    # Global default kept intact and all SmartDNS domains route via unified dns-smartdns
+    # Global default kept intact and per-provider SmartDNS domains route via dns-smartdns-<id>
     assert server_by_tag["dns-doh"]["server"] == "1.1.1.1"
-    assert "dns-smartdns" in server_by_tag
-    assert "dns-malw_link" not in server_by_tag
+    for pid in ("malw_link", "malw_link_2", "geohide_eu"):
+        assert f"dns-smartdns-{pid}" in server_by_tag
     assert "dns-bezmezhau" not in server_by_tag
 
-    smart_rule = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns")
-    assert "chatgpt.com" in smart_rule["domain_suffix"]
-    assert "claude.ai" in smart_rule["domain_suffix"]
-    assert "grok.com" in smart_rule["domain_suffix"]
+    rule_chatgpt = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns-malw_link")
+    rule_claude = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns-malw_link_2")
+    rule_grok = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns-geohide_eu")
+    assert "chatgpt.com" in rule_chatgpt["domain_suffix"]
+    assert "claude.ai" in rule_claude["domain_suffix"]
+    assert "grok.com" in rule_grok["domain_suffix"]
 
     cat = backend.get_dns_catalog()
 
@@ -1088,7 +1091,7 @@ def test_youtube_cdn_ag_dns_protection_and_doh_probe_fix(tmp_path: Path, monkeyp
     orch = DnsLayerOrchestrator()
     dec = asyncio.run(orch.roll_dns_for_domain("chatgpt.com", "AS12389:home:default"))
     assert dec.layer == "dns"
-    assert dec.strategy_id == "smartdns"
+    assert dec.strategy_id.startswith("smartdns:")
 
     # auto_heal_connections passes clash_client from backend when sing-box is running
     from netdoctor.gui_backend import GuiBackend
@@ -1852,7 +1855,7 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
     orch = DnsLayerOrchestrator()
     dec = asyncio.run(orch.roll_dns_for_domain("login.live.com", "AS12389:home:default"))
     assert dec.layer == "dns"
-    assert dec.strategy_id == "smartdns"
+    assert dec.strategy_id.startswith("smartdns:")
 
     lists_dir = tmp_path / "lists"
     _args, _palette, routes = generate_winws2_tcp_config(
