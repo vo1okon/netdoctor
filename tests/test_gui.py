@@ -1315,7 +1315,9 @@ def test_gui_vpn_processes_smartdns_split_and_db_cleanup(tmp_path: Path) -> None
         assert hasattr(app, "conn_vpn_btn") and hasattr(app, "roll_base_dns_btn")
         assert hasattr(app, "auto_tune_all_btn")
         assert not hasattr(app, "dns_split_banner")
-        assert hasattr(app, "smart_dns_pill") and hasattr(app, "active_dns_pill")
+        assert not hasattr(app, "smart_dns_pill") and hasattr(app, "active_dns_pill")
+        assert hasattr(app, "dns_mode_auto_btn") and hasattr(app, "dns_mode_manual_btn")
+        assert hasattr(app, "smartdns_enabled_var") and hasattr(app, "recheck_smartdns_btn")
 
         snap = backend.get_status_snapshot()
         snap["base_dns"] = {
@@ -1323,26 +1325,35 @@ def test_gui_vpn_processes_smartdns_split_and_db_cleanup(tmp_path: Path) -> None
             "name": "Quad9",
             "ip": "9.9.9.9",
             "category": "security",
+            "role": "standard",
+            "filtered": True,
             "alive": True,
             "ping_ms": 42.0,
         }
-        snap["active_dns"] = {
-            "id": "comss_dns",
-            "name": "Comss.one DNS",
-            "ip": "141.133.184.24",
-            "category": "ai_bypass",
-        }
-        snap["active_dns_id"] = "comss_dns"
+        snap["active_dns"] = snap["base_dns"]
+        snap["active_dns_id"] = "quad9"
+        snap["dns_selection_mode"] = "auto"
+        snap["smartdns_enabled"] = True
+        snap["smartdns_summary"] = {"enabled": True, "providers_count": 2, "domains_count": 5}
         snap["vpn_processes"] = "SomeApp.exe"
         app.apply_snapshot(snap)
-        app.render_dns_grid([snap["base_dns"], snap["active_dns"]], "comss_dns")
+        comss_srv = {
+            "id": "comss_dns",
+            "name": "Comss DNS",
+            "ip": "91.107.124.176",
+            "category": "ai_bypass",
+            "role": "smartdns",
+            "filtered": False,
+            "doh_url": "https://dns.comss.one/dns-query",
+            "pool_enabled": True,
+            "assigned_domains": ["claude.ai", "chatgpt.com"],
+        }
+        app.render_dns_grid([snap["base_dns"], comss_srv], "quad9")
         app.populate_connections_table([])
 
         base_pill = str(app.active_dns_pill.cget("text"))
-        smart_pill = str(app.smart_dns_pill.cget("text"))
-        assert "Обычный / VPN" in base_pill and "Quad9" in base_pill
-        assert "Comss.one DNS" in smart_pill
-        assert "1.1.1.1" not in base_pill and "1.1.1.1" not in smart_pill
+        assert "DoH (Авто)" in base_pill and "Quad9" in base_pill
+        assert "1.1.1.1" not in base_pill
 
         card_badges: list[str] = []
 
@@ -1353,9 +1364,10 @@ def test_gui_vpn_processes_smartdns_split_and_db_cleanup(tmp_path: Path) -> None
                 _collect_labels(ch)
 
         _collect_labels(app.dns_grid_frame)
-        assert "✔ Обычный / VPN" in card_badges
-        assert "✦ SmartDNS (ИИ)" in card_badges
-        assert "Quad9" in str(app.card_dns_sub.cget("text"))
+        assert "✔ Активный" in card_badges
+        assert any("Фильтрация" in b for b in card_badges)
+        assert any("Доменов: 2" in b for b in card_badges)
+        assert "SmartDNS: 2 провайдера (5 доменов)" in str(app.card_dns_sub.cget("text"))
         assert "1 прил." in str(app.card_vpn_sub.cget("text"))
         assert "В VPN: 1 прил." in str(app._rt_summary_lbl.cget("text"))
 

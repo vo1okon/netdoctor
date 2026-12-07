@@ -25,6 +25,7 @@ from typing import Any, Callable
 from netdoctor import __version__
 from netdoctor.config_gen import parse_process_list
 from netdoctor.core.engine import NetdoctorEngine, elevate_gui
+from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.paths import resolve_workspace_root
 from netdoctor.supervisor import _is_admin
 from netdoctor.tray import (
@@ -265,9 +266,12 @@ class NetdoctorGuiApp(tk.Tk):
         self.catalog: list[dict[str, Any]] = []
         self.dns_catalog: list[dict[str, Any]] = []
         self.active_dns_id: str = "cloudflare"
-        self.dns_category_filter: str = "ALL"
+        self.dns_selection_mode: str = "auto"
+        self.smartdns_enabled: bool = True
+        self.smartdns_disabled_ids: set[str] = set()
+        self.smartdns_summary: dict[str, Any] = {"enabled": True, "providers_count": 0, "domains_count": 0}
+        self._smartdns_provider_vars: dict[str, tk.BooleanVar] = {}
         self._dns_signature = ""
-        self._dns_cat_buttons: dict[str, tk.Button] = {}
         self._domain_filter_buttons: dict[str, tk.Button] = {}
         self._conn_filter_buttons: dict[str, tk.Button] = {}
         self._preset_filter_buttons: dict[str, tk.Button] = {}
@@ -1897,19 +1901,18 @@ class NetdoctorGuiApp(tk.Tk):
         for child in widget.winfo_children():
             self._bind_dns_mousewheel(child)
 
-    def set_dns_category_filter(self, category: str) -> None:
-        self.dns_category_filter = category
-        for cid, btn in self._dns_cat_buttons.items():
-            self._restyle_button(btn, btn.cget("text"), "pill_active" if cid == category else "neutral")
-        self._dns_signature = ""
-        if self.dns_catalog:
-            self.render_dns_grid(self.dns_catalog, self.active_dns_id)
-
     def load_dns_catalog_async(self) -> None:
         def done(data: dict[str, Any]) -> None:
             self.dns_catalog = list(data.get("servers") or [])
             self.active_dns_id = str(data.get("active_dns_id") or "cloudflare")
             self._base_dns = data.get("base_dns")
+            self.dns_selection_mode = str(data.get("dns_selection_mode") or self.dns_selection_mode or "auto")
+            if "smartdns_enabled" in data:
+                self.smartdns_enabled = bool(data["smartdns_enabled"])
+            if "smartdns_disabled_ids" in data:
+                self.smartdns_disabled_ids = {str(x) for x in (data.get("smartdns_disabled_ids") or []) if str(x).strip()}
+            if isinstance(data.get("smartdns_summary"), dict):
+                self.smartdns_summary = dict(data["smartdns_summary"])
             self.render_dns_grid(self.dns_catalog, self.active_dns_id)
 
         def runner() -> None:
@@ -1922,51 +1925,79 @@ class NetdoctorGuiApp(tk.Tk):
         threading.Thread(target=runner, name="gui-dns-cat", daemon=True).start()
 
     def render_dns_grid(self, servers: list[dict[str, Any]], active_dns_id: str) -> None:
-        """Render the categorized card grid of DNS servers."""
+        """Render Section 1 (DoH for DPI bypass) and Section 2 (SmartDNS proxy pool)."""
         self.dns_catalog = list(servers)
         self.active_dns_id = active_dns_id
-        self.notebook.tab(self.tab_dns, text=f"DNS и Нейросети ({len(servers)})")
+        self.notebook.tab(self.tab_dns, text=f"DNS и SmartDNS ({len(servers)})")
         self._update_nav_badge(self.tab_dns, str(len(servers)))
 
+        is_auto = self.dns_selection_mode != "manual"
+        if hasattr(self, "dns_mode_auto_btn") and hasattr(self, "dns_mode_manual_btn"):
+            self._restyle_button(
+                self.dns_mode_auto_btn,
+                self.dns_mode_auto_btn.cget("text"),
+                "pill_active" if is_auto else "neutral",
+            )
+            self._restyle_button(
+                self.dns_mode_manual_btn,
+                self.dns_mode_manual_btn.cget("text"),
+                "neutral" if is_auto else "pill_active",
+            )
+
         active_srv = next((s for s in servers if s.get("id") == active_dns_id), None)
-        active_is_smart = bool(active_srv and str(active_srv.get("category") or "").strip().lower() == "ai_bypass")
-
-        raw_base = self._base_dns if isinstance(self._base_dns, dict) and self._base_dns.get("id") else None
-        base_dns_id = str(raw_base["id"]) if raw_base else ""
-        base_srv = next((s for s in servers if s.get("id") == base_dns_id), None) if base_dns_id else None
-        if base_srv is None:
-            base_srv = raw_base
-
         if active_srv:
             srv_name = str(active_srv.get("name", active_dns_id))
             srv_ip = str(active_srv.get("ip", ""))
-            if active_is_smart:
-                if base_srv:
-                    b_name = str(base_srv.get("name") or base_srv.get("id") or "")
-                    b_ping = base_srv.get("ping_ms")
-                    b_suffix = f" ({b_ping:.0f} мс)" if b_ping is not None else f" ({base_srv.get('ip', '')})"
-                    base_txt = f"Обычный / VPN: {b_name}{b_suffix}"
-                else:
-                    base_txt = "Обычный / VPN: Авто"
-                self.active_dns_pill.configure(text=base_txt, bg=INFO_BG, fg=ACCENT)
-                if hasattr(self, "smart_dns_pill"):
-                    self.smart_dns_pill.configure(text=f"✦ ИИ: {srv_name}", bg=PURPLE_BG, fg=LAVENDER)
-                    if not self.smart_dns_pill.winfo_manager():
-                        self.smart_dns_pill.pack(side="left", padx=(6, 0))
+            ping_val = active_srv.get("ping_ms")
+            ping_part = f" • {ping_val:.0f} мс" if ping_val is not None else (f" ({srv_ip})" if srv_ip else "")
+            mode_lbl = "Авто" if is_auto else "Ручной"
+            self.active_dns_pill.configure(text=f"DoH ({mode_lbl}): {srv_name}{ping_part}", bg=INFO_BG, fg=ACCENT)
+            if hasattr(self, "doh_status_lbl"):
+                self.doh_status_lbl.configure(
+                    text=f"Активный DoH: {srv_name} ({srv_ip}){ping_part}",
+                    fg=OK_TEXT if active_srv.get("alive") is not False else WARN_TEXT,
+                )
+
+        if hasattr(self, "smartdns_enabled_var"):
+            self.smartdns_enabled_var.set(bool(self.smartdns_enabled))
+
+        std_servers = [s for s in servers if not is_smartdns_server(s)]
+        smart_servers = [s for s in servers if is_smartdns_server(s)]
+
+        if hasattr(self, "smartdns_status_lbl"):
+            if not self.smartdns_enabled:
+                self.smartdns_status_lbl.configure(text="Отключено — домены идут через VPN", fg=MUTED)
             else:
-                ping_val = active_srv.get("ping_ms")
-                ping_part = f" • {ping_val:.0f} мс" if ping_val is not None else f" ({srv_ip})"
-                self.active_dns_pill.configure(text=f"Основной DNS: {srv_name}{ping_part}", bg=INFO_BG, fg=ACCENT)
-                if hasattr(self, "smart_dns_pill") and self.smart_dns_pill.winfo_manager():
-                    self.smart_dns_pill.pack_forget()
+                enabled_cnt = sum(
+                    1
+                    for s in smart_servers
+                    if (s.get("pool_enabled", str(s.get("id")) not in self.smartdns_disabled_ids))
+                )
+                dom_cnt = sum(
+                    len(s.get("assigned_domains") or [])
+                    for s in smart_servers
+                    if (s.get("pool_enabled", str(s.get("id")) not in self.smartdns_disabled_ids))
+                )
+                self.smartdns_status_lbl.configure(
+                    text=f"В пуле: {enabled_cnt}/{len(smart_servers)} • доменов: {dom_cnt}",
+                    fg=OK_TEXT if enabled_cnt else WARN_TEXT,
+                )
 
         sig = repr(
             (
-                self.dns_category_filter,
+                self.dns_selection_mode,
+                self.smartdns_enabled,
+                sorted(self.smartdns_disabled_ids),
                 active_dns_id,
-                base_dns_id if active_is_smart else "",
                 [
-                    (s.get("id"), s.get("ping_ms"), s.get("alive"), tuple(s.get("assigned_domains") or []))
+                    (
+                        s.get("id"),
+                        s.get("ping_ms"),
+                        s.get("alive"),
+                        s.get("proxy_valid"),
+                        s.get("pool_enabled"),
+                        tuple(s.get("assigned_domains") or []),
+                    )
                     for s in servers
                 ],
             )
@@ -1975,68 +2006,104 @@ class NetdoctorGuiApp(tk.Tk):
             return
         self._dns_signature = sig
 
-        for child in self.dns_grid_frame.winfo_children():
+        doh_host = getattr(self, "doh_grid_frame", self.dns_grid_frame)
+        pool_host = getattr(self, "smartdns_pool_frame", None)
+        for child in doh_host.winfo_children():
             child.destroy()
+        if pool_host is not None:
+            for child in pool_host.winfo_children():
+                child.destroy()
 
-        cat_meta: tuple[tuple[str, str, str], ...] = (
-            ("popular", "Популярные", "быстрые мировые и локальные DNS"),
-            ("security", "Безопасные", "с защитой от вирусов, рекламы или 18+"),
-            ("uncommon", "Малоизвестные", "реже попадают под блокировки"),
-            ("ai_bypass", "Для ИИ", "серверы сообщества — ChatGPT, Claude, Grok, Spotify"),
-            ("custom", "Мои DNS", "добавленные вами вручную"),
-        )
-        cat_colors = {
-            "popular": ACCENT,
-            "security": OK_TEXT,
-            "uncommon": PURPLE,
-            "ai_bypass": WARN_TEXT,
-            "custom": "#FB923C",
-        }
+        # Section 1 grid: standard + custom DoH servers
+        for c_idx in range(3):
+            doh_host.columnconfigure(c_idx, weight=1, uniform="dns_doh_grid")
+        for idx, srv in enumerate(std_servers):
+            r_idx, c_idx = divmod(idx, 3)
+            sid = str(srv.get("id") or "")
+            role = "active" if sid == active_dns_id else None
+            accent = "#FB923C" if srv.get("category") == "custom" else (OK_TEXT if is_filtered_dns_server(srv) else ACCENT)
+            self._make_dns_card(doh_host, r_idx, c_idx, srv, accent, role=role)
 
-        for cat_id, cat_title, cat_hint in cat_meta:
-            if self.dns_category_filter != "ALL" and self.dns_category_filter != cat_id:
-                continue
-            items = [s for s in servers if s.get("category") == cat_id]
-            if not items and cat_id != "custom":
-                continue
-
-            sec_hdr = tk.Frame(self.dns_grid_frame, bg=BG)
-            sec_hdr.pack(fill="x", padx=12, pady=(12, 4))
-            tk.Label(sec_hdr, text=cat_title, bg=BG, fg=FG, font=FONT_H2).pack(side="left")
-            tk.Label(sec_hdr, text=f" {len(items)} ", bg=INPUT, fg=MUTED, font=FONT_MICRO, padx=5, pady=1).pack(
-                side="left", padx=(8, 0)
-            )
-            if cat_hint:
-                tk.Label(sec_hdr, text=cat_hint, bg=BG, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(10, 0))
-
-            if not items:
-                tk.Label(
-                    self.dns_grid_frame,
-                    text="Добавьте свой DNS-сервер справа вверху — он появится в этом разделе.",
-                    bg=BG,
-                    fg=MUTED,
-                    font=FONT_SMALL,
-                    anchor="w",
-                ).pack(fill="x", padx=12, pady=(0, 8))
-                continue
-
-            grid = tk.Frame(self.dns_grid_frame, bg=BG)
-            grid.pack(fill="x", padx=6, pady=(0, 4))
-            for c_idx in range(3):
-                grid.columnconfigure(c_idx, weight=1, uniform=f"dns_{cat_id}")
-
-            for idx, srv in enumerate(items):
-                r_idx, c_idx = divmod(idx, 3)
-                sid = str(srv.get("id") or "")
-                if active_is_smart:
-                    role: str | None = (
-                        "smart" if sid == active_dns_id else ("base" if base_dns_id and sid == base_dns_id else None)
-                    )
-                else:
-                    role = "active" if sid == active_dns_id else None
-                self._make_dns_card(grid, r_idx, c_idx, srv, cat_colors.get(cat_id, ACCENT), role=role)
+        # Section 2 list: SmartDNS proxy pool
+        if pool_host is not None:
+            self._smartdns_provider_vars.clear()
+            for srv in smart_servers:
+                self._make_smartdns_pool_row(pool_host, srv)
 
         self._bind_dns_mousewheel(self.dns_grid_frame)
+
+    def _make_smartdns_pool_row(self, parent: tk.Misc, srv: dict[str, Any]) -> None:
+        sid = str(srv.get("id") or "")
+        pool_on = bool(srv.get("pool_enabled", sid not in self.smartdns_disabled_ids))
+        var = tk.BooleanVar(value=pool_on)
+        self._smartdns_provider_vars[sid] = var
+
+        row_bg = CARD_ACTIVE if (self.smartdns_enabled and pool_on) else CARD_ALT
+        row = tk.Frame(
+            parent,
+            bg=row_bg,
+            highlightthickness=1,
+            highlightbackground=CYAN_BORDER if (self.smartdns_enabled and pool_on) else BORDER,
+        )
+        row.pack(fill="x", padx=4, pady=3)
+
+        chk = tk.Checkbutton(
+            row,
+            variable=var,
+            command=lambda p=sid, v=var: self.on_toggle_smartdns_provider(p, bool(v.get())),
+            bg=row_bg,
+            activebackground=row_bg,
+            selectcolor=INPUT,
+            fg=ACCENT,
+            cursor="hand2",
+        )
+        chk.pack(side="left", padx=(8, 4), pady=6)
+
+        info = tk.Frame(row, bg=row_bg)
+        info.pack(side="left", fill="x", expand=True, pady=5)
+        top_line = tk.Frame(info, bg=row_bg)
+        top_line.pack(fill="x")
+        tk.Label(top_line, text=str(srv.get("name") or sid), bg=row_bg, fg=FG, font=FONT_SMALL_B).pack(side="left")
+        tk.Label(top_line, text=f"  {srv.get('ip', '')}", bg=row_bg, fg=FG_SOFT, font=FONT_MONO_S).pack(side="left")
+        proto_txt = "DoH" if str(srv.get("doh_url") or "").startswith("https://") else "UDP/53"
+        tk.Label(top_line, text=proto_txt, bg=INFO_BG, fg=ACCENT, font=FONT_MICRO, padx=5, pady=1).pack(
+            side="left", padx=(6, 0)
+        )
+        if srv.get("description"):
+            tk.Label(info, text=str(srv["description"]), bg=row_bg, fg=MUTED, font=FONT_MICRO, anchor="w").pack(
+                fill="x"
+            )
+
+        right = tk.Frame(row, bg=row_bg)
+        right.pack(side="right", padx=(8, 10), pady=5)
+
+        assigned = list(srv.get("assigned_domains") or [])
+        dom_cnt = len(assigned)
+        dom_preview = ", ".join(assigned[:2]) + (f" (+{dom_cnt - 2})" if dom_cnt > 2 else "")
+        cnt_txt = f"Доменов: {dom_cnt}" + (f" ({dom_preview})" if dom_preview else "")
+        tk.Label(
+            right,
+            text=cnt_txt,
+            bg=OK_BG if dom_cnt else INPUT,
+            fg=OK_TEXT if dom_cnt else MUTED,
+            font=FONT_MICRO,
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+
+        alive = srv.get("alive")
+        proxy_ok = srv.get("proxy_valid")
+        ping_val = srv.get("ping_ms")
+        if alive is True and proxy_ok is not False:
+            p_txt = f"● живой ({float(ping_val):.0f} мс)" if ping_val is not None else "● живой"
+            p_col = OK_TEXT
+        elif alive is False or proxy_ok is False:
+            p_txt = "● недоступен"
+            p_col = ERR_TEXT
+        else:
+            p_txt = "● не проверен"
+            p_col = DIM
+        tk.Label(right, text=p_txt, bg=row_bg, fg=p_col, font=FONT_SMALL).pack(side="left")
 
     def _make_dns_card(
         self,
@@ -2048,21 +2115,7 @@ class NetdoctorGuiApp(tk.Tk):
         role: str | None = None,
     ) -> None:
         is_marked = role is not None
-        if role == "smart":
-            card_bg = PURPLE_BG
-            hover_bg = PURPLE_BG
-            border_col = PILL_ACTIVE_BORDER
-            border_w = 2
-            badge_text = "✦ SmartDNS (ИИ)"
-            badge_bg, badge_fg = PILL_ACTIVE_BG, LAVENDER
-        elif role == "base":
-            card_bg = CARD_ACTIVE
-            hover_bg = CARD_ACTIVE
-            border_col = CYAN_BORDER
-            border_w = 2
-            badge_text = "✔ Обычный / VPN"
-            badge_bg, badge_fg = INFO_BG, ACCENT
-        elif role == "active":
+        if role == "active":
             card_bg = CARD_ACTIVE
             hover_bg = CARD_ACTIVE
             border_col = CYAN_BORDER
@@ -2166,13 +2219,21 @@ class NetdoctorGuiApp(tk.Tk):
         clickable.extend([meta_row, ip_lbl, ping_lbl])
         hover_widgets.extend([meta_row, ip_lbl, ping_lbl])
 
-        badges_list = list(srv.get("badges") or [])[:3]
-        if badges_list:
+        is_filt = is_filtered_dns_server(srv)
+        badges_list = list(srv.get("badges") or [])[: (2 if is_filt else 3)]
+        if badges_list or is_filt:
             badges_row = tk.Frame(card, bg=card_bg)
             badges_row.pack(fill="x", padx=8, pady=(0, 8))
             clickable.append(badges_row)
             hover_widgets.append(badges_row)
-            for idx_b, badge in enumerate(badges_list):
+            first_b = True
+            if is_filt:
+                filt_txt = "Фильтрация"
+                f_lbl = tk.Label(badges_row, text=filt_txt, bg=WARN_BG, fg=WARN_TEXT, font=FONT_MICRO, padx=5, pady=1)
+                f_lbl.pack(side="left", padx=(0, 3))
+                clickable.append(f_lbl)
+                first_b = False
+            for badge in badges_list:
                 b_str = str(badge)
                 if b_str == "блокируется":
                     b_bg, b_fg = ERR_BG, ERR_TEXT
@@ -2183,8 +2244,9 @@ class NetdoctorGuiApp(tk.Tk):
                 else:
                     b_bg, b_fg = INPUT, MUTED
                 b_lbl = tk.Label(badges_row, text=b_str, bg=b_bg, fg=b_fg, font=FONT_MICRO, padx=5, pady=1)
-                b_lbl.pack(side="left", padx=(0 if idx_b == 0 else 3, 0))
+                b_lbl.pack(side="left", padx=(0 if first_b else 3, 0))
                 clickable.append(b_lbl)
+                first_b = False
 
         if not is_marked:
             self._bind_card_hover(card, hover_widgets, card_bg, hover_bg, border_col, accent_color)
@@ -2542,6 +2604,24 @@ class NetdoctorGuiApp(tk.Tk):
         if "vpn_processes" in snap:
             self._vpn_processes = parse_process_list(str(snap.get("vpn_processes") or ""))
             self._sync_conn_vpn_btn()
+        dns_ui_dirty = False
+        if "dns_selection_mode" in snap:
+            new_mode = str(snap["dns_selection_mode"] or "auto")
+            if new_mode != self.dns_selection_mode:
+                self.dns_selection_mode = new_mode
+                dns_ui_dirty = True
+        if "smartdns_enabled" in snap:
+            new_sd_en = bool(snap["smartdns_enabled"])
+            if new_sd_en != self.smartdns_enabled:
+                self.smartdns_enabled = new_sd_en
+                dns_ui_dirty = True
+        if "smartdns_disabled_ids" in snap:
+            new_dis = {str(x) for x in (snap.get("smartdns_disabled_ids") or []) if str(x).strip()}
+            if new_dis != self.smartdns_disabled_ids:
+                self.smartdns_disabled_ids = new_dis
+                dns_ui_dirty = True
+        if isinstance(snap.get("smartdns_summary"), dict):
+            self.smartdns_summary = dict(snap["smartdns_summary"])
         if "base_dns" in snap:
             prev_base_id = (
                 str(self._base_dns.get("id") or "")
@@ -2554,8 +2634,13 @@ class NetdoctorGuiApp(tk.Tk):
                 if isinstance(self._base_dns, dict)
                 else ""
             )
-            if new_base_id != prev_base_id and self.dns_catalog:
-                self.render_dns_grid(self.dns_catalog, self.active_dns_id)
+            if new_base_id != prev_base_id:
+                dns_ui_dirty = True
+        if "active_dns_id" in snap and snap["active_dns_id"] != self.active_dns_id:
+            self.active_dns_id = str(snap["active_dns_id"])
+            dns_ui_dirty = True
+        if dns_ui_dirty and self.dns_catalog:
+            self.render_dns_grid(self.dns_catalog, self.active_dns_id)
         if "byedpi_fallback" in snap:
             self.byedpi_var.set(bool(snap["byedpi_fallback"]))
         if "winws2_debug_log" in snap:
@@ -2716,11 +2801,6 @@ class NetdoctorGuiApp(tk.Tk):
                     fg=WARN_TEXT,
                 )
 
-        if "active_dns_id" in snap and snap["active_dns_id"] != self.active_dns_id:
-            self.active_dns_id = str(snap["active_dns_id"])
-            if self.dns_catalog:
-                self.render_dns_grid(self.dns_catalog, self.active_dns_id)
-
         if isinstance(snap.get("test_summary"), dict):
             self._update_test_summary_ui(snap["test_summary"])
 
@@ -2814,24 +2894,35 @@ class NetdoctorGuiApp(tk.Tk):
         )
 
     def update_layer_cards(self, orch: dict[str, Any]) -> None:
+        def _ru_plural(n: int, one: str, few: str, many: str) -> str:
+            n_abs = abs(int(n)) % 100
+            n1 = n_abs % 10
+            if 11 <= n_abs <= 19:
+                return many
+            if n1 == 1:
+                return one
+            if 2 <= n1 <= 4:
+                return few
+            return many
+
         dns = orch.get("dns") or {}
         rtt_txt = f" ({dns['best_rtt_ms']} мс)" if dns.get("best_rtt_ms") is not None else ""
-        dns_name = dns.get("best_name") or ""
-        dns_ip = dns.get("best_server", "1.1.1.1")
-        dns_label = f"{dns_name} • {dns_ip}" if dns_name and dns_name != dns_ip else dns_ip
+        dns_name = dns.get("best_name") or dns.get("best_server") or "—"
+        mode_prefix = "Авто: " if self.dns_selection_mode != "manual" else ""
         self.card_dns_val.configure(
-            text=f"Общий: {dns_label}{rtt_txt}",
+            text=f"{mode_prefix}{dns_name}{rtt_txt}",
             fg=OK_TEXT if dns.get("status") == "ok" else WARN_TEXT,
         )
-        active_dns_snap = self.last_snapshot.get("active_dns") or {}
-        if str(active_dns_snap.get("category") or "").strip().lower() == "ai_bypass":
-            base = self._base_dns or self.last_snapshot.get("base_dns")
-            base_short = str(base.get("name") or base.get("id") or "Авто/Лок.") if isinstance(base, dict) else "Авто/Лок."
-            self.card_dns_sub.configure(text=f"Сплит: ИИ → SmartDNS • База → {base_short}")
+        sd_sum = self.last_snapshot.get("smartdns_summary") or self.smartdns_summary or {}
+        sd_on = bool(sd_sum.get("enabled", self.smartdns_enabled))
+        if not sd_on:
+            self.card_dns_sub.configure(text="SmartDNS: выкл")
         else:
-            self.card_dns_sub.configure(
-                text=f"Сайтов под DNS: {dns.get('doh_protected_count', 0)} • подмен: {dns.get('poisoned_count', 0)}"
-            )
+            p_cnt = int(sd_sum.get("providers_count", 0))
+            d_cnt = int(sd_sum.get("domains_count", 0))
+            p_word = _ru_plural(p_cnt, "провайдер", "провайдера", "провайдеров")
+            d_word = _ru_plural(d_cnt, "домен", "домена", "доменов")
+            self.card_dns_sub.configure(text=f"SmartDNS: {p_cnt} {p_word} ({d_cnt} {d_word})")
 
         dpi = orch.get("dpi") or {}
         dpi_running = bool(dpi.get("running"))
@@ -4225,9 +4316,8 @@ class NetdoctorGuiApp(tk.Tk):
     def on_select_dns(self, dns_id: str) -> None:
         def done(selected: dict[str, Any]) -> None:
             self.active_dns_id = str(selected.get("id") or dns_id)
-            is_smart = str(selected.get("category") or "").strip().lower() == "ai_bypass"
-            if not is_smart:
-                self._base_dns = selected
+            self._base_dns = selected
+            self.dns_selection_mode = "manual"
             self._dns_signature = ""
             if self.dns_catalog:
                 self.render_dns_grid(self.dns_catalog, self.active_dns_id)
@@ -4235,39 +4325,80 @@ class NetdoctorGuiApp(tk.Tk):
                 msg = str(selected.get("reload_warning") or "Настройки сохранены — перезапустите службы от имени Администратора")
                 self.log_console(f"[WARN] {msg}")
                 self.set_status(msg, WARN_TEXT)
-            elif is_smart:
-                base = self._base_dns if isinstance(self._base_dns, dict) and self._base_dns.get("id") else None
-                base_lbl = f"{base['name']} ({base['ip']})" if base else "Авто"
-                self.log_console(f"SmartDNS (ИИ): {selected.get('name')} ({selected.get('ip')}) • Обычный/VPN DNS: {base_lbl}")
-                self.set_status(f"SmartDNS (ИИ): {selected.get('name')} • Обычный/VPN: {base_lbl}", OK_TEXT)
             else:
-                self.log_console(f"Основной DNS: {selected.get('name')} ({selected.get('ip')})")
-                self.set_status(f"Основной DNS: {selected.get('name')} ({selected.get('ip')})", OK_TEXT)
+                self.log_console(f"Основной DoH: {selected.get('name')} ({selected.get('ip')})")
+                self.set_status(f"Основной DoH: {selected.get('name')} ({selected.get('ip')})", OK_TEXT)
             self._after_change()
 
-        self.run_bg(f"Выбор DNS ({dns_id})", lambda: self.backend.select_dns_server(dns_id), done)
+        self.run_bg(f"Выбор DoH ({dns_id})", lambda: self.backend.select_dns_server(dns_id), done)
 
-    def on_ping_dns_catalog(self) -> None:
-        cat = None if self.dns_category_filter == "ALL" else self.dns_category_filter
+    def on_set_dns_mode(self, mode: str) -> None:
+        clean_mode = "manual" if mode == "manual" else "auto"
 
-        def done(servers: list[dict[str, Any]]) -> None:
+        def done(res: dict[str, Any]) -> None:
+            self.dns_selection_mode = str(res.get("dns_selection_mode") or clean_mode)
+            sel = res.get("selected")
+            if isinstance(sel, dict) and sel.get("id"):
+                self._base_dns = sel
+                self.active_dns_id = str(sel["id"])
             self._dns_signature = ""
-            self.render_dns_grid(servers, self.active_dns_id)
-            alive = sum(1 for s in servers if s.get("alive"))
-            self.log_console(f"Пинг DNS завершён: {alive} серверов доступны")
-            self._after_change()
-
-        self.run_bg("Измерение пинга DNS-серверов", lambda: self.backend.ping_dns_catalog(category=cat), done)
-
-    def on_auto_select_dns(self, category: str) -> None:
-        def done(selected: dict[str, Any]) -> None:
             self.load_dns_catalog_async()
-            ping = f" ({selected['ping_ms']} мс)" if selected.get("ping_ms") is not None else ""
-            self.log_console(f"Выбран лучший общий DNS ({category}): {selected.get('name')} [{selected.get('ip')}]{ping}")
-            self.set_status(f"Лучший общий DNS: {selected.get('name')} {selected.get('ip')}{ping}", OK_TEXT)
+            lbl = "Авто (без фильтрации)" if self.dns_selection_mode == "auto" else "Ручной выбор"
+            self.log_console(f"Режим DoH: {lbl}")
+            self.set_status(f"Режим DoH: {lbl}", OK_TEXT)
             self._after_change()
 
-        self.run_bg(f"Выбор лучшего DNS ({category})", lambda: self.backend.auto_select_best_dns(category), done)
+        self.run_bg(f"Режим DoH ({clean_mode})", lambda: self.backend.set_dns_selection_mode(clean_mode), done)
+
+    def on_toggle_smartdns_enabled(self) -> None:
+        enabled = bool(self.smartdns_enabled_var.get()) if hasattr(self, "smartdns_enabled_var") else True
+
+        def done(res: dict[str, Any]) -> None:
+            self.smartdns_enabled = bool(res.get("smartdns_enabled", enabled))
+            self._dns_signature = ""
+            self.load_dns_catalog_async()
+            state = "включён" if self.smartdns_enabled else "выключен (домены идут через VPN)"
+            self.log_console(f"Пул SmartDNS: {state}")
+            self.set_status(f"Пул SmartDNS: {state}", OK_TEXT)
+            self._after_change()
+
+        self.run_bg("Переключение SmartDNS", lambda: self.backend.set_smartdns_enabled(enabled), done)
+
+    def on_toggle_smartdns_provider(self, provider_id: str, enabled: bool) -> None:
+        def done(res: dict[str, Any]) -> None:
+            self.smartdns_disabled_ids = {
+                str(x) for x in (res.get("smartdns_disabled_ids") or []) if str(x).strip()
+            }
+            self._dns_signature = ""
+            self.load_dns_catalog_async()
+            self.log_console(f"SmartDNS {provider_id}: {'включён в пул' if enabled else 'исключён из пула'}")
+            self._after_change()
+
+        self.run_bg(
+            f"Пул SmartDNS ({provider_id})",
+            lambda: self.backend.set_smartdns_provider_enabled(provider_id, enabled),
+            done,
+        )
+
+    def on_recheck_smartdns_pool(self) -> None:
+        def done(res: dict[str, Any]) -> None:
+            passed = len(res.get("passed_domains") or [])
+            failed = len(res.get("failed_domains") or [])
+            self._dns_signature = ""
+            self.load_dns_catalog_async()
+            if res.get("ok"):
+                self.log_console(f"SmartDNS пул проверен: работает ({passed} доменов, VPN-фоллбэк: {failed})")
+                self.set_status(f"SmartDNS: работает ({passed} доменов)", OK_TEXT)
+            else:
+                self.log_console("[WARN] SmartDNS пул не прошёл проверку — активен VPN-маршрут")
+                self.set_status("SmartDNS недоступен — домены переведены в VPN", WARN_TEXT)
+            self._after_change()
+
+        self.run_bg(
+            "Перепроверка пула SmartDNS",
+            lambda: self.backend.check_and_failover_smartdns_sync(force=True),
+            done,
+        )
 
     def on_add_custom_dns(self) -> None:
         name = self.custom_dns_name_var.get().strip()
@@ -4345,64 +4476,31 @@ class NetdoctorGuiApp(tk.Tk):
 
         self.run_bg(f"Ролл DNS для {domain}", lambda: self.backend.roll_dns_for_domain_sync(domain), done)
 
-    def on_roll_dns_domain(self) -> None:
-        domain = normalize_domain(self.dns_roll_domain_var.get())
-        if not domain:
-            self.set_status("Введите адрес сайта, например chatgpt.com", WARN_TEXT)
-            return
-        self.dns_roll_domain_var.set("")
-        self._roll_dns_target(domain)
-
     def on_roll_dns_selected(self) -> None:
         if not self.selected_row:
             self.set_status("Сначала выберите сайт в таблице", WARN_TEXT)
             return
         self._roll_dns_target(str(self.selected_row["domain"]))
 
-    def on_roll_all_ai_dns(self) -> None:
-        def done(decisions: list[dict[str, Any]]) -> None:
-            summary = ", ".join(f"{d['domain']}→{d.get('strategy_id')}" for d in decisions)
-            self.log_console(f"Персональный ролл DNS для ИИ завершён: {summary}")
-            self.set_status(f"Персональный DNS подобран для {len(decisions)} ИИ-сервисов", OK_TEXT)
-            self.load_dns_catalog_async()
-            self._after_change()
-
-        self.run_bg("Ролл DNS для всех нейросетей (ИИ)", self.backend.roll_ai_dns_batch_sync, done)
-
     def on_roll_base_dns(self) -> None:
-        if self.dns_category_filter == "ai_bypass":
-            self.on_auto_select_dns("ai_bypass")
-            return
-        cat = None if self.dns_category_filter in ("ALL", "ai_bypass") else self.dns_category_filter
-
         def done(res: dict[str, Any]) -> None:
             sel = res.get("selected")
             if sel:
                 self._base_dns = sel
-                if res.get("mode") != "smartdns_split":
-                    self.active_dns_id = str(sel["id"])
+                self.active_dns_id = str(sel["id"])
+                self.dns_selection_mode = "auto"
                 ms = f"{sel['ping_ms']:.0f} мс" if sel.get("ping_ms") is not None else "—"
-                if res.get("mode") == "smartdns_split":
-                    smart = res.get("active_dns") or {}
-                    smart_name = str(smart.get("name") or self.active_dns_id)
-                    self.log_console(f"Обычный/VPN DNS: {sel['name']} ({sel['ip']}) [{ms}] • SmartDNS (ИИ): {smart_name}")
-                    self.set_status(f"Обычный/VPN DNS: {sel['name']} ({ms}) • ИИ: {smart_name}", OK_TEXT)
-                else:
-                    self.log_console(f"Основной DNS: {sel['name']} ({sel['ip']}) [{ms}]")
-                    self.set_status(f"Основной DNS: {sel['name']} ({sel['ip']}, {ms})", OK_TEXT)
+                self.log_console(f"Защищённый DoH: {sel['name']} ({sel['ip']}) [{ms}]")
+                self.set_status(f"Защищённый DoH: {sel['name']} ({sel['ip']}, {ms})", OK_TEXT)
                 self._dns_signature = ""
                 self.load_dns_catalog_async()
                 self._after_change()
             else:
-                msg = str(res.get("error") or "Ни один обычный DNS не ответил")
-                self.log_console(f"[WARN] Ролл обычного DNS: {msg}")
+                msg = str(res.get("error") or "Ни один DoH-сервер не ответил")
+                self.log_console(f"[WARN] Перепроверка DoH: {msg}")
                 self.set_status(msg, WARN_TEXT)
 
-        self.run_bg(
-            "Подбор рабочего обычного DNS",
-            (lambda: self.backend.roll_base_dns_sync(category=cat)) if cat else self.backend.roll_base_dns_sync,
-            done,
-        )
+        self.run_bg("Перепроверка DoH", self.backend.roll_base_dns_sync, done)
 
     def on_save_unlocker_guard(self) -> None:
         enabled = bool(self.unlocker_guard_var.get())

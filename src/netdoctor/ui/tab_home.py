@@ -111,8 +111,8 @@ def build_home_tab(app: Any) -> None:
     alert_btns.pack(side="right", padx=8, pady=4)
     app._home_alert_dns_btn = app.make_button(
         alert_btns,
-        "Включить рабочий DNS",
-        lambda: app.on_select_dns("smartdns"),
+        "Подобрать рабочий DoH",
+        app.on_roll_base_dns,
         "warn",
         font=FONT_MICRO,
         padx=8,

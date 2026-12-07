@@ -2183,6 +2183,7 @@ def build_singbox_rulesets_payload(
             smartdns_available
             and isinstance(srv, dict)
             and not srv.get("doh_broken")
+            and srv.get("pool_enabled", True) is not False
             and srv.get("alive") is not False
             and srv.get("proxy_valid") is not False
         )
@@ -2541,12 +2542,20 @@ def generate_singbox_config(
     ]
     vpn_dns_tag = "dns-doh"
     vpn_outbound_resolver = "dns-doh"
+    def _same_dns_endpoint(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return False
+        return {k: v for k, v in a.items() if k != "tag"} == {k: v for k, v in b.items() if k != "tag"}
+
     base_entry: dict[str, Any] | None = None
     if isinstance(base_dns, dict) and str(base_dns.get("category") or "").strip().lower() != "ai_bypass":
         base_entry = _build_catalog_dns_entry(base_dns, "dns-base", allow_broken_doh=False)
-    if base_entry is not None:
+    base_matches_primary = _same_dns_endpoint(base_entry, primary_dns_entry)
+    if base_entry is not None and not base_matches_primary:
         dns_servers.append(base_entry)
         vpn_outbound_resolver = "dns-base"
+    elif base_entry is not None:
+        vpn_outbound_resolver = "dns-doh"
     else:
         vpn_outbound_resolver = "dns-local"
 
@@ -2575,8 +2584,10 @@ def generate_singbox_config(
             }
         dns_servers.append(dns_vpn_entry)
         vpn_dns_tag = "dns-vpn"
-    elif base_entry is not None:
+    elif base_entry is not None and not base_matches_primary:
         vpn_dns_tag = "dns-base"
+    elif base_entry is not None:
+        vpn_dns_tag = "dns-doh"
     else:
         vpn_dns_tag = "dns-local"
 
@@ -2662,6 +2673,7 @@ def generate_singbox_config(
             return (
                 isinstance(cand, dict)
                 and not cand.get("doh_broken")
+                and cand.get("pool_enabled", True) is not False
                 and cand.get("alive") is not False
                 and cand.get("proxy_valid") is not False
             )
@@ -3029,8 +3041,8 @@ def generate_singbox_config(
                     "tag": ut_tag,
                     "outbounds": clean_g_tags,
                     "url": "https://www.gstatic.com/generate_204",
-                    "interval": "1m",
-                    "tolerance": 100,
+                    "interval": "10m",
+                    "tolerance": 200,
                     "idle_timeout": "30m",
                     "interrupt_exist_connections": False,
                 }
@@ -3057,8 +3069,8 @@ def generate_singbox_config(
                     "tag": "vpn-auto",
                     "outbounds": non_ru_node_tags,
                     "url": "https://www.gstatic.com/generate_204",
-                    "interval": "1m",
-                    "tolerance": 100,
+                    "interval": "10m",
+                    "tolerance": 200,
                     "idle_timeout": "30m",
                     "interrupt_exist_connections": False,
                 }

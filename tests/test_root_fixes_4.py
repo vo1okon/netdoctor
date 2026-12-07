@@ -675,24 +675,30 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
     finally:
         st.close()
 
-    async def fake_net(timeout: float = 2.0) -> NetworkFingerprint:
-        return NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline", gateway_mac="00:11:22:33:44:55")
+    async def fake_pool_probe(dom: str, srv: dict[str, Any]) -> dict[str, Any]:
+        if dom == "gemini.google.com":
+            return {"dns_id": srv["id"], "ok": False, "proxy_valid": False, "rtt_ms": None}
+        return {
+            "dns_id": srv["id"],
+            "ok": srv["id"] == "comss_dns",
+            "proxy_valid": srv["id"] == "comss_dns",
+            "is_proxy_ip": srv["id"] == "comss_dns",
+            "rtt_ms": 45.0 if srv["id"] == "comss_dns" else None,
+        }
 
-    async def fake_roll_domain(self, domain: str, network_key: str, storage: Storage, **_kw: Any) -> Decision:
-        if domain == "gemini.google.com":
-            # SmartDNS failed empirically (e.g. 403 / 429 / /sorry / timeout) -> ttfb_ms=None
-            return Decision(network_key=network_key, domain=domain, protocol=Protocol.TLS, layer="dns", strategy_id="smartdns", ttfb_ms=None)
-        return Decision(network_key=network_key, domain=domain, protocol=Protocol.TLS, layer="dns", strategy_id="dns:comss_dns", ttfb_ms=45.0)
-
-    monkeypatch.setattr(engine_mod, "detect_network_fingerprint", fake_net)
-    monkeypatch.setattr(orch_mod.DnsLayerOrchestrator, "roll_dns_for_domain", fake_roll_domain)
-
-    rolled = eng.roll_ai_dns_batch_sync(["gemini.google.com", "claude.ai"])
-    by_dom = {d["domain"]: d for d in rolled}
-    assert by_dom["gemini.google.com"]["layer"] == "vpn"
-    assert by_dom["gemini.google.com"]["strategy_id"] == "vpn-select"
-    assert by_dom["claude.ai"]["layer"] == "dns"
-    assert by_dom["claude.ai"]["strategy_id"] == "dns:comss_dns"
+    chk_res = eng.check_and_failover_smartdns_sync(force=True, probe_fn=fake_pool_probe)
+    assert chk_res["ok"] is True
+    assert "gemini.google.com" in chk_res["failed_domains"]
+    assert "claude.ai" in chk_res["passed_domains"]
+    st_after = Storage(db_path)
+    try:
+        decs_after = {d.domain: d for d in st_after.get_decisions(nk, active_only=True)}
+        assert decs_after["gemini.google.com"].layer == "vpn"
+        assert decs_after["gemini.google.com"].strategy_id == "vpn-select"
+        assert decs_after["claude.ai"].layer == "dns"
+        assert decs_after["claude.ai"].strategy_id == "smartdns:comss_dns"
+    finally:
+        st_after.close()
 
     # Companion split-IP exclusion still closes clients6.google.com when gemini.google.com is on unified VPN
     stale_decs = [

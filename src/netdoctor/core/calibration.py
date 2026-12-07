@@ -80,12 +80,10 @@ async def calibrate_network(
     )
     selected_dns = dict(base_roll.get("selected") or {})
     base_dns_id = str(selected_dns.get("id") or "").strip()
-    cur_active = dns_orchestrator.get_active_dns(storage)
     if base_dns_id:
         storage.set_setting(f"base_dns_id:{net_key}", base_dns_id)
         storage.set_setting("dns_selection_mode", "auto")
-        if str(cur_active.get("category") or "").strip().lower() != "ai_bypass":
-            storage.set_setting("active_dns_id", base_dns_id)
+        storage.set_setting("active_dns_id", base_dns_id)
 
     # Step 2: Run beacon probes concurrently on clean network
     _emit_progress(progress_cb, "beacons", "Проверяем профиль блокировок провайдера…")
@@ -260,7 +258,7 @@ async def calibrate_network(
             if cl.get("geo_sensitive") and cl.get("domains")
         ]
         cluster_decisions: dict[str, tuple[str, str]] = {}
-        if probe_fn is None and str(cur_active.get("category") or "").strip().lower() != "ai_bypass" and geo_clusters:
+        if probe_fn is None and storage.get_setting("smartdns_enabled", "1") == "1" and geo_clusters:
             async def _probe_geo_cluster(cl: dict[str, Any]) -> tuple[str, tuple[str, str]]:
                 cid = str(cl.get("id") or "")
                 lead_dom = str(cl["domains"][0])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -816,6 +817,28 @@ def is_filtered_dns_server(srv: dict[str, Any] | None) -> bool:
     return str(srv.get("category") or "").strip().lower() == "security"
 
 
+def _get_disabled_smartdns_ids(storage: Storage | None) -> set[str]:
+    """Return SmartDNS provider IDs explicitly excluded from the pool by the user."""
+    if storage is None:
+        return set()
+    raw = storage.get_setting("smartdns_disabled_ids", "[]")
+    try:
+        items = json.loads(raw) if raw else []
+    except Exception:
+        items = []
+    return {str(x).strip() for x in items if str(x).strip()} if isinstance(items, list) else set()
+
+
+def _doh_rank_penalty(srv: dict[str, Any]) -> float:
+    """Prefer non-blocked DoH resolvers over ISP-blocked ones (1.1.1.1 / 8.8.8.8)."""
+    badges_low = [str(b).lower() for b in (srv.get("badges") or [])]
+    if "блокируется" in badges_low:
+        return 35.0
+    if "под угрозой" in badges_low:
+        return 10.0
+    return 0.0
+
+
 BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
     # Популярные (3)
     _dns("cloudflare", "Cloudflare", "1.1.1.1", "Быстрый и приватный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://1.1.1.1/dns-query", role="standard", filtered=False),
@@ -1194,9 +1217,11 @@ class DnsLayerOrchestrator:
             if bid not in seen_ids:
                 seen_ids.add(bid)
                 ordered.append(dict(base_dns))
-        for cand in all_servers:
-            if not _is_eligible_doh(cand, allow_filtered=False):
-                continue
+        unfiltered_cands = [
+            cand for cand in all_servers if _is_eligible_doh(cand, allow_filtered=False)
+        ]
+        unfiltered_cands.sort(key=lambda s: (_doh_rank_penalty(s), str(s.get("id") or "")))
+        for cand in unfiltered_cands:
             cid = str(cand.get("id") or cand.get("ip") or "")
             if cid in seen_ids:
                 continue
@@ -1247,7 +1272,7 @@ class DnsLayerOrchestrator:
             if alive_items:
                 alive_items.sort(
                     key=lambda item: (
-                        float(item[1]) if item[1] is not None else 9999.0,
+                        (float(item[1]) if item[1] is not None else 9999.0) + _doh_rank_penalty(item[0]),
                         str(item[0].get("id") or ""),
                     )
                 )
@@ -1642,7 +1667,12 @@ class DnsLayerOrchestrator:
         """Run differential SmartDNS pool probe for `domain` and return winning provider or VPN escalation."""
         clean_dom = domain.strip().lower()
         all_servers = self.get_all_dns_servers(storage)
-        pool = [s for s in all_servers if is_smartdns_server(s) and not s.get("doh_broken")]
+        disabled_ids = _get_disabled_smartdns_ids(storage)
+        pool = [
+            s
+            for s in all_servers
+            if is_smartdns_server(s) and not s.get("doh_broken") and str(s.get("id") or "") not in disabled_ids
+        ]
         if baseline_ips is None and probe_fn is None:
             try:
                 clean_doh = doh_url or self._pick_clean_doh_url(storage)
@@ -1717,12 +1747,18 @@ class DnsLayerOrchestrator:
         """Concurrently test candidate bypass DNS servers for `domain` and pick the fastest working one."""
         clean_domain = domain.strip().lower()
         all_servers = self.get_all_dns_servers(storage)
+        disabled_ids = _get_disabled_smartdns_ids(storage)
         is_ai = is_geoblock_or_ai_domain(clean_domain)
 
         if candidate_categories is not None:
             pool = [s for s in all_servers if s.get("category") in candidate_categories]
         elif is_ai:
-            pool = [s for s in all_servers if is_smartdns_server(s) or s.get("category") == "custom"]
+            pool = [
+                s
+                for s in all_servers
+                if (is_smartdns_server(s) and str(s.get("id") or "") not in disabled_ids)
+                or s.get("category") == "custom"
+            ]
         else:
             pool = [s for s in all_servers if not is_smartdns_server(s)]
 
@@ -1848,10 +1884,11 @@ class DnsLayerOrchestrator:
     ) -> dict[str, Any]:
         """Validate SmartDNS pool per geo_sensitive cluster/domain with empirical differential proxy checks."""
         all_servers = self.get_all_dns_servers(storage)
+        disabled_ids = _get_disabled_smartdns_ids(storage)
         pool = [
             s
             for s in all_servers
-            if is_smartdns_server(s) and not s.get("doh_broken")
+            if is_smartdns_server(s) and not s.get("doh_broken") and str(s.get("id") or "") not in disabled_ids
         ]
 
         cluster_targets: list[tuple[str, tuple[str, ...]]] = []

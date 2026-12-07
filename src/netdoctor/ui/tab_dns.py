@@ -1,4 +1,4 @@
-"""Expert DNS & SmartDNS catalog tab (`DNS`) for netdoctor v2."""
+"""DNS & SmartDNS pool tab (`DNS`) for netdoctor v2."""
 
 from __future__ import annotations
 
@@ -11,21 +11,23 @@ from netdoctor.ui.theme import (
     BG,
     BORDER,
     CARD,
+    CARD_ALT,
     FG,
+    FONT_H2,
     FONT_HERO,
+    FONT_MICRO,
     FONT_SMALL,
     FONT_SMALL_B,
     FONT_UI_B,
     INFO_BG,
     LAVENDER,
     MUTED,
-    OK_TEXT,
-    PURPLE_BG,
 )
+from netdoctor.ui.widgets import AnimatedToggle
 
 
 def build_dns_tab(app: Any) -> None:
-    """Build Expert DNS & SmartDNS tab."""
+    """Build two-section DNS tab: Section 1 (DoH for DPI bypass) and Section 2 (SmartDNS pool)."""
     tab = app.tab_dns
     hdr = tk.Frame(tab, bg=BG)
     hdr.pack(fill="x", pady=(2, 8))
@@ -34,38 +36,21 @@ def build_dns_tab(app: Any) -> None:
     app._dns_hdr_right.pack(side="right", anchor="n", padx=(10, 0), pady=(2, 0))
     app.active_dns_pill = tk.Label(
         app._dns_hdr_right,
-        text="Основной DNS: Авто",
+        text="DoH: Авто",
         bg=INFO_BG,
         fg=ACCENT,
         font=FONT_SMALL_B,
         padx=9,
         pady=4,
-        cursor="hand2",
     )
     app.active_dns_pill.pack(side="left")
-    app.active_dns_pill.bind("<Button-1>", lambda _e: app.set_dns_category_filter("ALL"))
-
-    app.smart_dns_pill = tk.Label(
-        app._dns_hdr_right,
-        text="",
-        bg=PURPLE_BG,
-        fg=LAVENDER,
-        font=FONT_SMALL_B,
-        padx=9,
-        pady=4,
-        cursor="hand2",
-    )
-    app.smart_dns_pill.bind("<Button-1>", lambda _e: app.set_dns_category_filter("ai_bypass"))
 
     hdr_left = tk.Frame(hdr, bg=BG)
     hdr_left.pack(side="left", fill="x", expand=True)
-    tk.Label(hdr_left, text="DNS и нейросети", bg=BG, fg=FG, font=FONT_HERO, anchor="w").pack(anchor="w")
+    tk.Label(hdr_left, text="DNS и SmartDNS", bg=BG, fg=FG, font=FONT_HERO, anchor="w").pack(anchor="w")
     sub_lbl = tk.Label(
         hdr_left,
-        text=(
-            "Выберите основной DNS для сети и VPN. "
-            "Серверы из «Для ИИ» работают как SmartDNS только для нейросетей и геоблоков."
-        ),
+        text="Защищённый DoH для обхода подмены DNS и пул SmartDNS-прокси для геоблокированных сервисов.",
         bg=BG,
         fg=MUTED,
         font=FONT_SMALL,
@@ -74,95 +59,6 @@ def build_dns_tab(app: Any) -> None:
     )
     sub_lbl.pack(fill="x", anchor="w", pady=(2, 0))
     app._bind_responsive_wrap(sub_lbl, min_wrap=220, pad=16)
-
-    bar = tk.Frame(tab, bg=BG)
-    bar.pack(fill="x", pady=(0, 8))
-    app.roll_base_dns_btn = app.make_button(
-        bar, "Подобрать лучший DNS", app.on_roll_base_dns, "cyan_ghost", font=FONT_SMALL_B, padx=9, pady=3
-    )
-    app.roll_base_dns_btn.pack(side="right", padx=(6, 0))
-    app.make_button(
-        bar, "Измерить пинг всех", app.on_ping_dns_catalog, "success", font=FONT_SMALL_B, padx=9, pady=3
-    ).pack(side="right", padx=(6, 0))
-
-    cat_btns: tuple[tuple[str, str], ...] = (
-        ("ALL", "Все"),
-        ("popular", "Популярные"),
-        ("security", "Безопасные"),
-        ("uncommon", "Малоизвестные"),
-        ("ai_bypass", "Для ИИ"),
-        ("custom", "Мои DNS"),
-    )
-    for cat_id, label in cat_btns:
-        btn = app.make_button(
-            bar,
-            label,
-            lambda c=cat_id: app.set_dns_category_filter(c),
-            "pill_active" if cat_id == "ALL" else "neutral",
-            font=FONT_SMALL,
-            padx=7,
-            pady=3,
-        )
-        btn.pack(side="left", padx=(0, 3))
-        app._dns_cat_buttons[cat_id] = btn
-
-    tools_row = tk.Frame(tab, bg=BG)
-    tools_row.pack(fill="x", pady=(0, 8))
-    tools_row.columnconfigure(0, weight=1, uniform="dnstools")
-    tools_row.columnconfigure(1, weight=1, uniform="dnstools")
-
-    roll_box = tk.Frame(tools_row, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-    roll_box.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-    tk.Label(roll_box, text="Персональный DNS для сайта / нейросети", bg=CARD, fg=OK_TEXT, font=FONT_UI_B, anchor="w").pack(
-        fill="x", padx=12, pady=(8, 2)
-    )
-    roll_sub = tk.Label(
-        roll_box,
-        text="Находит отдельный рабочий DNS для указанного домена или сразу для всех ИИ.",
-        bg=CARD,
-        fg=MUTED,
-        font=FONT_SMALL,
-        anchor="w",
-        wraplength=280,
-        justify="left",
-    )
-    roll_sub.pack(fill="x", padx=12, pady=(0, 6))
-    app._bind_responsive_wrap(roll_sub, min_wrap=200, pad=24)
-    r_inner = tk.Frame(roll_box, bg=CARD)
-    r_inner.pack(fill="x", padx=12, pady=(0, 10))
-    app.make_button(
-        r_inner, "Настроить для всех ИИ", app.on_roll_all_ai_dns, "primary", font=FONT_SMALL_B, padx=8, pady=4
-    ).pack(side="right", padx=(4, 0))
-    app.make_button(
-        r_inner, "Подобрать", app.on_roll_dns_domain, "success", font=FONT_SMALL_B, padx=8, pady=4
-    ).pack(side="right", padx=(6, 0))
-    app.dns_roll_domain_var = tk.StringVar()
-    roll_entry = app.make_entry(r_inner, app.dns_roll_domain_var, 10)
-    roll_entry.pack(side="left", fill="x", expand=True, ipady=3)
-    roll_entry.bind("<Return>", lambda _e: app.on_roll_dns_domain())
-
-    custom_box = tk.Frame(tools_row, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-    custom_box.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
-    tk.Label(custom_box, text="Добавить свой DNS-сервер", bg=CARD, fg=ACCENT, font=FONT_UI_B, anchor="w").pack(
-        fill="x", padx=12, pady=(8, 4)
-    )
-    c_row1 = tk.Frame(custom_box, bg=CARD)
-    c_row1.pack(fill="x", padx=12, pady=(0, 4))
-    tk.Label(c_row1, text="Имя:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(0, 4))
-    app.custom_dns_name_var = tk.StringVar()
-    app.make_entry(c_row1, app.custom_dns_name_var, 10).pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=2)
-    tk.Label(c_row1, text="IP:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(0, 4))
-    app.custom_dns_ip_var = tk.StringVar()
-    app.make_entry(c_row1, app.custom_dns_ip_var, 11).pack(side="left", fill="x", expand=True, ipady=2)
-
-    c_row2 = tk.Frame(custom_box, bg=CARD)
-    c_row2.pack(fill="x", padx=12, pady=(0, 10))
-    app.make_button(
-        c_row2, "+ Добавить DNS", app.on_add_custom_dns, "primary", font=FONT_SMALL_B, padx=8, pady=4
-    ).pack(side="right", padx=(6, 0))
-    tk.Label(c_row2, text="DoH URL / заметка:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(0, 4))
-    app.custom_dns_desc_var = tk.StringVar()
-    app.make_entry(c_row2, app.custom_dns_desc_var, 10).pack(side="left", fill="x", expand=True, ipady=2)
 
     wrap = tk.Frame(tab, bg=BG, highlightthickness=1, highlightbackground=BORDER)
     wrap.pack(fill="both", expand=True)
@@ -175,7 +71,6 @@ def build_dns_tab(app: Any) -> None:
 
     app.dns_grid_frame = tk.Frame(app.dns_canvas, bg=BG)
     app._dns_window_id = app.dns_canvas.create_window((0, 0), window=app.dns_grid_frame, anchor="nw")
-
     app.dns_grid_frame.bind(
         "<Configure>",
         lambda _e: app.dns_canvas.configure(scrollregion=app.dns_canvas.bbox("all")),
@@ -188,3 +83,100 @@ def build_dns_tab(app: Any) -> None:
     app.dns_grid_frame.bind("<MouseWheel>", app._on_dns_mousewheel)
     app.dns_canvas.bind("<Enter>", lambda _e: app.dns_canvas.bind_all("<MouseWheel>", app._on_dns_mousewheel))
     app.dns_canvas.bind("<Leave>", lambda _e: app.dns_canvas.unbind_all("<MouseWheel>"))
+
+    # ---------------- Section 1: Protected DoH (DPI bypass) ----------------
+    sec1 = tk.Frame(app.dns_grid_frame, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+    sec1.pack(fill="x", padx=8, pady=(8, 8))
+
+    s1_hdr = tk.Frame(sec1, bg=CARD)
+    s1_hdr.pack(fill="x", padx=12, pady=(10, 4))
+    tk.Label(s1_hdr, text="Секция 1 — Защищённый DoH (для DPI-обхода)", bg=CARD, fg=ACCENT, font=FONT_H2, anchor="w").pack(
+        side="left"
+    )
+    app.roll_base_dns_btn = app.make_button(
+        s1_hdr, "Перепроверить DoH", app.on_roll_base_dns, "cyan_ghost", font=FONT_SMALL_B, padx=10, pady=4
+    )
+    app.roll_base_dns_btn.pack(side="right")
+
+    s1_mode = tk.Frame(sec1, bg=CARD)
+    s1_mode.pack(fill="x", padx=12, pady=(2, 6))
+    app.dns_mode_auto_btn = app.make_button(
+        s1_mode,
+        "Авто (чистые без фильтрации)",
+        lambda: app.on_set_dns_mode("auto"),
+        "pill_active",
+        font=FONT_SMALL_B,
+        padx=9,
+        pady=3,
+    )
+    app.dns_mode_auto_btn.pack(side="left", padx=(0, 6))
+    app.dns_mode_manual_btn = app.make_button(
+        s1_mode,
+        "Ручной выбор",
+        lambda: app.on_set_dns_mode("manual"),
+        "neutral",
+        font=FONT_SMALL_B,
+        padx=9,
+        pady=3,
+    )
+    app.dns_mode_manual_btn.pack(side="left", padx=(0, 10))
+    app.doh_status_lbl = tk.Label(sec1, text="Активный DoH: —", bg=CARD, fg=FG, font=FONT_SMALL_B, anchor="w")
+    app.doh_status_lbl.pack(fill="x", padx=12, pady=(0, 6))
+    app._bind_responsive_wrap(app.doh_status_lbl, min_wrap=220, pad=24)
+
+    custom_row = tk.Frame(sec1, bg=CARD_ALT, highlightthickness=1, highlightbackground=BORDER)
+    custom_row.pack(fill="x", padx=12, pady=(0, 8))
+    c_row1 = tk.Frame(custom_row, bg=CARD_ALT)
+    c_row1.pack(fill="x", padx=8, pady=(5, 2))
+    tk.Label(c_row1, text="Свой DNS:", bg=CARD_ALT, fg=MUTED, font=FONT_MICRO).pack(side="left", padx=(0, 6))
+    tk.Label(c_row1, text="Имя", bg=CARD_ALT, fg=MUTED, font=FONT_MICRO).pack(side="left", padx=(0, 3))
+    app.custom_dns_name_var = tk.StringVar()
+    app.make_entry(c_row1, app.custom_dns_name_var, 10).pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=2)
+    tk.Label(c_row1, text="IP", bg=CARD_ALT, fg=MUTED, font=FONT_MICRO).pack(side="left", padx=(0, 3))
+    app.custom_dns_ip_var = tk.StringVar()
+    app.make_entry(c_row1, app.custom_dns_ip_var, 11).pack(side="left", fill="x", expand=True, ipady=2)
+
+    c_row2 = tk.Frame(custom_row, bg=CARD_ALT)
+    c_row2.pack(fill="x", padx=8, pady=(2, 5))
+    app.make_button(
+        c_row2, "+ Добавить DNS", app.on_add_custom_dns, "primary", font=FONT_MICRO, padx=8, pady=3
+    ).pack(side="right", padx=(6, 0))
+    tk.Label(c_row2, text="DoH URL", bg=CARD_ALT, fg=MUTED, font=FONT_MICRO).pack(side="left", padx=(0, 4))
+    app.custom_dns_desc_var = tk.StringVar()
+    app.make_entry(c_row2, app.custom_dns_desc_var, 12).pack(side="left", fill="x", expand=True, ipady=2)
+
+    app.doh_grid_frame = tk.Frame(sec1, bg=CARD)
+    app.doh_grid_frame.pack(fill="x", padx=8, pady=(0, 10))
+
+    # ---------------- Section 2: SmartDNS Proxy Pool (Geoblocks) ----------------
+    sec2 = tk.Frame(app.dns_grid_frame, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+    sec2.pack(fill="x", padx=8, pady=(0, 10))
+
+    s2_hdr = tk.Frame(sec2, bg=CARD)
+    s2_hdr.pack(fill="x", padx=12, pady=(10, 4))
+    tk.Label(
+        s2_hdr,
+        text="Пул SmartDNS-прокси (геоблоки: ИИ, Spotify и др.)",
+        bg=CARD,
+        fg=LAVENDER,
+        font=FONT_H2,
+        anchor="w",
+    ).pack(side="left")
+    app.recheck_smartdns_btn = app.make_button(
+        s2_hdr, "Перепроверить пул SmartDNS", app.on_recheck_smartdns_pool, "primary", font=FONT_SMALL_B, padx=10, pady=4
+    )
+    app.recheck_smartdns_btn.pack(side="right")
+
+    s2_ctrl = tk.Frame(sec2, bg=CARD)
+    s2_ctrl.pack(fill="x", padx=12, pady=(2, 6))
+    app.smartdns_enabled_var = tk.BooleanVar(value=True)
+    app.smartdns_enabled_toggle = AnimatedToggle(
+        s2_ctrl, variable=app.smartdns_enabled_var, command=app.on_toggle_smartdns_enabled, bg=CARD, width=38, height=18
+    )
+    app.smartdns_enabled_toggle.pack(side="left", padx=(0, 8))
+    tk.Label(s2_ctrl, text="Использовать SmartDNS перед VPN", bg=CARD, fg=FG, font=FONT_UI_B).pack(side="left")
+    app.smartdns_status_lbl = tk.Label(s2_ctrl, text="", bg=CARD, fg=MUTED, font=FONT_SMALL, anchor="e")
+    app.smartdns_status_lbl.pack(side="right", fill="x", expand=True)
+
+    app.smartdns_pool_frame = tk.Frame(sec2, bg=CARD)
+    app.smartdns_pool_frame.pack(fill="x", padx=8, pady=(0, 10))

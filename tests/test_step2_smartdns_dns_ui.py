@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import netdoctor.gui as gui_mod
+import netdoctor.orchestrators as orch_mod
+from netdoctor.config_gen import generate_singbox_config
+from netdoctor.core.engine import NetdoctorEngine
+from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, VpnNode
+from netdoctor.storage import Storage
+from netdoctor.ui.tab_dns import build_dns_tab
+
+
+def _node() -> VpnNode:
+    return VpnNode(
+        tag="DE-1",
+        display_name="DE-1",
+        subscription_id="sub1",
+        protocol="vless",
+        server="198.51.100.10",
+        server_port=443,
+        region="eu",
+        enabled=True,
+        raw_outbound={
+            "type": "vless",
+            "tag": "DE-1",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "tls": {"enabled": True, "server_name": "198.51.100.10"},
+        },
+    )
+
+
+def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "step2_smartdns.db"
+    st = Storage(db_path)
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        st.set_setting("active_dns_id", "dnssb")
+        st.set_setting(f"base_dns_id:{nk}", "dnssb")
+        st.set_setting("dns_selection_mode", "auto")
+        st.save_subscription("sub1", "https://example.invalid/sub", [_node().model_dump()])
+        st.save_decision(
+            Decision(network_key=nk, domain="deepl.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:comss_dns")
+        )
+        st.save_decision(
+            Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:malw_link")
+        )
+    finally:
+        st.close()
+
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+
+    async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
+        return ("doh.dns.sb" in doh_url), (18.0 if "doh.dns.sb" in doh_url else None)
+
+    monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", fake_probe_doh)
+    eng._cached_dns_pings["dnssb"] = {
+        **next(s for s in orch_mod.BUILTIN_DNS_CATALOG if s["id"] == "dnssb"),
+        "alive": True,
+        "ping_ms": 18.0,
+    }
+
+    # Even before check_and_failover_smartdns_sync runs (_smartdns_healthy is None),
+    # active smartdns:<provider> decisions generate real dns-smartdns-<id> servers and rules!
+    eng.ruleset_server.start()
+    try:
+        eng.trigger_apply_configs()
+        sb_path = tmp_path / "configs" / "sing-box.json"
+        sb_cfg = json.loads(sb_path.read_text(encoding="utf-8"))
+
+        srv_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
+        assert "dns-smartdns-comss_dns" in srv_by_tag
+        assert "dns-smartdns-malw_link" in srv_by_tag
+        assert srv_by_tag["dns-smartdns-comss_dns"]["server"] == "91.107.124.176"
+        assert srv_by_tag["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
+        # Identical base_dns and active_dns should not emit duplicate dns-base
+        assert "dns-base" not in srv_by_tag
+        assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+        assert {"rule_set": ["rs-smartdns-malw_link"], "server": "dns-smartdns-malw_link", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+
+        # Anti-flapping vpn-auto check
+        out_by_tag = {o["tag"]: o for o in sb_cfg["outbounds"]}
+        assert out_by_tag["vpn-auto"]["interval"] == "10m"
+        assert out_by_tag["vpn-auto"]["tolerance"] == 200
+
+        # Global SmartDNS disable -> no dns-smartdns-* servers; both DNS and route go synchronously to VPN
+        eng.set_smartdns_enabled(False)
+        sb_off = json.loads(sb_path.read_text(encoding="utf-8"))
+        assert not any(s["tag"].startswith("dns-smartdns") for s in sb_off["dns"]["servers"])
+        assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-vpn" for r in sb_off["dns"]["rules"])
+        assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("outbound") == "vpn-select" for r in sb_off["route"]["rules"])
+        rs_vpn = eng.ruleset_server.get_ruleset_bytes("rs-vpn")
+        assert rs_vpn is not None and b"deepl.com" in rs_vpn[0] and b"claude.ai" in rs_vpn[0]
+
+        sb_exe = Path("bin/sing-box.exe")
+        if sb_exe.is_file():
+            proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
+            assert proc.returncode == 0, proc.stderr
+    finally:
+        eng.ruleset_server.stop()
+
+
+def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orch = orch_mod.DnsLayerOrchestrator()
+
+    async def all_fail(_client: Any, _wire: bytes, _doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
+        return False, None
+
+    monkeypatch.setattr(orch, "_probe_doh_realtime", all_fail)
+    offline = asyncio.run(orch.select_live_doh_server(preferred=None, timeout=1.0))
+    assert offline["alive"] is False
+    assert offline["id"] != "cloudflare"  # non-blocked unfiltered DoH preferred over blocked 1.1.1.1
+
+    db_path = tmp_path / "offline_doh.db"
+    st = Storage(db_path)
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        st.set_setting("active_dns_id", "yandex_safe")
+        st.set_setting(f"base_dns_id:{nk}", "yandex_safe")
+        st.set_setting("dns_selection_mode", "auto")
+    finally:
+        st.close()
+
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+    monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", all_fail)
+    eng.trigger_apply_configs()
+
+    st2 = Storage(db_path)
+    try:
+        # Must NOT overwrite DB setting with an unverified/dead fallback
+        assert st2.get_setting("active_dns_id") == "yandex_safe"
+    finally:
+        st2.close()
+
+
+def test_tab_dns_clean_no_legacy_ai_references() -> None:
+    src_tab = inspect.getsource(build_dns_tab)
+    src_gui = inspect.getsource(gui_mod.NetdoctorGuiApp)
+    src_eng = inspect.getsource(NetdoctorEngine)
+    for dead_sym in ("roll_ai_dns_batch_sync", "on_roll_all_ai_dns", "smart_dns_pill", "✦ SmartDNS (ИИ)"):
+        assert dead_sym not in src_tab
+        assert dead_sym not in src_gui
+        assert dead_sym not in src_eng

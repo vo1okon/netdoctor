@@ -947,7 +947,9 @@ class NetdoctorEngine:
             ]
             active_dns = self.orchestrator.dns.get_active_dns(storage)
             base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
-            all_dns = self.orchestrator.dns.get_all_dns_servers(storage)
+            all_dns = self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(storage))
+            dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
+            smartdns_state = self._compute_smartdns_state(storage, decisions, all_dns)
             game_filter = storage.get_setting("game_filter", "0") == "1"
             auto_start_protection = storage.get_setting("auto_start_protection", "0") == "1"
             auto_heal_enabled = storage.get_setting("auto_heal_enabled", "1") != "0"
@@ -1088,6 +1090,10 @@ class NetdoctorEngine:
             "active_dns_id": active_dns["id"],
             "base_dns": self._merge_dns_ping_cache([base_dns])[0] if base_dns else None,
             "base_dns_id": str(base_dns["id"]) if base_dns else "",
+            "dns_selection_mode": dns_mode,
+            "smartdns_enabled": smartdns_state["enabled"],
+            "smartdns_disabled_ids": sorted(smartdns_state["disabled_ids"]),
+            "smartdns_summary": smartdns_state["summary"],
             "dns_alert": dns_alert,
             "dns_servers_count": len(all_dns),
             "game_filter": game_filter,
@@ -2131,10 +2137,9 @@ class NetdoctorEngine:
                 )
             vpn_procs = sorted({*self.get_vpn_processes(st, net_key=net_key), *compiled["vpn_processes"]}, key=str.lower)
             telegram_mode = self.get_telegram_mode(st)
-            dns_catalog_map = {
-                s["id"]: s
-                for s in self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(st))
-            }
+            dns_catalog_list = self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(st))
+            smartdns_state = self._compute_smartdns_state(st, sb_decs, dns_catalog_list)
+            dns_catalog_map = {s["id"]: s for s in dns_catalog_list}
             smartdns_eligible = list(get_geo_sensitive_domains() or AI_GEOBLOCK_DOMAINS)
             payload = build_singbox_rulesets_payload(
                 sb_decs,
@@ -2146,7 +2151,7 @@ class NetdoctorEngine:
                 vpn_processes=vpn_procs,
                 telegram_mode=telegram_mode,
                 dns_catalog=dns_catalog_map,
-                smartdns_available=(self._smartdns_healthy is True),
+                smartdns_available=smartdns_state["available"],
                 has_usable_vpn=has_real_vpn,
             )
         finally:
@@ -2160,6 +2165,64 @@ class NetdoctorEngine:
 
     # ---------------------------------------------------------------- DNS Catalog & Custom DNS
 
+    def _compute_smartdns_state(
+        self,
+        storage: Storage,
+        decisions: list[Decision],
+        all_dns_servers: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compute SmartDNS pool enablement, per-provider domain counts, and overall availability."""
+        enabled = storage.get_setting("smartdns_enabled", "1") == "1"
+        raw_disabled = storage.get_setting("smartdns_disabled_ids", "[]")
+        parsed_disabled = _safe_json_loads(raw_disabled, list)
+        disabled_ids = {str(x).strip() for x in parsed_disabled if str(x).strip()} if isinstance(parsed_disabled, list) else set()
+
+        enabled_providers: list[dict[str, Any]] = []
+        for s in all_dns_servers:
+            if is_smartdns_server(s):
+                sid = str(s.get("id") or "")
+                is_pool_on = sid not in disabled_ids
+                s["pool_enabled"] = is_pool_on
+                if is_pool_on and not s.get("doh_broken"):
+                    enabled_providers.append(s)
+
+        enabled_ids = {str(s.get("id") or "") for s in enabled_providers}
+        provider_domains: dict[str, set[str]] = {}
+        for d in decisions:
+            if d.status == "active" and d.layer == "dns" and isinstance(d.strategy_id, str) and d.strategy_id.startswith("smartdns:"):
+                pid = d.strategy_id.split(":", 1)[1].strip()
+                if pid in enabled_ids and d.domain:
+                    provider_domains.setdefault(pid, set()).add(d.domain.strip().lower())
+
+        has_verified_provider_decs = bool(provider_domains)
+        probed_enabled = [s for s in enabled_providers if "alive" in s or "proxy_valid" in s]
+        any_probed_ok = (not probed_enabled) or any(
+            s.get("alive") is True and s.get("proxy_valid") is not False for s in probed_enabled
+        )
+        available = (
+            enabled
+            and bool(enabled_providers)
+            and (self._smartdns_healthy is not False)
+            and any_probed_ok
+            and ((self._smartdns_healthy is True) or has_verified_provider_decs)
+        )
+        domains_count = sum(len(v) for v in provider_domains.values()) if enabled else 0
+        providers_count = (len(provider_domains) if provider_domains else len(enabled_providers)) if enabled else 0
+        return {
+            "enabled": enabled,
+            "disabled_ids": disabled_ids,
+            "enabled_providers": enabled_providers,
+            "enabled_ids": enabled_ids,
+            "available": available,
+            "provider_domain_counts": {k: len(v) for k, v in provider_domains.items()},
+            "summary": {
+                "enabled": enabled,
+                "providers_count": providers_count,
+                "enabled_pool_count": len(enabled_providers) if enabled else 0,
+                "domains_count": domains_count,
+            },
+        }
+
     def get_dns_catalog(self) -> dict[str, Any]:
         """Return all built-in + custom DNS servers, active selection, assigned domains, and categories."""
         storage = Storage(self.db_path)
@@ -2169,16 +2232,20 @@ class NetdoctorEngine:
             net_key, _, _, _ = self._resolve_network_info(storage)
             base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
             decisions = storage.get_decisions(net_key, active_only=True)
+            dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
+            enriched = self._merge_dns_ping_cache(servers)
+            smartdns_state = self._compute_smartdns_state(storage, decisions, enriched)
         finally:
             storage.close()
 
         assigned_map: dict[str, list[str]] = {}
         for d in decisions:
-            if d.layer == "dns" and isinstance(d.strategy_id, str) and d.strategy_id.startswith("dns:"):
-                did = d.strategy_id.split(":", 1)[1].strip()
-                assigned_map.setdefault(did, []).append(d.domain)
+            if d.layer == "dns" and isinstance(d.strategy_id, str):
+                if d.strategy_id.startswith(("dns:", "smartdns:")):
+                    did = d.strategy_id.split(":", 1)[1].strip()
+                    if did:
+                        assigned_map.setdefault(did, []).append(d.domain)
 
-        enriched = self._merge_dns_ping_cache(servers)
         for item in enriched:
             item["assigned_domains"] = sorted(set(assigned_map.get(str(item["id"]), [])))
         active_enriched = self._merge_dns_ping_cache([active])[0]
@@ -2189,6 +2256,10 @@ class NetdoctorEngine:
             "active_dns": active_enriched,
             "base_dns_id": str(base_enriched["id"]) if base_enriched else "",
             "base_dns": base_enriched,
+            "dns_selection_mode": dns_mode,
+            "smartdns_enabled": smartdns_state["enabled"],
+            "smartdns_disabled_ids": sorted(smartdns_state["disabled_ids"]),
+            "smartdns_summary": smartdns_state["summary"],
             "categories": list(DNS_CATEGORIES),
             "servers": enriched,
         }
@@ -2431,56 +2502,63 @@ class NetdoctorEngine:
             "dns_server": srv,
         }
 
-    def roll_ai_dns_batch_sync(self, domains: list[str] | None = None) -> list[dict[str, Any]]:
-        """Independently roll and assign the best working DNS server for each AI / geo-blocked domain."""
-        target_domains = list(domains or get_geo_seed_domains())
-
-        async def _roll_all() -> list[Decision]:
-            net = await detect_network_fingerprint(timeout=2.0)
-            storage = Storage(self.db_path)
-            try:
-                net_key = storage.upsert_network(net)
-                has_vpn = storage.has_usable_vpn()
-                out_decs: list[Decision] = []
-                if target_domains:
-                    rolled_batch = await self.orchestrator.dns.roll_dns_for_domains_batch(
-                        domains=target_domains,
-                        network_key=net_key,
-                        storage=storage,
-                    )
-                    for dec in rolled_batch:
-                        if dec.layer == "dns" and dec.ttfb_ms is None and has_vpn:
-                            vpn_dec = Decision(
-                                network_key=net_key,
-                                domain=dec.domain,
-                                protocol=Protocol.TLS,
-                                layer="vpn",
-                                strategy_id="vpn-select",
-                                status="active",
-                                consecutive_fails=0,
-                            )
-                            storage.save_decision(vpn_dec)
-                            out_decs.append(vpn_dec)
-                        else:
-                            out_decs.append(dec)
-                return out_decs
-            finally:
-                storage.close()
-
-        decisions = _run_coro_sync(_roll_all())
-        st_chk = Storage(self.db_path)
+    def set_dns_selection_mode(self, mode: str) -> dict[str, Any]:
+        """Switch DoH selection mode between 'auto' (clean unfiltered) and 'manual'."""
+        clean_mode = "manual" if str(mode or "").strip().lower() == "manual" else "auto"
+        storage = Storage(self.db_path)
         try:
-            active_sd = st_chk.get_setting("active_smartdns_id", "").strip() or None
+            storage.set_setting("dns_selection_mode", clean_mode)
         finally:
-            st_chk.close()
-        any_ok = any(d.layer == "dns" and d.ttfb_ms is not None for d in decisions)
-        with self._lock:
-            self._smartdns_healthy = any_ok
-            self._active_smartdns_id = active_sd if any_ok else None
-            self._last_smartdns_check_ts = time.monotonic()
-        self.trigger_apply_configs()
-        self._reload_running_services(winws2=False, singbox=True, domain_only=True)
-        return [d.model_dump(mode="json") for d in decisions]
+            storage.close()
+        if clean_mode == "auto":
+            roll_res = self.roll_base_dns_sync()
+            if roll_res.get("ok"):
+                return {"ok": True, "dns_selection_mode": clean_mode, **roll_res}
+        applied = self.trigger_apply_configs()
+        reload_res = self._reload_running_services(singbox=True)
+        self.flush_windows_dns_cache()
+        return {"ok": True, "dns_selection_mode": clean_mode, "applied": applied, "reload": reload_res}
+
+    def set_smartdns_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Globally enable or disable using the SmartDNS pool before VPN fallback."""
+        storage = Storage(self.db_path)
+        try:
+            storage.set_setting("smartdns_enabled", "1" if enabled else "0")
+        finally:
+            storage.close()
+        applied = self.trigger_apply_configs()
+        reload_res = self._reload_running_services(singbox=True)
+        self.flush_windows_dns_cache()
+        return {"ok": True, "smartdns_enabled": bool(enabled), "applied": applied, "reload": reload_res}
+
+    def set_smartdns_provider_enabled(self, provider_id: str, enabled: bool) -> dict[str, Any]:
+        """Include or exclude an individual SmartDNS provider from the active pool."""
+        pid = str(provider_id or "").strip()
+        if not pid:
+            raise ValueError("Missing SmartDNS provider_id")
+        storage = Storage(self.db_path)
+        try:
+            raw = storage.get_setting("smartdns_disabled_ids", "[]")
+            parsed = _safe_json_loads(raw, list)
+            disabled = {str(x).strip() for x in parsed if str(x).strip()} if isinstance(parsed, list) else set()
+            if enabled:
+                disabled.discard(pid)
+            else:
+                disabled.add(pid)
+            storage.set_setting("smartdns_disabled_ids", json.dumps(sorted(disabled)))
+        finally:
+            storage.close()
+        applied = self.trigger_apply_configs()
+        reload_res = self._reload_running_services(singbox=True)
+        self.flush_windows_dns_cache()
+        return {
+            "ok": True,
+            "provider_id": pid,
+            "enabled": bool(enabled),
+            "smartdns_disabled_ids": sorted(disabled),
+            "applied": applied,
+            "reload": reload_res,
+        }
 
     def check_and_failover_smartdns_sync(
         self,
@@ -2600,6 +2678,8 @@ class NetdoctorEngine:
             "active_id": new_active,
             "rtt_ms": res.get("rtt_ms"),
             "fallback_to_vpn": bool(res.get("fallback_to_vpn")),
+            "passed_domains": list(res.get("passed_domains") or []),
+            "failed_domains": list(res.get("failed_domains") or []),
             "changed": changed,
             "applied": applied,
             "reload": reload_res,
@@ -2639,9 +2719,9 @@ class NetdoctorEngine:
 
         selected_dns: dict[str, Any] | None = None
         if preset_id == "ai":
-            # Roll per-domain AI bypass DNS for each AI/geoblock service
+            # Probe SmartDNS pool with differential checks and assign per-provider decisions or VPN fallback
             ai_domains = list(preset.get("domains") or get_geo_seed_domains())
-            rolled = self.roll_ai_dns_batch_sync(ai_domains)
+            res = self.check_and_failover_smartdns_sync(force=True)
             probed = self.ping_dns_catalog(category="ai_bypass")
             alive_ai = [s for s in probed if s.get("category") == "ai_bypass" and s.get("alive")]
             if alive_ai:
@@ -2655,9 +2735,9 @@ class NetdoctorEngine:
             return {
                 "preset": preset,
                 "domains": ai_domains,
-                "rows_count": len(rolled),
+                "rows_count": len(res.get("passed_domains") or ai_domains),
                 "selected_dns": selected_dns,
-                "rolled_decisions": rolled,
+                "smartdns_check": res,
             }
 
         if preset.get("recommended_dns"):
@@ -5055,7 +5135,7 @@ class NetdoctorEngine:
                             or active_filtered_blocked
                             or raw_active_id != active_id
                         )
-                        if vid and vid != raw_active_id and should_repair_setting:
+                        if validated_doh.get("alive") and vid and vid != raw_active_id and should_repair_setting:
                             storage.set_setting("active_dns_id", vid)
                             storage.set_setting(f"base_dns_id:{net_key}", vid)
                             base_dns = validated_doh
@@ -5107,6 +5187,7 @@ class NetdoctorEngine:
                 if strategy_filter is not None:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
                 compiled_bundles = self._compile_dynamic_routing_rules(storage, net_key)
+                smartdns_state = self._compute_smartdns_state(storage, decisions, all_dns_servers)
             finally:
                 storage.close()
 
@@ -5376,21 +5457,8 @@ class NetdoctorEngine:
             # Rule #0 contains only internal/unlocker infra processes — NEVER dump bundle direct_processes
             # here or Rule #0 will silently override rs-bundles-vpn / vpn_processes.
             effective_bypass_procs = sorted(set(extra_procs), key=str.lower)
-            primary_is_smartdns = str(active_dns.get("category") or "").strip().lower() == "ai_bypass"
-            ai_candidates = [
-                s
-                for s in all_dns_servers
-                if str(s.get("category") or "").strip().lower() == "ai_bypass" and not s.get("doh_broken")
-            ]
-            probed_ai = [s for s in ai_candidates if "alive" in s or "proxy_valid" in s]
-            smartdns_available = (
-                (self._smartdns_healthy is True)
-                and bool(ai_candidates)
-                and (
-                    not probed_ai
-                    or any(s.get("alive") is True and s.get("proxy_valid") is not False for s in probed_ai)
-                )
-            )
+            primary_is_smartdns = is_smartdns_server(active_dns)
+            smartdns_available = smartdns_state["available"]
             rulesets_payload = build_singbox_rulesets_payload(
                 singbox_decisions,
                 bypass_domains=exclude_domains,

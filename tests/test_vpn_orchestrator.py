@@ -213,8 +213,8 @@ def test_singbox_config_excludes_placeholders_respects_priority_and_validates(tm
         preferred_vpn_node="PriorityOne",
     )
     out_by_tag = {o["tag"]: o for o in cfg["outbounds"]}
-    assert out_by_tag["vpn-auto"]["interval"] == "1m"
-    assert out_by_tag["vpn-auto"]["tolerance"] == 100
+    assert out_by_tag["vpn-auto"]["interval"] == "10m"
+    assert out_by_tag["vpn-auto"]["tolerance"] == 200
     assert out_by_tag["vpn-auto"]["outbounds"] == ["PriorityOne", "BackupTwo"]
     assert "DummyAuto" not in out_by_tag["vpn-auto"]["outbounds"]
     assert "DisabledNode" not in out_by_tag["vpn-auto"]["outbounds"]
