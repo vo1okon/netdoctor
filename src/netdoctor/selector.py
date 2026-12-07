@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -10,9 +11,11 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 import yaml
+
+from netdoctor.classifier import classify_probes, is_geoblock_or_ai_domain
 
 from netdoctor.config_gen import (
     build_second_layer_windivert_filter,
@@ -31,6 +34,7 @@ from netdoctor.probes import (
     detect_bypass_active,
     probe_quic,
     probe_stall,
+    run_fast_triage_probes,
     silence_proactor_connection_reset,
 )
 from netdoctor.supervisor import _is_admin, terminate_process_tree
@@ -522,6 +526,7 @@ def _quick_non_dpi_decision(
     protocol: Protocol,
     *,
     vpn_available: bool = True,
+    smartdns_enabled: bool = True,
 ) -> Decision | None:
     effective = [v for v in verdicts if v != VerdictClass.QUIC_BLOCK] if protocol != Protocol.QUIC else list(verdicts)
     if not effective or effective == [VerdictClass.OK]:
@@ -586,6 +591,23 @@ def _quick_non_dpi_decision(
     if VerdictClass.GEO_BLOCK in effective and not any(
         v in effective for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK)
     ):
+        if not smartdns_enabled:
+            if vpn_available:
+                return Decision(
+                    network_key=network_key,
+                    domain=domain,
+                    protocol=protocol,
+                    layer="vpn",
+                    strategy_id="vpn-select",
+                )
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=protocol,
+                layer="direct",
+                strategy_id=None,
+                status="degraded",
+            )
         return Decision(
             network_key=network_key,
             domain=domain,
@@ -594,6 +616,284 @@ def _quick_non_dpi_decision(
             strategy_id="smartdns",
         )
     return None
+
+
+StrategyBudget = Literal["calibration", "interactive", "background"]
+
+BUDGET_PROFILES: dict[str, dict[str, Any]] = {
+    "calibration": {"wave_size": 8, "max_waves": 1, "wave_timeout": 2.0, "deep_search": False, "use_smartdns": True, "hot_reload_dpi": False, "allow_winws2_restart": False, "allow_app_vpn_escalation": False, "respect_pinned": True},
+    "interactive": {"wave_size": 8, "max_waves": 2, "wave_timeout": 2.2, "deep_search": False, "use_smartdns": True, "hot_reload_dpi": True, "allow_winws2_restart": False, "allow_app_vpn_escalation": True, "respect_pinned": False},
+    "background": {"wave_size": 8, "max_waves": 2, "wave_timeout": 2.0, "deep_search": False, "use_smartdns": True, "hot_reload_dpi": True, "allow_winws2_restart": False, "allow_app_vpn_escalation": False, "respect_pinned": True},
+}
+
+
+def get_budget_profile(budget: str = "interactive") -> dict[str, Any]:
+    """Return normalized strategy pipeline budget profile (`calibration` | `interactive` | `background`)."""
+    return dict(BUDGET_PROFILES.get(str(budget or "interactive").strip().lower(), BUDGET_PROFILES["interactive"]))
+
+
+def _fallback_decision(
+    network_key: str,
+    domain: str,
+    protocol: Protocol,
+    vpn_available: bool,
+    probe_host: str | None = None,
+) -> Decision:
+    if protocol == Protocol.QUIC:
+        return Decision(network_key=network_key, domain=domain, protocol=Protocol.QUIC, layer="dpi", strategy_id="quic_fallback_tcp")
+    return Decision(
+        network_key=network_key,
+        domain=domain,
+        probe_host=probe_host,
+        protocol=protocol,
+        layer="vpn" if vpn_available else "direct",
+        strategy_id="vpn-select" if vpn_available else None,
+        status="active" if vpn_available else "degraded",
+    )
+
+
+async def _maybe_await(res: Any) -> Any:
+    return await res if inspect.isawaitable(res) else res
+
+
+async def _run_evaluator_loop(
+    network_key: str,
+    domain: str,
+    ip: str,
+    pool: list[Strategy],
+    protocol: Protocol,
+    min_success_rate: float,
+    evaluator: Callable[[str, str, Strategy], Awaitable[CandidateEvaluation]],
+    early_stop: bool,
+) -> Decision | None:
+    passing: list[CandidateEvaluation] = []
+    core_ids = _CORE_QUIC_RANK if protocol == Protocol.QUIC else _CORE_TLS_RANK
+    for strat in pool:
+        if passing and len(pool) > 12 and strat.id not in core_ids and any(e.strategy.tier <= 2 and e.success_rate >= 0.8 for e in passing):
+            break
+        res = await evaluator(domain, ip, strat)
+        if res.success_rate >= min_success_rate:
+            passing.append(res)
+            if early_stop:
+                break
+    if not passing:
+        return None
+    passing.sort(key=lambda e: (e.strategy.tier, -e.success_rate, -e.throughput_kbps, e.ttfb_ms))
+    winner = passing[0]
+    fallbacks = _diverse_fallbacks([e.strategy for e in passing], winner.strategy.id, winner.strategy.family)
+    if early_stop and len(fallbacks) < 2:
+        for fb_id in _diverse_fallbacks(pool, winner.strategy.id, winner.strategy.family, limit=4):
+            if fb_id not in fallbacks:
+                fallbacks.append(fb_id)
+            if len(fallbacks) >= 2:
+                break
+    return Decision(
+        network_key=network_key,
+        domain=domain,
+        protocol=protocol,
+        layer="dpi",
+        strategy_id=winner.strategy.id,
+        fallback_strategies=fallbacks,
+        ttfb_ms=winner.ttfb_ms,
+        throughput_kbps=winner.throughput_kbps,
+    )
+
+
+async def run_strategy_pipeline(
+    *,
+    network_key: str,
+    domain: str,
+    ip: str = "",
+    verdicts: list[VerdictClass] | None = None,
+    candidates: list[Strategy] | None = None,
+    protocol: Protocol = Protocol.TLS,
+    budget: str = "interactive",
+    storage: Any | None = None,
+    bin_dir: str | Path = "bin",
+    configs_dir: str | Path = "configs",
+    iface: int | None = None,
+    min_success_rate: float = 0.5,
+    vpn_available: bool = True,
+    can_dns: bool = True,
+    early_stop: bool = False,
+    deep_search: bool = False,
+    timeout: float = 2.5,
+    existing_decision: Decision | None = None,
+    respect_pinned: bool | None = None,
+    layers: tuple[str, ...] | None = None,
+    probe_host: str | None = None,
+    evaluator: Callable[[str, str, Strategy], Awaitable[CandidateEvaluation]] | None = None,
+    direct_probe_fn: Callable[[], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+    dns_roll_fn: Callable[[str, str], Awaitable[Decision | None] | Decision | None] | None = None,
+    dpi_probe_fn: Callable[[Strategy], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+    dpi_wave_fn: Callable[..., Awaitable[Decision | None] | Decision | None] | None = None,
+    vpn_probe_fn: Callable[[], Awaitable[dict[str, Any] | bool] | dict[str, Any] | bool] | None = None,
+    allow_live_dpi: bool = True,
+    skip_dpi: bool = False,
+    fallback_to_degraded: bool = True,
+    min_https_bytes: int = 0,
+) -> dict[str, Any]:
+    """Unified strategy selection ladder (`direct -> dns -> dpi -> vpn`) parameterized by `budget`."""
+    raw_b = str(budget or "interactive").strip().lower()
+    budget_name = raw_b if raw_b in BUDGET_PROFILES else "interactive"
+    prof = BUDGET_PROFILES[budget_name]
+    dom_clean = (domain or "").strip().lower()
+    eff_ph = (probe_host or dom_clean).strip().lower() or dom_clean
+    opt_ph = eff_ph if eff_ph != dom_clean else None
+    eff_respect_pinned = prof["respect_pinned"] if respect_pinned is None else bool(respect_pinned)
+    allowed = {str(l).strip().lower() for l in layers} if layers is not None else {"direct", "dns", "dpi", "vpn"}
+    tried: list[dict[str, Any]] = []
+
+    def _out(dec: Decision | None, *, req_adm: bool = False, skipped: str | None = None) -> dict[str, Any]:
+        return {"decision": dec, "tried": tried, "budget": budget_name, "requires_admin": req_adm, "skipped": skipped}
+
+    if eff_respect_pinned and existing_decision is not None and getattr(existing_decision, "pinned", False):
+        return _out(existing_decision, skipped="pinned")
+
+    smartdns_enabled = storage.get_setting("smartdns_enabled", "1") == "1" if (storage is not None and hasattr(storage, "get_setting")) else True
+    eff_ip = ip
+    eff_verdicts = list(verdicts) if verdicts is not None else None
+    eff_skip_dpi = bool(skip_dpi)
+
+    if protocol == Protocol.QUIC:
+        if eff_verdicts is not None:
+            quick_q = _quick_non_dpi_decision(network_key, dom_clean, eff_verdicts, Protocol.QUIC, vpn_available=vpn_available, smartdns_enabled=smartdns_enabled)
+            if quick_q is not None:
+                return _out(quick_q)
+        q_pool = _ordered_pool(candidates, Protocol.QUIC)
+        if evaluator is not None and q_pool:
+            q_dec = await _run_evaluator_loop(network_key, dom_clean, eff_ip, q_pool, Protocol.QUIC, min_success_rate, evaluator, early_stop)
+            if q_dec is not None:
+                return _out(q_dec)
+        return _out(_fallback_decision(network_key, dom_clean, Protocol.QUIC, vpn_available))
+
+    if "direct" in allowed and (direct_probe_fn is not None or eff_verdicts is None):
+        if direct_probe_fn is not None:
+            d_res = dict(await _maybe_await(direct_probe_fn()))
+        else:
+            probes = await run_fast_triage_probes(dom_clean, timeout=min(float(timeout), 2.0), **({"probe_host": eff_ph} if opt_ph else {}))
+            if probes.dns.system != "ok" and probes.dns.doh != "ok" and opt_ph is None:
+                tried.append({"layer": "direct", "strategy_id": None, "ok": False, "latency_ms": None, "error": "unresolvable_dns"})
+                return _out(None, skipped="unresolvable_dns")
+            rep = classify_probes(domain=dom_clean, probes=probes, bypass_active=False)
+            v_list = list(rep.verdicts)
+            d_ok = v_list == [VerdictClass.OK] or (
+                VerdictClass.QUIC_BLOCK in v_list
+                and not any(v in v_list for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK))
+            )
+            d_res = {
+                "ok": d_ok,
+                "latency_ms": probes.tls.ttfb_ms or probes.tcp.rtt_ms,
+                "error": "" if d_ok else rep.summary,
+                "ip": probes.tcp.target_ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else (probes.dns.system_ips[0] if probes.dns.system_ips else "")),
+                "verdicts": v_list,
+                "geo_block": VerdictClass.GEO_BLOCK in v_list,
+            }
+        tried.append({"layer": "direct", "strategy_id": None, "ok": bool(d_res.get("ok")), "latency_ms": d_res.get("latency_ms"), "error": str(d_res.get("error") or "")})
+        if d_res.get("skipped"):
+            return _out(None, skipped=str(d_res["skipped"]))
+        if d_res.get("ip"):
+            eff_ip = str(d_res["ip"])
+        if d_res.get("verdicts") is not None:
+            eff_verdicts = list(d_res["verdicts"])
+        if d_res.get("geo_block") or d_res.get("skip_dpi"):
+            eff_skip_dpi = True
+        if d_res.get("ok"):
+            return _out(Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="direct", strategy_id=None, ttfb_ms=d_res.get("latency_ms")))
+
+    if eff_verdicts is not None and "direct" in allowed and dns_roll_fn is None and direct_probe_fn is None and dpi_probe_fn is None:
+        quick = _quick_non_dpi_decision(network_key, dom_clean, eff_verdicts, protocol, vpn_available=vpn_available, smartdns_enabled=smartdns_enabled)
+        if quick is not None:
+            return _out(quick)
+
+    is_geo_or_ai = bool(eff_skip_dpi or (eff_verdicts is not None and VerdictClass.GEO_BLOCK in eff_verdicts) or is_geoblock_or_ai_domain(dom_clean))
+    dns_only_verdict = bool(
+        eff_verdicts is not None
+        and (VerdictClass.DNS_POISON in eff_verdicts or VerdictClass.GEO_BLOCK in eff_verdicts)
+        and not any(v in eff_verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE))
+    )
+    eff_can_dns = bool(can_dns and prof["use_smartdns"] and ("dns" in allowed) and (smartdns_enabled or (eff_verdicts is not None and VerdictClass.DNS_POISON in eff_verdicts)))
+
+    async def _try_dns() -> Decision | None:
+        if not eff_can_dns:
+            return None
+        if dns_roll_fn is not None:
+            dns_dec = await _maybe_await(dns_roll_fn(dom_clean, network_key))
+        else:
+            from netdoctor.orchestrators import DnsLayerOrchestrator
+
+            dns_dec = await DnsLayerOrchestrator().roll_dns_for_domain(
+                eff_ph, network_key=network_key, storage=storage, timeout=min(float(timeout), 2.0), min_https_bytes=min_https_bytes
+            )
+        if isinstance(dns_dec, Decision) and dns_dec.layer == "dns" and (dns_dec.ttfb_ms is not None or dns_roll_fn is not None):
+            dns_dec = dns_dec.model_copy(update={"domain": dom_clean, "probe_host": opt_ph})
+            tried.append({"layer": "dns", "strategy_id": dns_dec.strategy_id, "ok": True, "latency_ms": dns_dec.ttfb_ms, "error": ""})
+            return dns_dec
+        tried.append({"layer": "dns", "strategy_id": None, "ok": False, "latency_ms": None, "error": "smartdns_failed"})
+        return None
+
+    async def _try_dpi() -> tuple[Decision | None, bool]:
+        if "dpi" not in allowed or is_geo_or_ai:
+            return None, False
+        pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
+        if not pool:
+            return None, False
+        if evaluator is not None:
+            ev_dec = await _run_evaluator_loop(network_key, dom_clean, eff_ip, pool, protocol, min_success_rate, evaluator, early_stop)
+            tried.append({"layer": "dpi", "strategy_id": ev_dec.strategy_id if ev_dec else None, "ok": ev_dec is not None, "latency_ms": ev_dec.ttfb_ms if ev_dec else None, "error": "" if ev_dec else "evaluator_failed"})
+            return ev_dec, False
+        if dpi_probe_fn is not None:
+            for strat in build_parallel_dpi_waves(pool, wave_size=prof["wave_size"], max_waves=1)[0]:
+                p_res = dict(await _maybe_await(dpi_probe_fn(strat)))
+                ok_p = bool(p_res.get("ok"))
+                tried.append({"layer": "dpi", "strategy_id": strat.id, "ok": ok_p, "latency_ms": p_res.get("latency_ms"), "error": str(p_res.get("error") or "")})
+                if ok_p:
+                    return Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="dpi", strategy_id=strat.id, fallback_strategies=_diverse_fallbacks(pool, strat.id, strat.family), ttfb_ms=p_res.get("latency_ms")), False
+            return None, False
+        if dpi_wave_fn is not None:
+            w_dec = await _maybe_await(dpi_wave_fn(dom_clean, eff_ip, network_key, storage=storage, deep_search=bool(deep_search or prof["deep_search"])))
+        else:
+            if not allow_live_dpi or not eff_ip or eff_ip == "127.0.0.1" or not (Path(bin_dir).resolve() / "winws2.exe").is_file():
+                return None, False
+            if not _is_admin():
+                tried.append({"layer": "dpi", "strategy_id": None, "ok": False, "latency_ms": None, "error": "requires_admin"})
+                return None, True
+            w_dec = await evaluate_domain_parallel_waves(
+                eff_ph, eff_ip, network_key, candidates=pool, storage=storage, bin_dir=bin_dir, configs_dir=configs_dir, iface=iface,
+                wave_timeout=float(prof["wave_timeout"]), wave_size=int(prof["wave_size"]), max_waves=int(prof["max_waves"]), deep_search=bool(deep_search or prof["deep_search"]),
+            )
+        if isinstance(w_dec, Decision) and w_dec.layer == "dpi" and w_dec.strategy_id:
+            w_dec = w_dec.model_copy(update={"domain": dom_clean, "probe_host": opt_ph})
+            tried.append({"layer": "dpi", "strategy_id": w_dec.strategy_id, "ok": True, "latency_ms": w_dec.ttfb_ms, "error": ""})
+            return w_dec, False
+        tried.append({"layer": "dpi", "strategy_id": None, "ok": False, "latency_ms": None, "error": "parallel_waves_failed"})
+        return None, False
+
+    requires_admin = False
+    winner: Decision | None = None
+    dns_attempted = False
+    if dns_only_verdict or is_geo_or_ai:
+        dns_attempted = True
+        winner = await _try_dns()
+    if winner is None:
+        winner, req_adm = await _try_dpi()
+        requires_admin = requires_admin or req_adm
+    if winner is None and not dns_attempted and (dns_roll_fn is not None or (eff_can_dns and is_geo_or_ai)):
+        winner = await _try_dns()
+
+    if winner is None and "vpn" in allowed:
+        if vpn_available:
+            v_raw = await _maybe_await(vpn_probe_fn()) if vpn_probe_fn is not None else True
+            v_ok = bool(v_raw.get("ok")) if isinstance(v_raw, dict) else bool(v_raw)
+            v_ms = v_raw.get("latency_ms") if isinstance(v_raw, dict) else None
+            v_err = str(v_raw.get("error") or "") if isinstance(v_raw, dict) else ""
+            tried.append({"layer": "vpn", "strategy_id": "vpn-select", "ok": v_ok, "latency_ms": v_ms, "error": v_err})
+            if v_ok:
+                winner = Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="vpn", strategy_id="vpn-select", ttfb_ms=v_ms)
+        elif fallback_to_degraded:
+            winner = _fallback_decision(network_key, dom_clean, protocol, False, probe_host=opt_ph)
+
+    return _out(winner, req_adm=requires_admin)
 
 
 async def evaluate_domains_live_batch(
@@ -607,11 +907,30 @@ async def evaluate_domains_live_batch(
     vpn_available: bool = True,
     configs_dir: str | Path = "configs",
     storage: Any | None = None,
+    budget: str = "calibration",
 ) -> dict[str, Decision]:
-    """Evaluate a batch of TLS domains concurrently via isolated parallel waves (fallback to legacy mock loop if patched)."""
+    """Evaluate a batch of TLS domains concurrently via unified `run_strategy_pipeline` (fallback to legacy mock loop if patched)."""
+    is_mocked_batch = (
+        default_strategy_evaluator is not _ORIG_DEFAULT_STRATEGY_EVALUATOR
+        or subprocess.Popen is not _ORIG_SUBPROCESS_POPEN
+    )
+    if not is_mocked_batch:
+        sem = asyncio.Semaphore(4)
+
+        async def _run_one(dom: str, ip_val: str, verdicts: list[VerdictClass]) -> tuple[str, Decision]:
+            async with sem:
+                res = await run_strategy_pipeline(
+                    network_key=network_key, domain=dom, ip=ip_val, verdicts=verdicts, candidates=candidates,
+                    protocol=Protocol.TLS, budget=budget, storage=storage, bin_dir=bin_dir, configs_dir=configs_dir,
+                    iface=iface, min_success_rate=min_success_rate, vpn_available=vpn_available,
+                    allow_live_dpi=bool(use_live_eval), fallback_to_degraded=True,
+                )
+                return dom, res["decision"] or _fallback_decision(network_key, dom, Protocol.TLS, vpn_available)
+
+        return dict(await asyncio.gather(*(_run_one(d, ip_v, v) for d, ip_v, v in domains_info)))
+
     decisions: dict[str, Decision] = {}
     unresolved: dict[str, tuple[str, list[VerdictClass]]] = {}
-
     for dom, ip, verdicts in domains_info:
         quick = _quick_non_dpi_decision(network_key, dom, verdicts, Protocol.TLS, vpn_available=vpn_available)
         if quick is not None:
@@ -622,120 +941,40 @@ async def evaluate_domains_live_batch(
     pool = _ordered_pool(candidates, Protocol.TLS)
     bin_path = Path(bin_dir).resolve()
     winws2_exe = bin_path / "winws2.exe"
-
-    is_mocked_batch = (
-        default_strategy_evaluator is not _ORIG_DEFAULT_STRATEGY_EVALUATOR
-        or subprocess.Popen is not _ORIG_SUBPROCESS_POPEN
-    )
-
-    if unresolved and pool and use_live_eval and _is_admin() and winws2_exe.is_file():
-        if not is_mocked_batch:
-            effective_iface = iface if iface is not None else detect_physical_egress_iface()
-            sem = asyncio.Semaphore(4)
-
-            async def _eval_parallel(dom_key: str, ip_addr: str) -> tuple[str, Decision | None]:
-                async with sem:
-                    dec = await evaluate_domain_parallel_waves(
-                        dom_key,
-                        ip_addr,
-                        network_key,
-                        candidates=pool,
-                        storage=storage,
-                        bin_dir=bin_dir,
-                        configs_dir=configs_dir,
-                        iface=effective_iface,
+    if unresolved and pool and use_live_eval and _is_admin() and winws2_exe.is_file() and not detect_bypass_active():
+        silence_proactor_connection_reset()
+        effective_iface = iface if iface is not None else detect_physical_egress_iface()
+        wave1 = [s for s in pool if s.id in _CORE_TLS_RANK] or list(pool[:8])
+        tiered_pool = [*wave1, *[s for s in pool if s.id not in {w.id for w in wave1}][:8]]
+        async with _WINWS2_LIVE_LOCK:
+            if not detect_bypass_active():
+                for strat in tiered_pool:
+                    if not unresolved:
+                        break
+                    domains_list = list(unresolved.keys())
+                    cmd = _build_winws2_eval_cmd(winws2_exe, strat, _expand_winws2_domains(domains_list), iface=effective_iface)
+                    proc = subprocess.Popen(
+                        cmd, cwd=str(bin_path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
-                    return dom_key, dec
-
-            wave_results = await asyncio.gather(
-                *(_eval_parallel(d, ip_val) for d, (ip_val, _v) in list(unresolved.items())),
-                return_exceptions=True,
-            )
-            for item in wave_results:
-                if isinstance(item, Exception):
-                    continue
-                dom_key, dec = item
-                if dec is not None:
-                    decisions[dom_key] = dec
-                    unresolved.pop(dom_key, None)
-        elif not detect_bypass_active():
-            silence_proactor_connection_reset()
-            effective_iface = iface if iface is not None else detect_physical_egress_iface()
-            wave1 = [s for s in pool if s.id in _CORE_TLS_RANK]
-            if not wave1:
-                wave1 = list(pool[:8])
-            wave1_ids = {s.id for s in wave1}
-            wave2 = [s for s in pool if s.id not in wave1_ids][:8]
-            tiered_pool = [*wave1, *wave2]
-            async with _WINWS2_LIVE_LOCK:
-                if not detect_bypass_active():
-                    for strat in tiered_pool:
-                        if not unresolved:
-                            break
-                        domains_list = list(unresolved.keys())
-                        cmd = _build_winws2_eval_cmd(
-                            winws2_exe,
-                            strat,
-                            _expand_winws2_domains(domains_list),
-                            iface=effective_iface,
-                        )
-                        proc = subprocess.Popen(
-                            cmd,
-                            cwd=str(bin_path),
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                            | getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        )
-                        clear_bypass_active_cache()
-                        try:
-                            await asyncio.sleep(0.25)
-                            if proc.poll() is not None:
-                                continue
-                            evals = await asyncio.gather(
-                                *(
-                                    default_strategy_evaluator(dom, unresolved[dom][0], strat, repeats=1, timeout=1.8)
-                                    for dom in domains_list
-                                )
+                    clear_bypass_active_cache()
+                    try:
+                        await asyncio.sleep(0.25)
+                        if proc.poll() is not None:
+                            continue
+                        evals = await asyncio.gather(*(default_strategy_evaluator(dom, unresolved[dom][0], strat, repeats=1, timeout=1.8) for dom in domains_list))
+                    finally:
+                        await _stop_eval_proc(proc)
+                    for dom, ev in zip(domains_list, evals):
+                        if ev.success_rate >= min_success_rate:
+                            decisions[dom] = Decision(
+                                network_key=network_key, domain=dom, protocol=Protocol.TLS, layer="dpi", strategy_id=strat.id,
+                                fallback_strategies=_diverse_fallbacks(pool, strat.id, strat.family), ttfb_ms=ev.ttfb_ms, throughput_kbps=ev.throughput_kbps,
                             )
-                        finally:
-                            await _stop_eval_proc(proc)
+                            unresolved.pop(dom, None)
 
-                        for dom, ev in zip(domains_list, evals):
-                            if ev.success_rate >= min_success_rate:
-                                fallbacks = _diverse_fallbacks(pool, strat.id, strat.family)
-                                decisions[dom] = Decision(
-                                    network_key=network_key,
-                                    domain=dom,
-                                    protocol=Protocol.TLS,
-                                    layer="dpi",
-                                    strategy_id=strat.id,
-                                    fallback_strategies=fallbacks,
-                                    ttfb_ms=ev.ttfb_ms,
-                                    throughput_kbps=ev.throughput_kbps,
-                                )
-                                unresolved.pop(dom, None)
-
-    for dom in list(unresolved.keys()):
-        if vpn_available:
-            decisions[dom] = Decision(
-                network_key=network_key,
-                domain=dom,
-                protocol=Protocol.TLS,
-                layer="vpn",
-                strategy_id="vpn-select",
-            )
-        else:
-            decisions[dom] = Decision(
-                network_key=network_key,
-                domain=dom,
-                protocol=Protocol.TLS,
-                layer="direct",
-                strategy_id=None,
-                status="degraded",
-            )
-
+    for dom in unresolved:
+        decisions[dom] = _fallback_decision(network_key, dom, Protocol.TLS, vpn_available)
     return decisions
 
 
@@ -750,111 +989,15 @@ async def select_best_strategy(
     evaluator: Callable[[str, str, Strategy], Awaitable[CandidateEvaluation]] | None = None,
     early_stop: bool = False,
     vpn_available: bool = True,
+    budget: str = "interactive",
 ) -> Decision:
-    """Iterate through candidate strategies from cheapest tier to heaviest, picking the lightest tier above threshold,
-    tie-breaking by highest throughput_kbps and then lowest ttfb_ms. Saves winner + up to 2 fallback strategies.
-    """
-    quick = _quick_non_dpi_decision(network_key, domain, verdicts, protocol, vpn_available=vpn_available)
-    if quick is not None:
-        return quick
-
-    pool = _ordered_pool(candidates, protocol)
-    if evaluator is None:
-        if protocol == Protocol.QUIC:
-            return Decision(
-                network_key=network_key,
-                domain=domain,
-                protocol=Protocol.QUIC,
-                layer="dpi",
-                strategy_id="quic_fallback_tcp",
-            )
-        # Never probe without an isolated live winws2 evaluator and never silently emit pool[0] as verified active.
-        if vpn_available:
-            return Decision(
-                network_key=network_key,
-                domain=domain,
-                protocol=protocol,
-                layer="vpn",
-                strategy_id="vpn-select",
-            )
-        return Decision(
-            network_key=network_key,
-            domain=domain,
-            protocol=protocol,
-            layer="direct",
-            strategy_id=None,
-            status="degraded",
-        )
-
-    eval_fn = evaluator
-    passing: list[CandidateEvaluation] = []
-    core_ids = _CORE_QUIC_RANK if protocol == Protocol.QUIC else _CORE_TLS_RANK
-
-    for strat in pool:
-        if (
-            passing
-            and len(pool) > 12
-            and strat.id not in core_ids
-            and any(e.strategy.tier <= 2 and e.success_rate >= 0.8 for e in passing)
-        ):
-            break
-        res = await eval_fn(domain, ip, strat)
-        if res.success_rate >= min_success_rate:
-            passing.append(res)
-            if early_stop:
-                break
-
-    if not passing:
-        if protocol == Protocol.QUIC:
-            return Decision(
-                network_key=network_key,
-                domain=domain,
-                protocol=Protocol.QUIC,
-                layer="dpi",
-                strategy_id="quic_fallback_tcp",
-            )
-        if not vpn_available:
-            return Decision(
-                network_key=network_key,
-                domain=domain,
-                protocol=protocol,
-                layer="direct",
-                strategy_id=None,
-                status="degraded",
-            )
-
-        # Escalate to Tier 4 (VPN outbound) if live DPI strategies all failed or verdict is non-DPI
-        return Decision(
-            network_key=network_key,
-            domain=domain,
-            protocol=protocol,
-            layer="vpn",
-            strategy_id="vpn-select",
-        )
-
-    # Sort by: 1) lowest tier, 2) highest success_rate, 3) highest throughput_kbps, 4) lowest ttfb_ms
-    passing.sort(
-        key=lambda e: (e.strategy.tier, -e.success_rate, -e.throughput_kbps, e.ttfb_ms)
+    """Thin wrapper over `run_strategy_pipeline` preserving legacy evaluator & tier-first scoring."""
+    res = await run_strategy_pipeline(
+        network_key=network_key, domain=domain, ip=ip, verdicts=verdicts, candidates=candidates,
+        protocol=protocol, budget=budget, min_success_rate=min_success_rate, vpn_available=vpn_available,
+        early_stop=early_stop, evaluator=evaluator, allow_live_dpi=evaluator is not None, fallback_to_degraded=True,
     )
-    winner = passing[0]
-    fallbacks = _diverse_fallbacks([e.strategy for e in passing], winner.strategy.id, winner.strategy.family)
-    if early_stop and len(fallbacks) < 2:
-        for fb_id in _diverse_fallbacks(pool, winner.strategy.id, winner.strategy.family, limit=4):
-            if fb_id not in fallbacks:
-                fallbacks.append(fb_id)
-            if len(fallbacks) >= 2:
-                break
-
-    return Decision(
-        network_key=network_key,
-        domain=domain,
-        protocol=protocol,
-        layer="dpi",
-        strategy_id=winner.strategy.id,
-        fallback_strategies=fallbacks,
-        ttfb_ms=winner.ttfb_ms,
-        throughput_kbps=winner.throughput_kbps,
-    )
+    return res["decision"] or _fallback_decision(network_key, domain, protocol, vpn_available)
 
 
 def build_parallel_dpi_waves(
@@ -864,6 +1007,7 @@ def build_parallel_dpi_waves(
     storage: Any | None = None,
     protocol: Protocol = Protocol.TLS,
     wave_size: int = 8,
+    max_waves: int | None = None,
     deep_search: bool = False,
 ) -> list[list[Strategy]]:
     """Build 2 orthogonal waves (Wave 1: top-2 DB winners + diverse families incl. Kyber/hostfakesplit/seqovl/badseq; Wave 2: deep variants)."""
@@ -934,6 +1078,8 @@ def build_parallel_dpi_waves(
         tail = remaining[slot_cap:]
         for idx in range(0, len(tail), slot_cap):
             waves.append(tail[idx : idx + slot_cap])
+    if max_waves is not None and max_waves > 0 and not deep_search:
+        waves = waves[:max_waves]
     return waves
 
 
@@ -1076,6 +1222,7 @@ async def evaluate_domain_parallel_waves(
     iface: int | None = None,
     wave_timeout: float = 2.2,
     wave_size: int = 8,
+    max_waves: int | None = None,
     deep_search: bool = False,
     allocator: SrcPortAllocator = DEFAULT_SRC_PORT_ALLOCATOR,
     probe_fn: Callable[..., Awaitable[dict[str, Any] | Any]] | None = None,
@@ -1089,6 +1236,7 @@ async def evaluate_domain_parallel_waves(
         storage=storage,
         protocol=Protocol.TLS,
         wave_size=wave_size,
+        max_waves=max_waves,
         deep_search=deep_search,
     )
     if not waves:

@@ -209,6 +209,7 @@ def build_monitor_tab(app: Any) -> None:
         font=FONT_SMALL_B,
         padx=10,
         pady=3,
+        tooltip="Проводит диагностику и подбирает стратегии обхода для базового списка сайтов.",
     ).pack(side="right", padx=(8, 0))
     tk.Label(filt_bot, text="Добавить сайт:", bg=CARD, fg=ACCENT, font=FONT_SMALL_B).pack(side="left", padx=(0, 6))
     app.new_domain_var = tk.StringVar()
@@ -524,9 +525,16 @@ def build_inspector(app: Any, parent: tk.Misc) -> tk.Frame:
     app.make_button(auto_row, "▶ Проверить", app.on_test_selected_domain, "success", font=FONT_SMALL_B, padx=5, pady=2).pack(
         side="left", fill="x", expand=True, padx=(0, 3)
     )
-    app.make_button(auto_row, "Подбор DPI", app.on_recheck_selected, "primary", font=FONT_SMALL_B, padx=5, pady=2).pack(
-        side="left", fill="x", expand=True, padx=(0, 3)
-    )
+    app.make_button(
+        auto_row,
+        "Подбор DPI",
+        app.on_recheck_selected,
+        "primary",
+        font=FONT_SMALL_B,
+        padx=5,
+        pady=2,
+        tooltip="Подбирает DPI-стратегию параллельными волнами с Zero-Restart применением.",
+    ).pack(side="left", fill="x", expand=True, padx=(0, 3))
     app.make_button(auto_row, "Подбор DNS", app.on_roll_dns_selected, "neutral", font=FONT_SMALL_B, padx=5, pady=2).pack(
         side="left", fill="x", expand=True
     )

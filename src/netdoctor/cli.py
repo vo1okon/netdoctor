@@ -144,6 +144,7 @@ def cmd_diag(
                         evaluator=eval_fn,
                         early_stop=True,
                         vpn_available=vpn_available,
+                        budget="interactive",
                     )
                 }
             else:
@@ -153,6 +154,7 @@ def cmd_diag(
                     candidates=DEFAULT_STRATEGIES,
                     use_live_eval=can_live_eval,
                     vpn_available=vpn_available,
+                    budget="interactive",
                 )
 
             quic_tasks = []

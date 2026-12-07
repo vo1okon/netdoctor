@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from netdoctor import __version__
 from netdoctor.config_gen import parse_process_list
-from netdoctor.core.engine import NetdoctorEngine, elevate_gui
+from netdoctor.core.engine import NetdoctorEngine, elevate_gui, merge_domain_and_live_rows
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.paths import resolve_workspace_root
 from netdoctor.supervisor import _is_admin
@@ -35,7 +35,7 @@ from netdoctor.tray import (
     terminate_pid_gracefully,
     write_app_icon,
 )
-from netdoctor.updater import find_missing_python_deps
+from netdoctor.updater import GITHUB_REPO_URL, find_missing_python_deps
 from netdoctor.ui.tab_dns import build_dns_tab
 from netdoctor.ui.tab_home import build_home_tab, dismiss_onboarding
 from netdoctor.ui.tab_logs import build_logs_tab
@@ -255,6 +255,7 @@ class NetdoctorGuiApp(tk.Tk):
         self.configure(bg=BG)
 
         self.all_rows: list[dict[str, Any]] = []
+        self._db_domain_rows: list[dict[str, Any]] = []
         self.rows_by_iid: dict[str, dict[str, Any]] = {}
         self.selected_row: dict[str, Any] | None = None
         self._inspector_sig: tuple[Any, ...] | None = None
@@ -845,6 +846,7 @@ class NetdoctorGuiApp(tk.Tk):
                 on_ok(result)
             except Exception as exc:  # noqa: BLE001
                 self.set_status(f"Ошибка обработки ({label}): {exc}", ERR_TEXT)
+                self.log_console(f"[ERROR] {label} (обработка результата): {exc}\n{traceback.format_exc()}")
 
     def _bg_failed(self, label: str, exc: Exception, on_err: Callable[[Exception], None] | None) -> None:
         self._active_bg_labels.discard(label)
@@ -855,8 +857,8 @@ class NetdoctorGuiApp(tk.Tk):
         if on_err is not None:
             try:
                 on_err(exc)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as cb_exc:  # noqa: BLE001
+                self.log_console(f"[ERROR] {label} (on_err): {cb_exc}")
 
     def _progress_update(self) -> None:
         is_busy = self._busy > 0 or not self._initial_loaded or self._power_transition is not None
@@ -2304,12 +2306,23 @@ class NetdoctorGuiApp(tk.Tk):
     def _open_selected_conn_domain(self) -> None:
         if not self.selected_conn:
             return
+        matched = normalize_domain(str(self.selected_conn.get("matched_domain") or ""))
         dom = normalize_domain(str(self.selected_conn.get("domain") or ""))
-        if not dom:
+        target = matched or dom
+        if not target:
             return
         self.layer_filter_var.set("ALL")
-        self.search_var.set(dom)
+        if target not in {str(r.get("domain") or "").lower() for r in self.all_rows}:
+            self.populate_domain_table(
+                merge_domain_and_live_rows(self._db_domain_rows or self.all_rows, self.live_connections)
+            )
+        self.search_var.set(target)
         self._open_domains_subview("domains")
+        for iid, row in self.rows_by_iid.items():
+            if str(row.get("domain") or "").lower() == target:
+                self.domain_tree.selection_set(iid)
+                self.on_domain_select()
+                break
 
     def _copy_selected_conn_domain(self) -> None:
         if not self.selected_conn:
@@ -2818,7 +2831,8 @@ class NetdoctorGuiApp(tk.Tk):
             self._vpn_policy = dict(snap["vpn_policy"])
             self._sync_vpn_mode_combo()
 
-        self.populate_domain_table(snap.get("domain_rows") or [])
+        self._db_domain_rows = list(snap.get("domain_rows") or [])
+        self.populate_domain_table(merge_domain_and_live_rows(self._db_domain_rows, self.live_connections))
         self.populate_vpn_table(snap.get("vpn_nodes") or [])
 
     def _sync_active_preset_indicators(self) -> None:
@@ -3016,9 +3030,12 @@ class NetdoctorGuiApp(tk.Tk):
         # Count live sockets per domain once (O(C) instead of O(D*C)) so Domains table sorts & renders fast
         sock_counts: dict[str, int] = {}
         for c in self.live_connections:
-            cdom = str(c.get("domain") or "").lower()
+            cdom = str(c.get("domain") or "").strip().lower()
+            mdom = str(c.get("matched_domain") or "").strip().lower()
             if cdom and cdom != "—":
                 sock_counts[cdom] = sock_counts.get(cdom, 0) + 1
+            if mdom and mdom != "—" and mdom != cdom:
+                sock_counts[mdom] = sock_counts.get(mdom, 0) + 1
         self._sock_counts = sock_counts
 
         needle = self.search_var.get()
@@ -3055,7 +3072,7 @@ class NetdoctorGuiApp(tk.Tk):
             t_pass = int(row.get("test_passed") or 0)
             success_txt = f"{float(sr):.0f}% ({t_pass}/{t_tot})" if (sr is not None and t_tot > 0) else "—"
 
-            scnt = sock_counts.get(dom.lower(), 0)
+            scnt = int(row.get("active_sockets") or 0) or sock_counts.get(dom.lower(), 0)
             sock_txt = f"⚡ {scnt}" if scnt > 0 else "—"
 
             ping_val = row.get("last_test_latency_ms") if row.get("last_test_latency_ms") is not None else row.get("ttfb_ms")
@@ -3368,9 +3385,12 @@ class NetdoctorGuiApp(tk.Tk):
         )
         new_sock_counts: dict[str, int] = {}
         for c in connections:
-            cdom = str(c.get("domain") or "").lower()
+            cdom = str(c.get("domain") or "").strip().lower()
+            mdom = str(c.get("matched_domain") or "").strip().lower()
             if cdom and cdom != "—":
                 new_sock_counts[cdom] = new_sock_counts.get(cdom, 0) + 1
+            if mdom and mdom != "—" and mdom != cdom:
+                new_sock_counts[mdom] = new_sock_counts.get(mdom, 0) + 1
         if self.all_rows and new_sock_counts != self._sock_counts:
             self.populate_domain_table()
         if isinstance(self.last_snapshot.get("test_summary"), dict):
@@ -3419,6 +3439,11 @@ class NetdoctorGuiApp(tk.Tk):
             conns = res.get("connections") or []
             events = res.get("events") or []
             self.populate_connections_table(conns, events)
+            all_conns = res.get("all_connections")
+            if isinstance(all_conns, list):
+                self.populate_domain_table(all_conns)
+            elif self._db_domain_rows:
+                self.populate_domain_table(merge_domain_and_live_rows(self._db_domain_rows, conns))
             healed = res.get("healed") or []
             deferred = res.get("reload_deferred") or []
             if healed:
@@ -3431,8 +3456,9 @@ class NetdoctorGuiApp(tk.Tk):
                     )
                 self.refresh_async()
 
-        def failed(_exc: Exception) -> None:
+        def failed(exc: Exception) -> None:
             self._rt_busy = False
+            self.log_console(f"[ERROR] Live-монитор: {exc}")
 
         def runner() -> None:
             try:
@@ -3477,8 +3503,9 @@ class NetdoctorGuiApp(tk.Tk):
             try:
                 if hasattr(self.backend, "set_auto_heal_enabled"):
                     self.backend.set_auto_heal_enabled(enabled)
-            except Exception:  # noqa: BLE001
-                return
+            except Exception as exc:  # noqa: BLE001
+                self._post(self.log_console, f"[ERROR] Переключение авто-хила: {exc}")
+                self._post(self.set_status, f"Ошибка сохранения авто-хила: {exc}", ERR_TEXT)
 
         threading.Thread(target=runner, name="gui-autoheal-save", daemon=True).start()
 
@@ -3487,8 +3514,8 @@ class NetdoctorGuiApp(tk.Tk):
             self.set_status("Выберите соединение в таблице Live-Радара", WARN_TEXT)
             return
         proc_name = str(self.selected_conn.get("process") or "").strip()
+        matched_b_id: str | None = None
         if proc_name:
-            matched_b_id: str | None = None
             try:
                 cached_bundles = (self.last_snapshot.get("bundles") if isinstance(self.last_snapshot, dict) else None) or []
                 p_low = Path(proc_name.replace("\\", "/")).name.lower()
@@ -3509,6 +3536,9 @@ class NetdoctorGuiApp(tk.Tk):
 
         domain = str(self.selected_conn.get("domain") or "")
         if not domain or domain == "—":
+            if proc_name:
+                self.on_find_best_bypass_bundle(proc_name, allow_downshift=False)
+                return
             self.set_status(
                 f"У IP {self.selected_conn.get('remote_ip')} не определено доменное имя — добавьте сайт на вкладке «Сайты»",
                 WARN_TEXT,
@@ -3516,16 +3546,13 @@ class NetdoctorGuiApp(tk.Tk):
             return
 
         def done(res: dict[str, Any]) -> None:
-            win = res.get("winner") or {}
-            if res.get("ok") and win:
-                strat = str(win.get("strategy_id") or win.get("layer") or "ok")
-                self.set_status(f"{domain}: подобран обход ({strat})", OK_TEXT)
-                self.log_console(f"[MONITOR] {domain}: подобран {win.get('layer')}/{strat}")
-            else:
-                self.set_status(f"{domain}: не удалось подобрать обход", WARN_TEXT)
-            self._after_change()
+            self._apply_domain_bypass_result(domain, res)
 
-        self.run_bg(f"Подбор для {domain}", lambda: self.backend.find_best_bypass_for_domain(domain), done)
+        self.run_bg(
+            f"Подбор для {domain}",
+            lambda: self.backend.find_best_bypass_for_domain(domain, budget="interactive"),
+            done,
+        )
 
     # ---------------------------------------------------------------- service / config helpers
 
@@ -4085,6 +4112,11 @@ class NetdoctorGuiApp(tk.Tk):
 
         self.run_bg("Проверка обновлений", lambda: self.backend.check_updates(force=True), done)
 
+    def on_open_github(self) -> None:
+        webbrowser.open(GITHUB_REPO_URL)
+        self.log_console(f"Открыта страница GitHub: {GITHUB_REPO_URL}")
+        self.set_status(f"Открыт GitHub: {GITHUB_REPO_URL}", ACCENT)
+
     def _release_single_instance_mutex(self) -> None:
         if self._release_mutex_cb is not None:
             try:
@@ -4188,10 +4220,11 @@ class NetdoctorGuiApp(tk.Tk):
     def on_diag_all(self) -> None:
         def done(rows: list[dict[str, Any]]) -> None:
             self.log_console(f"Диагностика завершена: {len(rows)} записей")
-            self.populate_domain_table(rows)
+            self._db_domain_rows = list(rows)
+            self.populate_domain_table(merge_domain_and_live_rows(self._db_domain_rows, self.live_connections))
             self._after_change()
 
-        self.run_bg("Проверка базового списка сайтов", lambda: self.backend.run_diag_sync(None), done)
+        self.run_bg("Проверка базового списка сайтов", lambda: self.backend.run_diag_sync(None, budget="interactive"), done)
 
     def on_revalidate(self) -> None:
         def done(summary: dict[str, Any]) -> None:
@@ -4203,13 +4236,42 @@ class NetdoctorGuiApp(tk.Tk):
 
         self.run_bg("Канарейка (проверка решений)", self.backend.trigger_revalidate, done)
 
-    def _diag_domains(self, domains: list[str], label: str) -> None:
-        def done(rows: list[dict[str, Any]]) -> None:
-            self.populate_domain_table(rows)
-            self.log_console(f"{label}: готово ({', '.join(domains)})")
-            self._after_change()
-
-        self.run_bg(label, lambda: self.backend.run_diag_sync(domains), done)
+    def _apply_domain_bypass_result(self, domain: str, res: dict[str, Any]) -> None:
+        rows = res.get("rows")
+        if isinstance(rows, list):
+            self._db_domain_rows = list(rows)
+            self.populate_domain_table(merge_domain_and_live_rows(self._db_domain_rows, self.live_connections))
+        tried = res.get("tried") or []
+        tried_s = ", ".join(
+            f"{t.get('layer')}/{t.get('strategy_id') or '—'}:{'OK' if t.get('ok') else 'FAIL'}"
+            for t in tried
+        )
+        win = res.get("winner")
+        if win:
+            layer = str(win.get("layer") or "")
+            sid = str(win.get("strategy_id") or "—")
+            ms_s = f" ({float(win['latency_ms']):.0f}ms)" if win.get("latency_ms") is not None else ""
+            if layer == "dpi" and res.get("hot_reloaded"):
+                extra = " • hot-reload DPI без разрыва"
+            elif layer == "dns" and sid.startswith("smartdns:"):
+                extra = f" • SmartDNS ({sid})"
+            elif layer == "vpn":
+                extra = " • маршрут через VPN (vpn-select)"
+            else:
+                extra = ""
+            msg = f"Лучший обход для {domain}: {layer}/{sid}{ms_s}{extra}"
+            self.log_console(f"{msg} [{tried_s}]")
+            self.set_status(msg, OK_TEXT)
+        else:
+            if res.get("skipped") == "unresolvable_dns":
+                msg = f"{domain}: домен не резолвится по DNS"
+            elif res.get("requires_admin"):
+                msg = f"{domain}: подбор DPI требует прав Администратора"
+            else:
+                msg = f"Не удалось пробить {domain} ни одним слоем"
+            self.log_console(f"{msg} [{tried_s}]")
+            self.set_status(msg, WARN_TEXT)
+        self._after_change()
 
     def on_check_new_domain(self) -> None:
         domain = normalize_domain(self.new_domain_var.get())
@@ -4217,46 +4279,32 @@ class NetdoctorGuiApp(tk.Tk):
             self.set_status("Введите адрес сайта, например discord.com", WARN_TEXT)
             return
         self.new_domain_var.set("")
-        self._diag_domains([domain], f"Подбор для {domain}")
+        self.run_bg(
+            f"Подбор обхода для {domain}",
+            lambda: self.backend.find_best_bypass_for_domain(domain, budget="interactive"),
+            lambda res: self._apply_domain_bypass_result(domain, res),
+        )
 
     def on_recheck_selected(self) -> None:
         if not self.selected_row:
             self.set_status("Сначала выберите сайт в таблице", WARN_TEXT)
             return
         domain = str(self.selected_row["domain"])
-        self._diag_domains([domain], f"Автоподбор для {domain}")
+        self.run_bg(
+            f"Подбор DPI для {domain}",
+            lambda: self.backend.find_best_bypass_for_domain(domain, budget="interactive", layers=("dpi",)),
+            lambda res: self._apply_domain_bypass_result(domain, res),
+        )
 
     def on_find_best_bypass_selected(self) -> None:
         if not self.selected_row:
             self.set_status("Сначала выберите сайт в таблице", WARN_TEXT)
             return
         domain = str(self.selected_row["domain"])
-
-        def done(res: dict[str, Any]) -> None:
-            rows = res.get("rows")
-            if isinstance(rows, list):
-                self.populate_domain_table(rows)
-            tried = res.get("tried") or []
-            tried_s = ", ".join(
-                f"{t.get('layer')}/{t.get('strategy_id') or '—'}:{'OK' if t.get('ok') else 'FAIL'}"
-                for t in tried
-            )
-            win = res.get("winner")
-            if win:
-                ms_s = f" ({float(win['latency_ms']):.0f}ms)" if win.get("latency_ms") is not None else ""
-                msg = f"Лучший обход для {domain}: {win['layer']}/{win.get('strategy_id') or '—'}{ms_s}"
-                self.log_console(f"{msg} [{tried_s}]")
-                self.set_status(msg, OK_TEXT)
-            else:
-                msg = f"Не удалось пробить {domain} ни одним слоем"
-                self.log_console(f"{msg} [{tried_s}]")
-                self.set_status(msg, WARN_TEXT)
-            self._after_change()
-
         self.run_bg(
             f"Поиск лучшего обхода для {domain}",
-            lambda: self.backend.find_best_bypass_for_domain(domain),
-            done,
+            lambda: self.backend.find_best_bypass_for_domain(domain, budget="interactive"),
+            lambda res: self._apply_domain_bypass_result(domain, res),
         )
 
     def on_pin(self) -> None:
@@ -5314,7 +5362,11 @@ class NetdoctorGuiApp(tk.Tk):
                 self.set_status(msg, WARN_TEXT)
             self._after_change()
 
-        self.run_bg(f"Подбор для сайта {dom}", lambda: self.backend.find_best_bypass_for_domain(dom), done)
+        self.run_bg(
+            f"Подбор для сайта {dom}",
+            lambda: self.backend.find_best_bypass_for_domain(dom, budget="interactive"),
+            done,
+        )
 
     def on_find_best_bypass_bundle(self, bundle_id_or_exe: str, *, allow_downshift: bool = True) -> None:
         if hasattr(self, "home_fix_result_lbl"):
@@ -5368,10 +5420,10 @@ class NetdoctorGuiApp(tk.Tk):
 
         def _run_fix() -> dict[str, Any]:
             if is_explicit_bundle and hasattr(self.backend, "find_best_bypass_for_bundle"):
-                return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift)
+                return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift, budget="interactive")
             if hasattr(self.backend, "find_best_bypass_for_app"):
-                return self.backend.find_best_bypass_for_app(bundle_id_or_exe, allow_downshift=allow_downshift)
-            return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift)
+                return self.backend.find_best_bypass_for_app(bundle_id_or_exe, allow_downshift=allow_downshift, budget="interactive")
+            return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift, budget="interactive")
 
         self.run_bg(f"Подбор маршрута ({bundle_id_or_exe})", _run_fix, done)
 

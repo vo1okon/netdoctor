@@ -28,6 +28,7 @@ from netdoctor.storage import Storage
 from netdoctor.supervisor import _download_bytes, _safe_extract_file, _safe_rel_path
 
 GITHUB_REPO = "vo1okon/netdoctor"
+GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 DEFAULT_CHECK_TTL_SEC = 12 * 3600

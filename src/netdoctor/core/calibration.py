@@ -163,6 +163,7 @@ async def calibrate_network(
                 bin_dir=bin_dir,
                 use_live_eval=can_live,
                 vpn_available=has_vpn,
+                budget="calibration",
             )
         for dom, dec in eval_decs.items():
             if dec.layer == "dpi" and dec.strategy_id:

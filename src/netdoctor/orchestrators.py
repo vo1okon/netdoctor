@@ -84,10 +84,12 @@ from netdoctor.selector import (
     evaluate_domain_parallel_waves,
     live_winws2_strategy_evaluator,
     load_targets_from_yaml,
+    run_strategy_pipeline,
     select_best_strategy,
 )
 
 _ORIG_LIVE_WINWS2_EVAL = live_winws2_strategy_evaluator
+_ORIG_EVAL_PARALLEL_WAVES = evaluate_domain_parallel_waves
 from netdoctor.storage import Storage, normalize_domain_etld1, resolve_probe_host
 from netdoctor.supervisor import _is_admin
 from netdoctor.vpn import (
@@ -4805,11 +4807,13 @@ class RealtimeConnectionMonitor:
                 "protocol": proto,
                 "socket_status": sock_status,
                 "domain": display_domain,
+                "matched_domain": matched_domain or "",
                 "layer": layer,
                 "strategy_id": strategy_id,
                 "health": health,
                 "active_healthy": is_healthy_conn,
                 "has_decision": dec is not None,
+                "decision_status": dec.status if dec is not None else "active",
             }
 
         conns = self._read_inet_connections()
@@ -4981,7 +4985,8 @@ class RealtimeConnectionMonitor:
                     rip_s, rport_s = h_s, int(p_s)
             is_ip_t = _is_ip_literal(host_part)
             dom_s = "—" if is_ip_t else host_part
-            proto_s = "tls" if rport_s in (443, 8443) else ("http" if rport_s == 80 else "tcp")
+            proto_s = "tls" if rport in (443, 8443) else ("http" if rport == 80 else "tcp")
+            m_dom, m_dec = _match_decision_domain(None if is_ip_t else dom_s, decisions_map)
             rows_out.append(
                 {
                     "process": ev_proc,
@@ -4992,11 +4997,13 @@ class RealtimeConnectionMonitor:
                     "protocol": proto_s,
                     "socket_status": str(ev.get("error") or "failed").upper(),
                     "domain": dom_s,
-                    "layer": "direct",
-                    "strategy_id": None,
+                    "matched_domain": m_dom or "",
+                    "layer": m_dec.layer if m_dec is not None else "direct",
+                    "strategy_id": m_dec.strategy_id if m_dec is not None else None,
                     "health": "needs_fix",
                     "active_healthy": False,
-                    "has_decision": False,
+                    "has_decision": m_dec is not None,
+                    "decision_status": m_dec.status if m_dec is not None else "active",
                     "source": "failed_socket_ring",
                 }
             )
@@ -5370,7 +5377,6 @@ class RealtimeConnectionMonitor:
 
         if candidates:
             net = await detect_network_fingerprint(timeout=timeout)
-            dpi_orch = DpiLayerOrchestrator()
 
             # Load DB state and filter pinned domains BEFORE awaiting network probes concurrently
             storage = Storage(backend.db_path)
@@ -5545,69 +5551,8 @@ class RealtimeConnectionMonitor:
                             is_transport_stall = any(
                                 tok in reason for tok in ("16KB", "Clash stall", "SYN_SENT", "DIAL_FAILED", "sing-box error")
                             )
-                            dns_tried_failed = False
 
-                            if (
-                                not (existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass)
-                                and wants_smart_dns
-                                and (existing is None or existing.layer != "dns" or not existing.strategy_id)
-                            ):
-                                roll_kw: dict[str, Any] = {
-                                    "network_key": net_key,
-                                    "storage": st_local,
-                                    "timeout": min(timeout, 1.5),
-                                }
-                                supports_16kb_probe = (
-                                    "min_https_bytes" in inspect.signature(DnsLayerOrchestrator.roll_dns_for_domain).parameters
-                                )
-                                if is_transport_stall and supports_16kb_probe:
-                                    roll_kw["min_https_bytes"] = 16384
-                                rolled_dns = await DnsLayerOrchestrator().roll_dns_for_domain(dom, **roll_kw)
-                                dns_passed = (
-                                    isinstance(rolled_dns, Decision)
-                                    and rolled_dns.layer == "dns"
-                                    and (
-                                        rolled_dns.ttfb_ms is not None
-                                        or (not effective_vpn_avail and not (is_transport_stall and supports_16kb_probe))
-                                    )
-                                )
-                                if dns_passed:
-                                    new_dec = rolled_dns
-                                    st_local.save_decision(new_dec)
-                                    empirical_verdict = (
-                                        [VerdictClass.DNS_POISON]
-                                        if VerdictClass.DNS_POISON in report.verdicts
-                                        else [VerdictClass.GEO_BLOCK]
-                                    )
-                                    dns_label = "SmartDNS" if str(new_dec.strategy_id or "").startswith("smartdns") else "DNS"
-                                    action = f"{dns_label} ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
-                                elif is_transport_stall:
-                                    # Transport stall did not pass >16KB HTTPS via DNS: continue ladder to DPI or VPN.
-                                    dns_tried_failed = True
-                                elif effective_vpn_avail:
-                                    vpn_ok = await self._probe_via_vpn(probe_host, backend, timeout=min(float(timeout), 2.5))
-                                    if vpn_ok is False:
-                                        self._record_dead_host_backoff(dom)
-                                        with self._lock:
-                                            self.fail_strikes.pop(dom_low, None)
-                                        self.record_event(dom, proc_name, f"Хост недоступен и через VPN ({reason})", "direct", None)
-                                        return
-                                    new_dec = Decision(
-                                        network_key=net_key,
-                                        domain=dom,
-                                        protocol=Protocol.TLS,
-                                        layer="vpn",
-                                        strategy_id="vpn-select",
-                                        status="active",
-                                        consecutive_fails=0,
-                                    )
-                                    st_local.save_decision(new_dec)
-                                    empirical_verdict = [VerdictClass.GEO_BLOCK] if is_geoblock_or_ai_domain(dom) else [VerdictClass.IP_BLOCK]
-                                    action = f"VPN ({reason}) -> vpn/{new_dec.strategy_id}"
-
-                            if new_dec is not None:
-                                pass
-                            elif existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass:
+                            if existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass:
                                 new_dec = promote_fallback_on_failure(
                                     st_local, existing.model_copy(deep=True), vpn_available=effective_vpn_avail
                                 )
@@ -5689,121 +5634,113 @@ class RealtimeConnectionMonitor:
                                 _set_post_cooldown(dom, existing)
                                 return
                             else:
-                                # 1-step triage: TCP SYN fail -> skip DPI, go straight to VPN;
-                                # TCP OK + TLS/stall fail -> parallel DPI waves; NO silent pool[0] write on 0 wins!
-                                dpi_ip = ip
-                                if dns_tried_failed and probes.dns.doh_ips:
-                                    dpi_ip = probes.dns.doh_ips[0]
-                                blocked_dpi_verdicts = (
-                                    (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK)
-                                    if dns_tried_failed
-                                    else (VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK)
+                                # Unified strategy pipeline with `background` budget (no winws2 restart, no app VPN switch)
+                                allow_dns_step = (
+                                    wants_smart_dns
+                                    and (existing is None or existing.layer != "dns" or not existing.strategy_id)
                                 )
-                                can_try_dpi = (
-                                    dpi_ip
-                                    and dpi_ip != "127.0.0.1"
-                                    and probes.tcp.result == "ok"
-                                    and not any(v in report.verdicts for v in blocked_dpi_verdicts)
+                                dns_tried_failed = False
+                                vpn_dead = False
+
+                                async def _bg_dns_roll(target_dom: str, target_nk: str) -> Decision | None:
+                                    nonlocal dns_tried_failed
+                                    supports_16kb = "min_https_bytes" in inspect.signature(DnsLayerOrchestrator.roll_dns_for_domain).parameters
+                                    roll_kw: dict[str, Any] = {"network_key": target_nk, "storage": st_local, "timeout": min(timeout, 1.5)}
+                                    if is_transport_stall and supports_16kb:
+                                        roll_kw["min_https_bytes"] = 16384
+                                    rolled_dns = await DnsLayerOrchestrator().roll_dns_for_domain(target_dom, **roll_kw)
+                                    if isinstance(rolled_dns, Decision) and rolled_dns.layer == "dns" and (
+                                        rolled_dns.ttfb_ms is not None or (not effective_vpn_avail and not (is_transport_stall and supports_16kb))
+                                    ):
+                                        return rolled_dns
+                                    if is_transport_stall:
+                                        dns_tried_failed = True
+                                    return None
+
+                                async def _bg_vpn_probe() -> bool:
+                                    nonlocal vpn_dead
+                                    if await self._probe_via_vpn(probe_host, backend, timeout=min(float(timeout), 2.5)) is False:
+                                        vpn_dead = True
+                                        return False
+                                    return True
+
+                                dpi_ip = ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else "")
+                                blocked_dpi_verdicts = (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK, *(tuple() if is_transport_stall else (VerdictClass.DNS_POISON,)))
+                                can_try_dpi = bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))
+                                custom_eval = live_winws2_strategy_evaluator if (can_try_dpi and winws_running_pre and _is_admin() and live_winws2_strategy_evaluator is not _ORIG_LIVE_WINWS2_EVAL) else None
+                                pipe_layers = ("dns", "vpn") if (allow_dns_step and not is_transport_stall) else ((("dns", "dpi", "vpn") if allow_dns_step else ("dpi", "vpn")) if can_try_dpi else (("dns", "vpn") if allow_dns_step else ("vpn",)))
+
+                                pipe_res = await run_strategy_pipeline(
+                                    network_key=net_key, domain=dom, ip=dpi_ip, verdicts=report.verdicts, candidates=strategy_pool,
+                                    protocol=Protocol.TLS, budget="background", storage=st_local,
+                                    bin_dir=getattr(backend, "bin_dir", "bin"), configs_dir=getattr(backend, "configs_dir", "configs"),
+                                    vpn_available=effective_vpn_avail, can_dns=allow_dns_step, layers=pipe_layers, timeout=timeout, probe_host=probe_host,
+                                    evaluator=custom_eval, dns_roll_fn=_bg_dns_roll if allow_dns_step else None,
+                                    dpi_wave_fn=evaluate_domain_parallel_waves if evaluate_domain_parallel_waves is not _ORIG_EVAL_PARALLEL_WAVES else None,
+                                    vpn_probe_fn=_bg_vpn_probe if effective_vpn_avail else None,
+                                    allow_live_dpi=bool(can_try_dpi and winws_running_pre and _is_admin()), skip_dpi=not can_try_dpi, fallback_to_degraded=False,
                                 )
-                                if can_try_dpi and winws_running_pre and _is_admin():
-                                    if live_winws2_strategy_evaluator is not _ORIG_LIVE_WINWS2_EVAL:
-                                        cand_dec = await select_best_strategy(
-                                            network_key=net_key,
-                                            domain=dom,
-                                            ip=ip,
-                                            verdicts=report.verdicts,
-                                            candidates=strategy_pool,
-                                            protocol=Protocol.TLS,
-                                            evaluator=live_winws2_strategy_evaluator,
-                                            vpn_available=effective_vpn_avail,
-                                        )
-                                        if cand_dec.layer == "dpi" and cand_dec.strategy_id:
-                                            new_dec = cand_dec
-                                    else:
-                                        new_dec = await evaluate_domain_parallel_waves(
-                                            probe_host,
-                                            ip,
-                                            net_key,
-                                            candidates=strategy_pool,
-                                            storage=st_local,
-                                            bin_dir=getattr(backend, "bin_dir", "bin"),
-                                            configs_dir=getattr(backend, "configs_dir", "configs"),
-                                        )
-                                        if new_dec is not None and probe_host != dom_low:
-                                            new_dec = new_dec.model_copy(update={"domain": dom, "probe_host": probe_host})
-                                    if new_dec is not None:
-                                        if probe_host != dom_low and not getattr(new_dec, "probe_host", None):
-                                            new_dec = new_dec.model_copy(update={"probe_host": probe_host})
-                                        empirical_verdict = (
-                                            [VerdictClass.THROTTLE]
-                                            if VerdictClass.THROTTLE in report.verdicts
-                                            else [VerdictClass.SNI_DPI]
-                                        )
-                                elif can_try_dpi and not winws_running_pre:
-                                    # When winws2 daemon is not running yet (e.g. unit test harness), use live/offline selector only without silent pool[0]
-                                    new_dec = await dpi_orch.evaluate_domain(
-                                        domain=dom,
-                                        ip=ip,
-                                        verdicts=report.verdicts,
-                                        network_key=net_key,
-                                        protocol=Protocol.TLS,
-                                        candidates=strategy_pool,
-                                        live_eval=False,
-                                        bin_dir=backend.bin_dir,
-                                        vpn_available=effective_vpn_avail,
-                                    )
+                                new_dec = pipe_res.get("decision")
+                                if vpn_dead:
+                                    self._record_dead_host_backoff(dom)
+                                    with self._lock:
+                                        self.fail_strikes.pop(dom_low, None)
+                                    self.record_event(dom, proc_name, f"Хост недоступен и через VPN ({reason})", "direct", None)
+                                    return
 
                                 if new_dec is None:
-                                    if effective_vpn_avail:
-                                        vpn_ok = await self._probe_via_vpn(probe_host, backend, timeout=min(float(timeout), 2.5))
-                                        if vpn_ok is False:
-                                            self._record_dead_host_backoff(dom)
-                                            with self._lock:
-                                                self.fail_strikes.pop(dom_low, None)
-                                            self.record_event(dom, proc_name, f"Хост недоступен и через VPN ({reason})", "direct", None)
-                                            return
-                                        new_dec = Decision(
-                                            network_key=net_key,
-                                            domain=dom,
-                                            protocol=Protocol.TLS,
-                                            layer="vpn",
-                                            strategy_id="vpn-select",
-                                            status="active",
-                                            consecutive_fails=0,
-                                        )
-                                        empirical_verdict = (
-                                            [VerdictClass.IP_BLOCK]
-                                            if probes.tcp.result != "ok"
-                                            else [VerdictClass.DPI_UNBYPASSABLE]
-                                        )
-                                    else:
-                                        if (
-                                            not can_try_dpi
-                                            and probes.tcp.result == "ok"
-                                            and probes.tls.real_sni == "ok"
-                                            and probes.stall.result == "ok"
-                                        ):
-                                            with self._lock:
-                                                self.fail_strikes.pop(dom_low, None)
-                                            _set_post_cooldown(dom, existing)
-                                            return
-                                        # H4: NEVER silently write unverified pool[0] when 0 DPI strategies pass
-                                        st_local.save_verdict(
-                                            net_key,
-                                            build_empirical_verdict_report(
-                                                dom,
-                                                probes,
-                                                [VerdictClass.DPI_UNBYPASSABLE] if can_try_dpi else empirical_verdict,
-                                                recommended_layer="direct",
-                                                recommended_action="dpi_failed",
-                                                network=net,
-                                                bypass_active=bypass,
-                                            ),
-                                            protocol=Protocol.TLS,
-                                        )
-                                        self.record_event(dom, proc_name, f"DPI_FAILED ({reason})", "direct", None)
+                                    if (
+                                        not can_try_dpi
+                                        and probes.tcp.result == "ok"
+                                        and probes.tls.real_sni == "ok"
+                                        and probes.stall.result == "ok"
+                                    ):
+                                        with self._lock:
+                                            self.fail_strikes.pop(dom_low, None)
                                         _set_post_cooldown(dom, existing)
                                         return
+                                    # H4: NEVER silently write unverified pool[0] when 0 DPI strategies pass
+                                    st_local.save_verdict(
+                                        net_key,
+                                        build_empirical_verdict_report(
+                                            dom,
+                                            probes,
+                                            [VerdictClass.DPI_UNBYPASSABLE] if can_try_dpi else empirical_verdict,
+                                            recommended_layer="direct",
+                                            recommended_action="dpi_failed",
+                                            network=net,
+                                            bypass_active=bypass,
+                                        ),
+                                        protocol=Protocol.TLS,
+                                    )
+                                    self.record_event(dom, proc_name, f"DPI_FAILED ({reason})", "direct", None)
+                                    _set_post_cooldown(dom, existing)
+                                    return
+
+                                if new_dec.layer == "dns":
+                                    empirical_verdict = (
+                                        [VerdictClass.DNS_POISON]
+                                        if VerdictClass.DNS_POISON in report.verdicts
+                                        else [VerdictClass.GEO_BLOCK]
+                                    )
+                                    dns_label = "SmartDNS" if str(new_dec.strategy_id or "").startswith("smartdns") else "DNS"
+                                    action = f"{dns_label} ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
+                                elif new_dec.layer == "dpi":
+                                    empirical_verdict = (
+                                        [VerdictClass.THROTTLE]
+                                        if VerdictClass.THROTTLE in report.verdicts
+                                        else [VerdictClass.SNI_DPI]
+                                    )
+                                    action = f"Автоподбор ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
+                                elif new_dec.layer == "vpn":
+                                    empirical_verdict = (
+                                        [VerdictClass.GEO_BLOCK]
+                                        if is_geoblock_or_ai_domain(dom)
+                                        else ([VerdictClass.IP_BLOCK] if probes.tcp.result != "ok" else [VerdictClass.DPI_UNBYPASSABLE])
+                                    )
+                                    action = f"VPN ({reason}) -> vpn/{new_dec.strategy_id}"
+                                else:
+                                    action = f"Автоподбор ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
 
                                 if (
                                     existing is not None
@@ -5830,7 +5767,6 @@ class RealtimeConnectionMonitor:
                                     _set_post_cooldown(dom, existing)
                                     return
                                 st_local.save_decision(new_dec)
-                                action = f"Автоподбор ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
 
                             st_local.save_verdict(
                                 net_key,

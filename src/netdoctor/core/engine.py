@@ -126,14 +126,14 @@ from netdoctor.probes import (
 _ORIG_RUN_DOMAIN_PROBES = run_domain_probes
 from netdoctor.selector import (
     DEFAULT_STRATEGIES,
-    _diverse_fallbacks,
     _ordered_pool,
     cleanup_stale_wf_probe_files,
-    evaluate_domain_parallel_waves,
     evaluate_domains_live_batch,
+    get_budget_profile,
     live_winws2_strategy_evaluator,
     load_targets_from_yaml,
     run_blockcheck2_for_domain,
+    run_strategy_pipeline,
     select_best_strategy,
 )
 from netdoctor.storage import Storage, normalize_domain_etld1, resolve_probe_host
@@ -605,6 +605,86 @@ def _sanitize_vpn_processes(procs: list[str]) -> list[str]:
     return cleaned
 
 
+def merge_domain_and_live_rows(
+    domain_rows: list[dict[str, Any]],
+    active_connections: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Unify SQLite decision rows (`direct`/`smartdns:*`/`dpi`/`vpn`) with live connections by normalized key."""
+    merged: list[dict[str, Any]] = []
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_dom: dict[str, dict[str, Any]] = {}
+
+    for row in domain_rows:
+        item = dict(row)
+        item.setdefault("active_sockets", 0)
+        item.setdefault("processes", [])
+        item.setdefault("source", "decision")
+        dom_k = str(item.get("domain") or "").strip().lower().rstrip(".")
+        proto_k = str(item.get("protocol") or "tls").strip().lower() or "tls"
+        if not dom_k or (dom_k, proto_k) in by_key:
+            continue
+        by_key[(dom_k, proto_k)] = item
+        by_dom.setdefault(dom_k, item)
+        merged.append(item)
+
+    now_iso = _now_iso()
+    for conn in active_connections:
+        raw_dom = str(conn.get("domain") or "").strip().lower().rstrip(".")
+        matched_dom = str(conn.get("matched_domain") or "").strip().lower().rstrip(".")
+        if raw_dom in ("", "—") and matched_dom in ("", "—"):
+            continue
+        proto = str(conn.get("protocol") or "tls").strip().lower() or "tls"
+        norm_proto = "quic" if proto == "quic" else ("tls" if proto in ("tls", "http", "tcp") else proto)
+        proc = str(conn.get("process") or "").strip()
+
+        target_row = (
+            (by_key.get((raw_dom, norm_proto)) if raw_dom and raw_dom != "—" else None)
+            or (by_key.get((raw_dom, "tls")) if raw_dom and raw_dom != "—" else None)
+            or (by_key.get((matched_dom, norm_proto)) if matched_dom and matched_dom != "—" else None)
+            or (by_key.get((matched_dom, "tls")) if matched_dom and matched_dom != "—" else None)
+            or (by_dom.get(raw_dom) if raw_dom and raw_dom != "—" else None)
+            or (by_dom.get(matched_dom) if matched_dom and matched_dom != "—" else None)
+        )
+        if target_row is not None:
+            target_row["active_sockets"] = int(target_row.get("active_sockets") or 0) + 1
+            if proc and proc not in target_row["processes"]:
+                target_row["processes"].append(proc)
+            if conn.get("health") == "needs_fix":
+                target_row["live_health"] = "needs_fix"
+            continue
+
+        dom_k = raw_dom if (raw_dom and raw_dom != "—") else matched_dom
+        if not dom_k:
+            continue
+        try:
+            ipaddress.ip_address(dom_k.strip("[]"))
+            continue
+        except ValueError:
+            pass
+
+        live_row = {
+            "network_key": str(conn.get("network_key") or ""), "domain": dom_k, "probe_host": "",
+            "protocol": norm_proto, "layer": str(conn.get("layer") or "direct"),
+            "strategy_id": conn.get("strategy_id"), "fallback_strategies": [],
+            "ttfb_ms": None, "throughput_kbps": None,
+            "consecutive_fails": 1 if conn.get("health") == "needs_fix" else 0,
+            "status": "degraded" if conn.get("health") == "needs_fix" else "active",
+            "updated_at": now_iso, "ttl_sec": 0, "pinned": False,
+            "verdicts": [], "confidence": 0.0, "probes": {}, "strategy_args": [],
+            "strategy_description": "Активное подключение (без сохранённого правила)" if not conn.get("has_decision") else "",
+            "tier": None, "test_total": 0, "test_passed": 0, "success_rate": None,
+            "last_test_ok": None, "last_test_latency_ms": None, "last_test_stage": "",
+            "last_test_error": "", "last_tested_at": "", "recent_tests": [],
+            "active_sockets": 1, "processes": [proc] if proc else [],
+            "live_health": str(conn.get("health") or "direct"), "source": "live",
+        }
+        by_key[(dom_k, norm_proto)] = live_row
+        by_dom.setdefault(dom_k, live_row)
+        merged.append(live_row)
+
+    return merged
+
+
 class NetdoctorEngine:
     """Thread-safe core engine bridging netdoctor diagnostics, storage, configs, VPNs, and supervised processes."""
 
@@ -865,14 +945,28 @@ class NetdoctorEngine:
             sid = r["strategy_id"]
             desc = str(r["strategy_description"] or "")
             tier = int(r["tier"]) if r["tier"] is not None else None
-            if str(r["layer"]) == "dns" and isinstance(sid, str) and sid.startswith("dns:"):
-                dns_id = sid.split(":", 1)[1]
-                srv = dns_map.get(dns_id)
-                if srv:
-                    desc = f"Персональный DNS: {srv['name']} ({srv['ip']}) — {srv.get('description', '')}"
-                else:
-                    desc = f"Персональный DNS: {dns_id}"
-                tier = 1
+            if str(r["layer"]) == "dns" and isinstance(sid, str):
+                if sid.startswith("smartdns:"):
+                    dns_id = sid.split(":", 1)[1]
+                    srv = dns_map.get(dns_id)
+                    desc = (
+                        f"SmartDNS: {srv['name']} ({srv['ip']}) — {srv.get('description', '')}"
+                        if srv
+                        else f"SmartDNS: {dns_id}"
+                    )
+                    tier = 1
+                elif sid == "smartdns":
+                    desc = "SmartDNS пул (подбор провайдера)"
+                    tier = 1
+                elif sid.startswith("dns:"):
+                    dns_id = sid.split(":", 1)[1]
+                    srv = dns_map.get(dns_id)
+                    desc = (
+                        f"Персональный DNS: {srv['name']} ({srv['ip']}) — {srv.get('description', '')}"
+                        if srv
+                        else f"Персональный DNS: {dns_id}"
+                    )
+                    tier = 1
             dom_low = str(r["domain"]).lower()
             ts = test_stats.get(dom_low)
             result.append(
@@ -1347,28 +1441,50 @@ class NetdoctorEngine:
                         report["vpn"][k] = v
         return report
 
-    def scan_live_connections(self) -> dict[str, Any]:
-        """Scan active outbound host sockets and match them to domains and strategies."""
+    def get_connections_snapshot(
+        self,
+        *,
+        net_key: str | None = None,
+        include_live: bool = True,
+    ) -> dict[str, Any]:
+        """Single source of truth for both `all_connections` (all layers + live) and `active_connections`."""
         proc_state = self._collect_processes_state()
         clash_client = self.clash_api if bool((proc_state.get("sing-box") or {}).get("running")) else None
         storage = Storage(self.db_path)
         try:
-            net_key, _, _, _ = self._resolve_network_info(storage)
-            connections = self.orchestrator.monitor.scan_active_connections(
-                storage=storage,
-                logs_dir=self.logs_dir,
-                net_key=net_key,
-                hosts_path=self.hosts_path,
-                clash_client=clash_client,
+            resolved_key, _, _, _ = self._resolve_network_info(storage, net_key=net_key)
+            decision_rows = self._query_domain_rows(storage, resolved_key)
+            active_connections = (
+                self.orchestrator.monitor.scan_active_connections(
+                    storage=storage,
+                    logs_dir=self.logs_dir,
+                    net_key=resolved_key,
+                    hosts_path=self.hosts_path,
+                    clash_client=clash_client,
+                )
+                if include_live
+                else []
             )
         finally:
             storage.close()
+        all_connections = merge_domain_and_live_rows(decision_rows, active_connections)
         with self.orchestrator.monitor._lock:
             events = list(self.orchestrator.monitor.recent_events)
         return {
-            "network_key": net_key,
-            "connections": connections,
+            "network_key": resolved_key,
+            "all_connections": all_connections,
+            "active_connections": active_connections,
             "events": events,
+        }
+
+    def scan_live_connections(self) -> dict[str, Any]:
+        """Scan active outbound host sockets and return unified snapshot (`connections` + `all_connections`)."""
+        snap = self.get_connections_snapshot(include_live=True)
+        return {
+            "network_key": snap["network_key"],
+            "connections": snap["active_connections"],
+            "all_connections": snap["all_connections"],
+            "events": snap["events"],
         }
 
     def run_realtime_auto_heal_tick(
@@ -2985,7 +3101,7 @@ class NetdoctorEngine:
             except Exception:  # noqa: BLE001
                 pass
 
-        diag_rows = self.run_diag_sync(domains=target_domains, live_eval=True, timeout=timeout)
+        diag_rows = self.run_diag_sync(domains=target_domains, live_eval=True, timeout=timeout, budget="interactive")
         self.flush_windows_dns_cache()
 
         proc_state = self._collect_processes_state()
@@ -3006,7 +3122,7 @@ class NetdoctorEngine:
             if failing_doms:
                 for fail_dom in failing_doms[:4]:
                     try:
-                        self.find_best_bypass_for_domain(fail_dom, timeout=min(timeout + 1.0, 3.0))
+                        self.find_best_bypass_for_domain(fail_dom, timeout=min(timeout + 1.0, 3.0), budget="interactive")
                     except Exception:  # noqa: BLE001
                         pass
                 conn_report = self.run_connectivity_tests(
@@ -3554,6 +3670,7 @@ class NetdoctorEngine:
         live_eval: bool = True,
         timeout: float = 2.5,
         targets_file: str | Path = "configs/targets.yaml",
+        budget: str = "interactive",
     ) -> list[dict[str, Any]]:
         """Run probe diagnostics, strategy selection, DB persistence, and config generation synchronously."""
         if domains:
@@ -3571,7 +3688,7 @@ class NetdoctorEngine:
             return self.get_domain_rows()
 
         if len(target_domains) == 1 and live_eval and _is_admin() and detect_bypass_active():
-            self.find_best_bypass_for_domain(target_domains[0], timeout=timeout)
+            self.find_best_bypass_for_domain(target_domains[0], timeout=timeout, budget=budget)
             return self.get_domain_rows()
 
         async def _run() -> str:
@@ -3638,55 +3755,26 @@ class NetdoctorEngine:
                     domains_info.append((dom, ip, report.verdicts))
                     batch_infos.append((probe_hosts[dom], ip, report.verdicts))
 
-                if can_live_eval:
+                if not can_live_eval and len(target_domains) == 1:
+                    dom0, ip0, v0 = domains_info[0]
+                    dec0 = await select_best_strategy(
+                        network_key=net_key, domain=dom0, ip=ip0, verdicts=v0, candidates=candidates,
+                        protocol=Protocol.TLS, evaluator=eval_fn, early_stop=True, vpn_available=vpn_available, budget=budget,
+                    )
+                    decisions_map = {dom0: dec0.model_copy(update={"probe_host": probe_hosts[dom0]}) if probe_hosts[dom0] != dom0 else dec0}
+                else:
+                    eval_infos = batch_infos if can_live_eval else domains_info
                     raw_batch = await evaluate_domains_live_batch(
-                        domains_info=batch_infos,
-                        network_key=net_key,
-                        candidates=candidates,
-                        storage=storage,
-                        bin_dir=self.bin_dir,
-                        use_live_eval=True,
-                        vpn_available=vpn_available,
-                        configs_dir=self.configs_dir,
+                        domains_info=eval_infos, network_key=net_key, candidates=candidates,
+                        storage=storage if can_live_eval else None, bin_dir=self.bin_dir,
+                        use_live_eval=can_live_eval, vpn_available=vpn_available, configs_dir=self.configs_dir, budget=budget,
                     )
                     decisions_map = {
-                        dom: raw_batch[probe_hosts[dom]].model_copy(
-                            update={
-                                "domain": dom,
-                                "probe_host": probe_hosts[dom] if probe_hosts[dom] != dom else None,
-                            }
+                        dom: raw_batch[probe_hosts[dom] if can_live_eval else dom].model_copy(
+                            update={"domain": dom, "probe_host": probe_hosts[dom] if probe_hosts[dom] != dom else None}
                         )
                         for dom, _ip, _v in domains_info
                     }
-                elif len(target_domains) == 1:
-                    dom0, ip0, v0 = domains_info[0]
-                    dec0 = await select_best_strategy(
-                        network_key=net_key,
-                        domain=dom0,
-                        ip=ip0,
-                        verdicts=v0,
-                        candidates=candidates,
-                        protocol=Protocol.TLS,
-                        evaluator=eval_fn,
-                        early_stop=True,
-                        vpn_available=vpn_available,
-                    )
-                    if probe_hosts[dom0] != dom0:
-                        dec0 = dec0.model_copy(update={"probe_host": probe_hosts[dom0]})
-                    decisions_map = {dom0: dec0}
-                else:
-                    decisions_map = await evaluate_domains_live_batch(
-                        domains_info=domains_info,
-                        network_key=net_key,
-                        candidates=candidates,
-                        bin_dir=self.bin_dir,
-                        use_live_eval=False,
-                        vpn_available=vpn_available,
-                        configs_dir=self.configs_dir,
-                    )
-                    for dom, dec in list(decisions_map.items()):
-                        if probe_hosts.get(dom, dom) != dom:
-                            decisions_map[dom] = dec.model_copy(update={"probe_host": probe_hosts[dom]})
 
                 quic_tasks = []
                 for dom, ip, verdicts in domains_info:
@@ -3764,8 +3852,11 @@ class NetdoctorEngine:
         timeout: float = 3.0,
         probe_fn: Any | None = None,
         dns_roll_fn: Any | None = None,
+        budget: str = "interactive",
+        layers: tuple[str, ...] | None = None,
+        respect_pinned: bool | None = None,
     ) -> dict[str, Any]:
-        """Force-test across layers (Direct -> parallel Wave DPI -> SmartDNS -> VPN) without restarting winws2."""
+        """Force-test across layers (`direct -> dpi -> dns -> vpn`) via unified `run_strategy_pipeline`."""
         dom = (domain or "").strip().lower()
         if not dom:
             raise ValueError("Domain cannot be empty")
@@ -3802,12 +3893,17 @@ class NetdoctorEngine:
             target_dom = dom if probe_fn is not None else probe_host
             if probe_fn is not None:
                 res = probe_fn(dom, proxy_url=proxy_url, timeout=timeout)
-                if inspect.isawaitable(res):
-                    return dict(_run_coro_sync(res))
-                return dict(res)
+                return dict(_run_coro_sync(res)) if inspect.isawaitable(res) else dict(res)
             return dict(_run_coro_sync(probe_domain_connectivity(target_dom, proxy_url=proxy_url, timeout=timeout)))
 
         temp_dirty = False
+
+        def _sync_sb() -> None:
+            if is_adm and sb_running:
+                if self.ruleset_server.is_running:
+                    self.sync_rulesets_live()
+                else:
+                    self.reload_singbox()
 
         def _save_and_apply(dec: Decision, *, reload_winws: bool = False, reload_sb: bool = False) -> None:
             nonlocal temp_dirty
@@ -3818,14 +3914,10 @@ class NetdoctorEngine:
             finally:
                 st.close()
             self.trigger_apply_configs()
-            if is_adm:
-                if reload_winws and winws_running:
-                    self.reload_winws2_if_changed(min_interval_sec=0.0)
-                if reload_sb and sb_running:
-                    if self.ruleset_server.is_running:
-                        self.sync_rulesets_live()
-                    else:
-                        self.reload_singbox()
+            if is_adm and reload_winws and winws_running:
+                self.reload_winws2_if_changed(min_interval_sec=0.0)
+            if reload_sb:
+                _sync_sb()
 
         def _delete_unverified_temp(dom_to_del: str) -> None:
             st = Storage(self.db_path)
@@ -3834,265 +3926,115 @@ class NetdoctorEngine:
             finally:
                 st.close()
             self.trigger_apply_configs()
-            if is_adm and sb_running:
-                if self.ruleset_server.is_running:
-                    self.sync_rulesets_live()
-                else:
-                    self.reload_singbox()
+            _sync_sb()
 
-        tried: list[dict[str, Any]] = []
-        winner: Decision | None = None
-        winner_ms: float | None = None
-        tls_pool = [s for s in _ordered_pool(strategies, Protocol.TLS) if s.args_template]
-        resolved_ip = ""
-        direct_geo_block = False
-
-        try:
-            # Step A: Baseline direct via SrcPort 62000-62999 + IP_UNICAST_IF (zero winws2 restarts, zero temp DB writes)
-            direct_dec = Decision(
-                network_key=net_key,
-                domain=dom,
-                probe_host=eff_probe_host,
-                protocol=Protocol.TLS,
-                layer="direct",
-                strategy_id=None,
-                status="active",
-                consecutive_fails=0,
+        def _direct_probe() -> dict[str, Any]:
+            if probe_fn is not None:
+                res_d = _test(proxy_url=None)
+                return {
+                    "ok": bool(res_d.get("ok")), "latency_ms": res_d.get("latency_ms"),
+                    "error": res_d.get("error", ""),
+                    "geo_block": res_d.get("stage") == "geo_block" or res_d.get("http_status") in (403, 451),
+                }
+            probes = _run_coro_sync(run_fast_triage_probes(dom, timeout=timeout, **({"probe_host": probe_host} if probe_host != dom else {})))
+            if probes.dns.system != "ok" and probes.dns.doh != "ok" and probe_host == dom:
+                return {"ok": False, "skipped": "unresolvable_dns", "error": "unresolvable_dns"}
+            rep = classify_probes(domain=dom, probes=probes, bypass_active=False)
+            resolved_ip = probes.tcp.target_ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else (probes.dns.system_ips[0] if probes.dns.system_ips else ""))
+            direct_ok = rep.verdicts == [VerdictClass.OK] or (
+                VerdictClass.QUIC_BLOCK in rep.verdicts
+                and not any(v in rep.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK))
             )
-            if probe_fn is None:
-                probes = _run_coro_sync(
-                    run_fast_triage_probes(
-                        dom,
-                        timeout=timeout,
-                        **({"probe_host": probe_host} if probe_host != dom else {}),
-                    )
-                )
-                if probes.dns.system != "ok" and probes.dns.doh != "ok" and probe_host == dom:
-                    tried.append({"layer": "direct", "strategy_id": None, "ok": False, "latency_ms": None, "error": "unresolvable_dns"})
-                    return {
-                        "ok": False,
-                        "domain": dom,
-                        "winner": None,
-                        "skipped": "unresolvable_dns",
-                        "tried": tried,
-                    }
-                rep = classify_probes(domain=dom, probes=probes, bypass_active=False)
-                resolved_ip = probes.tcp.target_ip or (
-                    probes.dns.doh_ips[0] if probes.dns.doh_ips else (probes.dns.system_ips[0] if probes.dns.system_ips else "")
-                )
-                direct_geo_block = VerdictClass.GEO_BLOCK in rep.verdicts
-                direct_ok = rep.verdicts == [VerdictClass.OK] or (
-                    VerdictClass.QUIC_BLOCK in rep.verdicts
-                    and not any(
-                        v in rep.verdicts
-                        for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.DNS_POISON, VerdictClass.GEO_BLOCK)
-                    )
-                )
-                direct_lat = probes.tls.ttfb_ms or probes.tcp.rtt_ms
-                tried.append(
-                    {
-                        "layer": "direct",
-                        "strategy_id": None,
-                        "ok": direct_ok,
-                        "latency_ms": direct_lat,
-                        "error": "" if direct_ok else rep.summary,
-                    }
-                )
-                if direct_ok:
-                    winner_ms = direct_lat
-                    direct_dec.ttfb_ms = winner_ms
-                    winner = direct_dec
+            return {
+                "ok": direct_ok, "latency_ms": probes.tls.ttfb_ms or probes.tcp.rtt_ms,
+                "error": "" if direct_ok else rep.summary, "ip": resolved_ip,
+                "verdicts": list(rep.verdicts), "geo_block": VerdictClass.GEO_BLOCK in rep.verdicts,
+            }
+
+        def _dns_roll_and_verify(target_dom: str, target_nk: str) -> Decision | None:
+            if dns_roll_fn is not None:
+                rolled = dns_roll_fn(target_dom, target_nk)
+                dns_dec = _run_coro_sync(rolled) if inspect.isawaitable(rolled) else rolled
             else:
-                res_direct = _test(proxy_url=None)
-                direct_geo_block = res_direct.get("stage") == "geo_block" or res_direct.get("http_status") in (403, 451)
-                tried.append(
-                    {
-                        "layer": "direct",
-                        "strategy_id": None,
-                        "ok": bool(res_direct.get("ok")),
-                        "latency_ms": res_direct.get("latency_ms"),
-                        "error": res_direct.get("error", ""),
-                    }
-                )
-                if res_direct.get("ok"):
-                    winner_ms = res_direct.get("latency_ms")
-                    direct_dec.ttfb_ms = winner_ms
-                    winner = direct_dec
+                st_dns = Storage(self.db_path)
+                try:
+                    dns_dec = _run_coro_sync(self.orchestrator.dns.roll_dns_for_domain(probe_host, network_key=target_nk, storage=st_dns, timeout=min(timeout, 2.0)))
+                finally:
+                    st_dns.close()
+            if not (isinstance(dns_dec, Decision) and dns_dec.layer == "dns" and (dns_dec.ttfb_ms is not None or dns_roll_fn is not None)):
+                return None
+            dns_dec = dns_dec.model_copy(update={"domain": dom, "probe_host": eff_probe_host})
+            _save_and_apply(dns_dec, reload_winws=False, reload_sb=True)
+            res_dns = _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if (sb_running or probe_fn is not None) else None)
+            dns_code = res_dns.get("status_code") if res_dns.get("status_code") is not None else res_dns.get("http_status")
+            if not (bool(res_dns.get("ok")) and dns_code not in (403, 429, 451) and res_dns.get("stage") != "geo_block"):
+                return None
+            if res_dns.get("latency_ms") is not None:
+                dns_dec.ttfb_ms = res_dns.get("latency_ms")
+            return dns_dec
 
-            # Step B: Orthogonal DPI waves (skip on explicit geo_block / geo-sensitive cluster)
-            skip_dpi_for_geo = direct_geo_block or is_geoblock_or_ai_domain(dom)
-            if winner is None and tls_pool and not skip_dpi_for_geo:
-                if probe_fn is None:
-                    if resolved_ip:
-                        st_wave = Storage(self.db_path)
-                        try:
-                            dpi_dec = _run_coro_sync(
-                                evaluate_domain_parallel_waves(
-                                    probe_host,
-                                    resolved_ip,
-                                    net_key,
-                                    candidates=tls_pool,
-                                    storage=st_wave,
-                                    bin_dir=self.bin_dir,
-                                    configs_dir=self.configs_dir,
-                                )
-                            )
-                        finally:
-                            st_wave.close()
-                        if dpi_dec is not None and dpi_dec.layer == "dpi" and dpi_dec.strategy_id:
-                            winner_ms = dpi_dec.ttfb_ms
-                            winner = dpi_dec.model_copy(
-                                update={"domain": dom, "probe_host": eff_probe_host}
-                            )
-                            tried.append(
-                                {
-                                    "layer": "dpi",
-                                    "strategy_id": winner.strategy_id,
-                                    "ok": True,
-                                    "latency_ms": winner_ms,
-                                    "error": "",
-                                }
-                            )
-                        else:
-                            tried.append({"layer": "dpi", "strategy_id": None, "ok": False, "latency_ms": None, "error": "parallel_waves_failed"})
-                else:
-                    diverse_cands: list[Strategy] = []
-                    seen_ids: set[str] = set()
-                    seen_families: set[str] = set()
-                    for cand in tls_pool:
-                        if len(diverse_cands) >= 8:
-                            break
-                        fam = str(cand.family or cand.id)
-                        if fam not in seen_families and cand.id not in seen_ids:
-                            diverse_cands.append(cand)
-                            seen_ids.add(cand.id)
-                            seen_families.add(fam)
-                    for cand in tls_pool:
-                        if len(diverse_cands) >= 8:
-                            break
-                        if cand.id not in seen_ids:
-                            diverse_cands.append(cand)
-                            seen_ids.add(cand.id)
+        def _vpn_verify() -> dict[str, Any]:
+            _save_and_apply(
+                Decision(network_key=net_key, domain=dom, probe_host=eff_probe_host, protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
+                reload_winws=False, reload_sb=True,
+            )
+            return _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if (sb_running or probe_fn is not None) else None)
 
-                    for strat in diverse_cands:
-                        cand_dec = Decision(
-                            network_key=net_key,
-                            domain=dom,
-                            probe_host=eff_probe_host,
-                            protocol=Protocol.TLS,
-                            layer="dpi",
-                            strategy_id=strat.id,
-                            fallback_strategies=_diverse_fallbacks(tls_pool, strat.id, strat.family),
-                            status="active",
-                            consecutive_fails=0,
-                        )
-                        res_dpi = _test(proxy_url=None)
-                        tried.append(
-                            {
-                                "layer": "dpi",
-                                "strategy_id": strat.id,
-                                "ok": bool(res_dpi.get("ok")),
-                                "latency_ms": res_dpi.get("latency_ms"),
-                                "error": res_dpi.get("error", ""),
-                            }
-                        )
-                        if res_dpi.get("ok"):
-                            winner_ms = res_dpi.get("latency_ms")
-                            cand_dec.ttfb_ms = winner_ms
-                            winner = cand_dec
-                            break
-
-            # Step C: SmartDNS (when stack is not dpi_only)
-            if winner is None and can_dns:
-                if dns_roll_fn is not None:
-                    rolled = dns_roll_fn(dom, net_key)
-                    dns_dec = _run_coro_sync(rolled) if inspect.isawaitable(rolled) else rolled
-                else:
-                    st_dns = Storage(self.db_path)
-                    try:
-                        dns_dec = _run_coro_sync(
-                            self.orchestrator.dns.roll_dns_for_domain(
-                                probe_host,
-                                network_key=net_key,
-                                storage=st_dns,
-                                timeout=min(timeout, 2.0),
-                            )
-                        )
-                    finally:
-                        st_dns.close()
-
-                if (
-                    isinstance(dns_dec, Decision)
-                    and dns_dec.layer == "dns"
-                    and (dns_dec.ttfb_ms is not None or dns_roll_fn is not None)
-                ):
-                    dns_dec = dns_dec.model_copy(update={"domain": dom, "probe_host": eff_probe_host})
-                    _save_and_apply(dns_dec, reload_winws=False, reload_sb=True)
-                    res_dns = _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if sb_running else None)
-                    dns_code = res_dns.get("status_code") if res_dns.get("status_code") is not None else res_dns.get("http_status")
-                    dns_ok = (
-                        bool(res_dns.get("ok"))
-                        and dns_code not in (403, 429, 451)
-                        and res_dns.get("stage") != "geo_block"
-                    )
-                    tried.append(
-                        {
-                            "layer": "dns",
-                            "strategy_id": dns_dec.strategy_id,
-                            "ok": dns_ok,
-                            "latency_ms": res_dns.get("latency_ms"),
-                            "error": res_dns.get("error", "") or (f"http_{dns_code}" if not dns_ok and dns_code in (403, 429, 451) else ""),
-                        }
-                    )
-                    if dns_ok:
-                        winner_ms = res_dns.get("latency_ms")
-                        dns_dec.ttfb_ms = winner_ms if winner_ms is not None else dns_dec.ttfb_ms
-                        winner = dns_dec
-
-            # Step D: VPN (only when usable VPN exists)
-            if winner is None and has_real_vpn:
-                vpn_tag = "vpn-select"
-                vpn_dec = Decision(
+        winner: Decision | None = None
+        pipe_res: dict[str, Any] = {"tried": [], "budget": budget, "requires_admin": False, "skipped": None}
+        st_pipe = Storage(self.db_path)
+        try:
+            pipe_res = _run_coro_sync(
+                run_strategy_pipeline(
                     network_key=net_key,
                     domain=dom,
-                    probe_host=eff_probe_host,
+                    candidates=strategies,
                     protocol=Protocol.TLS,
-                    layer="vpn",
-                    strategy_id=vpn_tag,
-                    status="active",
-                    consecutive_fails=0,
+                    budget=budget,
+                    storage=st_pipe,
+                    bin_dir=self.bin_dir,
+                    configs_dir=self.configs_dir,
+                    vpn_available=has_real_vpn,
+                    can_dns=can_dns,
+                    timeout=timeout,
+                    existing_decision=existing,
+                    respect_pinned=respect_pinned,
+                    layers=layers,
+                    probe_host=probe_host,
+                    direct_probe_fn=_direct_probe,
+                    dns_roll_fn=_dns_roll_and_verify if can_dns else None,
+                    dpi_probe_fn=(lambda _strat: _test(proxy_url=None)) if probe_fn is not None else None,
+                    vpn_probe_fn=_vpn_verify if has_real_vpn else None,
+                    fallback_to_degraded=False,
                 )
-                _save_and_apply(vpn_dec, reload_winws=False, reload_sb=True)
-                proxy_arg = f"http://127.0.0.1:{self._mixed_port}" if sb_running else None
-                res_vpn = _test(proxy_url=proxy_arg)
-                tried.append(
-                    {
-                        "layer": "vpn",
-                        "strategy_id": vpn_tag,
-                        "ok": bool(res_vpn.get("ok")),
-                        "latency_ms": res_vpn.get("latency_ms"),
-                        "error": res_vpn.get("error", ""),
-                    }
-                )
-                if res_vpn.get("ok"):
-                    winner_ms = res_vpn.get("latency_ms")
-                    vpn_dec.ttfb_ms = winner_ms
-                    winner = vpn_dec
+            )
+            winner = pipe_res.get("decision")
         finally:
+            st_pipe.close()
             if winner is None and temp_dirty:
                 try:
                     if existing is not None:
-                        _save_and_apply(
-                            existing,
-                            reload_winws=False,
-                            reload_sb=(existing.layer in ("dns", "vpn")),
-                        )
+                        _save_and_apply(existing, reload_winws=False, reload_sb=(existing.layer in ("dns", "vpn")))
                     else:
                         _delete_unverified_temp(dom)
                 except Exception:  # noqa: BLE001
                     pass
 
-        if winner is not None:
+        tried = list(pipe_res.get("tried") or [])
+        if pipe_res.get("skipped") == "unresolvable_dns":
+            return {
+                "ok": False,
+                "domain": dom,
+                "winner": None,
+                "skipped": "unresolvable_dns",
+                "tried": tried,
+                "budget": pipe_res.get("budget"),
+                "requires_admin": False,
+            }
+
+        winner_ms = winner.ttfb_ms if winner is not None else None
+        hot_reloaded = False
+        if winner is not None and pipe_res.get("skipped") != "pinned":
             quic_set = set(get_quic_reject_domains()) | set(QUIC_HOSTLIST_DOMAINS)
             quic_seeded = False
             if winner.layer == "dpi" and (dom in quic_set or norm_dom in quic_set):
@@ -4116,34 +4058,22 @@ class NetdoctorEngine:
                     st_q.close()
 
             if winner.layer == "dpi":
-                self.apply_dpi_route_hot_reload(
+                hr = self.apply_dpi_route_hot_reload(
                     dom,
                     winner.strategy_id,
                     layer="dpi",
                     fallback_strategies=winner.fallback_strategies,
                     probe_host=winner.probe_host,
                 )
+                hot_reloaded = bool(hr.get("hot_reloaded"))
                 if quic_seeded:
                     self.trigger_apply_configs()
-                    if is_adm and sb_running:
-                        if self.ruleset_server.is_running:
-                            self.sync_rulesets_live()
-                        else:
-                            self.reload_singbox()
+                    _sync_sb()
             elif winner.layer == "direct":
-                self.apply_dpi_route_hot_reload(
-                    dom,
-                    None,
-                    layer="direct",
-                    probe_host=winner.probe_host,
-                )
+                self.apply_dpi_route_hot_reload(dom, None, layer="direct", probe_host=winner.probe_host)
                 if existing is not None and existing.layer in ("dns", "vpn"):
                     self.trigger_apply_configs()
-                    if is_adm and sb_running:
-                        if self.ruleset_server.is_running:
-                            self.sync_rulesets_live()
-                        else:
-                            self.reload_singbox()
+                    _sync_sb()
             else:
                 if winner.layer == "dns":
                     self.apply_dpi_route_hot_reload(dom, None, layer="dns", probe_host=winner.probe_host)
@@ -4158,6 +4088,10 @@ class NetdoctorEngine:
                 else None
             ),
             "tried": tried,
+            "budget": pipe_res.get("budget"),
+            "hot_reloaded": hot_reloaded,
+            "requires_admin": bool(pipe_res.get("requires_admin")),
+            "skipped": pipe_res.get("skipped"),
             "rows": self.get_domain_rows(net_key=net_key),
         }
 
@@ -4312,8 +4246,10 @@ class NetdoctorEngine:
         vpn_switch_fn: Any | None = None,
         allow_downshift: bool = True,
         deep_search: bool = False,
+        budget: str = "interactive",
     ) -> dict[str, Any]:
         """Universal per-app bypass selector with full ladder `direct -> dns -> dpi -> vpn`."""
+        budget_prof = get_budget_profile(budget)
         raw = (exe_path or "").strip()
         if not raw:
             raise ValueError("Укажите путь или имя .exe программы")
@@ -4374,19 +4310,25 @@ class NetdoctorEngine:
         sb_running = bool((procs.get("sing-box") or {}).get("running"))
         tried: list[dict[str, Any]] = []
 
-        if not observed_domains and not raw_socket_failures:
-            return {
-                "ok": False,
-                "exe_path": raw,
-                "group": group_exes,
-                "prev_route_mode": prev_route_mode,
-                "route_mode": prev_route_mode,
-                "winner": None,
-                "reason": "no_observed_targets",
-                "exit_ip_changed": False,
-                "targets": [],
-                "tried": tried,
+        def _app_res(
+            ok: bool,
+            route_mode: str,
+            winner: dict[str, Any] | None = None,
+            *,
+            exit_ip_changed: bool = False,
+            targets: list[str] | None = None,
+            **extra: Any,
+        ) -> dict[str, Any]:
+            out: dict[str, Any] = {
+                "ok": ok, "exe_path": raw, "group": group_exes, "prev_route_mode": prev_route_mode,
+                "route_mode": route_mode, "winner": winner, "exit_ip_changed": exit_ip_changed,
+                "targets": observed_domains if targets is None else targets, "tried": tried,
             }
+            out.update(extra)
+            return out
+
+        if not observed_domains and not raw_socket_failures:
+            return _app_res(False, prev_route_mode, targets=[], reason="no_observed_targets")
 
         st_ph = Storage(self.db_path)
         try:
@@ -4532,21 +4474,11 @@ class NetdoctorEngine:
                             self.sync_rulesets_live()
                         else:
                             self.reload_singbox()
-                return {
-                    "ok": True,
-                    "exe_path": raw,
-                    "group": group_exes,
-                    "prev_route_mode": prev_route_mode,
-                    "route_mode": "auto",
-                    "winner": {"layer": "direct", "mode": "auto"},
-                    "exit_ip_changed": prev_route_mode == "vpn",
-                    "targets": observed_domains,
-                    "tried": tried,
-                }
+                return _app_res(True, "auto", {"layer": "direct", "mode": "auto"}, exit_ip_changed=(prev_route_mode == "vpn"))
 
             remaining_failing = list(failing)
 
-            # Step 2: dns (DNS_POISON or GEO_BLOCK) — progressively shrink remaining_failing
+            # Step 2: dns (DNS_POISON or GEO_BLOCK) — via unified pipeline
             dns_candidates = [
                 r
                 for r in remaining_failing
@@ -4555,39 +4487,48 @@ class NetdoctorEngine:
             if dns_candidates and stack_mode != "dpi_only":
                 dns_resolved: list[Decision] = []
                 dns_healed_doms: set[str] = set()
-                for r in dns_candidates:
-                    p_host = str(r.get("probe_host") or r["domain"])
-                    eff_ph = p_host if p_host != r["domain"] else None
-                    if dns_roll_fn is not None:
-                        d_res = dns_roll_fn(r["domain"], net_key)
-                        dec = _run_coro_sync(d_res) if inspect.isawaitable(d_res) else d_res
-                    else:
-                        st_dns = Storage(self.db_path)
-                        try:
-                            dec = _run_coro_sync(
-                                DnsLayerOrchestrator().roll_dns_for_domain(
-                                    p_host,
+                st_dns = Storage(self.db_path)
+                try:
+                    async def _app_dns_batch() -> list[dict[str, Any]]:
+                        return await asyncio.gather(
+                            *(
+                                run_strategy_pipeline(
                                     network_key=net_key,
+                                    domain=r["domain"],
+                                    ip=str(r.get("ip") or ""),
+                                    verdicts=r["verdicts"],
+                                    protocol=Protocol.TLS,
+                                    budget=budget,
                                     storage=st_dns,
-                                    timeout=min(timeout, 2.0),
+                                    can_dns=True,
+                                    vpn_available=False,
+                                    layers=("dns",),
+                                    probe_host=str(r.get("probe_host") or r["domain"]),
+                                    dns_roll_fn=dns_roll_fn,
+                                    timeout=timeout,
+                                    fallback_to_degraded=False,
                                 )
+                                for r in dns_candidates
                             )
-                        finally:
-                            st_dns.close()
-                    if isinstance(dec, Decision) and dec.layer == "dns" and (dec.ttfb_ms is not None or dns_roll_fn is not None):
-                        dec = dec.model_copy(update={"domain": r["domain"], "probe_host": eff_ph})
-                        dns_resolved.append(dec)
-                        dns_healed_doms.add(r["domain"])
-                if dns_resolved:
-                    st_save = Storage(self.db_path)
-                    try:
+                        )
+
+                    for r, p_res in zip(dns_candidates, _run_coro_sync(_app_dns_batch())):
+                        dec = p_res.get("decision")
+                        p_host = str(r.get("probe_host") or r["domain"])
+                        eff_ph = p_host if p_host != r["domain"] else None
+                        if isinstance(dec, Decision) and dec.layer == "dns" and (dec.ttfb_ms is not None or dns_roll_fn is not None):
+                            dec = dec.model_copy(update={"domain": r["domain"], "probe_host": eff_ph})
+                            dns_resolved.append(dec)
+                            dns_healed_doms.add(r["domain"])
+                    if dns_resolved:
                         for dec in dns_resolved:
-                            st_save.save_decision(dec)
+                            st_dns.save_decision(dec)
                         remaining_failing = [r for r in remaining_failing if r["domain"] not in dns_healed_doms]
                         if not remaining_failing and not raw_broken:
-                            self.app_graph.set_route_mode(st_save, raw, "auto", include_group=True)
-                    finally:
-                        st_save.close()
+                            self.app_graph.set_route_mode(st_dns, raw, "auto", include_group=True)
+                finally:
+                    st_dns.close()
+                if dns_resolved:
                     self.trigger_apply_configs()
                     _save_empirical(
                         [r for r in dns_candidates if r["domain"] in dns_healed_doms],
@@ -4596,20 +4537,13 @@ class NetdoctorEngine:
                     )
                     if not remaining_failing and not raw_broken:
                         tried.append({"layer": "dns", "ok": True, "domains": [d.domain for d in dns_resolved]})
-                        return {
-                            "ok": True,
-                            "exe_path": raw,
-                            "group": group_exes,
-                            "prev_route_mode": prev_route_mode,
-                            "route_mode": "auto",
-                            "winner": {"layer": "dns", "mode": "auto", "strategy_id": dns_resolved[0].strategy_id},
-                            "exit_ip_changed": prev_route_mode == "vpn",
-                            "targets": observed_domains,
-                            "tried": tried,
-                        }
+                        return _app_res(
+                            True, "auto", {"layer": "dns", "mode": "auto", "strategy_id": dns_resolved[0].strategy_id},
+                            exit_ip_changed=(prev_route_mode == "vpn"),
+                        )
                 tried.append({"layer": "dns", "ok": False, "domains": [r["domain"] for r in dns_candidates]})
 
-            # Step 3: dpi (concurrent B1 parallel waves + Zero-Restart hot-reload)
+            # Step 3: dpi (concurrent B1 parallel waves via unified pipeline + Zero-Restart hot-reload)
             dpi_candidates = [
                 r
                 for r in remaining_failing
@@ -4623,33 +4557,37 @@ class NetdoctorEngine:
                 dpi_healed_doms: set[str] = set()
                 st_dpi = Storage(self.db_path)
                 try:
-                    raw_wave_pairs: list[tuple[dict[str, Any], Decision | None]] = []
-                    if dpi_wave_fn is not None:
-                        for r in dpi_candidates:
-                            w_res = dpi_wave_fn(r["domain"], r["ip"], net_key, storage=st_dpi, deep_search=deep_search)
-                            dec = _run_coro_sync(w_res) if inspect.isawaitable(w_res) else w_res
-                            raw_wave_pairs.append((r, dec))
-                    else:
-                        async def _eval_dpi_batch() -> list[Decision | None]:
-                            sem = asyncio.Semaphore(4)
+                    async def _eval_dpi_batch() -> list[dict[str, Any]]:
+                        sem = asyncio.Semaphore(4)
 
-                            async def _one(rec: dict[str, Any]) -> Decision | None:
-                                async with sem:
-                                    return await evaluate_domain_parallel_waves(
-                                        str(rec.get("probe_host") or rec["domain"]),
-                                        rec["ip"],
-                                        net_key,
-                                        candidates=strategies,
-                                        storage=st_dpi,
-                                        bin_dir=self.bin_dir,
-                                        configs_dir=self.configs_dir,
-                                        deep_search=deep_search,
-                                    )
+                        async def _one(rec: dict[str, Any]) -> dict[str, Any]:
+                            async with sem:
+                                return await run_strategy_pipeline(
+                                    network_key=net_key,
+                                    domain=rec["domain"],
+                                    ip=str(rec.get("ip") or ""),
+                                    verdicts=rec["verdicts"],
+                                    candidates=strategies,
+                                    protocol=Protocol.TLS,
+                                    budget=budget,
+                                    storage=st_dpi,
+                                    bin_dir=self.bin_dir,
+                                    configs_dir=self.configs_dir,
+                                    vpn_available=False,
+                                    can_dns=False,
+                                    deep_search=deep_search,
+                                    layers=("dpi",),
+                                    probe_host=str(rec.get("probe_host") or rec["domain"]),
+                                    dpi_wave_fn=dpi_wave_fn,
+                                    fallback_to_degraded=False,
+                                )
 
-                            return await asyncio.gather(*(_one(rec) for rec in dpi_candidates))
+                        return await asyncio.gather(*(_one(rec) for rec in dpi_candidates))
 
-                        decs_out = _run_coro_sync(_eval_dpi_batch())
-                        raw_wave_pairs = list(zip(dpi_candidates, decs_out))
+                    raw_wave_pairs = [
+                        (rec, res.get("decision"))
+                        for rec, res in zip(dpi_candidates, _run_coro_sync(_eval_dpi_batch()))
+                    ]
 
                     for r, dec in raw_wave_pairs:
                         if isinstance(dec, Decision) and dec.layer == "dpi" and dec.strategy_id:
@@ -4687,18 +4625,10 @@ class NetdoctorEngine:
                             else:
                                 self.reload_singbox()
                     tried.append({"layer": "dpi", "ok": True, "strategies": [d.strategy_id for d in dpi_winners]})
-                    return {
-                        "ok": True,
-                        "exe_path": raw,
-                        "group": group_exes,
-                        "prev_route_mode": prev_route_mode,
-                        "route_mode": "auto",
-                        "winner": {"layer": "dpi", "mode": "auto", "strategy_id": dpi_winners[0].strategy_id},
-                        "exit_ip_changed": prev_route_mode == "vpn",
-                        "hot_reloaded": True,
-                        "targets": observed_domains,
-                        "tried": tried,
-                    }
+                    return _app_res(
+                        True, "auto", {"layer": "dpi", "mode": "auto", "strategy_id": dpi_winners[0].strategy_id},
+                        exit_ip_changed=(prev_route_mode == "vpn"), hot_reloaded=True,
+                    )
                 tried.append({"layer": "dpi", "ok": False, "domains": [r["domain"] for r in dpi_candidates]})
 
             return None
@@ -4747,84 +4677,32 @@ class NetdoctorEngine:
                 ok_v2, udp_chk2, err_v2 = _try_vpn_escalation(switch_node=True)
                 tried.append({"layer": "vpn_switch", "ok": ok_v2, "error": err_v2})
                 if ok_v2:
-                    return {
-                        "ok": True,
-                        "exe_path": raw,
-                        "group": group_exes,
-                        "prev_route_mode": prev_route_mode,
-                        "route_mode": "vpn",
-                        "winner": {"layer": "vpn", "mode": "vpn"},
-                        "udp_check": udp_chk2,
-                        "exit_ip_changed": False,
-                        "targets": observed_domains,
-                        "tried": tried,
-                    }
+                    return _app_res(True, "vpn", {"layer": "vpn", "mode": "vpn"}, udp_check=udp_chk2)
                 auto_res = _run_auto_ladder()
                 if auto_res is not None:
                     return auto_res
-                return {
-                    "ok": False,
-                    "exe_path": raw,
-                    "group": group_exes,
-                    "prev_route_mode": prev_route_mode,
-                    "route_mode": "vpn",
-                    "winner": None,
-                    "udp_check": udp_chk2,
-                    "exit_ip_changed": False,
-                    "targets": observed_domains,
-                    "tried": tried,
-                }
-            return {
-                "ok": True,
-                "exe_path": raw,
-                "group": group_exes,
-                "prev_route_mode": prev_route_mode,
-                "route_mode": "vpn",
-                "winner": {"layer": "vpn", "mode": "vpn"},
-                "udp_check": udp_chk,
-                "exit_ip_changed": False,
-                "targets": observed_domains,
-                "tried": tried,
-            }
+                return _app_res(False, "vpn", udp_check=udp_chk2)
+            return _app_res(True, "vpn", {"layer": "vpn", "mode": "vpn"}, udp_check=udp_chk)
 
         auto_res = _run_auto_ladder()
         if auto_res is not None:
             return auto_res
 
-        # Step 4: Escalate entire dynamic group to route_mode='vpn'
+        # Step 4: Escalate entire dynamic group to route_mode='vpn' (forbidden in `background` budget)
+        if not budget_prof["allow_app_vpn_escalation"]:
+            tried.append({"layer": "vpn", "ok": False, "error": "forbidden_in_background_budget"})
+            return _app_res(False, prev_route_mode, udp_check={"ok": False, "reason": "forbidden_in_background_budget"})
         ok_vpn, udp_chk, err_vpn = _try_vpn_escalation(switch_node=False)
         tried.append({"layer": "vpn", "ok": ok_vpn, "error": err_vpn})
         if ok_vpn:
-            return {
-                "ok": True,
-                "exe_path": raw,
-                "group": group_exes,
-                "prev_route_mode": prev_route_mode,
-                "route_mode": "vpn",
-                "winner": {"layer": "vpn", "mode": "vpn"},
-                "udp_check": udp_chk,
-                "exit_ip_changed": prev_route_mode != "vpn",
-                "targets": observed_domains,
-                "tried": tried,
-            }
+            return _app_res(True, "vpn", {"layer": "vpn", "mode": "vpn"}, exit_ip_changed=(prev_route_mode != "vpn"), udp_check=udp_chk)
 
         st_restore = Storage(self.db_path)
         try:
             self.app_graph.set_route_mode(st_restore, raw, prev_route_mode, include_group=True)
         finally:
             st_restore.close()
-        return {
-            "ok": False,
-            "exe_path": raw,
-            "group": group_exes,
-            "prev_route_mode": prev_route_mode,
-            "route_mode": prev_route_mode,
-            "winner": None,
-            "udp_check": udp_chk,
-            "exit_ip_changed": False,
-            "targets": observed_domains,
-            "tried": tried,
-        }
+        return _app_res(False, prev_route_mode, udp_check=udp_chk)
 
     def find_best_bypass_for_bundle(
         self,
@@ -4834,8 +4712,10 @@ class NetdoctorEngine:
         probe_fn: Any | None = None,
         udp_check_fn: Any | None = None,
         allow_downshift: bool = True,
+        budget: str = "interactive",
     ) -> dict[str, Any]:
         """Backward-compatible wrapper around bundle mode selection (without external CLOUD_GAMING_BEACONS / 32KB)."""
+        budget_prof = get_budget_profile(budget)
         raw = (bundle_id_or_exe or "").strip()
         if not raw:
             raise ValueError("Укажите игру, программу или имя .exe процесса")
@@ -4961,6 +4841,9 @@ class NetdoctorEngine:
                 continue
 
             if cand_mode in ("vpn", "tcp_vpn_udp_direct"):
+                if not budget_prof["allow_app_vpn_escalation"] and prev_mode not in ("vpn", "tcp_vpn_udp_direct"):
+                    tried.append({"mode": cand_mode, "ok": False, "latency_ms": None, "error": "forbidden_in_background_budget"})
+                    continue
                 if not has_real_vpn or stack_mode == "dpi_only":
                     tried.append({"mode": cand_mode, "ok": False, "latency_ms": None, "error": "no_usable_vpn"})
                     continue

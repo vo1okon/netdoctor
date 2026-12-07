@@ -197,6 +197,17 @@ def build_settings_tab(app: Any) -> None:
         pady=3,
     )
     app.check_update_btn.pack(side="right", padx=(6, 0))
+    app.github_btn = app.make_button(
+        tools_row,
+        "GitHub",
+        app.on_open_github,
+        "ghost",
+        font=FONT_SMALL_B,
+        padx=8,
+        pady=3,
+        tooltip="Открыть страницу проекта на GitHub",
+    )
+    app.github_btn.pack(side="right", padx=(6, 0))
     app.make_button(
         tools_row,
         "Починить сеть (DNS)",
