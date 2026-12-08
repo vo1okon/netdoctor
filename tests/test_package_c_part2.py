@@ -556,3 +556,100 @@ def test_c4_c5_headless_gui_app_groups_mode_switcher_and_fix_button(
         assert "fix failed" in app.status_var.get()
     finally:
         app.destroy()
+
+
+def test_c4_bundles_scroll_preserves_widgets_and_mousewheel_scrolls_canvas(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "c4_scroll.db"
+    _seed_db_with_vpn(db_path)
+    st = Storage(db_path)
+    try:
+        for i in range(15):
+            exe = rf"c:\apps\app{i:02d}\app{i:02d}.exe"
+            st.upsert_app(exe, install_root=rf"c:\apps\app{i:02d}", publisher=f"Vendor {i}")
+            st.upsert_app_domain(exe, f"app{i:02d}.example")
+    finally:
+        st.close()
+
+    backend = GuiBackend(
+        db_path=db_path,
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+        ruleset_port=0,
+    )
+    try:
+        app = NetdoctorGuiApp(backend=backend, auto_start=False)
+    except tk.TclError as exc:
+        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
+
+    try:
+        app.withdraw()
+        app.geometry("900x480")
+        app._open_domains_subview("bundles")
+
+        snap = backend.get_status_snapshot()
+        # Mark all 15 groups as running so they overflow the 480px viewport
+        running_groups = [
+            {**g, "running": True, "running_processes": [g["root_name"]]}
+            for g in snap["app_groups"]
+        ]
+        snap_running = {**snap, "app_groups": running_groups}
+        app.apply_snapshot(snap_running)
+        app.update_idletasks()
+        app.update()
+
+        canvas = app._apps_canvas
+        bbox = canvas.bbox("all")
+        assert bbox is not None
+        canvas.configure(scrollregion=bbox)
+        canvas.yview_moveto(0.35)
+        app.update_idletasks()
+
+        card_ids_before = {k: v["card"].winfo_id() for k, v in app._app_group_widgets.items()}
+        assert len(card_ids_before) == 15
+        y_before = canvas.yview()[0]
+        assert y_before > 0.1
+
+        # Re-applying identical snapshot must NOT recreate cards or reset scroll position
+        app.apply_snapshot(snap_running)
+        app.update_idletasks()
+        app.update()
+        card_ids_after = {k: v["card"].winfo_id() for k, v in app._app_group_widgets.items()}
+        assert card_ids_after == card_ids_before
+        assert abs(canvas.yview()[0] - y_before) < 1e-6
+
+        # MouseWheel on child Label and child Button inside a card must scroll parent Canvas
+        canvas.yview_moveto(0.0)
+        app.update_idletasks()
+        assert canvas.yview()[0] == pytest.approx(0.0, abs=1e-4)
+
+        first_info = next(iter(app._app_group_widgets.values()))
+        first_card = first_info["card"]
+
+        def _find_label(w: tk.Misc) -> tk.Label | None:
+            if isinstance(w, tk.Label):
+                return w
+            for ch in w.winfo_children():
+                found = _find_label(ch)
+                if found is not None:
+                    return found
+            return None
+
+        child_label = _find_label(first_card)
+        assert child_label is not None
+        child_btn = first_info["mode_buttons"]["auto"]
+
+        child_label.event_generate("<MouseWheel>", delta=-120)
+        app.update_idletasks()
+        y_after_label = canvas.yview()[0]
+        assert y_after_label > 0.0
+
+        child_btn.event_generate("<MouseWheel>", delta=-120)
+        app.update_idletasks()
+        y_after_btn = canvas.yview()[0]
+        assert y_after_btn > y_after_label
+    finally:
+        app.destroy()

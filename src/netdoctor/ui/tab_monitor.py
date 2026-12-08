@@ -594,6 +594,20 @@ def build_bundles_subview(app: Any, parent: tk.Frame) -> None:
     app.apps_search_var.trace_add("write", lambda *_: render_bundles_subview(app))
     app.make_entry(top_row, app.apps_search_var, 26).pack(side="left", fill="x", expand=True, ipady=3)
 
+    app.apps_running_only_var = tk.BooleanVar(value=True)
+    app.make_toggle_row(
+        top_row,
+        "Только запущенные",
+        app.apps_running_only_var,
+        command=lambda: render_bundles_subview(app),
+        bg=CARD,
+        font=FONT_SMALL,
+        fg=FG_SOFT,
+        tooltip="Скрывать неактивные программы из истории, если в БД есть запущенные или с настроенным маршрутом.",
+        slider_width=32,
+        slider_height=16,
+    ).pack(side="right", padx=(10, 0))
+
     app.make_button(
         top_row,
         "+ Добавить свою программу",
@@ -624,7 +638,7 @@ def build_bundles_subview(app: Any, parent: tk.Frame) -> None:
     outer_wrap = tk.Frame(parent, bg=BG, highlightthickness=1, highlightbackground=BORDER)
     outer_wrap.pack(fill="both", expand=True)
 
-    canvas = tk.Canvas(outer_wrap, bg=BG, highlightthickness=0, bd=0)
+    canvas = tk.Canvas(outer_wrap, bg=BG, highlightthickness=0, bd=0, yscrollincrement=24)
     vsb = ttk.Scrollbar(outer_wrap, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=vsb.set)
     vsb.pack(side="right", fill="y")
@@ -633,13 +647,117 @@ def build_bundles_subview(app: Any, parent: tk.Frame) -> None:
     app.apps_list_frame = tk.Frame(canvas, bg=BG)
     win_id = canvas.create_window((0, 0), window=app.apps_list_frame, anchor="nw")
     app._apps_canvas = canvas
+    app._apps_outer_wrap = outer_wrap
     app._apps_win_id = win_id
-    app.apps_list_frame.bind("<Configure>", lambda _e=None: canvas.configure(scrollregion=canvas.bbox("all")))
-    canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=max(320, int(e.width))))
+    last_w = [0]
+
+    def _on_apps_canvas_cfg(e: Any) -> None:
+        try:
+            w = max(320, int(getattr(e, "width", 0)))
+            if w != last_w[0]:
+                last_w[0] = w
+                canvas.itemconfigure(win_id, width=w)
+        except tk.TclError:
+            pass
+
+    app.apps_list_frame.bind("<Configure>", lambda _e=None: _sync_apps_scrollregion(app))
+    canvas.bind("<Configure>", _on_apps_canvas_cfg)
+    _bind_apps_mousewheel(app)
     app._bundle_items_cache: list[dict[str, Any]] = []
     app._bundle_alerts_cache: list[dict[str, Any]] = []
     app._app_groups_cache: list[dict[str, Any]] = []
     app._app_group_widgets: dict[str, dict[str, Any]] = {}
+
+
+def _sync_apps_scrollregion(app: Any, restore_y: float | None = None) -> None:
+    canvas = getattr(app, "_apps_canvas", None)
+    if canvas is None:
+        return
+    try:
+        if not canvas.winfo_exists():
+            return
+        bbox = canvas.bbox("all")
+        canvas.configure(scrollregion=bbox or (0, 0, 0, 0))
+        if restore_y is not None:
+            first, last = canvas.yview()
+            if float(first) <= 0.001 and float(last) >= 0.999:
+                canvas.yview_moveto(0.0)
+            else:
+                canvas.yview_moveto(max(0.0, min(1.0, float(restore_y))))
+    except tk.TclError:
+        pass
+
+
+def _is_descendant(widget: Any, ancestor: Any) -> bool:
+    cur = widget
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = getattr(cur, "master", None)
+    return False
+
+
+def _bind_apps_mousewheel(app: Any) -> None:
+    if getattr(app, "_apps_wheel_bound", False):
+        return
+    app._apps_wheel_bound = True
+
+    def _on_apps_wheel(event: Any) -> str | None:
+        if getattr(app, "_closed", False):
+            return None
+        canvas = getattr(app, "_apps_canvas", None)
+        wrap = getattr(app, "_apps_outer_wrap", None)
+        if canvas is None or wrap is None:
+            return None
+        try:
+            if not canvas.winfo_exists():
+                return None
+            if hasattr(app, "notebook") and hasattr(app, "tab_domains"):
+                if str(app.notebook.select()) != str(app.tab_domains):
+                    return None
+            if hasattr(app, "_bundles_subview") and not app._bundles_subview.winfo_manager():
+                return None
+        except tk.TclError:
+            return None
+
+        target = None
+        xr = getattr(event, "x_root", None)
+        yr = getattr(event, "y_root", None)
+        if xr is not None and yr is not None:
+            try:
+                target = app.winfo_containing(int(xr), int(yr))
+            except (tk.TclError, TypeError, ValueError):
+                target = None
+        if target is None:
+            target = getattr(event, "widget", None)
+        if not _is_descendant(target, wrap):
+            return None
+
+        try:
+            first, last = canvas.yview()
+        except tk.TclError:
+            return None
+        if float(first) <= 0.001 and float(last) >= 0.999:
+            return None
+
+        num = getattr(event, "num", None)
+        if num == 4:
+            step = -3
+        elif num == 5:
+            step = 3
+        else:
+            delta = int(getattr(event, "delta", 0) or 0)
+            if delta == 0:
+                return None
+            step = int(-delta / 120) * 3 if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+
+        if (step < 0 and float(first) <= 0.0) or (step > 0 and float(last) >= 1.0):
+            return "break"
+        canvas.yview_scroll(step, "units")
+        return "break"
+
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        app.bind_all(seq, _on_apps_wheel, add="+")
 
 
 APP_GROUP_MODE_DEFS: tuple[tuple[str, str, str], ...] = (
@@ -690,42 +808,49 @@ def render_bundles_subview(
         )
 
     alerts = app._bundle_alerts_cache
-    for w in app._apps_alert_btns.winfo_children():
-        w.destroy()
-    if alerts:
-        top_alert = alerts[0]
-        b_name = str(top_alert.get("bundle_name") or top_alert.get("process") or "Приложение")
-        b_id = str(top_alert.get("bundle_id") or "")
-        proc_name = str(top_alert.get("process") or "")
-        msg = f"У {b_name} проблемы со связью — подобрать другой маршрут?"
-        app._apps_alert_lbl.configure(text=msg)
-        if b_id or proc_name:
+    alert_sig = tuple(
+        (str(a.get("bundle_id") or ""), str(a.get("process") or ""), str(a.get("bundle_name") or ""))
+        for a in alerts[:1]
+    )
+    if getattr(app, "_last_apps_alert_sig", None) != alert_sig:
+        app._last_apps_alert_sig = alert_sig
+        for w in app._apps_alert_btns.winfo_children():
+            w.destroy()
+        if alerts:
+            top_alert = alerts[0]
+            b_name = str(top_alert.get("bundle_name") or top_alert.get("process") or "Приложение")
+            b_id = str(top_alert.get("bundle_id") or "")
+            proc_name = str(top_alert.get("process") or "")
+            msg = f"У {b_name} проблемы со связью — подобрать другой маршрут?"
+            app._apps_alert_lbl.configure(text=msg)
+            if b_id or proc_name:
+                app.make_button(
+                    app._apps_alert_btns,
+                    "Подобрать маршрут",
+                    lambda bid=b_id, pn=proc_name: app.on_escalate_bundle_alert(bid, pn),
+                    "warn",
+                    font=FONT_SMALL_B,
+                    padx=10,
+                    pady=3,
+                ).pack(side="left", padx=(0, 6))
             app.make_button(
                 app._apps_alert_btns,
-                "Подобрать маршрут",
-                lambda bid=b_id, pn=proc_name: app.on_escalate_bundle_alert(bid, pn),
-                "warn",
+                "Скрыть",
+                lambda key=(b_id or proc_name): app.on_dismiss_bundle_alert(key),
+                "neutral",
                 font=FONT_SMALL_B,
-                padx=10,
+                padx=8,
                 pady=3,
-            ).pack(side="left", padx=(0, 6))
-        app.make_button(
-            app._apps_alert_btns,
-            "Скрыть",
-            lambda key=(b_id or proc_name): app.on_dismiss_bundle_alert(key),
-            "neutral",
-            font=FONT_SMALL_B,
-            padx=8,
-            pady=3,
-        ).pack(side="left")
-        if not app._apps_alert_card.winfo_manager():
-            app._apps_alert_card.pack(fill="x", pady=(0, 6), before=app._apps_canvas.master)
-    else:
-        if app._apps_alert_card.winfo_manager():
-            app._apps_alert_card.pack_forget()
+            ).pack(side="left")
+            if not app._apps_alert_card.winfo_manager():
+                app._apps_alert_card.pack(fill="x", pady=(0, 6), before=app._apps_canvas.master)
+        else:
+            if app._apps_alert_card.winfo_manager():
+                app._apps_alert_card.pack_forget()
 
     needle = app.apps_search_var.get().strip().lower() if hasattr(app, "apps_search_var") else ""
-    groups = [
+    running_only = bool(app.apps_running_only_var.get()) if hasattr(app, "apps_running_only_var") else True
+    groups_matched = [
         g
         for g in groups_all
         if not needle
@@ -735,16 +860,35 @@ def render_bundles_subview(
         or any(needle in str(p).lower() for p in (g.get("processes") or ()))
         or any(needle in str(d).lower() for d in (g.get("domains") or ()))
     ]
-    groups.sort(key=lambda g: (0 if g.get("running") else 1, str(g.get("name") or "").lower(), str(g.get("root_exe") or "")))
+    groups_matched.sort(key=lambda g: (0 if g.get("running") else 1, str(g.get("name") or "").lower(), str(g.get("root_exe") or "")))
 
-    custom_items = [
+    custom_matched = [
         it
         for it in custom_all
         if not needle
         or needle in str(it.get("name") or "").lower()
         or any(needle in str(p).lower() for p in (it.get("processes") or ()))
     ]
-    custom_items.sort(key=lambda x: (0 if x.get("running") else 1, str(x.get("name") or "").lower()))
+    custom_matched.sort(key=lambda x: (0 if x.get("running") else 1, str(x.get("name") or "").lower()))
+
+    any_running = any(g.get("running") for g in groups_all) or any(c.get("running") for c in custom_all)
+    if running_only and not needle:
+        if any_running:
+            groups = [
+                g for g in groups_matched if g.get("running") or str(g.get("route_mode") or "auto") != "auto"
+            ]
+            custom_items = [
+                c for c in custom_matched if c.get("running") or bool(c.get("pinned"))
+            ]
+        else:
+            # Keep bounded fallback when monitoring is idle or in headless tests without running processes.
+            groups = groups_matched[:25]
+            custom_items = custom_matched[:25]
+    else:
+        groups = groups_matched if needle else groups_matched[:40]
+        custom_items = custom_matched
+
+    hidden_groups_count = max(0, len(groups_matched) - len(groups))
 
     sig = (
         tuple(
@@ -752,9 +896,9 @@ def render_bundles_subview(
                 str(g.get("root_exe")),
                 str(g.get("route_mode") or "auto"),
                 bool(g.get("running")),
-                tuple(g.get("running_processes") or ()),
-                tuple(g.get("processes") or ()),
-                tuple(g.get("domains") or ()),
+                tuple(sorted(str(x) for x in (g.get("running_processes") or ()))),
+                tuple(sorted(str(x) for x in (g.get("processes") or ()))),
+                tuple(sorted(str(x) for x in (g.get("domains") or ()))),
                 str(g.get("publisher") or ""),
                 bool(g.get("has_raw_sockets")),
             )
@@ -766,15 +910,24 @@ def render_bundles_subview(
                 str(i.get("mode")),
                 bool(i.get("pinned")),
                 bool(i.get("running")),
-                tuple(i.get("running_processes") or ()),
+                tuple(sorted(str(x) for x in (i.get("running_processes") or ()))),
             )
             for i in custom_items
         ),
         needle,
+        running_only,
+        hidden_groups_count,
     )
     if getattr(app, "_last_apps_render_sig", None) == sig:
         return
     app._last_apps_render_sig = sig
+
+    prev_y = 0.0
+    if hasattr(app, "_apps_canvas"):
+        try:
+            prev_y = float(app._apps_canvas.yview()[0])
+        except tk.TclError:
+            prev_y = 0.0
 
     if not hasattr(app, "_app_group_widgets"):
         app._app_group_widgets = {}
@@ -787,9 +940,22 @@ def render_bundles_subview(
         empty_msg = (
             "Совпадений не найдено."
             if needle
+            else "Нет запущенных программ. Включите историю или снимите фильтр «Только запущенные»."
+            if (running_only and hidden_groups_count > 0)
             else "Пока нет наблюдаемых групп приложений — откройте программу или включите мониторинг."
         )
         tk.Label(app.apps_list_frame, text=empty_msg, bg=BG, fg=MUTED, font=FONT_SMALL, pady=18).pack(fill="x")
+        if running_only and hidden_groups_count > 0 and not needle:
+            app.make_button(
+                app.apps_list_frame,
+                f"Показать историю (+{hidden_groups_count})",
+                lambda: app.apps_running_only_var.set(False),
+                "neutral",
+                font=FONT_SMALL_B,
+                padx=10,
+                pady=4,
+            ).pack(pady=(0, 12))
+        _sync_apps_scrollregion(app, restore_y=0.0)
         return
 
     for grp in groups:
@@ -806,16 +972,14 @@ def render_bundles_subview(
         publisher = str(grp.get("publisher") or "").strip()
         has_raw = bool(grp.get("has_raw_sockets"))
 
-        card_wrap = RoundedCard(
+        card_wrap = tk.Frame(
             app.apps_list_frame,
             bg=CARD,
-            outer_bg=BG,
-            border=PILL_ACTIVE_BORDER if running else BORDER,
-            radius=12,
-            pad=2,
+            highlightthickness=1,
+            highlightbackground=PILL_ACTIVE_BORDER if running else BORDER,
         )
         card_wrap.pack(fill="x", padx=6, pady=3)
-        body = card_wrap.body
+        body = card_wrap
 
         row = tk.Frame(body, bg=CARD)
         row.pack(fill="x", padx=12, pady=7)
@@ -954,16 +1118,14 @@ def render_bundles_subview(
             procs = list(item.get("processes") or [])
             is_game = str(item.get("category") or "") == "game" or bool(item.get("vpn_required"))
 
-            card_wrap = RoundedCard(
+            card_wrap = tk.Frame(
                 app.apps_list_frame,
                 bg=CARD,
-                outer_bg=BG,
-                border=PILL_ACTIVE_BORDER if running else BORDER,
-                radius=12,
-                pad=2,
+                highlightthickness=1,
+                highlightbackground=PILL_ACTIVE_BORDER if running else BORDER,
             )
             card_wrap.pack(fill="x", padx=6, pady=3)
-            body = card_wrap.body
+            body = card_wrap
             row = tk.Frame(body, bg=CARD)
             row.pack(fill="x", padx=12, pady=7)
 
@@ -1031,6 +1193,32 @@ def render_bundles_subview(
                 pady=3,
                 tooltip="Удалить свой профиль",
             ).pack(side="left", padx=(2, 0))
+
+    if hidden_groups_count > 0:
+        footer = tk.Frame(app.apps_list_frame, bg=BG)
+        footer.pack(fill="x", padx=8, pady=(6, 10))
+        if running_only:
+            app.make_button(
+                footer,
+                f"Показать историю (+{hidden_groups_count})",
+                lambda: app.apps_running_only_var.set(False),
+                "neutral",
+                font=FONT_SMALL_B,
+                padx=10,
+                pady=3,
+            ).pack(side="left")
+        else:
+            tk.Label(
+                footer,
+                f"Показаны первые {len(groups)} из {len(groups_matched)} — используйте поиск",
+                bg=BG,
+                fg=MUTED,
+                font=FONT_SMALL,
+                anchor="w",
+            ).pack(side="left")
+
+    _sync_apps_scrollregion(app)
+    app.after_idle(lambda y=prev_y: _sync_apps_scrollregion(app, restore_y=y))
 
 
 def _on_select_bundle_mode(app: Any, bundle_id: str, bundle_name: str, mode: str, is_game: bool) -> None:
