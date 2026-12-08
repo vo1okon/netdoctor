@@ -11,7 +11,7 @@ build/
 netdoctor.db
 netdoctor.db-*
 *.db
-*.db.bak
+*.db.bak*
 *.db-journal
 *.db-wal
 *.db-shm
@@ -40,9 +40,18 @@ lists/pass_domains.txt
 lists/tls_*.txt
 lists/quic_*.txt
 lists/*.backup
+lists/ipset-telegram.txt
+lists/ipset-all.txt
+lists/ipset-exclude.txt
+lists/list-exclude.txt
+lists/list-general.txt
+lists/list-google.txt
 
 # Heavy external binaries & runtime tools
 bin/
+
+# Downloaded upstream presets (fetched by netdoctor fetch-bins)
+presets/zapret-discord-youtube/
 
 # OS / IDE / shortcuts
 .agent/
