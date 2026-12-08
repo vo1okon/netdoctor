@@ -629,7 +629,7 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 12
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 13
         assert st2.set_app_route_mode(r"c:\games\r6s\rainbowsix.exe", "tcp_vpn_udp_direct") is True
         assert [a["exe_path"] for a in st2.get_tcp_vpn_apps()] == [r"c:\games\r6s\rainbowsix.exe"]
         st2.set_bundle_mode(nk, "ubisoft", "tcp_vpn_udp_direct")

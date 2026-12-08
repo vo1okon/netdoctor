@@ -5644,6 +5644,7 @@ class NetdoctorGuiApp(tk.Tk):
         label_name = group_name or Path(str(exe_path).replace("\\", "/")).name or exe_path
         mode_labels = {
             "auto": "Авто",
+            "direct": "Напрямую",
             "direct_dpi": "DPI",
             "tcp_vpn_udp_direct": "TCP→VPN / UDP→прямо",
             "vpn": "VPN",

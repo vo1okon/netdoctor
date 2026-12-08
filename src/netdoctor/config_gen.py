@@ -2618,6 +2618,7 @@ def generate_singbox_config(
         return rule
 
     if use_remote_rulesets:
+        dns_rules.append({"rule_set": ["rs-bundles-direct"], "server": "dns-doh"})
         dns_rules.append(
             _with_vpn_dns_strategy(
                 {
@@ -2627,6 +2628,16 @@ def generate_singbox_config(
             )
         )
     else:
+        br_direct_dns_procs = [
+            p
+            for p in ((bundle_rules or {}).get("direct_processes") or [])
+            if str(p or "").strip().lower() not in infra_low and not is_self_excluded_process(str(p or ""))
+        ]
+        if br_direct_dns_procs:
+            dns_rules.append({"process_name": br_direct_dns_procs, "server": "dns-doh"})
+        br_direct_dns_regexes = list((bundle_rules or {}).get("direct_path_regexes") or [])
+        if br_direct_dns_regexes:
+            dns_rules.append({"process_path_regex": br_direct_dns_regexes, "server": "dns-doh"})
         br_dns_procs = list(
             dict.fromkeys(
                 [
@@ -3209,6 +3220,10 @@ def generate_singbox_config(
             route_rules.append(r_spec)
 
     if use_remote_rulesets:
+        rs_direct_bundle_rule: dict[str, Any] = {"rule_set": ["rs-bundles-direct"], "outbound": "direct"}
+        if enable_tun:
+            rs_direct_bundle_rule["inbound"] = ["tun-in"]
+        route_rules.append(rs_direct_bundle_rule)
         rs_vpn_bundle_rule: dict[str, Any] = {"rule_set": ["rs-bundles-vpn"], "outbound": "vpn-select"}
         if enable_tun:
             rs_vpn_bundle_rule["inbound"] = ["tun-in"]
@@ -3223,6 +3238,21 @@ def generate_singbox_config(
             route_rules.append(vpn_proc_rule)
         _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
     elif bundle_rules:
+        if bundle_rules.get("direct_processes"):
+            filtered_dp = [
+                p for p in bundle_rules["direct_processes"]
+                if str(p or "").strip().lower() not in infra_low and not is_self_excluded_process(str(p or ""))
+            ]
+            if filtered_dp:
+                r_dp: dict[str, Any] = {"process_name": filtered_dp, "outbound": "direct"}
+                if enable_tun:
+                    r_dp["inbound"] = ["tun-in"]
+                route_rules.append(r_dp)
+        if bundle_rules.get("direct_path_regexes"):
+            r_dr: dict[str, Any] = {"process_path_regex": list(bundle_rules["direct_path_regexes"]), "outbound": "direct"}
+            if enable_tun:
+                r_dr["inbound"] = ["tun-in"]
+            route_rules.append(r_dr)
         if bundle_rules.get("vpn_processes"):
             filtered_bp = [
                 p for p in bundle_rules["vpn_processes"]
@@ -3280,6 +3310,7 @@ def generate_singbox_config(
             *(f"rs-smartdns-{pid}" for pid in smartdns_provider_tags),
             "rs-vpn",
             "rs-quic-reject",
+            "rs-bundles-direct",
             "rs-bundles-vpn",
             "rs-bundles-tcp-vpn",
             "rs-bundles-dns-vpn",

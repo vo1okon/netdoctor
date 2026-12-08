@@ -23,7 +23,7 @@ from netdoctor.self_exclusion import (
 )
 from netdoctor.storage import Storage, normalize_domain_etld1
 
-APP_ROUTE_MODES: tuple[str, ...] = ("auto", "direct_dpi", "tcp_vpn_udp_direct", "vpn")
+APP_ROUTE_MODES: tuple[str, ...] = ("auto", "direct", "direct_dpi", "tcp_vpn_udp_direct", "vpn")
 APP_EDGE_KINDS: tuple[str, ...] = ("parent", "publisher", "shared_domain")
 
 # Common shared CDNs/cloud infra that must never link unrelated apps via app_domains
@@ -900,7 +900,7 @@ class AppGraphIndexer:
                 ram_domains_by_exe.setdefault(ev_exe, set()).add(dom)
                 ram_domains_by_name.setdefault(exe_basename(ev_exe).lower(), set()).add(dom)
 
-        mode_priority = {"vpn": 3, "tcp_vpn_udp_direct": 2, "direct_dpi": 1, "auto": 0}
+        mode_priority = {"vpn": 4, "tcp_vpn_udp_direct": 3, "direct_dpi": 2, "direct": 1, "auto": 0}
         ordered_exes = sorted(
             apps_by_exe.keys(),
             key=lambda e: (1 if is_barrier_process(e) else 0, e),
@@ -1025,10 +1025,11 @@ class AppGraphIndexer:
         return targets
 
     def compile_vpn_group_rules(self, storage: Storage) -> dict[str, Any]:
-        """Compile sing-box VPN/TCP-VPN and direct_dpi domain rules (0 process rules in 'auto' mode)."""
+        """Compile sing-box direct, VPN/TCP-VPN, and direct_dpi domain rules (0 process rules in 'auto' mode)."""
         vpn_apps = storage.get_vpn_apps()
         tcp_vpn_apps = storage.get_tcp_vpn_apps()
         direct_dpi_apps = storage.get_direct_dpi_apps()
+        direct_apps = storage.get_direct_apps()
 
         def _collect_group(apps: list[dict[str, Any]]) -> tuple[list[str], list[str], list[str]]:
             if not apps:
@@ -1073,21 +1074,28 @@ class AppGraphIndexer:
         vpn_procs, vpn_regexes, vpn_domains = _collect_group(vpn_apps)
         raw_tv_procs, raw_tv_regexes, raw_tv_domains = _collect_group(tcp_vpn_apps)
         _dpi_procs, _dpi_regexes, raw_dpi_domains = _collect_group(direct_dpi_apps)
+        raw_dir_procs, raw_dir_regexes, _dir_domains = _collect_group(direct_apps)
         vpn_procs_low = {p.lower() for p in vpn_procs}
         vpn_rx_set = set(vpn_regexes)
         vpn_dom_set = set(vpn_domains)
         tcp_vpn_doms = [d for d in raw_tv_domains if d not in vpn_dom_set]
         tcp_vpn_dom_set = set(tcp_vpn_doms)
+        tv_procs = [p for p in raw_tv_procs if p.lower() not in vpn_procs_low]
+        tv_regexes = [rx for rx in raw_tv_regexes if rx not in vpn_rx_set]
+        busy_procs_low = vpn_procs_low | {p.lower() for p in tv_procs}
+        busy_rx_set = vpn_rx_set | set(tv_regexes)
+        direct_procs = [p for p in raw_dir_procs if p.lower() not in busy_procs_low]
+        direct_regexes = [rx for rx in raw_dir_regexes if rx not in busy_rx_set]
 
         return {
-            "direct_processes": [],
-            "direct_path_regexes": [],
+            "direct_processes": direct_procs,
+            "direct_path_regexes": direct_regexes,
             "direct_domains": [],
             "vpn_processes": vpn_procs,
             "vpn_path_regexes": vpn_regexes,
             "vpn_domains": vpn_domains,
-            "tcp_vpn_processes": [p for p in raw_tv_procs if p.lower() not in vpn_procs_low],
-            "tcp_vpn_path_regexes": [rx for rx in raw_tv_regexes if rx not in vpn_rx_set],
+            "tcp_vpn_processes": tv_procs,
+            "tcp_vpn_path_regexes": tv_regexes,
             "tcp_vpn_domains": tcp_vpn_doms,
             "pass_domains": [],
             "dpi_auth_domains": [d for d in raw_dpi_domains if d not in vpn_dom_set and d not in tcp_vpn_dom_set],

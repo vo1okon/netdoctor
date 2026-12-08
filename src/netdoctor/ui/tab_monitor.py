@@ -644,6 +644,7 @@ def build_bundles_subview(app: Any, parent: tk.Frame) -> None:
 
 APP_GROUP_MODE_DEFS: tuple[tuple[str, str, str], ...] = (
     ("auto", "Авто", "Подоменный обход (direct → DNS → DPI → VPN) без процессных правил"),
+    ("direct", "Напрямую", "Принудительно напрямую мимо VPN и SmartDNS, без принудительного DPI"),
     ("direct_dpi", "DPI", "Принудительный прямой DPI-профиль для доменов группы без VPN"),
     ("tcp_vpn_udp_direct", "TCP→VPN", "TCP группы через VPN + dns-vpn, игровой/голосовой UDP напрямую"),
     ("vpn", "VPN", "Вся группа целиком (TCP и UDP) через VPN + dns-vpn"),
@@ -651,6 +652,7 @@ APP_GROUP_MODE_DEFS: tuple[tuple[str, str, str], ...] = (
 
 _APP_GROUP_MODE_LABELS: dict[str, str] = {
     "auto": "Авто",
+    "direct": "Напрямую",
     "direct_dpi": "DPI",
     "tcp_vpn_udp_direct": "TCP→VPN / UDP→прямо",
     "vpn": "VPN",

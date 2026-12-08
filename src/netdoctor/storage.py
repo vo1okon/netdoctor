@@ -25,7 +25,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 12
+CURRENT_DB_VERSION = 13
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -450,7 +450,7 @@ class Storage:
                         mtime INTEGER NOT NULL DEFAULT 0,
                         size INTEGER NOT NULL DEFAULT 0,
                         has_raw_sockets INTEGER NOT NULL DEFAULT 0,
-                        route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
+                        route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
                         last_seen TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root);
@@ -523,7 +523,7 @@ class Storage:
                                 mtime INTEGER NOT NULL DEFAULT 0,
                                 size INTEGER NOT NULL DEFAULT 0,
                                 has_raw_sockets INTEGER NOT NULL DEFAULT 0,
-                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
+                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
                                 last_seen TEXT NOT NULL DEFAULT ''
                             )
                             """
@@ -609,7 +609,7 @@ class Storage:
                                 mtime INTEGER NOT NULL DEFAULT 0,
                                 size INTEGER NOT NULL DEFAULT 0,
                                 has_raw_sockets INTEGER NOT NULL DEFAULT 0,
-                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
+                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
                                 last_seen TEXT NOT NULL DEFAULT ''
                             )
                             """
@@ -630,6 +630,46 @@ class Storage:
                         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
                     self.conn.execute("PRAGMA user_version = 12")
                 ver = 12
+
+            if ver < 13:
+                has_apps_v13 = (
+                    self.conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='apps'"
+                    ).fetchone()
+                    is not None
+                )
+                with self.conn:
+                    if has_apps_v13:
+                        self.conn.execute(
+                            """
+                            CREATE TABLE apps_new (
+                                exe_path TEXT PRIMARY KEY,
+                                install_root TEXT NOT NULL DEFAULT '',
+                                publisher TEXT NOT NULL DEFAULT '',
+                                mtime INTEGER NOT NULL DEFAULT 0,
+                                size INTEGER NOT NULL DEFAULT 0,
+                                has_raw_sockets INTEGER NOT NULL DEFAULT 0,
+                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
+                                last_seen TEXT NOT NULL DEFAULT ''
+                            )
+                            """
+                        )
+                        self.conn.execute(
+                            """
+                            INSERT INTO apps_new (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
+                            SELECT exe_path, install_root, publisher, mtime, size, has_raw_sockets,
+                                   CASE WHEN route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn') THEN route_mode ELSE 'auto' END,
+                                   last_seen
+                            FROM apps
+                            """
+                        )
+                        self.conn.execute("DROP TABLE apps")
+                        self.conn.execute("ALTER TABLE apps_new RENAME TO apps")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root)")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher)")
+                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
+                    self.conn.execute("PRAGMA user_version = 13")
+                ver = 13
 
             sub_cols = {
                 str(r["name"])
@@ -2000,7 +2040,7 @@ class Storage:
         exe_clean = str(exe_path or "").strip()
         if not exe_clean:
             return
-        if route_mode is not None and route_mode not in ("auto", "direct_dpi", "tcp_vpn_udp_direct", "vpn"):
+        if route_mode is not None and route_mode not in ("auto", "direct", "direct_dpi", "tcp_vpn_udp_direct", "vpn"):
             raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
         now = last_seen or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         raw_val = 1 if has_raw_sockets else 0
@@ -2074,9 +2114,12 @@ class Storage:
     def get_direct_dpi_apps(self) -> list[dict[str, Any]]:
         return self.list_apps(route_mode="direct_dpi")
 
+    def get_direct_apps(self) -> list[dict[str, Any]]:
+        return self.list_apps(route_mode="direct")
+
     def set_app_route_mode(self, exe_path: str, route_mode: str) -> bool:
         mode = str(route_mode or "").strip().lower()
-        if mode not in ("auto", "direct_dpi", "tcp_vpn_udp_direct", "vpn"):
+        if mode not in ("auto", "direct", "direct_dpi", "tcp_vpn_udp_direct", "vpn"):
             raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
         exe_clean = str(exe_path or "").strip()
         if not exe_clean:
