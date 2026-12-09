@@ -268,6 +268,20 @@ class ClashApiClient:
             return closed
         return closed
 
+    async def close_all_connections(self) -> bool:
+        """Close all active connections via `DELETE /connections` (e.g. after internet outage recovery)."""
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=self._headers,
+                timeout=self.timeout,
+                trust_env=False,
+            ) as client:
+                resp = await client.delete("/connections")
+                return 200 <= resp.status_code < 300
+        except Exception:
+            return False
+
     # ------------------------------------------------------------------
     # Synchronous helpers (pooled Client, safe across threads via _sync_lock)
     # ------------------------------------------------------------------
@@ -332,3 +346,12 @@ class ClashApiClient:
         except Exception:
             return closed
         return closed
+
+    def close_all_connections_sync(self) -> bool:
+        """Synchronous counterpart of `close_all_connections()`."""
+        try:
+            with self._sync_lock:
+                resp = self._get_sync_client_unlocked().delete("/connections")
+            return 200 <= resp.status_code < 300
+        except Exception:
+            return False

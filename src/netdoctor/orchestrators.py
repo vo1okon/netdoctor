@@ -2663,7 +2663,7 @@ class VpnLayerOrchestrator:
         clash_tag: str,
         timeout: float,
     ) -> tuple[bool, float | None, str]:
-        timeout_ms = int(max(timeout, 3.0) * 1000)
+        timeout_ms = int(max(0.8, min(float(timeout), 2.5)) * 1000)
         delay_res = await clash_client.measure_node_delay(
             clash_tag,
             url="https://www.gstatic.com/generate_204",
@@ -3226,7 +3226,7 @@ class VpnLayerOrchestrator:
         timeout: float = 1.8,
         force: bool = False,
         failback_cooldown_sec: float = 60.0,
-        failover_cooldown_sec: float = 0.0,
+        failover_cooldown_sec: float = 35.0,
         control_host_check_fn: Any | None = None,
     ) -> dict[str, Any]:
         """Automatically verify active VPN node health via Clash API and perform fast failover or priority failback."""
@@ -3830,6 +3830,93 @@ class VpnLayerOrchestrator:
                     "probed": list(probed_results.values()),
                 }
 
+        if _failover_cooldown_active():
+            return {
+                "ok": True,
+                "action": "failover_cooldown",
+                "selector": sel_now,
+                "selected": active_leaf,
+                "previous": active_leaf or sel_now,
+                "pending_node": None,
+                "probed": list(probed_results.values()),
+            }
+
+        # Fast path: use cached healthy non-RU/non-tainted neighbors from vpn_node_health
+        # without blocking on GET /group/vpn-auto/delay across all servers.
+        cached_neighbors: list[dict[str, Any]] = []
+        for n in real_nodes:
+            n_tag = str(n.get("tag") or "").strip()
+            if not n_tag or n_tag == active_leaf or n_tag not in proxies:
+                continue
+            if _is_ru_or_tainted(n_tag, health_map):
+                continue
+            h_rec = health_map.get(n_tag) or {}
+            if str(h_rec.get("cb_state") or "closed") == "open" and not self._is_quarantine_expired(
+                str(h_rec.get("quarantined_until") or "")
+            ):
+                continue
+            if not bool(h_rec.get("protocol_ok", True)):
+                continue
+            if int(h_rec.get("consecutive_fails") or 0) != 0:
+                continue
+            if h_rec.get("ewma_rtt_ms") is None:
+                continue
+            cached_neighbors.append(n)
+        if cached_neighbors:
+            ctrl_fn = control_host_check_fn or self._check_direct_control_host
+            if not await ctrl_fn(timeout=min(timeout, 1.5)):
+                with self._lock:
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
+                return {
+                    "ok": False,
+                    "action": "transient_timeout",
+                    "selector": sel_now,
+                    "selected": active_leaf,
+                    "previous": active_leaf or sel_now,
+                    "pending_node": None,
+                    "probed": list(probed_results.values()),
+                }
+            ranked_cached = self.rank_candidates(cached_neighbors, health_map, mode="auto")
+            if ranked_cached:
+                if active_leaf and active_leaf in probed_results:
+                    _commit_probe_result(probed_results[active_leaf], live_peers_exist=True, transient=False)
+                winner_tag = str(ranked_cached[0].get("tag") or "").strip()
+                switched = await clash_client.select_outbound(selector_tag, winner_tag)
+                if switched:
+                    closed = 0
+                    if (
+                        (force or not active_rx_growing)
+                        and active_leaf
+                        and active_leaf != winner_tag
+                        and active_leaf not in ("vpn-auto", "direct")
+                    ):
+                        closed = await clash_client.close_connections_by_node(active_leaf)
+                    now_mono = time.monotonic()
+                    with self._lock:
+                        self._active_node_tag = winner_tag
+                        self._pending_optimal_node = None
+                        self._pending_from_active_session = False
+                        self._last_switch_ts = now_mono
+                        self._last_failover_ts = now_mono
+                    _log.warning(
+                        "A5 VPN fast failover (cached): %s -> %s (closed=%d)",
+                        active_leaf or sel_now,
+                        winner_tag,
+                        closed,
+                    )
+                    return {
+                        "ok": True,
+                        "action": "failover",
+                        "selector": winner_tag,
+                        "selected": winner_tag,
+                        "previous": active_leaf or sel_now,
+                        "switched_live": True,
+                        "closed_connections": closed,
+                        "pending_node": None,
+                        "probed": list(probed_results.values()),
+                    }
+
         channel_outage = await _probe_eligible_pool()
         if channel_outage:
             with self._lock:
@@ -3838,16 +3925,6 @@ class VpnLayerOrchestrator:
             return {
                 "ok": False,
                 "action": "transient_timeout",
-                "selector": sel_now,
-                "selected": active_leaf,
-                "previous": active_leaf or sel_now,
-                "pending_node": None,
-                "probed": list(probed_results.values()),
-            }
-        if _failover_cooldown_active():
-            return {
-                "ok": True,
-                "action": "failover_cooldown",
                 "selector": sel_now,
                 "selected": active_leaf,
                 "previous": active_leaf or sel_now,
@@ -4114,7 +4191,10 @@ class RealtimeConnectionMonitor:
         self._conn_byte_snapshots: dict[str, tuple[int, int, float]] = {}
         self._internet_health_cache: tuple[float, bool] | None = None
         self._internet_health_ttl_sec: float = 10.0
+        self._internet_health_neg_ttl_sec: float = 3.0
         self._internet_health_max_rtt_ms: float = 1500.0
+        self._was_internet_down: bool = False
+        self._internet_recovered_pending: bool = False
         self._strike_min_window_sec: float = 15.0
         self._strike_max_window_sec: float = 180.0
         self._clock_fn: Callable[[], float] = time.monotonic
@@ -4158,19 +4238,30 @@ class RealtimeConnectionMonitor:
         except Exception:
             return False
 
+    def consume_internet_recovered(self) -> bool:
+        """Consume and return True once when local internet transitions offline -> online."""
+        with self._lock:
+            if self._internet_recovered_pending:
+                self._internet_recovered_pending = False
+                return True
+            return False
+
     async def check_local_internet_health(
         self,
         *,
         timeout: float = 1.5,
         probe_fn: Callable[[str], Awaitable[Any]] | None = None,
+        bypass_positive_cache: bool = False,
     ) -> bool:
-        """Verify local uplink via 2 direct control hosts (ya.ru, vk.com) over IP_UNICAST_IF, cached for 10s."""
+        """Verify local uplink via 2 direct control hosts (ya.ru, vk.com) over IP_UNICAST_IF."""
         now = float(self._clock_fn())
         with self._lock:
             if self._internet_health_cache is not None:
                 ts, cached_ok = self._internet_health_cache
-                if (now - ts) < self._internet_health_ttl_sec:
-                    return cached_ok
+                if not cached_ok and (now - ts) < self._internet_health_neg_ttl_sec:
+                    return False
+                if cached_ok and not bypass_positive_cache and (now - ts) < self._internet_health_ttl_sec:
+                    return True
 
         eff_to = max(0.2, min(float(timeout), 1.5))
 
@@ -4201,6 +4292,12 @@ class RealtimeConnectionMonitor:
         healthy = any(r is True for r in results)
         with self._lock:
             self._internet_health_cache = (float(self._clock_fn()), healthy)
+            if not healthy:
+                self._was_internet_down = True
+                self._internet_recovered_pending = False
+            elif self._was_internet_down:
+                self._was_internet_down = False
+                self._internet_recovered_pending = True
         return healthy
 
     def get_recent_connections(self, net_key: str, max_age_sec: float = 2.0) -> list[dict[str, Any]] | None:
@@ -5221,14 +5318,14 @@ class RealtimeConnectionMonitor:
                 try:
                     if vpn_stall_events:
                         distinct_hosts = sorted({h for _, h in vpn_stall_events})
-                        if len(vpn_stall_events) >= 3 and len(distinct_hosts) >= 2:
+                        if len(vpn_stall_events) >= 3:
                             backend.notify_active_vpn_stalls(
                                 len(vpn_stall_events),
                                 hosts=distinct_hosts,
-                                debounce_sec=4.0,
+                                debounce_sec=2.5,
                             )
                     elif vpn_stalls >= 2:
-                        backend.notify_active_vpn_stalls(vpn_stalls, debounce_sec=4.0)
+                        backend.notify_active_vpn_stalls(vpn_stalls, debounce_sec=2.5)
                 except Exception:
                     pass
             # When the user activated a fixed working Zapret2 preset, do NOT spin the DPI orchestrator
@@ -5353,6 +5450,15 @@ class RealtimeConnectionMonitor:
         healed: list[dict[str, Any]] = []
         if not candidates:
             with self._lock:
+                was_down = self._was_internet_down
+            if was_down:
+                await self.check_local_internet_health(timeout=min(timeout, 1.5))
+                if self.consume_internet_recovered() and callable(getattr(backend, "on_internet_recovered", None)):
+                    try:
+                        backend.on_internet_recovered()
+                    except Exception:
+                        pass
+            with self._lock:
                 events = list(self.recent_events)
             return {"connections": connections, "healed": healed, "events": events}
 
@@ -5366,6 +5472,11 @@ class RealtimeConnectionMonitor:
                 "reload_deferred": [],
                 "local_internet_down": True,
             }
+        if self.consume_internet_recovered() and callable(getattr(backend, "on_internet_recovered", None)):
+            try:
+                backend.on_internet_recovered()
+            except Exception:
+                pass
 
         bypass = detect_bypass_active()
         any_saved = False
@@ -5488,15 +5599,37 @@ class RealtimeConnectionMonitor:
                                 VerdictClass.UNKNOWN,
                             )
                         )
+                        if (
+                            "16KB" in reason
+                            and not probe_failed
+                            and getattr(probes.stall, "result", "") == "ok"
+                            and int(getattr(probes.stall, "bytes_read", 0) or 0) < 16384
+                        ):
+                            report.verdicts.append(VerdictClass.THROTTLE)
+                            probe_failed = True
                         if not probe_failed:
                             with self._lock:
                                 self.fail_strikes.pop(dom_low, None)
                                 self.domain_fail_counts.pop(dom_low, None)
                             return
 
-                        # New domains with a confirmed failure heal immediately (no 15s wait);
+                        # Never rely on a warm positive internet-health cache before counting strikes or mutating DB.
+                        if not await self.check_local_internet_health(
+                            timeout=min(timeout, 1.5),
+                            bypass_positive_cache=True,
+                        ):
+                            return
+
+                        etld_dom = normalize_domain_etld1(dom_low)
+                        preserve_sub = bool(
+                            dom_low != etld_dom
+                            and existing is not None
+                            and existing.domain.lower() == etld_dom
+                        )
+
+                        # New domains (and new host-specific subdomain overrides) heal immediately;
                         # existing active decisions still use the 2-strike anti-flapping FSM.
-                        if existing is not None:
+                        if existing is not None and not preserve_sub:
                             now_st = float(self._clock_fn())
                             with self._lock:
                                 prev_strike = self.fail_strikes.get(dom_low)
@@ -5557,7 +5690,7 @@ class RealtimeConnectionMonitor:
                                     st_local, existing.model_copy(deep=True), vpn_available=effective_vpn_avail
                                 )
                                 action = f"DNS fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
-                            elif existing is not None and existing.layer == "dpi" and bypass and tls_broken:
+                            elif existing is not None and existing.layer == "dpi" and bypass and tls_broken and not (preserve_sub and "16KB" in reason):
                                 recovered_direct = False
                                 if winws_running_pre and _is_admin():
                                     direct_dec = Decision(
@@ -5743,7 +5876,8 @@ class RealtimeConnectionMonitor:
                                     action = f"Автоподбор ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
 
                                 if (
-                                    existing is not None
+                                    not preserve_sub
+                                    and existing is not None
                                     and existing.status == "active"
                                     and existing.layer == "vpn"
                                     and has_real_vpn
@@ -5752,7 +5886,8 @@ class RealtimeConnectionMonitor:
                                     _set_post_cooldown(dom, existing)
                                     return
                                 if (
-                                    bypass
+                                    not preserve_sub
+                                    and bypass
                                     and new_dec.layer == "direct"
                                     and existing is not None
                                     and existing.status == "active"
@@ -5766,7 +5901,9 @@ class RealtimeConnectionMonitor:
                                 ):
                                     _set_post_cooldown(dom, existing)
                                     return
-                                st_local.save_decision(new_dec)
+                                if preserve_sub:
+                                    new_dec.domain = dom_low
+                                st_local.save_decision(new_dec, preserve_subdomain=preserve_sub)
 
                             st_local.save_verdict(
                                 net_key,

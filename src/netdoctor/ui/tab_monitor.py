@@ -874,8 +874,13 @@ def render_bundles_subview(
     any_running = any(g.get("running") for g in groups_all) or any(c.get("running") for c in custom_all)
     if running_only and not needle:
         if any_running:
+            interacted = getattr(app, "_interacted_app_groups", ())
             groups = [
-                g for g in groups_matched if g.get("running") or str(g.get("route_mode") or "auto") != "auto"
+                g
+                for g in groups_matched
+                if g.get("running")
+                or str(g.get("route_mode") or "auto") != "auto"
+                or str(g.get("root_exe") or "").strip().lower() in interacted
             ]
             custom_items = [
                 c for c in custom_matched if c.get("running") or bool(c.get("pinned"))

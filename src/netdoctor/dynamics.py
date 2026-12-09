@@ -251,6 +251,7 @@ async def run_canary_cycle(
     winws2_log_path: str | Path | None = None,
     downshift_probe_fn: Callable[[str, Strategy], Awaitable[bool]] | None = None,
     vpn_proxy_url: str | None = None,
+    internet_health_fn: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Run one dynamic canary/revalidation cycle:
     1. Detect network fingerprint and upsert into storage.
@@ -317,14 +318,24 @@ async def run_canary_cycle(
             return decision, is_expired, ok, cands, chosen_downshift
 
     results = await asyncio.gather(*(_check_one(dec) for dec in to_check))
+    any_mutating = any((not ok) or (is_expired and chosen_downshift is not None) for _, is_expired, ok, _, chosen_downshift in results)
+    internet_ok = True
+    if any_mutating and internet_health_fn is not None:
+        try:
+            internet_ok = bool(await internet_health_fn())
+        except Exception:
+            internet_ok = False
     for decision, is_expired, ok, cands, chosen_downshift in results:
         if is_expired and cands:
             downshift_candidates[decision.domain] = [c.id for c in cands[:2]]
         if not ok:
-            promote_fallback_on_failure(storage, decision, vpn_available=vpn_ok)
-            promoted.append(decision.domain)
+            if internet_ok:
+                promote_fallback_on_failure(storage, decision, vpn_available=vpn_ok)
+                promoted.append(decision.domain)
             continue
         if is_expired:
+            if not internet_ok:
+                continue
             if chosen_downshift is not None:
                 old_strat = decision.strategy_id
                 target_layer = (

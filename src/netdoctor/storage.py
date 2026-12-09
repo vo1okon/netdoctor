@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from netdoctor.core.services import get_default_probe_host, is_shared_cloud_host
-from netdoctor.self_exclusion import is_barrier_process, is_generic_install_root
+from netdoctor.self_exclusion import is_barrier_process, is_generic_install_root, is_wrapper_service_exe
 from netdoctor.models import (
     Decision,
     DiagnosticReport,
@@ -885,9 +885,9 @@ class Storage:
             ttl_sec=row["ttl_sec"],
         )
 
-    def save_decision(self, decision: Decision) -> None:
+    def save_decision(self, decision: Decision, *, preserve_subdomain: bool = False) -> None:
         raw_domain = (decision.domain or "").strip().lower().rstrip(".")
-        norm_domain = raw_domain if getattr(decision, "pinned", False) else normalize_domain_etld1(raw_domain)
+        norm_domain = raw_domain if (getattr(decision, "pinned", False) or preserve_subdomain) else normalize_domain_etld1(raw_domain)
         explicit_probe = (getattr(decision, "probe_host", None) or "").strip().lower().rstrip(".")
         probe_host = explicit_probe or (raw_domain if raw_domain and raw_domain != norm_domain else "")
         eff_strategy_id = (
@@ -2224,53 +2224,60 @@ class Storage:
         if not start:
             return []
         visited: set[str] = {start}
-        if not is_barrier_process(start):
-            frontier: list[str] = [start]
-            with self._lock:
-                for _ in range(max_depth):
-                    if not frontier:
-                        break
-                    next_frontier: list[str] = []
-                    for cur in frontier:
-                        if is_barrier_process(cur):
+        frontier: list[str] = [start]
+        with self._lock:
+            for _ in range(max_depth):
+                if not frontier:
+                    break
+                next_frontier: list[str] = []
+                for cur in frontier:
+                    cur_barrier = is_barrier_process(cur)
+                    # Directed parent -> child edges ONLY (never shared_domain or bare publisher)
+                    down_rows = self.conn.execute(
+                        "SELECT dst_exe FROM app_edges WHERE kind = 'parent' AND src_exe = ?",
+                        (cur,),
+                    ).fetchall()
+                    for dr in down_rows:
+                        child = str(dr["dst_exe"] or "").strip()
+                        if not child or child in visited:
                             continue
-                        # Directed parent -> child edges ONLY (never shared_domain or bare publisher)
-                        down_rows = self.conn.execute(
-                            "SELECT dst_exe FROM app_edges WHERE kind = 'parent' AND src_exe = ?",
-                            (cur,),
+                        if cur_barrier and not is_wrapper_service_exe(child):
+                            continue
+                        visited.add(child)
+                        if not is_barrier_process(child):
+                            next_frontier.append(child)
+                    up_rows = self.conn.execute(
+                        "SELECT src_exe FROM app_edges WHERE kind = 'parent' AND dst_exe = ?",
+                        (cur,),
+                    ).fetchall()
+                    for ur in up_rows:
+                        parent = str(ur["src_exe"] or "").strip()
+                        if not parent or parent in visited:
+                            continue
+                        if is_barrier_process(parent) and not is_wrapper_service_exe(cur):
+                            continue
+                        visited.add(parent)
+                        if not is_barrier_process(parent):
+                            next_frontier.append(parent)
+                    if cur_barrier:
+                        continue
+                    # Merge siblings sharing exact non-generic install_root (excluding barrier processes)
+                    app_row = self.conn.execute(
+                        "SELECT install_root FROM apps WHERE exe_path = ?",
+                        (cur,),
+                    ).fetchone()
+                    root = str(app_row["install_root"] or "").strip() if app_row is not None else ""
+                    if root and not is_generic_install_root(root):
+                        sib_rows = self.conn.execute(
+                            "SELECT exe_path FROM apps WHERE install_root = ?",
+                            (root,),
                         ).fetchall()
-                        for dr in down_rows:
-                            child = str(dr["dst_exe"] or "").strip()
-                            if child and child not in visited:
-                                visited.add(child)
-                                if not is_barrier_process(child):
-                                    next_frontier.append(child)
-                        up_rows = self.conn.execute(
-                            "SELECT src_exe FROM app_edges WHERE kind = 'parent' AND dst_exe = ?",
-                            (cur,),
-                        ).fetchall()
-                        for ur in up_rows:
-                            parent = str(ur["src_exe"] or "").strip()
-                            if parent and not is_barrier_process(parent) and parent not in visited:
-                                visited.add(parent)
-                                next_frontier.append(parent)
-                        # Merge siblings sharing exact non-generic install_root (excluding barrier processes)
-                        app_row = self.conn.execute(
-                            "SELECT install_root FROM apps WHERE exe_path = ?",
-                            (cur,),
-                        ).fetchone()
-                        root = str(app_row["install_root"] or "").strip() if app_row is not None else ""
-                        if root and not is_generic_install_root(root):
-                            sib_rows = self.conn.execute(
-                                "SELECT exe_path FROM apps WHERE install_root = ?",
-                                (root,),
-                            ).fetchall()
-                            for sr in sib_rows:
-                                cand = str(sr["exe_path"] or "").strip()
-                                if cand and not is_barrier_process(cand) and cand not in visited:
-                                    visited.add(cand)
-                                    next_frontier.append(cand)
-                    frontier = next_frontier
+                        for sr in sib_rows:
+                            cand = str(sr["exe_path"] or "").strip()
+                            if cand and not is_barrier_process(cand) and cand not in visited:
+                                visited.add(cand)
+                                next_frontier.append(cand)
+                frontier = next_frontier
 
         with self._lock:
             placeholders = ",".join("?" for _ in visited)

@@ -5634,6 +5634,14 @@ class NetdoctorGuiApp(tk.Tk):
 
         self.run_bg("Первичная настройка интернета", work, done)
 
+    def _mark_app_group_interacted(self, exe_path: str) -> None:
+        interacted = getattr(self, "_interacted_app_groups", None)
+        if interacted is None:
+            interacted = set()
+            self._interacted_app_groups = interacted
+        if exe_path:
+            interacted.add(str(exe_path).strip().lower())
+
     def on_set_app_group_route_mode(
         self,
         exe_path: str,
@@ -5641,6 +5649,7 @@ class NetdoctorGuiApp(tk.Tk):
         *,
         group_name: str = "",
     ) -> None:
+        self._mark_app_group_interacted(exe_path)
         label_name = group_name or Path(str(exe_path).replace("\\", "/")).name or exe_path
         mode_labels = {
             "auto": "Авто",
@@ -5671,6 +5680,7 @@ class NetdoctorGuiApp(tk.Tk):
         )
 
     def on_fix_app_group(self, exe_path: str, *, group_name: str = "") -> None:
+        self._mark_app_group_interacted(exe_path)
         label_name = group_name or Path(str(exe_path).replace("\\", "/")).name or exe_path
 
         def done(res: dict[str, Any]) -> None:

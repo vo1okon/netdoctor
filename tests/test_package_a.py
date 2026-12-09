@@ -638,13 +638,12 @@ def test_a5_single_host_errors_never_trigger_failover(tmp_path: Path, monkeypatc
         lambda min_interval_sec=30.0, force=False: reconcile_calls.append((min_interval_sec, force)) or {"ok": True},
     )
 
-    # Direct reactive calls with repeated failures to a single domain must NOT trigger failover
-    for _ in range(5):
-        res = eng.notify_active_vpn_stalls(3, hosts=["broken-site.example"])
-        assert res["skipped"] == "single_host"
+    # Below threshold (< 3 stalls) on a single domain must NOT trigger even the 204 probe
+    assert eng.notify_active_vpn_stalls(2, hosts=["broken-site.example"])["skipped"] == "below_threshold"
     assert reconcile_calls == []
 
-    # Same via RealtimeConnectionMonitor: 3 stalled VPN sockets all to 1 domain -> no failover
+    # >= 3 stalled VPN sockets on 1 domain triggers cheap 204-probe (short debounce),
+    # and if 204 is alive, sets 60s alive_cooldown with zero node switch.
     mon = RealtimeConnectionMonitor()
     fake_clash = MagicMock()
     fake_clash.get_connections_sync.return_value = {
@@ -671,7 +670,7 @@ def test_a5_single_host_errors_never_trigger_failover(tmp_path: Path, monkeypatc
     monkeypatch.setattr("netdoctor.orchestrators._is_admin", lambda: True)
     monkeypatch.setattr("netdoctor.orchestrators.psutil.net_connections", lambda kind="inet": [])
     asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1, timeout=0.5))
-    assert reconcile_calls == []
+    assert reconcile_calls == [(2.5, False)]
 
 
 def test_a5_multi_host_errors_with_alive_204_probe_sets_60s_cooldown(
@@ -879,7 +878,7 @@ def test_a6_circular_pass_fails1_retrans3_diverse_strategies_2_to_5(tmp_path: Pa
         isp_best_tls="tls_alt1_199_fake_fakedsplit",
     )
     joined = "\n".join(args)
-    assert any("netdoctor_router:fails=1:time=300:retrans=3:nld=2" in a for a in args)
+    assert any("netdoctor_router:fails=2:time=300:retrans=3:nld=2" in a for a in args)
     assert "--lua-desync=pass:strategy=1" in args
     for s_idx in range(2, 6):
         assert f":strategy={s_idx}" in joined

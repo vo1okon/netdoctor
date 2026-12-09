@@ -20,6 +20,7 @@ from netdoctor.self_exclusion import (
     is_runtime_barrier_process,
     is_self_excluded_host,
     is_self_excluded_process,
+    is_wrapper_service_exe,
 )
 from netdoctor.storage import Storage, normalize_domain_etld1
 
@@ -105,23 +106,6 @@ _SYSTEM_RUNTIME_PUBLISHER_TOKENS: tuple[str, ...] = (
     "azul systems",
     "openjs foundation",
     "node.js",
-)
-
-# Wrapper/helper service filename keywords allowed to keep a direct parent<->child edge across publisher/folder boundaries
-_WRAPPER_SERVICE_KEYWORDS: tuple[str, ...] = (
-    "service",
-    "svc",
-    "helper",
-    "wrapper",
-    "daemon",
-    "anticheat",
-    "battleye",
-    "beservice",
-    "easyanticheat",
-    "vgc",
-    "vgtray",
-    "crashhandler",
-    "crashreporter",
 )
 
 # Generic container directories that are NOT a single app's install root
@@ -331,12 +315,18 @@ def is_system_shell_process(exe_or_name: str) -> bool:
     return base in SYSTEM_SHELL_PROCESSES
 
 
-def is_wrapper_service_exe(exe_or_name: str) -> bool:
-    base = exe_basename(exe_or_name).lower()
-    if not base:
+def _shares_non_generic_ancestor_dir(parent_exe: str, child_exe: str) -> bool:
+    """Return True if two executables share a non-generic ancestor directory at depth >= 3."""
+    p_dir = os.path.dirname(parent_exe.replace("\\", "/"))
+    c_dir = os.path.dirname(child_exe.replace("\\", "/"))
+    if not p_dir or not c_dir:
         return False
-    stem = base[:-4] if base.endswith(".exe") else base
-    return any(kw in stem for kw in _WRAPPER_SERVICE_KEYWORDS)
+    try:
+        common = os.path.commonpath([p_dir, c_dir]).replace("\\", "/").rstrip("/")
+    except ValueError:
+        return False
+    parts = [part for part in common.split("/") if part]
+    return len(parts) >= 3 and not is_generic_install_root(common)
 
 
 def should_link_parent_edge(
@@ -354,12 +344,8 @@ def should_link_parent_edge(
     c_norm = normalize_exe_path(child_exe)
     if not p_norm or not c_norm or p_norm == c_norm:
         return False
-    if is_system_shell_process(p_norm) or is_barrier_process(p_norm):
+    if is_system_shell_process(p_norm):
         return False
-    if is_barrier_process(c_norm) and not is_runtime_barrier_process(c_norm):
-        return False
-    if is_runtime_barrier_process(c_norm):
-        return True
 
     same_root = bool(
         parent_root
@@ -367,12 +353,23 @@ def should_link_parent_edge(
         and parent_root.lower() == child_root.lower()
         and not is_generic_install_root(parent_root)
     )
-    if same_root:
-        return True
-
     p_pub = (parent_publisher or "").strip().lower()
     c_pub = (child_publisher or "").strip().lower()
-    if p_pub and c_pub and p_pub == c_pub and not is_system_runtime_publisher(p_pub):
+    same_pub = bool(p_pub and c_pub and p_pub == c_pub and not is_system_runtime_publisher(p_pub))
+    embedded_helper = bool(
+        is_wrapper_service_exe(c_norm)
+        and (same_root or same_pub or _shares_non_generic_ancestor_dir(p_norm, c_norm))
+    )
+
+    if is_barrier_process(p_norm) and not embedded_helper:
+        return False
+    if is_barrier_process(c_norm) and not is_runtime_barrier_process(c_norm) and not embedded_helper:
+        return False
+    if is_runtime_barrier_process(c_norm):
+        return True
+    if same_root:
+        return True
+    if same_pub:
         return True
 
     if is_wrapper_service or is_wrapper_service_exe(p_norm) or is_wrapper_service_exe(c_norm):
@@ -715,7 +712,7 @@ class AppGraphIndexer:
                     self.db_write_count += 1
                     wrote = True
 
-            if parent_norm and parent_norm != exe_norm and not is_system_shell_process(parent_norm) and not is_barrier_process(parent_norm):
+            if parent_norm and parent_norm != exe_norm and not is_system_shell_process(parent_norm):
                 p_entry = self._known_apps.get(parent_norm)
                 p_root = p_entry[0] if p_entry is not None else derive_install_root(parent_norm)
                 p_pub = p_entry[1] if p_entry is not None else ""
@@ -911,27 +908,22 @@ class AppGraphIndexer:
         for seed_exe in ordered_exes:
             if seed_exe in assigned:
                 continue
-            if is_barrier_process(seed_exe):
+            raw_group = storage.get_app_group(seed_exe)
+            members = []
+            seen_m: set[str] = set()
+            seed_is_barrier = is_barrier_process(seed_exe)
+            for g_row in raw_group:
+                g_exe = normalize_exe_path(g_row.get("exe_path") or "")
+                if not g_exe or g_exe in seen_m or g_exe not in apps_by_exe or g_exe in assigned:
+                    continue
+                if g_exe != seed_exe and is_barrier_process(g_exe) and not (seed_is_barrier and is_wrapper_service_exe(g_exe)):
+                    continue
+                seen_m.add(g_exe)
+                members.append(apps_by_exe[g_exe])
+            if not members:
                 members = [apps_by_exe[seed_exe]]
-                assigned.add(seed_exe)
-            else:
-                raw_group = storage.get_app_group(seed_exe)
-                members = []
-                seen_m: set[str] = set()
-                for g_row in raw_group:
-                    g_exe = normalize_exe_path(g_row.get("exe_path") or "")
-                    if not g_exe or g_exe in seen_m or g_exe not in apps_by_exe:
-                        continue
-                    if is_barrier_process(g_exe):
-                        continue
-                    if g_exe in assigned:
-                        continue
-                    seen_m.add(g_exe)
-                    members.append(apps_by_exe[g_exe])
-                if not members:
-                    members = [apps_by_exe[seed_exe]]
-                for m in members:
-                    assigned.add(m["exe_path"])
+            for m in members:
+                assigned.add(m["exe_path"])
 
             member_exes = sorted({m["exe_path"] for m in members})
             member_set = set(member_exes)

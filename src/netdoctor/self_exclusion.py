@@ -381,6 +381,35 @@ def is_runtime_barrier_process(exe_or_name: str | None) -> bool:
     return base in RUNTIME_BARRIER_NAMES
 
 
+_WRAPPER_SERVICE_KEYWORDS: tuple[str, ...] = (
+    "service",
+    "svc",
+    "helper",
+    "wrapper",
+    "daemon",
+    "anticheat",
+    "battleye",
+    "beservice",
+    "easyanticheat",
+    "vgc",
+    "vgtray",
+    "crashhandler",
+    "crashreporter",
+)
+
+
+def is_wrapper_service_exe(exe_or_name: str | None) -> bool:
+    """Return True if executable name matches a helper/wrapper/service/anticheat binary."""
+    raw = str(exe_or_name or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    base = raw.rsplit("/", 1)[-1].strip().lower()
+    if not base:
+        return False
+    stem = base[:-4] if base.endswith(".exe") else base
+    return any(kw in stem for kw in _WRAPPER_SERVICE_KEYWORDS)
+
+
 def is_generic_install_root(root_path: str | None) -> bool:
     """Return True if root_path is a shared OS/container folder rather than a dedicated app directory."""
     raw = str(root_path or "").strip()

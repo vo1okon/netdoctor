@@ -53,6 +53,7 @@ from netdoctor.config_gen import (
     parse_process_list,
     resolve_vpn_ips,
     update_dpi_routes_atomic,
+    bump_dpi_routes_ver_atomic,
 )
 from netdoctor.core.app_graph import APP_ROUTE_MODES, AppGraphIndexer, normalize_exe_path
 from netdoctor.core.bundles import (
@@ -4263,6 +4264,26 @@ class NetdoctorEngine:
             "version": ver_token,
         }
 
+    def on_internet_recovered(self) -> dict[str, Any]:
+        """Close stale sing-box NAT/UDP connections and refresh winws2 Lua routes on offline->online recovery."""
+        closed_all = False
+        if callable(getattr(self.clash_api, "close_all_connections_sync", None)):
+            try:
+                closed_all = bool(self.clash_api.close_all_connections_sync())
+            except Exception:
+                closed_all = False
+        ver_token = None
+        try:
+            ver_token = bump_dpi_routes_ver_atomic(self.configs_dir)
+        except Exception:
+            ver_token = None
+        return {
+            "ok": True,
+            "closed_all_connections": closed_all,
+            "bumped_dpi_ver": bool(ver_token),
+            "version": ver_token or "",
+        }
+
     def find_best_bypass_for_app(
         self,
         exe_path: str,
@@ -7808,11 +7829,11 @@ class NetdoctorEngine:
         *,
         hosts: Sequence[str] | None = None,
         tunnel_down: bool = False,
-        debounce_sec: float = 4.0,
+        debounce_sec: float = 2.5,
     ) -> dict[str, Any]:
-        """Reactive VPN health trigger (multi-host or tunnel-down gated, with alive/switch cooldowns)."""
+        """Reactive VPN health trigger (cheap 204 probe on >=3 stalls even on 1 host, with alive/switch cooldowns)."""
         now = time.monotonic()
-        eff_debounce = max(3.0, min(5.0, float(debounce_sec)))
+        eff_debounce = max(2.0, min(4.0, float(debounce_sec)))
         if not tunnel_down:
             if hosts is not None:
                 norm_hosts = [str(h).strip().lower() for h in hosts if str(h).strip()]
@@ -7825,16 +7846,13 @@ class NetdoctorEngine:
                         for _ in range(stalled_count - len(norm_hosts)):
                             self._reactive_vpn_errors.append((now, norm_hosts[0]))
                     err_count = len(self._reactive_vpn_errors)
-                    distinct_hosts = {h for _, h in self._reactive_vpn_errors}
-                if len(distinct_hosts) < 2:
-                    return {"ok": True, "skipped": "single_host"}
                 if err_count < 3:
                     return {"ok": True, "skipped": "below_threshold"}
             elif stalled_count < 2:
                 return {"ok": True, "skipped": "below_threshold"}
 
         with self._lock:
-            if self._last_vpn_failover_switch_ts > 0 and (now - self._last_vpn_failover_switch_ts) < 90.0:
+            if self._last_vpn_failover_switch_ts > 0 and (now - self._last_vpn_failover_switch_ts) < 35.0:
                 return {"ok": True, "skipped": "switch_cooldown"}
             if not tunnel_down and self._last_vpn_alive_probe_ts > 0 and (now - self._last_vpn_alive_probe_ts) < 60.0:
                 return {"ok": True, "skipped": "alive_cooldown"}
@@ -7916,7 +7934,7 @@ class NetdoctorEngine:
                             clash_client=self.clash_api,
                             timeout=1.8,
                             force=force,
-                            failover_cooldown_sec=0.0 if force else 90.0,
+                            failover_cooldown_sec=0.0 if force else 35.0,
                         )
                     )
                 finally:
@@ -8288,6 +8306,10 @@ class NetdoctorEngine:
                 kw["winws2_log_path"] = resolve_winws2_log_path(self.logs_dir)
             if domains is not None and "domains" in sig.parameters:
                 kw["domains"] = domains
+            if "internet_health_fn" in sig.parameters:
+                kw["internet_health_fn"] = lambda: self.orchestrator.monitor.check_local_internet_health(
+                    bypass_positive_cache=True
+                )
             coro = run_canary_cycle(storage, **kw)
             res = _run_coro_sync(coro)
         finally:

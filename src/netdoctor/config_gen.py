@@ -965,6 +965,19 @@ def update_dpi_routes_atomic(
     return tsv_path, ver_path, version_token
 
 
+def bump_dpi_routes_ver_atomic(configs_dir: str | Path) -> str | None:
+    """Atomically bump dpi_routes.ver if dpi_routes.tsv exists, refreshing winws2 Lua routes without restart."""
+    cfg_dir = Path(configs_dir)
+    if not (cfg_dir / "dpi_routes.tsv").is_file():
+        return None
+    ver_path = cfg_dir / "dpi_routes.ver"
+    ver_tmp = cfg_dir / f".dpi_routes.{os.getpid()}.ver.tmp"
+    version_token = f"{time.time_ns()}_{os.urandom(4).hex()}"
+    ver_tmp.write_bytes((version_token + "\n").encode("ascii", errors="ignore"))
+    os.replace(ver_tmp, ver_path)
+    return version_token
+
+
 def generate_winws2_tcp_config(
     decisions: list[Decision],
     strategies: dict[str, Strategy],
@@ -1007,6 +1020,7 @@ def generate_winws2_tcp_config(
         return dom in vpn_cluster_doms
 
     routes: dict[str, int] = {}
+    explicit_pass_doms: set[str] = set()
     for d in decisions:
         dom = (d.domain or "").strip().lower()
         if not dom or _is_vpn_dom(dom):
@@ -1015,6 +1029,7 @@ def generate_winws2_tcp_config(
             routes[dom] = palette_index[d.strategy_id]
         elif d.layer in ("direct", "dns") and d.status == "active":
             routes[dom] = 0
+            explicit_pass_doms.add(dom)
     for raw_srv in vpn_only_raw:
         srv_clean = (raw_srv or "").strip().lower()
         if srv_clean and "." in srv_clean and "/" not in srv_clean and not _is_ip_address(srv_clean):
@@ -1039,7 +1054,7 @@ def generate_winws2_tcp_config(
     default_dpi_idx = next(iter(palette_index.values()), 1)
     for dom in bundle_dpi_domains or ():
         d_clean = (dom or "").strip().lower()
-        if d_clean and not _is_vpn_dom(d_clean):
+        if d_clean and not _is_vpn_dom(d_clean) and d_clean not in explicit_pass_doms:
             routes.setdefault(d_clean, default_dpi_idx)
     # Generically propagate active DPI slots to cluster companions (without service-specific hacks)
     for dom, sid in list(routes.items()):
@@ -1047,6 +1062,7 @@ def generate_winws2_tcp_config(
             for comp_dom in get_companion_domains(dom):
                 if (
                     not _is_vpn_dom(comp_dom)
+                    and comp_dom not in explicit_pass_doms
                     and routes.get(comp_dom, 0) == 0
                     and comp_dom not in excl_low
                 ):
@@ -1106,7 +1122,7 @@ def generate_winws2_tcp_config(
     if resolved_vpn_ips:
         args.append(f"--ipset-exclude={to_cygwin_safe_path(exclude_ipset_path, base_dir=bin_path)}")
     max_strategy = 1 + len(palette_strats)
-    args.append(f"--lua-desync=netdoctor_router:fails=1:time=300:retrans=3:nld=2:max_strategy={max_strategy}")
+    args.append(f"--lua-desync=netdoctor_router:fails=2:time=300:retrans=3:nld=2:max_strategy={max_strategy}")
     args.append("--lua-desync=pass:strategy=1")
     for idx, strat in enumerate(palette_strats, start=2):
         safe_toks = sanitize_second_layer_args(strat.args_template, protocol=Protocol.TLS, bin_dir=bin_path)
