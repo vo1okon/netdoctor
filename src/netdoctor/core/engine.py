@@ -2456,6 +2456,8 @@ class NetdoctorEngine:
         reload_res = self._reload_running_services(singbox=True)
         self.flush_windows_dns_cache()
         item = dict(self._merge_dns_ping_cache([match])[0])
+        if not is_ai_cat:
+            item["dns_selection_mode"] = _selection_mode
         item["reload"] = reload_res
         if reload_res.get("requires_admin"):
             item["requires_admin"] = True
@@ -2574,6 +2576,7 @@ class NetdoctorEngine:
             selected = roll_res.get("selected")
             active_dns = self.orchestrator.dns.get_active_dns(storage)
             active_is_smart = str(active_dns.get("category") or "").strip().lower() == "ai_bypass"
+            dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
             with self._lock:
                 for item in (roll_res.get("all_results") or roll_res.get("results") or []):
                     srv = item.get("server")
@@ -2585,7 +2588,7 @@ class NetdoctorEngine:
                         self._cached_dns_pings[sid] = cached
                 if selected is not None:
                     self._cached_dns_pings[str(selected["id"])] = dict(selected)
-            if selected is not None:
+            if selected is not None and dns_mode != "manual":
                 sel_id = str(selected["id"])
                 storage.set_setting(f"base_dns_id:{net_key}", sel_id)
                 storage.set_setting("dns_selection_mode", "auto")
@@ -2599,6 +2602,7 @@ class NetdoctorEngine:
                 "ok": False,
                 "selected": None,
                 "active_dns": active_dns,
+                "dns_selection_mode": dns_mode,
                 "tested": int(roll_res.get("tested") or 0),
                 "alive": 0,
                 "mode": "smartdns_split" if active_is_smart else "general",
@@ -2608,10 +2612,12 @@ class NetdoctorEngine:
         self.trigger_apply_configs()
         self._reload_running_services(singbox=True)
         self.flush_windows_dns_cache()
+        effective_selected = active_dns if (dns_mode == "manual" and not active_is_smart) else selected
         return {
             "ok": True,
-            "selected": selected,
+            "selected": effective_selected,
             "active_dns": active_dns,
+            "dns_selection_mode": dns_mode,
             "tested": int(roll_res.get("tested") or 0),
             "alive": int(roll_res.get("alive") or 0),
             "mode": "smartdns_split" if active_is_smart else "general",
@@ -5048,6 +5054,7 @@ class NetdoctorEngine:
                 cached_active = self._cached_dns_pings.get(active_id)
                 needs_doh_validation = (
                     active_cat != "custom"
+                    and not (is_manual_dns and not is_smartdns_server(active_dns) and raw_active_id == active_id)
                     and (
                         is_smartdns_server(active_dns)
                         or active_filtered_blocked
@@ -5085,9 +5092,12 @@ class NetdoctorEngine:
                     if validated_doh.get("alive") or orig_active_is_smartdns or active_filtered_blocked or raw_active_id != active_id:
                         active_dns = validated_doh
                         should_repair_setting = (
-                            not orig_active_is_smartdns
-                            or active_filtered_blocked
-                            or raw_active_id != active_id
+                            not is_manual_dns
+                            and (
+                                not orig_active_is_smartdns
+                                or active_filtered_blocked
+                                or raw_active_id != active_id
+                            )
                         )
                         if validated_doh.get("alive") and vid and vid != raw_active_id and should_repair_setting:
                             storage.set_setting("active_dns_id", vid)

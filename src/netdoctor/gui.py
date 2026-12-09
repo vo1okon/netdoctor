@@ -4378,7 +4378,7 @@ class NetdoctorGuiApp(tk.Tk):
         def done(selected: dict[str, Any]) -> None:
             self.active_dns_id = str(selected.get("id") or dns_id)
             self._base_dns = selected
-            self.dns_selection_mode = "manual"
+            self.dns_selection_mode = str(selected.get("dns_selection_mode") or "manual")
             self._dns_signature = ""
             if self.dns_catalog:
                 self.render_dns_grid(self.dns_catalog, self.active_dns_id)
@@ -4549,7 +4549,7 @@ class NetdoctorGuiApp(tk.Tk):
             if sel:
                 self._base_dns = sel
                 self.active_dns_id = str(sel["id"])
-                self.dns_selection_mode = "auto"
+                self.dns_selection_mode = str(res.get("dns_selection_mode") or self.dns_selection_mode or "auto")
                 ms = f"{sel['ping_ms']:.0f} мс" if sel.get("ping_ms") is not None else "—"
                 self.log_console(f"Защищённый DoH: {sel['name']} ({sel['ip']}) [{ms}]")
                 self.set_status(f"Защищённый DoH: {sel['name']} ({sel['ip']}, {ms})", OK_TEXT)

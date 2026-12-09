@@ -80,7 +80,8 @@ async def calibrate_network(
     )
     selected_dns = dict(base_roll.get("selected") or {})
     base_dns_id = str(selected_dns.get("id") or "").strip()
-    if base_dns_id:
+    dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
+    if base_dns_id and dns_mode != "manual":
         storage.set_setting(f"base_dns_id:{net_key}", base_dns_id)
         storage.set_setting("dns_selection_mode", "auto")
         storage.set_setting("active_dns_id", base_dns_id)

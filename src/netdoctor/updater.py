@@ -289,13 +289,36 @@ async def check_for_updates(
         return {**base_result, "error": str(exc)}
 
 
-def _run_cmd(cmd: list[str], *, cwd: Path, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
+def _is_netdoctor_module_cmd(cmd: list[str]) -> bool:
+    for idx, arg in enumerate(cmd[:-1]):
+        if arg == "-m":
+            mod = cmd[idx + 1]
+            return mod == "netdoctor" or mod.startswith("netdoctor.")
+    return False
+
+
+def _build_python_env(project_root: Path, *, prepend_src: bool = False) -> dict[str, str]:
+    env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    if prepend_src:
+        src_path = str(project_root / "src")
+        norm_src = os.path.normcase(os.path.normpath(src_path))
+        existing = [
+            part
+            for part in env.get("PYTHONPATH", "").split(os.pathsep)
+            if part and os.path.normcase(os.path.normpath(part)) != norm_src
+        ]
+        env["PYTHONPATH"] = os.pathsep.join([src_path, *existing])
+    return env
+
+
+def _run_cmd(cmd: list[str], *, cwd: Path, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+    project_root = Path(cwd)
+    env = _build_python_env(project_root, prepend_src=_is_netdoctor_module_cmd(cmd))
     return subprocess.run(
         cmd,
-        cwd=str(cwd),
+        cwd=str(project_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -495,14 +518,65 @@ def _run_pip_install(
     return proc
 
 
+def _ensure_src_site_packages(project_root: Path, *, site_packages: Path | None = None) -> None:
+    """Ensure .pth points to project_root/src and remove any shadowing site-packages/netdoctor copy."""
+    root = Path(project_root).resolve()
+    src_dir = root / "src"
+    src_pkg = src_dir / "netdoctor"
+    if not src_pkg.is_dir():
+        return
+
+    candidates: list[Path] = []
+    if site_packages is not None:
+        candidates.append(Path(site_packages))
+    else:
+        win_sp = root / ".venv" / "Lib" / "site-packages"
+        if win_sp.is_dir():
+            candidates.append(win_sp)
+        candidates.extend(p for p in (root / ".venv" / "lib").glob("python*/site-packages") if p.is_dir())
+        if not candidates:
+            purelib = Path(sysconfig.get_path("purelib")).resolve()
+            if purelib.is_dir() and purelib.is_relative_to(root):
+                candidates.append(purelib)
+
+    seen: set[Path] = set()
+    src_pkg_resolved = src_pkg.resolve()
+    src_line = str(src_dir)
+    for sp in candidates:
+        sp_resolved = sp.resolve()
+        if not sp_resolved.is_dir() or sp_resolved in seen:
+            continue
+        seen.add(sp_resolved)
+        pth_file = sp_resolved / "netdoctor.pth"
+        try:
+            current = pth_file.read_text(encoding="utf-8").strip() if pth_file.is_file() else ""
+            if current != src_line:
+                pth_file.write_text(f"{src_line}\n", encoding="utf-8")
+        except OSError:
+            pass
+
+        stale_pkg = sp_resolved / "netdoctor"
+        if stale_pkg.exists() or stale_pkg.is_symlink():
+            try:
+                if stale_pkg.resolve() == src_pkg_resolved:
+                    continue
+                if stale_pkg.is_symlink() or not stale_pkg.is_dir():
+                    stale_pkg.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(stale_pkg)
+            except OSError:
+                pass
+
+
 def _sync_bins_subprocess(root: Path, bin_dir: Path | None, lists_dir: Path | None, timeout: float) -> tuple[bool, str]:
     if bin_dir is None:
         return True, ""
+    project_root = Path(root).resolve()
     cmd = [_resolve_console_python(), "-m", "netdoctor.cli", "fetch-bins", "--bin-dir", str(Path(bin_dir).resolve())]
     if lists_dir is not None:
         cmd.extend(["--lists-dir", str(Path(lists_dir).resolve())])
     try:
-        proc = _run_cmd(cmd, cwd=root, timeout=max(timeout, 120.0))
+        proc = _run_cmd(cmd, cwd=project_root, timeout=max(timeout, 120.0))
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
     if proc.returncode != 0:
@@ -591,6 +665,7 @@ async def apply_app_update(
                 _rollback_git()
             return {"ok": False, "mode": "git", "error": str(exc)}
 
+        _ensure_src_site_packages(root)
         bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)
         if not bins_ok:
             _rollback_git()
@@ -708,6 +783,7 @@ async def apply_app_update(
             _restore_backups()
             return {"ok": False, "mode": "portable", "rolled_back": True, "error": f"pip deps failed: {deps_err}"}
 
+        _ensure_src_site_packages(root)
         bins_ok, bins_err = _sync_bins_subprocess(root, bin_dir, lists_dir, timeout)
         if not bins_ok:
             _restore_backups()

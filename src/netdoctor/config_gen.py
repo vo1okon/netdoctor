@@ -2048,17 +2048,31 @@ def _collect_singbox_domain_buckets(
             if isinstance(eff_cat.get(dns_id), dict):
                 per_dns_override_hosts.update(doms)
 
+    cdn_expansions = get_cdn_domain_expansions()
+    non_vpn_decided_domains = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.status == "active"
+        and d.protocol != Protocol.QUIC
+        and d.layer in ("direct", "dpi")
+        and _norm_domain(d.domain)
+    }
     vpn_select_set: set[str] = set()
     byedpi_set: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
         if d.layer == "vpn" and d.protocol != Protocol.QUIC and norm_dom and not _is_bypassed(norm_dom):
-            expanded = [norm_dom, *get_companion_domains(norm_dom)]
+            # Only expand companions from primary cluster domains; never expand backwards
+            # from a companion domain (e.g. lh3.googleusercontent.com -> youtube.com).
+            expanded = [norm_dom, *cdn_expansions.get(norm_dom, ())]
             target_bucket = byedpi_set if (d.strategy_id == "byedpi-out" and enable_byedpi) else vpn_select_set
-            for dom_cand in expanded:
+            for idx, dom_cand in enumerate(expanded):
                 clean_cand = _norm_domain(dom_cand)
-                if clean_cand and not _is_bypassed(clean_cand):
-                    target_bucket.add(clean_cand)
+                if not clean_cand or _is_bypassed(clean_cand):
+                    continue
+                if idx > 0 and clean_cand in non_vpn_decided_domains:
+                    continue
+                target_bucket.add(clean_cand)
 
     direct_domains_set = {
         _norm_domain(d.domain)
@@ -2186,7 +2200,8 @@ def build_singbox_rulesets_payload(
     smart_provider_doms: dict[str, list[str]] = buckets["smartdns_provider_domains"]
     quic_reject_set: set[str] = buckets["quic_reject_set"]
     if not smartdns_available and has_usable_vpn and smart_doms:
-        vpn_select_set = vpn_select_set | set(smart_doms)
+        explicit_smart = buckets["explicit_smartdns_hosts"]
+        vpn_select_set = vpn_select_set | (set(smart_doms) & explicit_smart)
         smart_doms = []
 
     from netdoctor.orchestrators import BUILTIN_DNS_CATALOG
