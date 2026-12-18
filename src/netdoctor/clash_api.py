@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import threading
 import urllib.parse
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterable
 
 import httpx
 
@@ -343,6 +344,97 @@ class ClashApiClient:
                     del_resp = self._get_sync_client_unlocked().delete(f"/connections/{self._quote(conn_id)}")
                 if 200 <= del_resp.status_code < 300:
                     closed += 1
+        except Exception:
+            return closed
+        return closed
+
+    def close_connections_by_ids_sync(self, conn_ids: Iterable[str]) -> int:
+        """Surgically close specific Clash connection IDs via `DELETE /connections/{id}`."""
+        unique_ids = [str(cid).strip() for cid in dict.fromkeys(conn_ids) if str(cid or "").strip()]
+        if not unique_ids:
+            return 0
+        closed = 0
+        try:
+            for conn_id in unique_ids:
+                with self._sync_lock:
+                    del_resp = self._get_sync_client_unlocked().delete(f"/connections/{self._quote(conn_id)}")
+                if 200 <= del_resp.status_code < 300:
+                    closed += 1
+        except Exception:
+            return closed
+        return closed
+
+    def close_direct_connections_for_domains_sync(
+        self,
+        domains: Iterable[str],
+        *,
+        processes: Iterable[str] | None = None,
+        quic_only_domains: Iterable[str] | None = None,
+        exclude_processes: Iterable[str] | None = None,
+        tcp_only_processes: Iterable[str] | None = None,
+        udp_only_processes: Iterable[str] | None = None,
+    ) -> int:
+        """Close active `direct`-chain connections matching `domains`, `processes`, or UDP:443 `quic_only_domains`."""
+        dom_list = [str(d or "").strip().lower().rstrip(".") for d in domains if str(d or "").strip()]
+        quic_dom_list = [
+            str(d or "").strip().lower().rstrip(".") for d in (quic_only_domains or ()) if str(d or "").strip()
+        ]
+
+        def _norm_procs(items: Iterable[str] | None) -> set[str]:
+            return {
+                Path(str(p or "").strip().replace("\\", "/")).name.lower()
+                for p in (items or ())
+                if str(p or "").strip()
+            }
+
+        proc_set = _norm_procs(processes)
+        excl_set = _norm_procs(exclude_processes)
+        tcp_only_set = _norm_procs(tcp_only_processes)
+        udp_only_set = _norm_procs(udp_only_processes)
+        if not dom_list and not proc_set and not quic_dom_list and not tcp_only_set and not udp_only_set:
+            return 0
+        closed = 0
+        try:
+            with self._sync_lock:
+                resp = self._get_sync_client_unlocked().get("/connections")
+            data = self._parse_json_dict(resp)
+            conn_ids: list[str] = []
+            for conn in data.get("connections") or []:
+                if not isinstance(conn, dict) or not conn.get("id"):
+                    continue
+                chains_low = [str(ch).strip().lower() for ch in (conn.get("chains") or [])]
+                if "direct" not in chains_low or "vpn-select" in chains_low:
+                    continue
+                meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().rstrip(".")
+                raw_proc = str(meta.get("process") or meta.get("processPath") or "").strip()
+                proc_name = Path(raw_proc.replace("\\", "/")).name.lower() if raw_proc else ""
+                if proc_name and proc_name in excl_set:
+                    continue
+                net_proto = str(meta.get("network") or "").strip().lower()
+                dest_port = str(meta.get("destinationPort") or "").strip()
+                dom_match = bool(host and any(host == d or host.endswith("." + d) for d in dom_list))
+                proc_match = bool(proc_name and proc_name in proc_set)
+                tcp_proc_match = bool(proc_name and proc_name in tcp_only_set and net_proto == "tcp")
+                udp_proc_match = bool(
+                    proc_name
+                    and proc_name in udp_only_set
+                    and net_proto == "udp"
+                    and dest_port not in ("53", "443")
+                )
+                quic_match = bool(
+                    quic_dom_list
+                    and net_proto == "udp"
+                    and dest_port == "443"
+                    and host
+                    and any(host == d or host.endswith("." + d) for d in quic_dom_list)
+                )
+                # Never kill bare-IP connections unless the process itself is explicitly in VPN / scoped mode.
+                if not host and not (proc_match or tcp_proc_match or udp_proc_match):
+                    continue
+                if dom_match or proc_match or tcp_proc_match or udp_proc_match or quic_match:
+                    conn_ids.append(str(conn["id"]))
+            closed = self.close_connections_by_ids_sync(conn_ids)
         except Exception:
             return closed
         return closed

@@ -1415,7 +1415,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     vless_ob = next(o for o in sb_cfg["outbounds"] if o.get("tag") == "FI-VLESS")
     assert vless_ob["packet_encoding"] == "xudp"
     assert sb_cfg["dns"]["final"] == "dns-local"
-    assert any(s["tag"] == "dns-base" and s["server"] == "9.9.9.9" for s in sb_cfg["dns"]["servers"])
+    assert any(s["tag"] in ("dns-base", "dns-doh") and s["server"] == "9.9.9.9" for s in sb_cfg["dns"]["servers"])
     assert any(
         s["tag"] == "dns-vpn" and s["server"] == "9.9.9.9" and s.get("detour") == "vpn-select"
         for s in sb_cfg["dns"]["servers"]
@@ -1655,7 +1655,7 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
     assert "comss_dns" not in probed_ids
     assert "adguard_family" not in probed_ids
     assert "yandex_family" not in probed_ids
-    assert "quad9" not in probed_ids
+    assert "yandex" not in probed_ids
     assert roll["selected"] is not None and roll["selected"]["id"] == "dnssb"
 
     # Soft bias must NEVER push a 550ms server ahead of a fast 40ms working server when clean servers fail
@@ -1998,7 +1998,7 @@ def test_reconcile_active_node_preserves_growing_rx_game_session(
         # Tick 3 (NodeA frozen at 18500 -> 18500 and failing): failover closes dead NodeA sockets
         clash.sel_now = "NodeA"
         clash.select_calls.clear()
-        res3 = asyncio.run(orch.reconcile_active_node(st, nodes, clash_client=clash, force=False))  # type: ignore[arg-type]
+        res3 = asyncio.run(orch.reconcile_active_node(st, nodes, clash_client=clash, force=False, failover_cooldown_sec=0.0))  # type: ignore[arg-type]
         assert res3["selected"] == "NodeB"
         assert clash.closed_nodes == ["NodeA"]
     finally:

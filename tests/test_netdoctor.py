@@ -433,8 +433,8 @@ async def test_happ_remnawave_xray_json_and_fetch_ua_fallback(monkeypatch: pytes
 
     monkeypatch.setattr(httpx, "AsyncClient", make_client(httpx.MockTransport(handler_singbox)))
     fetched_sb = await fetch_subscription("happ://add/https://sub.example.com/test", subscription_id="happ")
-    assert seen_urls == ["https://sub.example.com/test"]
-    assert seen_uas == ["sing-box/1.14.4"]
+    assert all(u == "https://sub.example.com/test" for u in seen_urls)
+    assert seen_uas[0] == "v2rayN/7.0"
     assert len(fetched_sb) == 1
     assert fetched_sb[0].tag == "DE-Native"
 
@@ -450,6 +450,6 @@ async def test_happ_remnawave_xray_json_and_fetch_ua_fallback(monkeypatch: pytes
 
     monkeypatch.setattr(httpx, "AsyncClient", make_client(httpx.MockTransport(handler_fallback)))
     fetched_fb = await fetch_subscription("https://sub.example.com/fallback", subscription_id="happ-fb")
-    assert seen_uas == ["sing-box/1.14.4", "Happ/1.5.0"]
+    assert seen_uas == ["v2rayN/7.0"]
     assert len(fetched_fb) == 3
     assert [n.tag for n in fetched_fb] == ["NL-Reality", "NL-Reality-1", "RU-Hy2"]

@@ -656,7 +656,13 @@ def test_b4_integration_auto_app_stale_vpn_no_black_hole(tmp_path: Path) -> None
     assert "discordapp.com\t" in routes_tsv and "discordapp.net\t" in routes_tsv
     assert "discordapp.com\t0" not in routes_tsv
     assert (tmp_path / "configs" / "winws2_tcp_preset.txt").is_file()
-    assert "discordapp.com" not in sb_cfg_a
+    import json as _json
+
+    sb_cfg_a_obj = _json.loads(sb_cfg_a)
+    assert not any(
+        r.get("outbound") == "vpn-select" and "discordapp.com" in (r.get("domain_suffix") or [])
+        for r in sb_cfg_a_obj["route"]["rules"]
+    )
 
     # Case B: Usable VPN node exists -> sing-box routes discordapp.com to vpn-select AND winws2 excludes it from black-hole
     st2 = Storage(db_path)

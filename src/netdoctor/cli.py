@@ -209,26 +209,29 @@ def cmd_diag(
 @app.command("sub-add")
 def cmd_sub_add(
     url_or_uri: str = typer.Argument(..., help="Happ/V2Ray subscription URL, Amnezia vpn:// link, or raw URI"),
-    sub_id: str = typer.Option("default", "--id", help="Subscription identifier"),
+    sub_id: str | None = typer.Option(None, "--id", help="Optional subscription identifier (auto-derived to merge)"),
     db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
 ) -> None:
     """Import a VPN subscription (Happ, Amnezia vpn://, V2Ray/Xray base64, Sing-box JSON) into storage."""
+    from netdoctor.vpn import derive_subscription_id
 
     async def _run() -> None:
-        nodes = await fetch_subscription(url_or_uri, subscription_id=sub_id)
-        if not nodes:
-            console.print("[red]Error: 0 valid VPN nodes found in subscription input.[/red]")
-            raise typer.Exit(code=1)
         storage = Storage(db_path)
         try:
+            existing_subs = storage.get_subscriptions()
+            eff_sub_id = str(sub_id).strip() if sub_id else derive_subscription_id(url_or_uri, existing_subs)
+            nodes = await fetch_subscription(url_or_uri, subscription_id=eff_sub_id)
+            if not nodes:
+                console.print("[red]Error: 0 valid VPN nodes found in subscription input.[/red]")
+                raise typer.Exit(code=1)
             storage.save_subscription(
-                sub_id=sub_id,
+                sub_id=eff_sub_id,
                 url_or_uri=url_or_uri,
                 nodes=[n.model_dump(mode="json") for n in nodes],
             )
         finally:
             storage.close()
-        console.print(f"[green]Imported {len(nodes)} VPN nodes into subscription '{sub_id}':[/green]")
+        console.print(f"[green]Imported {len(nodes)} VPN nodes into subscription '{eff_sub_id}':[/green]")
         for n in nodes:
             console.print(f"  - [bold]{n.tag}[/bold] ({n.protocol} -> {n.server}:{n.server_port})")
 

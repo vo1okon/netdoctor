@@ -39,6 +39,7 @@ clusters:
       - dis.gd
       - discord-attachments-uploads-prd.storage.googleapis.com
     default_probe_hosts:
+      discord.gg: gateway.discord.gg
       discordapp.net: media.discordapp.net
       discordapp.com: cdn.discordapp.com
 

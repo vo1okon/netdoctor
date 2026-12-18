@@ -15,6 +15,28 @@ from netdoctor.paths import resolve_workspace_root
 
 BUNDLE_MODES: tuple[str, ...] = ("direct_clean", "direct_dpi", "vpn", "tcp_vpn_udp_direct")
 
+# Declarative whitelist of kernel anti-cheats and heavy game download CDNs that MUST stay direct.
+KERNEL_ANTICHEAT_PROCESSES: tuple[str, ...] = (
+    "EasyAntiCheat.exe",
+    "EasyAntiCheat_EOS.exe",
+    "BEService.exe",
+    "BEService_x64.exe",
+    "vgc.exe",
+    "EAAntiCheat.GameService.exe",
+    "EAAntiCheat.GameServiceLauncher.exe",
+)
+KERNEL_ANTICHEAT_PROCESSES_LOW: frozenset[str] = frozenset(p.lower() for p in KERNEL_ANTICHEAT_PROCESSES)
+
+GAME_DOWNLOAD_CDN_DOMAINS: tuple[str, ...] = (
+    "download.epicgames.com",
+    "fastly-download.epicgames.com",
+    "epicgames-download1.akamaized.net",
+    "cloudflare.epicgamescdn.com",
+    "steamcontent.com",
+    "steamstatic.com",
+    "steamusercontent.com",
+)
+
 _CANDIDATE_ROOT = Path(__file__).resolve().parents[3]
 _REPO_ROOT = _CANDIDATE_ROOT if (_CANDIDATE_ROOT / "configs").is_dir() else resolve_workspace_root()
 DEFAULT_BUNDLES_PATH = (
@@ -336,6 +358,20 @@ def compile_bundle_rules(
     seen_pass: set[str] = set()
     seen_dpi_auth: set[str] = set()
 
+    # Kernel anti-cheats and heavy game download CDNs are ALWAYS forced to direct / pass (never VPN/DPI).
+    for ac_proc in KERNEL_ANTICHEAT_PROCESSES:
+        if ac_proc.lower() not in seen_dp:
+            seen_dp.add(ac_proc.lower())
+            direct_procs.append(ac_proc)
+    for cdn_dom in GAME_DOWNLOAD_CDN_DOMAINS:
+        cdn_clean = cdn_dom.strip().lower().lstrip(".")
+        if cdn_clean and cdn_clean not in seen_dd:
+            seen_dd.add(cdn_clean)
+            direct_domains.append(cdn_clean)
+        if cdn_clean and cdn_clean not in seen_pass:
+            seen_pass.add(cdn_clean)
+            pass_domains.append(cdn_clean)
+
     for b in bundles:
         rec = modes.get(b.id) or {}
         mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
@@ -346,14 +382,19 @@ def compile_bundle_rules(
         all_procs = _clean_proc_list([*b.processes, *custom_procs, *inherited])
         all_regex = list(dict.fromkeys([*b.path_patterns, *((running_map or {}).get(b.id, {}).get("path_regexes") or [])]))
 
-        # Storefront download CDNs always stay direct so game downloads never saturate VPN
+        # Storefront download CDNs always stay direct & pass so game downloads never saturate VPN or get DPI-mangled
         for cdn in b.download_cdn_domains:
             if cdn not in seen_dd:
                 seen_dd.add(cdn)
                 direct_domains.append(cdn)
+            if cdn not in seen_pass:
+                seen_pass.add(cdn)
+                pass_domains.append(cdn)
 
         if mode == "vpn":
             for p in all_procs:
+                if p.lower() in KERNEL_ANTICHEAT_PROCESSES_LOW:
+                    continue
                 if p.lower() not in seen_vp:
                     seen_vp.add(p.lower())
                     vpn_procs.append(p)
@@ -366,6 +407,8 @@ def compile_bundle_rules(
                     vpn_domains.append(dom)
         elif mode == "tcp_vpn_udp_direct":
             for p in all_procs:
+                if p.lower() in KERNEL_ANTICHEAT_PROCESSES_LOW:
+                    continue
                 if p.lower() not in seen_tvp:
                     seen_tvp.add(p.lower())
                     tcp_vpn_procs.append(p)

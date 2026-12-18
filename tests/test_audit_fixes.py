@@ -102,8 +102,8 @@ def test_siege_bundle_never_in_rule0_and_vpn_order_and_sanitize(tmp_path: Path) 
             for i, r in enumerate(rules)
             if r.get("outbound") == "vpn-select" and r.get("process_name") and not r.get("ip_cidr")
         )
-        assert not any(r.get("rule_set") == ["rs-bundles-direct"] for r in rules)
-        assert rs_vpn_idx < vpn_proc_idx
+        rs_dir_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-bundles-direct"])
+        assert rs_dir_idx < rs_vpn_idx < vpn_proc_idx
 
         # Switching ubisoft bundle away from vpn strips its processes from vpn_processes AND hot-updates RuleSetServer
         eng.set_bundle_mode("ubisoft", "direct_dpi")
@@ -622,9 +622,9 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
 
     applied = eng.trigger_apply_configs()
     assert applied["winws2_args"] == []
-    assert "--wf-udp-out=443,1024-65535" in applied["winws2_udp_args"]
+    # Without explicit game_filter=1 or enable_game_udp_dpi, winws2-udp must NOT inject fake packets into games
+    assert "1024-65535" not in next(a for a in applied["winws2_udp_args"] if a.startswith("--wf-udp-out="))
     assert "--wf-udp-in=19294-19344,50000-50100" in applied["winws2_udp_args"]
-    assert "--out-range=-d1" in applied["winws2_udp_args"]
     assert "discord.com\t" in (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8")
 
     # 3. Healthy lobby/QoS UDP flow must NOT mask active blackholed match-server UDP flow in Clash
@@ -666,12 +666,22 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: False)
 
+    # Block 1: healthy lobby UDP must NOT trigger a false stalled_udp alert when mixed with a 1-way UDP socket.
+    asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
+    asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
+    assert not any(a.get("bundle_id") == "ubisoft" for a in eng.orchestrator.monitor.pending_bundle_alerts)
+
+    # Total UDP drop (no healthy bidirectional UDP/TCP) DOES escalate ubisoft -> stalled_udp alert.
+    mock_clash.get_connections_sync.return_value["connections"] = [
+        c for c in mock_clash.get_connections_sync.return_value["connections"] if int(c.get("download") or 0) == 0
+    ]
     asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
     asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
     r6_alert = next(a for a in eng.orchestrator.monitor.pending_bundle_alerts if a.get("bundle_id") == "ubisoft")
     assert r6_alert["stalled_udp"] is True
 
     # 4. With Cloud UDP DPI already active + stalled_udp, bundle escalation skips direct_dpi -> vpn
+    eng._last_game_udp_dpi = True
     seen_modes: list[str] = []
 
     def _probe_all_ok(_dom: str, *, proxy_url: str | None = None, timeout: float = 3.0) -> dict[str, object]:

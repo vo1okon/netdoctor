@@ -34,6 +34,8 @@ from netdoctor.probes import clear_bypass_active_cache
 
 DEFAULT_BIN_DIR = Path("bin")
 DEFAULT_LISTS_DIR = Path("lists")
+from netdoctor.paths import hidden_subprocess_kwargs
+
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOG_ROTATE_MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap per log file
 LOG_ROTATE_BACKUP_COUNT = 2
@@ -870,7 +872,7 @@ def verify_binaries(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout,
-                    creationflags=_NO_WINDOW,
+                    **hidden_subprocess_kwargs(),
                 )
                 out = (proc.stdout or proc.stderr or "").strip()
                 first_line = out.splitlines()[0] if out else ""
@@ -887,7 +889,7 @@ def verify_binaries(
                         encoding="utf-8",
                         errors="replace",
                         timeout=timeout,
-                        creationflags=_NO_WINDOW,
+                        **hidden_subprocess_kwargs(),
                     )
                     sb_info["config_ok"] = chk.returncode == 0
                     if chk.returncode != 0:
@@ -956,7 +958,7 @@ def verify_binaries(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout,
-                    creationflags=_NO_WINDOW,
+                    **hidden_subprocess_kwargs(),
                 )
                 combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
                 if proc.returncode in (0, 1):
@@ -1029,7 +1031,7 @@ def verify_binaries(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout,
-                    creationflags=_NO_WINDOW,
+                    **hidden_subprocess_kwargs(),
                 )
                 bc_info["runnable"] = proc.returncode == 0
                 if proc.returncode == 0:
@@ -1075,7 +1077,7 @@ def verify_binaries(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout,
-                    creationflags=_NO_WINDOW,
+                    **hidden_subprocess_kwargs(),
                 )
                 combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
                 ciadpi_info["runnable"] = proc.returncode == 0 or ("usage" in combined.lower() or "--port" in combined.lower())
@@ -1129,7 +1131,7 @@ def verify_binaries(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout,
-                    creationflags=_NO_WINDOW,
+                    **hidden_subprocess_kwargs(),
                 )
                 tg_info["runnable"] = proc.returncode == 0
                 if proc.returncode == 0:
@@ -1747,7 +1749,7 @@ def cleanup_foreign_windivert_service(expected_bin_dir: str | Path) -> list[str]
                 encoding="utf-8",
                 errors="replace",
                 timeout=3.0,
-                creationflags=_NO_WINDOW,
+                **hidden_subprocess_kwargs(),
             )
         except (subprocess.SubprocessError, OSError):
             continue
@@ -1768,7 +1770,7 @@ def cleanup_foreign_windivert_service(expected_bin_dir: str | Path) -> list[str]
                     encoding="utf-8",
                     errors="replace",
                     timeout=3.0,
-                    creationflags=_NO_WINDOW,
+                    **hidden_subprocess_kwargs(),
                 )
             except (subprocess.SubprocessError, OSError):
                 pass
@@ -1894,7 +1896,7 @@ def validate_singbox_config(bin_dir: str | Path, config_path: str | Path) -> tup
             encoding="utf-8",
             errors="replace",
             timeout=8,
-            creationflags=_NO_WINDOW,
+            **hidden_subprocess_kwargs(),
         )
         return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()
     except (subprocess.SubprocessError, OSError) as exc:
@@ -1918,7 +1920,7 @@ def validate_xray_config(bin_dir: str | Path, config_path: str | Path) -> tuple[
             encoding="utf-8",
             errors="replace",
             timeout=8,
-            creationflags=_NO_WINDOW,
+            **hidden_subprocess_kwargs(),
         )
         return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()
     except (subprocess.SubprocessError, OSError) as exc:
@@ -2301,7 +2303,7 @@ class ProcessSupervisor:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    creationflags=flags,
+                    **hidden_subprocess_kwargs(new_process_group=True),
                 )
                 self._stopped_names.discard(name)
                 self.processes[name] = p

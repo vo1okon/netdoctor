@@ -138,6 +138,29 @@ def build_vpn_tab(app: Any) -> None:
     sub_entry.pack(side="left", ipady=3, fill="x", expand=True)
     sub_entry.bind("<Return>", lambda _e: app.on_add_subscription())
 
+    row_subs = tk.Frame(vpn_card, bg=CARD)
+    row_subs.pack(fill="x", padx=12, pady=(0, 6))
+    tk.Label(row_subs, text="Подписка:", bg=CARD, fg=MUTED, font=FONT_SMALL_B).pack(side="left", padx=(0, 8))
+    app.vpn_sub_sel_var = tk.StringVar(value="Все подписки (0)")
+    app.vpn_sub_sel_cb = ttk.Combobox(
+        row_subs,
+        textvariable=app.vpn_sub_sel_var,
+        values=["Все подписки (0)"],
+        state="readonly",
+        width=34,
+    )
+    app.vpn_sub_sel_cb.pack(side="left", fill="x", expand=True)
+    app.make_button(
+        row_subs,
+        "Удалить подписку",
+        app.on_delete_subscription,
+        "danger_ghost",
+        font=FONT_SMALL_B,
+        padx=9,
+        pady=3,
+        tooltip="Удалить выбранную в списке подписку (остальные подписки сохранятся).",
+    ).pack(side="right", padx=(8, 0))
+
     tk.Frame(vpn_card, bg=BORDER_LIGHT, height=1).pack(fill="x", padx=12)
 
     row2 = tk.Frame(vpn_card, bg=CARD)
@@ -221,16 +244,17 @@ def build_vpn_tab(app: Any) -> None:
     vpn_wrap = tk.Frame(tab, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
     vpn_wrap.pack(fill="both", expand=True)
     app.vpn_tree = app.make_tree(
-        vpn_wrap, ("priority", "tag", "region", "protocol", "transport", "server", "health"), height=12
+        vpn_wrap, ("priority", "tag", "source", "region", "protocol", "transport", "server", "health"), height=12
     )
     for cid, title, width in (
         ("priority", "Приоритет", 82),
-        ("tag", "Сервер", 180),
+        ("tag", "Сервер", 170),
+        ("source", "Источник", 115),
         ("region", "Регион", 66),
-        ("protocol", "Протокол", 82),
-        ("transport", "Транспорт", 82),
-        ("server", "Адрес : Порт / Пинг", 210),
-        ("health", "Состояние сервера", 175),
+        ("protocol", "Протокол", 80),
+        ("transport", "Транспорт", 80),
+        ("server", "Адрес : Порт / Пинг", 205),
+        ("health", "Состояние сервера", 170),
     ):
         app.vpn_tree.heading(cid, text=title)
         app.vpn_tree.column(cid, width=width, anchor="w", stretch=cid in ("tag", "health"))  # type: ignore[arg-type]

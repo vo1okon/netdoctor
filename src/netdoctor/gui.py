@@ -3750,6 +3750,7 @@ class NetdoctorGuiApp(tk.Tk):
                 health_txt = "🟢 Активен" if is_active else "● Готов"
                 row_tag = "ok"
 
+            source_lbl = str(node.get("sub_name") or node.get("subscription_id") or "—").strip()
             self.vpn_tree.insert(
                 "",
                 "end",
@@ -3757,6 +3758,7 @@ class NetdoctorGuiApp(tk.Tk):
                 values=(
                     prio_txt,
                     shown,
+                    source_lbl,
                     str(node.get("region") or "other").upper(),
                     node.get("protocol", ""),
                     node.get("transport", "tcp"),
@@ -3780,13 +3782,18 @@ class NetdoctorGuiApp(tk.Tk):
         sub_lbl = ""
         subs_meta = (self.last_snapshot or {}).get("subscriptions_meta") or []
         if subs_meta:
-            s0 = subs_meta[0]
-            upd = format_updated(s0.get("updated_at") or "")
-            st_s = str(s0.get("last_status") or "").strip()
-            if st_s.startswith("error:"):
-                sub_lbl = f" • Подписка: ошибка ({upd})"
-            elif upd and upd != "—":
-                sub_lbl = f" • Подписка: {upd}"
+            if len(subs_meta) == 1:
+                s0 = subs_meta[0]
+                upd = format_updated(s0.get("updated_at") or "")
+                st_s = str(s0.get("last_status") or "").strip()
+                if st_s.startswith("error:"):
+                    sub_lbl = f" • Подписка: ошибка ({upd})"
+                elif upd and upd != "—":
+                    sub_lbl = f" • Подписка: {upd}"
+            else:
+                err_cnt = sum(1 for s in subs_meta if str(s.get("last_status") or "").strip().startswith("error:"))
+                sub_lbl = f" • Подписок: {len(subs_meta)}" + (f" (ошибок: {err_cnt})" if err_cnt else "")
+        self._sync_vpn_subs_combo(subs_meta)
         self._vpn_summary_lbl.configure(
             text=f"Режим: {mode_lbl}{active_lbl} • Серверов: {real_cnt}{alive_lbl}{ph_lbl}{sub_lbl}"
         )
@@ -4349,6 +4356,39 @@ class NetdoctorGuiApp(tk.Tk):
             done,
         )
 
+    def _sync_vpn_subs_combo(self, subs_meta: list[dict[str, Any]]) -> None:
+        if not hasattr(self, "vpn_sub_sel_cb") or not hasattr(self, "vpn_sub_sel_var"):
+            return
+        all_lbl = f"Все подписки ({len(subs_meta)})"
+        labels: list[str] = [all_lbl]
+        by_label: dict[str, str] = {}
+        prev_val = str(self.vpn_sub_sel_var.get() or "")
+        prev_id = getattr(self, "_vpn_subs_by_label", {}).get(prev_val)
+        selected_lbl = all_lbl
+        for s in subs_meta:
+            sid = str(s.get("id") or "").strip()
+            if not sid:
+                continue
+            name = str(s.get("name") or sid).strip()
+            cnt = int(s.get("nodes_count") or 0)
+            upd = format_updated(str(s.get("updated_at") or ""))
+            lbl = f"{name} ({cnt} нод, {upd})" if upd and upd != "—" else f"{name} ({cnt} нод)"
+            if lbl in by_label:
+                lbl = f"{lbl} [{sid[-4:]}]"
+            labels.append(lbl)
+            by_label[lbl] = sid
+            if prev_id and sid == prev_id:
+                selected_lbl = lbl
+        self._vpn_subs_by_label = by_label
+        self.vpn_sub_sel_cb.configure(values=labels)
+        self.vpn_sub_sel_var.set(selected_lbl)
+
+    def _selected_subscription_id(self) -> str | None:
+        if not hasattr(self, "vpn_sub_sel_var"):
+            return None
+        val = str(self.vpn_sub_sel_var.get() or "")
+        return getattr(self, "_vpn_subs_by_label", {}).get(val)
+
     def on_add_subscription(self) -> None:
         value = self.sub_var.get().strip()
         if not value:
@@ -4366,11 +4406,36 @@ class NetdoctorGuiApp(tk.Tk):
         self.run_bg("Добавление подписки", lambda: self.backend.add_vpn_subscription(value), done)
 
     def on_refresh_subscriptions(self) -> None:
+        sel_sub_id = self._selected_subscription_id()
+
         def done(results: dict[str, int]) -> None:
             self.log_console("Подписки обновлены: " + json.dumps(results, ensure_ascii=False))
             self._after_change()
 
-        self.run_bg("Обновление подписок", self.backend.refresh_vpn_subscriptions, done)
+        self.run_bg(
+            "Обновление подписок",
+            lambda: self.backend.refresh_vpn_subscriptions(sub_id=sel_sub_id),
+            done,
+        )
+
+    def on_delete_subscription(self) -> None:
+        sel_sub_id = self._selected_subscription_id()
+        if not sel_sub_id:
+            self.set_status("Выберите конкретную подписку для удаления", WARN_TEXT)
+            return
+
+        def done(deleted: bool) -> None:
+            if deleted:
+                self.log_console(f"Подписка удалена: {sel_sub_id}")
+                self._after_change()
+            else:
+                self.set_status("Подписка не найдена", WARN_TEXT)
+
+        self.run_bg(
+            "Удаление подписки",
+            lambda: self.backend.delete_vpn_subscription(sel_sub_id),
+            done,
+        )
 
     # ---------------------------------------------------------------- DNS & Preset actions
 

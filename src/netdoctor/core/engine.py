@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -58,6 +59,9 @@ from netdoctor.config_gen import (
 from netdoctor.core.app_graph import APP_ROUTE_MODES, AppGraphIndexer, normalize_exe_path
 from netdoctor.core.bundles import (
     BUNDLE_MODES,
+    GAME_DOWNLOAD_CDN_DOMAINS,
+    KERNEL_ANTICHEAT_PROCESSES,
+    KERNEL_ANTICHEAT_PROCESSES_LOW,
     compile_bundle_rules,
     expand_running_bundle_processes,
     load_bundles,
@@ -82,7 +86,9 @@ from netdoctor.self_exclusion import (
 )
 from netdoctor.dynamics import promote_fallback_on_failure, resolve_winws2_log_path, run_canary_cycle
 from netdoctor.models import Decision, ProbesSummary, Protocol, Strategy, VerdictClass, VpnNode
-from netdoctor.paths import resolve_workspace_root
+from netdoctor.paths import hidden_subprocess_kwargs, resolve_workspace_root
+
+logger = logging.getLogger(__name__)
 from netdoctor.orchestrators import (
     DNS_CATEGORIES,
     SERVICE_PRESETS,
@@ -167,6 +173,8 @@ from netdoctor.tray import (
     set_autostart_enabled as tray_set_autostart_enabled,
 )
 from netdoctor.vpn import (
+    derive_subscription_id,
+    derive_subscription_name,
     fetch_subscription,
     has_usable_vpn_nodes,
     infer_node_region,
@@ -415,13 +423,14 @@ def elevate_gui(
                 ctypes.c_int,
             ]
             shell32.ShellExecuteW.restype = ctypes.c_void_p
+            show_cmd = 0 if (minimized or Path(launcher).name.lower() == "python.exe") else 1
             rc_ptr = shell32.ShellExecuteW(
                 None,
                 "runas",
                 launcher,
                 params,
                 str(cwd),
-                0 if minimized else 1,
+                show_cmd,
             )
             raw_rc = getattr(rc_ptr, "value", rc_ptr)
             rc = int(raw_rc or 0)
@@ -471,7 +480,7 @@ def elevate_gui(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         return {"ok": True, "launched": True, "pid": proc.pid, "command": cmd}
     except OSError as exc:
@@ -509,7 +518,6 @@ def launch_gui_detached(
             no_elevate=no_elevate,
         ),
     ]
-    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -518,7 +526,7 @@ def launch_gui_detached(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-            creationflags=flags,
+            **hidden_subprocess_kwargs(new_process_group=True),
         )
         return {"ok": True, "launched": True, "pid": proc.pid, "command": cmd}
     except OSError as exc:
@@ -802,6 +810,10 @@ class NetdoctorEngine:
         self._vpn_reconciling: bool = False
         self._vpn_reconcile_lock = threading.Lock()
         self._enforce_winws2_storm_guard: bool = False
+        self._stalled_udp_vpn_state: dict[str, dict[str, Any]] = {}
+        self._stalled_udp_vpn_ttl_sec: float = 120.0
+        self._stalled_udp_enter_hits: int = 2
+        self._packet_d_inflight: set[str] = set()
 
     @staticmethod
     def _winws2_args_hash(winws_args: list[str]) -> str:
@@ -1035,6 +1047,7 @@ class NetdoctorEngine:
                 {
                     "id": s["id"],
                     "url_or_uri": s["url_or_uri"],
+                    "name": s.get("name") or derive_subscription_name(s.get("url_or_uri") or ""),
                     "updated_at": s["updated_at"],
                     "update_interval_hours": s.get("update_interval_hours"),
                     "last_status": s.get("last_status", ""),
@@ -1444,6 +1457,115 @@ class NetdoctorEngine:
                         report["vpn"][k] = v
         return report
 
+    def flush_mismatched_direct_connections(
+        self,
+        *,
+        clash_client: ClashApiClient | None = None,
+        include_dpi: bool = True,
+    ) -> int:
+        """Close `direct` Clash connections whose domains or processes are routed to DPI/VPN (protecting direct games)."""
+        client = clash_client
+        if client is None:
+            proc_state = self._collect_processes_state()
+            if not bool((proc_state.get("sing-box") or {}).get("running")):
+                return 0
+            client = self.clash_api
+
+        vpn_domains: set[str] = set()
+        dpi_domains: set[str] = set()
+        full_vpn_procs: list[str] = []
+        tcp_only_procs: list[str] = []
+        udp_only_procs: list[str] = []
+        dpi_procs_list: list[str] = []
+
+        def _add_with_companions(target: set[str], raw_dom: str) -> None:
+            clean = str(raw_dom or "").strip().lower().lstrip(".")
+            if not clean:
+                return
+            target.add(clean)
+            for comp in get_companion_domains(clean):
+                comp_clean = str(comp or "").strip().lower().lstrip(".")
+                if comp_clean:
+                    target.add(comp_clean)
+
+        st = Storage(self.db_path)
+        try:
+            net_key, _, _, _ = self._resolve_network_info(st)
+            decisions = st.get_decisions(net_key, active_only=True)
+            compiled = self._compile_dynamic_routing_rules(st, net_key)
+            explicit_vpn_procs = self.get_vpn_processes(st, net_key=net_key)
+            all_bundles = load_bundles(self.bundles_path, storage=st)
+            mode_map = st.get_bundle_modes(net_key)
+            direct_apps = st.get_direct_apps()
+        finally:
+            st.close()
+
+        direct_protected_low: set[str] = {
+            str(p or "").strip().lower()
+            for p in (*compiled.get("direct_processes", ()), *KERNEL_ANTICHEAT_PROCESSES)
+            if str(p or "").strip()
+        }
+        for app in direct_apps:
+            exe_name = Path(str(app.get("exe_path") or "").strip().replace("\\", "/")).name.lower()
+            if exe_name:
+                direct_protected_low.add(exe_name)
+
+        for d in decisions:
+            if d.layer in ("vpn", "dns"):
+                _add_with_companions(vpn_domains, d.domain)
+            elif d.layer == "dpi":
+                _add_with_companions(dpi_domains, d.domain)
+
+        for dom in (*compiled.get("vpn_domains", ()), *compiled.get("tcp_vpn_domains", ())):
+            _add_with_companions(vpn_domains, str(dom or ""))
+        for dom in compiled.get("dpi_auth_domains", ()):
+            _add_with_companions(dpi_domains, str(dom or ""))
+
+        for proc in (*explicit_vpn_procs, *compiled.get("vpn_processes", ())):
+            p_clean = str(proc or "").strip()
+            if p_clean and p_clean.lower() != "update.exe" and p_clean.lower() not in direct_protected_low:
+                full_vpn_procs.append(p_clean)
+        for proc in compiled.get("tcp_vpn_processes", ()):
+            p_clean = str(proc or "").strip()
+            if p_clean and p_clean.lower() != "update.exe" and p_clean.lower() not in direct_protected_low:
+                tcp_only_procs.append(p_clean)
+        for proc in compiled.get("stalled_udp_vpn_processes", ()):
+            p_clean = str(proc or "").strip()
+            if p_clean and p_clean.lower() != "update.exe" and p_clean.lower() not in direct_protected_low:
+                udp_only_procs.append(p_clean)
+
+        for b in all_bundles:
+            rec = mode_map.get(b.id) or {}
+            eff_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
+            if eff_mode == "direct_dpi":
+                for proc in b.processes:
+                    p_clean = str(proc or "").strip()
+                    if p_clean and p_clean.lower() != "update.exe" and p_clean.lower() not in KERNEL_ANTICHEAT_PROCESSES_LOW:
+                        dpi_procs_list.append(p_clean)
+
+        # Explicitly direct_dpi processes are NOT blocked from DPI/QUIC flush, while explicit direct/anticheat apps ARE protected.
+        dpi_procs_low = {p.lower() for p in dpi_procs_list}
+        excl_procs = sorted((direct_protected_low - dpi_procs_low) | KERNEL_ANTICHEAT_PROCESSES_LOW)
+
+        if include_dpi:
+            all_doms = sorted(vpn_domains | dpi_domains)
+            all_procs = sorted({*full_vpn_procs, *dpi_procs_list}, key=str.lower)
+            return client.close_direct_connections_for_domains_sync(
+                all_doms,
+                processes=all_procs,
+                exclude_processes=excl_procs,
+                tcp_only_processes=sorted(set(tcp_only_procs), key=str.lower),
+                udp_only_processes=sorted(set(udp_only_procs), key=str.lower),
+            )
+        return client.close_direct_connections_for_domains_sync(
+            sorted(vpn_domains),
+            processes=sorted(set(full_vpn_procs), key=str.lower),
+            quic_only_domains=sorted(dpi_domains),
+            exclude_processes=excl_procs,
+            tcp_only_processes=sorted(set(tcp_only_procs), key=str.lower),
+            udp_only_processes=sorted(set(udp_only_procs), key=str.lower),
+        )
+
     def get_connections_snapshot(
         self,
         *,
@@ -1453,6 +1575,8 @@ class NetdoctorEngine:
         """Single source of truth for both `all_connections` (all layers + live) and `active_connections`."""
         proc_state = self._collect_processes_state()
         clash_client = self.clash_api if bool((proc_state.get("sing-box") or {}).get("running")) else None
+        if include_live and clash_client is not None:
+            self.flush_mismatched_direct_connections(clash_client=clash_client, include_dpi=False)
         storage = Storage(self.db_path)
         try:
             resolved_key, _, _, _ = self._resolve_network_info(storage, net_key=net_key)
@@ -1588,9 +1712,17 @@ class NetdoctorEngine:
                     and n.get("enabled", True)
                     and not _is_ru_by_tag_excluded(n)
                 ]
+                alive_all = [
+                    n
+                    for n in probed
+                    if n.get("alive")
+                    and not n.get("is_placeholder")
+                    and n.get("enabled", True)
+                ]
                 alive_real = (
                     [n for n in alive_non_ru_tag if policy["mode"] == "priority" or not is_geo_ru_tainted(n)]
                     or alive_non_ru_tag
+                    or alive_all
                 )
                 if alive_real:
                     top_cand = alive_real[0]
@@ -2096,28 +2228,66 @@ class NetdoctorEngine:
         return removed
 
     def _compile_dynamic_routing_rules(self, st: Storage, net_key: str) -> dict[str, Any]:
-        """Compile explicit VPN/TCP-VPN app/group rules and direct_dpi domain lists (0 process rules in 'auto')."""
+        """Compile explicit direct/VPN/TCP-VPN app/group rules and direct_dpi domain lists (with UDP fallback hysteresis)."""
         compiled = self.app_graph.compile_vpn_group_rules(st)
+        compiled.setdefault("direct_processes", [])
+        compiled.setdefault("direct_path_regexes", [])
+        compiled.setdefault("direct_domains", [])
+        compiled.setdefault("pass_domains", [])
         compiled.setdefault("tcp_vpn_processes", [])
         compiled.setdefault("tcp_vpn_path_regexes", [])
         compiled.setdefault("tcp_vpn_domains", [])
         compiled.setdefault("dpi_auth_domains", [])
         compiled.setdefault("enable_game_udp_dpi", False)
+        compiled.setdefault("stalled_udp_vpn_processes", [])
+        compiled.setdefault("stalled_udp_vpn_path_regexes", [])
         mode_map = st.get_bundle_modes(net_key)
         all_bundles = load_bundles(self.bundles_path, storage=st)
         selected_bundles = []
+        pinned_direct_bundles: set[str] = set()
         for b in all_bundles:
             rec = mode_map.get(b.id) or {}
             eff_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
             if eff_mode in ("vpn", "direct_dpi", "tcp_vpn_udp_direct"):
                 selected_bundles.append(b)
+            elif eff_mode == "direct_clean" and bool(rec.get("pinned")):
+                pinned_direct_bundles.add(b.id)
+                selected_bundles.append(b)
+
+        # Always keep game download CDNs in winws2 pass_domains (slot 0); only emit explicit
+        # sing-box direct_processes/direct_domains for anticheats/CDNs when a VPN/TCP-VPN bundle is active
+        # (auto mode uses final="direct" with 0 unsolicited process rules).
+        has_active_vpn_bundle = any(
+            str((mode_map.get(b.id) or {}).get("mode") or b.default_mode or "direct_clean").strip().lower()
+            in ("vpn", "tcp_vpn_udp_direct")
+            for b in all_bundles
+        )
+        pass_doms_merged = list(dict.fromkeys([*compiled["pass_domains"], *GAME_DOWNLOAD_CDN_DOMAINS]))
+        direct_procs_merged = list(compiled["direct_processes"])
+        direct_doms_merged = list(compiled["direct_domains"])
+        if has_active_vpn_bundle:
+            direct_procs_merged = list(dict.fromkeys([*direct_procs_merged, *KERNEL_ANTICHEAT_PROCESSES]))
+            direct_doms_merged = list(dict.fromkeys([*direct_doms_merged, *GAME_DOWNLOAD_CDN_DOMAINS]))
+        for b in all_bundles:
+            for cdn in b.download_cdn_domains:
+                cdn_clean = str(cdn or "").strip().lower().lstrip(".")
+                if cdn_clean and cdn_clean not in pass_doms_merged:
+                    pass_doms_merged.append(cdn_clean)
+                if has_active_vpn_bundle and cdn_clean and cdn_clean not in direct_doms_merged:
+                    direct_doms_merged.append(cdn_clean)
+        compiled["direct_processes"] = direct_procs_merged
+        compiled["direct_domains"] = direct_doms_merged
+        compiled["pass_domains"] = pass_doms_merged
+
         if selected_bundles:
             compiled_b = compile_bundle_rules(
                 selected_bundles,
                 mode_map,
                 running_map=expand_running_bundle_processes(selected_bundles),
             )
-            for key in (
+            merge_keys = (
+                "direct_path_regexes",
+                "pass_domains",
                 "vpn_processes",
                 "vpn_path_regexes",
                 "vpn_domains",
@@ -2125,11 +2295,181 @@ class NetdoctorEngine:
                 "tcp_vpn_path_regexes",
                 "tcp_vpn_domains",
                 "dpi_auth_domains",
-            ):
+            )
+            if has_active_vpn_bundle or pinned_direct_bundles:
+                merge_keys = ("direct_processes", "direct_domains", *merge_keys)
+            for key in merge_keys:
                 compiled[key] = list(dict.fromkeys([*compiled[key], *(compiled_b.get(key) or ())]))
             compiled["enable_game_udp_dpi"] = bool(
                 compiled["enable_game_udp_dpi"] or compiled_b.get("enable_game_udp_dpi")
             )
+
+        # Build hard-exclusion sets for direct/pinned-direct processes & kernel anti-cheats.
+        excluded_direct_procs_low: set[str] = {
+            str(p or "").strip().lower()
+            for p in (*compiled["direct_processes"], *KERNEL_ANTICHEAT_PROCESSES)
+            if str(p or "").strip()
+        }
+        excluded_direct_regexes: set[str] = {
+            str(rx or "").strip() for rx in compiled["direct_path_regexes"] if str(rx or "").strip()
+        }
+        for app in st.get_direct_apps():
+            exe_name = Path(str(app.get("exe_path") or "").strip().replace("\\", "/")).name.lower()
+            if exe_name:
+                excluded_direct_procs_low.add(exe_name)
+        for b in all_bundles:
+            if b.id in pinned_direct_bundles:
+                for p in b.processes:
+                    if str(p or "").strip():
+                        excluded_direct_procs_low.add(str(p).strip().lower())
+                for rx in b.path_patterns:
+                    if str(rx or "").strip():
+                        excluded_direct_regexes.add(str(rx).strip())
+
+        def _is_direct_excluded(proc_name: str, matched_bundle: Any | None = None) -> bool:
+            low = str(proc_name or "").strip().lower()
+            if low in excluded_direct_procs_low or low in KERNEL_ANTICHEAT_PROCESSES_LOW:
+                return True
+            if matched_bundle is not None:
+                if matched_bundle.id in pinned_direct_bundles:
+                    return True
+                if any(str(p or "").strip().lower() in excluded_direct_procs_low for p in matched_bundle.processes):
+                    return True
+            return False
+
+        now_ts = time.monotonic()
+        with self.orchestrator.monitor._lock:
+            proc_stats_snapshot = {
+                str(p_name or "").strip(): dict(cnt)
+                for p_name, cnt in self.orchestrator.monitor._last_stalled_direct_procs.items()
+                if str(p_name or "").strip()
+            }
+            stalled_alerts = [
+                dict(a)
+                for a in self.orchestrator.monitor.pending_bundle_alerts
+                if bool(a.get("stalled_udp"))
+            ]
+
+        fresh_total_drops: dict[str, tuple[str, str]] = {}  # low_name -> (display_name, reason)
+        has_live_traffic_ok: set[str] = set()
+        for p_name, cnt in proc_stats_snapshot.items():
+            low = p_name.lower()
+            healthy_udp = int(cnt.get("healthy_udp", 0) or 0)
+            healthy_tcp = int(cnt.get("healthy_tcp", 0) or 0)
+            healthy_any = int(cnt.get("healthy", 0) or 0)
+            stalled_udp = int(cnt.get("stalled_udp", 0) or 0)
+            if healthy_udp > 0 or healthy_tcp > 0 or (healthy_any > 0 and stalled_udp == 0):
+                has_live_traffic_ok.add(low)
+                continue
+            if stalled_udp > 0 and healthy_udp == 0 and healthy_tcp == 0 and healthy_any == 0:
+                matched_b = match_process_to_bundle(p_name, all_bundles)
+                if not _is_direct_excluded(p_name, matched_b):
+                    fresh_total_drops[low] = (p_name, f"total_udp_drop(stalled_udp={stalled_udp})")
+
+        confirmed_alert_procs: dict[str, tuple[str, str]] = {}
+        for alert in stalled_alerts:
+            a_proc = str(alert.get("process") or "").strip()
+            a_bid = str(alert.get("bundle_id") or "").strip().lower()
+            matched_b = next((b for b in all_bundles if b.id.lower() == a_bid), None) if a_bid else None
+            if matched_b is None and a_proc:
+                matched_b = match_process_to_bundle(a_proc, all_bundles)
+            if a_proc and not _is_direct_excluded(a_proc, matched_b) and a_proc.lower() not in has_live_traffic_ok:
+                confirmed_alert_procs[a_proc.lower()] = (a_proc, "confirmed_stalled_udp_alert")
+            if matched_b is not None and not _is_direct_excluded("", matched_b):
+                for bp in matched_b.processes:
+                    bp_clean = str(bp or "").strip()
+                    if bp_clean and bp_clean.lower() != "update.exe" and not _is_direct_excluded(bp_clean, matched_b):
+                        if bp_clean.lower() not in has_live_traffic_ok:
+                            confirmed_alert_procs[bp_clean.lower()] = (bp_clean, f"bundle_alert:{matched_b.id}")
+
+        ttl_sec = float(self._stalled_udp_vpn_ttl_sec)
+        enter_hits = max(1, int(self._stalled_udp_enter_hits))
+        active_stalled_procs: dict[str, str] = {}
+        with self._lock:
+            # 1) Remove entries that became direct/excluded, regained live UDP/TCP, or expired past TTL.
+            for low_key in list(self._stalled_udp_vpn_state.keys()):
+                entry = self._stalled_udp_vpn_state[low_key]
+                was_active = bool(entry.get("active"))
+                matched_b = match_process_to_bundle(str(entry.get("name") or low_key), all_bundles)
+                if _is_direct_excluded(str(entry.get("name") or low_key), matched_b):
+                    self._stalled_udp_vpn_state.pop(low_key, None)
+                    if was_active:
+                        logger.info("stalled_udp_vpn: REMOVED process=%s (reason=direct_protected)", entry.get("name") or low_key)
+                elif low_key in has_live_traffic_ok:
+                    self._stalled_udp_vpn_state.pop(low_key, None)
+                    if was_active:
+                        logger.info("stalled_udp_vpn: REMOVED process=%s (reason=live_udp_or_tcp_recovered)", entry.get("name") or low_key)
+                elif low_key not in fresh_total_drops and low_key not in confirmed_alert_procs:
+                    if was_active and now_ts >= float(entry.get("expires_at", 0.0)):
+                        self._stalled_udp_vpn_state.pop(low_key, None)
+                        logger.info("stalled_udp_vpn: REMOVED process=%s (reason=ttl_expired)", entry.get("name") or low_key)
+                    elif not was_active and (now_ts - float(entry.get("last_seen", 0.0))) > 30.0:
+                        self._stalled_udp_vpn_state.pop(low_key, None)
+
+            # 2) Update hit counters for fresh total UDP drops (requires enter_hits confirmations).
+            for low_key, (disp_name, reason) in fresh_total_drops.items():
+                entry = self._stalled_udp_vpn_state.get(low_key)
+                if entry is None:
+                    entry = {"name": disp_name, "hits": 1, "active": enter_hits <= 1, "last_seen": now_ts, "expires_at": now_ts + ttl_sec}
+                    self._stalled_udp_vpn_state[low_key] = entry
+                    if entry["active"]:
+                        logger.info("stalled_udp_vpn: ADDED process=%s (reason=%s)", disp_name, reason)
+                else:
+                    entry["name"] = disp_name
+                    entry["hits"] = int(entry.get("hits", 0)) + 1
+                    entry["last_seen"] = now_ts
+                    entry["expires_at"] = now_ts + ttl_sec
+                    if not entry.get("active") and entry["hits"] >= enter_hits:
+                        entry["active"] = True
+                        logger.info("stalled_udp_vpn: ADDED process=%s (reason=%s, hits=%d)", disp_name, reason, entry["hits"])
+
+            # 3) Confirmed alerts from 2-strike monitor enter immediately with sticky TTL.
+            for low_key, (disp_name, reason) in confirmed_alert_procs.items():
+                entry = self._stalled_udp_vpn_state.get(low_key)
+                if entry is None:
+                    self._stalled_udp_vpn_state[low_key] = {
+                        "name": disp_name,
+                        "hits": enter_hits,
+                        "active": True,
+                        "last_seen": now_ts,
+                        "expires_at": now_ts + ttl_sec,
+                    }
+                    logger.info("stalled_udp_vpn: ADDED process=%s (reason=%s)", disp_name, reason)
+                else:
+                    was_active = bool(entry.get("active"))
+                    entry["name"] = disp_name
+                    entry["hits"] = max(int(entry.get("hits", 0)), enter_hits)
+                    entry["last_seen"] = now_ts
+                    entry["expires_at"] = now_ts + ttl_sec
+                    entry["active"] = True
+                    if not was_active:
+                        logger.info("stalled_udp_vpn: ADDED process=%s (reason=%s)", disp_name, reason)
+
+            for low_key, entry in self._stalled_udp_vpn_state.items():
+                if entry.get("active"):
+                    active_stalled_procs[low_key] = str(entry.get("name") or low_key)
+
+        stalled_udp_procs: list[str] = []
+        stalled_udp_regexes: list[str] = []
+        for low_key, p_name in active_stalled_procs.items():
+            matched_b = match_process_to_bundle(p_name, all_bundles)
+            if _is_direct_excluded(p_name, matched_b):
+                continue
+            if low_key != "update.exe":
+                stalled_udp_procs.append(p_name)
+            if matched_b is not None:
+                for bp in matched_b.processes:
+                    bp_clean = str(bp or "").strip()
+                    if bp_clean and bp_clean.lower() != "update.exe" and not _is_direct_excluded(bp_clean, matched_b):
+                        stalled_udp_procs.append(bp_clean)
+                for rx in matched_b.path_patterns:
+                    rx_clean = str(rx or "").strip()
+                    if rx_clean and rx_clean not in excluded_direct_regexes:
+                        stalled_udp_regexes.append(rx_clean)
+        if stalled_udp_procs:
+            compiled["stalled_udp_vpn_processes"] = list(dict.fromkeys(stalled_udp_procs))
+        if stalled_udp_regexes:
+            compiled["stalled_udp_vpn_path_regexes"] = list(dict.fromkeys(stalled_udp_regexes))
         return compiled
 
     def _compute_guard_exclusions(
@@ -2277,13 +2617,17 @@ class NetdoctorEngine:
             bypass_domains = sorted({*guard_exclude_domains, *vpn_hosts})
             compiled = self._compile_dynamic_routing_rules(st, net_key)
             profile = st.get_network_profile(net_key)
-            quic_blocked_doms: list[str] = []
-            if bool((profile or {}).get("quic_blocked")) or any(
-                d.protocol == Protocol.QUIC and d.layer in ("dpi", "direct") for d in sb_decs
-            ):
-                quic_blocked_doms = sorted(
-                    {*get_quic_reject_domains(), *QUIC_HOSTLIST_DOMAINS, *(d.domain.lower() for d in sb_decs if d.protocol == Protocol.QUIC and d.layer in ("dpi", "direct"))}
-                )
+            quic_blocked_doms = sorted(
+                {
+                    *get_quic_reject_domains(),
+                    *QUIC_HOSTLIST_DOMAINS,
+                    *(
+                        d.domain.lower()
+                        for d in sb_decs
+                        if d.protocol == Protocol.QUIC and d.layer in ("dpi", "direct")
+                    ),
+                }
+            )
             vpn_procs = sorted({*self.get_vpn_processes(st, net_key=net_key), *compiled["vpn_processes"]}, key=str.lower)
             telegram_mode = self.get_telegram_mode(st)
             dns_catalog_list = self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(st))
@@ -2310,6 +2654,10 @@ class NetdoctorEngine:
         self._last_rulesets_payload_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
+        try:
+            self.flush_mismatched_direct_connections()
+        except Exception:  # noqa: BLE001
+            pass
         return {"ok": True, "tags": sorted(etags.keys()), "server_running": self.ruleset_server.is_running}
 
     # ---------------------------------------------------------------- DNS Catalog & Custom DNS
@@ -3064,7 +3412,7 @@ class NetdoctorEngine:
                 capture_output=True,
                 timeout=8,
                 check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **hidden_subprocess_kwargs(),
             )
             raw_out = res.stdout or res.stderr or ""
             out = _decode_process_output(raw_out) if isinstance(raw_out, bytes) else str(raw_out).strip()
@@ -4196,46 +4544,47 @@ class NetdoctorEngine:
             def _is_vpn_or_incompat(dom_chk: str) -> bool:
                 return dom_chk in vpn_cluster_doms
 
-            prev_routes = dict(self._dpi_routes_cache)
-            routes: dict[str, int] = {
-                k: v for k, v in prev_routes.items() if not _is_vpn_or_incompat(k)
-            }
-            explicit_non_dpi = {
-                (d.domain or "").strip().lower()
-                for d in active_decs
-                if d.layer in ("direct", "dns")
-            }
-            for d in active_decs:
-                d_dom = (d.domain or "").strip().lower()
-                if not d_dom or _is_vpn_or_incompat(d_dom):
-                    continue
-                if d.layer == "dpi" and d.strategy_id and d.strategy_id in palette:
-                    slot_v = palette[d.strategy_id]
-                    routes[d_dom] = slot_v
-                    for comp in get_companion_domains(d_dom):
+            with self._lock:
+                prev_routes = dict(self._dpi_routes_cache)
+                routes: dict[str, int] = {
+                    k: v for k, v in prev_routes.items() if not _is_vpn_or_incompat(k)
+                }
+                explicit_non_dpi = {
+                    (d.domain or "").strip().lower()
+                    for d in active_decs
+                    if d.layer in ("direct", "dns")
+                }
+                for d in active_decs:
+                    d_dom = (d.domain or "").strip().lower()
+                    if not d_dom or _is_vpn_or_incompat(d_dom):
+                        continue
+                    if d.layer == "dpi" and d.strategy_id and d.strategy_id in palette:
+                        slot_v = palette[d.strategy_id]
+                        routes[d_dom] = slot_v
+                        for comp in get_companion_domains(d_dom):
+                            if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
+                                routes.setdefault(comp, slot_v)
+                    elif d.layer in ("direct", "dns"):
+                        routes[d_dom] = 0
+                if layer == "dpi" and strategy_id and strategy_id in palette and not _is_vpn_or_incompat(dom_clean):
+                    slot_v = palette[strategy_id]
+                    routes[dom_clean] = slot_v
+                    for comp in get_companion_domains(dom_clean):
                         if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
-                            routes.setdefault(comp, slot_v)
-                elif d.layer in ("direct", "dns"):
-                    routes[d_dom] = 0
-            if layer == "dpi" and strategy_id and strategy_id in palette and not _is_vpn_or_incompat(dom_clean):
-                slot_v = palette[strategy_id]
-                routes[dom_clean] = slot_v
-                for comp in get_companion_domains(dom_clean):
-                    if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
-                        routes[comp] = slot_v
-            elif layer in ("direct", "dns") and not _is_vpn_or_incompat(dom_clean):
-                routes[dom_clean] = 0
-                explicit_non_dpi.add(dom_clean)
-            elif layer == "vpn":
-                for v_dom in (dom_clean, *get_companion_domains(dom_clean)):
-                    routes.pop(v_dom, None)
-            compiled_dyn = self._compile_dynamic_routing_rules(st, eff_nk)
-            default_dpi_idx = next(iter(palette.values()), 1)
-            for b_dom in compiled_dyn.get("dpi_auth_domains") or ():
-                b_clean = str(b_dom or "").strip().lower()
-                if b_clean and b_clean not in explicit_non_dpi and not _is_vpn_or_incompat(b_clean):
-                    routes.setdefault(b_clean, default_dpi_idx)
-            self._dpi_routes_cache = routes
+                            routes[comp] = slot_v
+                elif layer in ("direct", "dns") and not _is_vpn_or_incompat(dom_clean):
+                    routes[dom_clean] = 0
+                    explicit_non_dpi.add(dom_clean)
+                elif layer == "vpn":
+                    for v_dom in (dom_clean, *get_companion_domains(dom_clean)):
+                        routes.pop(v_dom, None)
+                compiled_dyn = self._compile_dynamic_routing_rules(st, eff_nk)
+                default_dpi_idx = next(iter(palette.values()), 1)
+                for b_dom in compiled_dyn.get("dpi_auth_domains") or ():
+                    b_clean = str(b_dom or "").strip().lower()
+                    if b_clean and b_clean not in explicit_non_dpi and not _is_vpn_or_incompat(b_clean):
+                        routes.setdefault(b_clean, default_dpi_idx)
+                self._dpi_routes_cache = routes
         finally:
             if own_st:
                 st.close()
@@ -4256,7 +4605,8 @@ class NetdoctorEngine:
                 "version": "",
             }
 
-        tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, routes)
+        with self._lock:
+            tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, routes)
         return {
             "ok": True,
             "hot_reloaded": True,
@@ -4269,6 +4619,64 @@ class NetdoctorEngine:
             "ver_path": str(ver_path),
             "version": ver_token,
         }
+
+    def select_speculative_dpi_preset(self, storage: Storage | None = None, net_key: str | None = None) -> str:
+        """Pick the best proven DPI preset for the current network (never preferring weak fake-only presets)."""
+        default_strong = "tls_syndata_multisplit_seqovl"
+        weak_presets = {"tls_simple_fake_badseq"}
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            eff_nk = net_key
+            if not eff_nk:
+                eff_nk, _, _, _ = self._resolve_network_info(st)
+            strategies = {s.id: s for s in st.get_strategies()}
+            if hasattr(st, "get_top_strategies_for_network"):
+                for cand in st.get_top_strategies_for_network(eff_nk, limit=4):
+                    if cand and cand not in weak_presets and (not strategies or cand in strategies):
+                        return cand
+            prof = st.get_network_profile(eff_nk)
+            best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
+            if best_tls and best_tls not in weak_presets and (not strategies or best_tls in strategies):
+                return best_tls
+            counts: dict[str, int] = {}
+            for d in st.get_decisions(eff_nk, active_only=True):
+                if d.layer == "dpi" and d.strategy_id and d.strategy_id not in weak_presets and d.throughput_kbps is not None:
+                    counts[d.strategy_id] = counts.get(d.strategy_id, 0) + 1
+            if counts:
+                return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            if not strategies or default_strong in strategies:
+                return default_strong
+            return next(iter(strategies.keys()), default_strong)
+        finally:
+            if own_st:
+                st.close()
+
+    def schedule_packet_d_verification(self, domain: str, trigger: str, preset_id: str) -> None:
+        """Enqueue a background stall-probe diagnosis to verify or escalate a Packet D speculative bypass."""
+        dom_clean = str(domain or "").strip().lower().rstrip(".")
+        if not dom_clean:
+            return
+        with self._lock:
+            if dom_clean in self._packet_d_inflight:
+                return
+            self._packet_d_inflight.add(dom_clean)
+
+        def _worker() -> None:
+            try:
+                logger.info("[PacketD] background verify start domain=%s trigger=%s preset=%s", dom_clean, trigger, preset_id)
+                self.find_best_bypass_for_domain(dom_clean, budget="background")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[PacketD] background verify failed domain=%s error=%s", dom_clean, exc)
+            finally:
+                with self._lock:
+                    self._packet_d_inflight.discard(dom_clean)
+
+        threading.Thread(
+            target=_worker,
+            name=f"netdoctor-pktd-{dom_clean[:24]}",
+            daemon=True,
+        ).start()
 
     def on_internet_recovered(self) -> dict[str, Any]:
         """Close stale sing-box NAT/UDP connections and refresh winws2 Lua routes on offline->online recovery."""
@@ -4954,6 +5362,11 @@ class NetdoctorEngine:
 
         final_mode = winner_mode or prev_mode
         self.set_bundle_mode(bundle.id, final_mode, pinned=False, defer_if_active=False)
+        if sb_running:
+            try:
+                self.flush_mismatched_direct_connections()
+            except Exception:  # noqa: BLE001
+                pass
         self.dismiss_bundle_alert(bundle.id)
         exit_ip_changed = (winner_mode is not None) and (
             (prev_mode in ("vpn", "tcp_vpn_udp_direct")) != (winner_mode in ("vpn", "tcp_vpn_udp_direct"))
@@ -5232,13 +5645,8 @@ class NetdoctorEngine:
             profile_meta = (network_profile or {}).get("meta") if isinstance(network_profile, dict) else {}
             if not isinstance(profile_meta, dict):
                 profile_meta = {}
-            isp_dpi_active = bool(
-                profile_quic_blocked
-                or profile_meta.get("sni_dpi_detected")
-                or profile_meta.get("throttle_detected")
-                or any(d.layer == "dpi" and d.status == "active" for d in decisions)
-            )
-            enable_game_udp_first_packet = bool(compiled_bundles["enable_game_udp_dpi"] or game_filter or isp_dpi_active)
+            # Do NOT force fake UDP game-filter packets onto games/anticheats just because web DPI is active.
+            enable_game_udp_first_packet = bool(compiled_bundles["enable_game_udp_dpi"] or game_filter)
             self._last_pass_domains_sig = tuple(bundle_pass_domains)
             self._last_game_udp_dpi = enable_game_udp_first_packet
             effective_iface = (
@@ -5409,7 +5817,7 @@ class NetdoctorEngine:
 
             quic_blocked_domains = sorted(
                 {
-                    *(quic_catalog_domains if profile_quic_blocked else ()),
+                    *quic_catalog_domains,
                     *(
                         d.domain.lower()
                         for d in singbox_decisions
@@ -5497,7 +5905,7 @@ class NetdoctorEngine:
             else:
                 sb_valid, sb_err = validate_singbox_config(self.bin_dir, singbox_file)
                 self._last_singbox_check = sb_sig if sb_valid else None
-            return {
+            apply_res = {
                 "winws2_preset": str(winws_file),
                 "singbox_config": str(singbox_file),
                 "singbox_valid": sb_valid,
@@ -5526,6 +5934,11 @@ class NetdoctorEngine:
                 "bundles_count": len(bundles),
                 "ruleset_url": ruleset_base_url or "",
             }
+        try:
+            self.flush_mismatched_direct_connections()
+        except Exception:  # noqa: BLE001
+            pass
+        return apply_res
 
     def get_tg_ws_secret(self, storage: Storage | None = None) -> str:
         """Return (and lazily persist) a persistent 32-hex secret for the local Telegram MTProto proxy."""
@@ -6527,10 +6940,28 @@ class NetdoctorEngine:
                     st.close()
             except Exception:  # noqa: BLE001
                 pass
-            if stack_mode != "dpi_only" and int(applied.get("vpn_nodes_count") or 0) > 0:
+            if stack_mode != "dpi_only":
+                has_nodes = int(applied.get("vpn_nodes_count") or 0) > 0
+
+                def _post_start_clash_sync() -> None:
+                    if has_nodes:
+                        self._sync_singbox_vpn_selector(retries=4)
+                    for attempt in range(3):
+                        if self._stopping or not self._desired_running:
+                            return
+                        try:
+                            if self.clash_api.get_connections_sync():
+                                self.flush_mismatched_direct_connections(
+                                    clash_client=self.clash_api,
+                                )
+                                return
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if attempt < 2:
+                            time.sleep(0.35)
+
                 threading.Thread(
-                    target=self._sync_singbox_vpn_selector,
-                    kwargs={"retries": 4},
+                    target=_post_start_clash_sync,
                     name="netdoctor-vpn-sync",
                     daemon=True,
                 ).start()
@@ -7514,6 +7945,10 @@ class NetdoctorEngine:
 
         # Run Clash HTTP selector retries outside self._lock so UI snapshots and stop_services never stall.
         self._sync_singbox_vpn_selector()
+        try:
+            self.flush_mismatched_direct_connections(clash_client=self.clash_api)
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "ok": True,
             "reloaded": True,
@@ -8329,22 +8764,37 @@ class NetdoctorEngine:
             self._reload_running_services(winws2=True, singbox=True, domain_only=True)
         return res
 
-    def add_vpn_subscription(self, url_or_uri: str, sub_id: str = "default") -> int:
-        """Fetch/parse a VPN subscription URL or URI, persist it, and regenerate sing-box/exclude configs."""
+    def add_vpn_subscription(
+        self,
+        url_or_uri: str,
+        sub_id: str | None = None,
+        *,
+        name: str = "",
+    ) -> int:
+        """Fetch/parse a VPN subscription URL or URI, persist it alongside existing ones, and regenerate configs."""
         clean_input = url_or_uri.strip()
         if not clean_input:
             return 0
-        nodes = _run_coro_sync(fetch_subscription(clean_input, subscription_id=sub_id))
+        storage = Storage(self.db_path)
+        try:
+            existing_subs = storage.get_subscriptions()
+            had_nodes_before = len(storage.get_all_subscription_nodes())
+        finally:
+            storage.close()
+
+        eff_sub_id = str(sub_id).strip() if sub_id else derive_subscription_id(clean_input, existing_subs)
+        eff_name = derive_subscription_name(clean_input, name)
+        nodes = _run_coro_sync(fetch_subscription(clean_input, subscription_id=eff_sub_id))
         if not nodes:
             return 0
 
         storage = Storage(self.db_path)
         try:
-            had_nodes_before = len(storage.get_all_subscription_nodes())
             storage.save_subscription(
-                sub_id=sub_id,
+                sub_id=eff_sub_id,
                 url_or_uri=clean_input,
                 nodes=[n.model_dump(mode="json") for n in nodes],
+                name=eff_name,
             )
         finally:
             storage.close()
@@ -8352,12 +8802,31 @@ class NetdoctorEngine:
         if had_nodes_before == 0:
             sb_running = bool((self._collect_processes_state().get("sing-box") or {}).get("running"))
             if not sb_running:
-                (self.bin_dir.resolve() / "singbox-cache.db").unlink(missing_ok=True)
+                try:
+                    (self.bin_dir.resolve() / "singbox-cache.db").unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         clear_vpn_dns_cache()
         self.trigger_apply_configs()
         self._reload_running_services(winws2=True, singbox=True)
         return len(nodes)
+
+    def delete_vpn_subscription(self, sub_id: str) -> bool:
+        """Delete one stored VPN subscription without affecting other subscriptions."""
+        clean_id = str(sub_id or "").strip()
+        if not clean_id:
+            return False
+        storage = Storage(self.db_path)
+        try:
+            deleted = storage.delete_subscription(clean_id)
+        finally:
+            storage.close()
+        if deleted:
+            clear_vpn_dns_cache()
+            self.trigger_apply_configs()
+            self._reload_running_services(winws2=True, singbox=True)
+        return deleted
 
     def get_vpn_sub_auto_update_settings(self) -> dict[str, Any]:
         """Return VPN subscription auto-update settings."""
@@ -8375,12 +8844,15 @@ class NetdoctorEngine:
         finally:
             storage.close()
 
-    def refresh_vpn_subscriptions(self) -> dict[str, int]:
-        """Refresh all stored VPN subscriptions and regenerate sing-box/exclude configs ONLY if params changed."""
+    def refresh_vpn_subscriptions(self, sub_id: str | None = None) -> dict[str, int]:
+        """Refresh selected or all stored VPN subscriptions and regenerate configs ONLY if params changed."""
         proxy_url = self._active_proxy_url_for_sub_fetch()
+        sub_ids = {str(sub_id).strip()} if sub_id and str(sub_id).strip() else None
         storage = Storage(self.db_path)
         try:
-            res = _run_coro_sync(refresh_all_subscriptions(storage, proxy_url=proxy_url, return_details=True))
+            res = _run_coro_sync(
+                refresh_all_subscriptions(storage, proxy_url=proxy_url, sub_ids=sub_ids, return_details=True)
+            )
         finally:
             storage.close()
         results = dict(res.get("counts") or {})

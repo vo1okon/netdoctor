@@ -336,7 +336,7 @@ async def test_reconcile_active_node_auto_and_priority_modes(
 
         # 2b. Even if ALL non-RU nodes (NL-2, DE-1) are down, auto mode NEVER selects RU-3
         delays["DE-1"] = None
-        res_no_ru = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash)  # type: ignore[arg-type]
+        res_no_ru = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash, failover_cooldown_sec=0.0)  # type: ignore[arg-type]
         assert res_no_ru["ok"] is False
         assert res_no_ru["selected"] != "RU-3"
         assert proxies["vpn-select"]["now"] != "RU-3"
@@ -348,6 +348,7 @@ async def test_reconcile_active_node_auto_and_priority_modes(
             stored_nodes,
             clash_client=clash,  # type: ignore[arg-type]
             failback_cooldown_sec=0.0,
+            failover_cooldown_sec=0.0,
         )
         assert res_ret["action"] == "return_to_auto"
         assert proxies["vpn-select"]["now"] == "vpn-auto"
@@ -367,7 +368,7 @@ async def test_reconcile_active_node_auto_and_priority_modes(
 
         # 5. Priority mode: when DE-1 fails even on 1st failure (before quarantine), fails over to NL-2 immediately
         delays["DE-1"] = None
-        res_failover = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash)  # type: ignore[arg-type]
+        res_failover = await orch.reconcile_active_node(st, stored_nodes, clash_client=clash, failover_cooldown_sec=0.0)  # type: ignore[arg-type]
         assert res_failover["action"] == "failover_priority"
         assert res_failover["selected"] == "NL-2"
         assert proxies["vpn-select"]["now"] == "NL-2"
@@ -379,6 +380,7 @@ async def test_reconcile_active_node_auto_and_priority_modes(
             stored_nodes,
             clash_client=clash,  # type: ignore[arg-type]
             failback_cooldown_sec=0.0,
+            failover_cooldown_sec=0.0,
         )
         assert res_back["action"] == "failback_priority"
         assert res_back["selected"] == "DE-1"

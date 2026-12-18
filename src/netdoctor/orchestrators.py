@@ -97,6 +97,8 @@ from netdoctor.vpn import (
     is_auto_select_node,
     is_geo_ru_tainted,
     is_placeholder_node,
+    probe_e2e_http_via_proxy,
+    probe_egress_country_via_proxy,
     probe_google_geo_via_proxy,
 )
 
@@ -841,13 +843,30 @@ def _doh_rank_penalty(srv: dict[str, Any]) -> float:
     return 0.0
 
 
+_RU_AUTO_EXCLUDED_DNS_IDS: frozenset[str] = frozenset(
+    {"yandex", "yandex_safe", "yandex_family", "bizone"}
+)
+
+
+def _is_ru_auto_excluded_dns(srv: dict[str, Any] | None) -> bool:
+    """Return True if resolver is a Russian/Yandex DNS excluded from automatic default selection."""
+    if not isinstance(srv, dict):
+        return False
+    sid = str(srv.get("id") or "").strip().lower()
+    if sid in _RU_AUTO_EXCLUDED_DNS_IDS:
+        return True
+    ip_s = str(srv.get("ip") or "").strip()
+    doh_s = str(srv.get("doh_url") or "").strip().lower()
+    return ip_s.startswith("77.88.8.") or ".yandex.net" in doh_s
+
+
 BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
     # Популярные (3)
+    _dns("quad9", "Quad9", "9.9.9.9", "Антивирус, без цензуры", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query", role="standard", filtered=False),
     _dns("cloudflare", "Cloudflare", "1.1.1.1", "Быстрый и приватный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://1.1.1.1/dns-query", role="standard", filtered=False),
     _dns("google", "Google DNS", "8.8.8.8", "Надёжный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://8.8.8.8/dns-query", role="standard", filtered=False),
     _dns("yandex", "Яндекс DNS", "77.88.8.8", "Российский, быстрый", "popular", ["IPv6", "DoH"], "https://common.dot.dns.yandex.net/dns-query", role="standard", filtered=False),
-    # Безопасные (12) — фильтрующие резолверы (исключаются из автовыбора dns-doh)
-    _dns("quad9", "Quad9", "9.9.9.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query", role="standard", filtered=True),
+    # Безопасные (11) — фильтрующие резолверы (исключаются из автовыбора dns-doh)
     _dns("adguard", "AdGuard", "94.140.14.14", "Без рекламы", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://dns.adguard-dns.com/dns-query", role="standard", filtered=True),
     _dns("adguard_family", "AdGuard Семейный", "94.140.14.15", "Без рекламы и 18+", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://family.adguard-dns.com/dns-query", role="standard", filtered=True),
     _dns("opendns", "OpenDNS", "208.67.222.222", "Фильтрация", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://doh.opendns.com/dns-query", role="standard", filtered=True),
@@ -1089,9 +1108,9 @@ class DnsLayerOrchestrator:
         return servers
 
     def get_active_dns(self, storage: Storage | None = None) -> dict[str, Any]:
-        """Return currently selected DNS server dict (defaults to Cloudflare 1.1.1.1)."""
+        """Return currently selected DNS server dict (defaults to Quad9 9.9.9.9)."""
         servers = self.get_all_dns_servers(storage)
-        active_id = storage.get_setting("active_dns_id", "cloudflare") if storage is not None else "cloudflare"
+        active_id = storage.get_setting("active_dns_id", "quad9") if storage is not None else "quad9"
         for s in servers:
             if s["id"] == active_id:
                 return s
@@ -1220,7 +1239,10 @@ class DnsLayerOrchestrator:
                 seen_ids.add(bid)
                 ordered.append(dict(base_dns))
         unfiltered_cands = [
-            cand for cand in all_servers if _is_eligible_doh(cand, allow_filtered=False)
+            cand
+            for cand in all_servers
+            if _is_eligible_doh(cand, allow_filtered=False)
+            and (allow_filtered_preferred or not _is_ru_auto_excluded_dns(cand))
         ]
         unfiltered_cands.sort(key=lambda s: (_doh_rank_penalty(s), str(s.get("id") or "")))
         for cand in unfiltered_cands:
@@ -1320,6 +1342,7 @@ class DnsLayerOrchestrator:
                 if s.get("category") in allowed_cats
                 and not is_smartdns_server(s)
                 and not is_filtered_dns_server(s)
+                and not _is_ru_auto_excluded_dns(s)
                 and not s.get("doh_broken")
             ]
         if not pool:
@@ -2732,8 +2755,12 @@ class VpnLayerOrchestrator:
         vpn_probe_proxy_url: str | None = None,
         geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
         force_geo: bool = False,
+        e2e_top_n: int = 12,
+        phase1_concurrency: int = 24,
+        tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
+        e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Measure TCP/tunnel latency, Google GeoIP (cached by TTL), and Quorum/3-Strike CB."""
+        """Two-phase VPN health check: bounded TCP/TLS screening -> Top-N E2E HTTPS + egress country -> CB."""
         if not nodes:
             return []
 
@@ -2756,14 +2783,60 @@ class VpnLayerOrchestrator:
             proxies = await clash_client.get_proxies()
             clash_available = bool(proxies)
 
-        sem = asyncio.Semaphore(12)
+        real_count = sum(1 for n in nodes if not is_placeholder_node(n) and bool(n.get("enabled", True)))
+        top_n = max(1, int(e2e_top_n or 12))
+        two_phase = (
+            e2e_probe_fn is not None
+            or real_count > top_n
+        )
+        sem = asyncio.Semaphore(max(1, int(phase1_concurrency or 24)))
+
+        async def _probe_tcp_or_tls(
+            node: dict[str, Any],
+            server: str,
+            port: int,
+            is_udp_proto: bool,
+            prev_health: dict[str, Any],
+        ) -> tuple[bool, float | None, str, bool]:
+            if tcp_probe_fn is not None:
+                ok, rtt, err = await tcp_probe_fn(node)
+                clean_rtt = round(float(rtt), 1) if ok and rtt is not None else None
+                return bool(ok), clean_rtt, str(err or ("ok" if ok else "tcp_failed")), (True if ok else bool(prev_health.get("protocol_ok", 1)))
+            raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
+            tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
+            reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
+            use_strict_tls = (
+                not is_udp_proto
+                and bool(tls_cfg.get("enabled"))
+                and not bool(tls_cfg.get("insecure"))
+                and not bool(reality_cfg.get("enabled"))
+            )
+            if use_strict_tls:
+                sni = str(tls_cfg.get("server_name") or server).strip() or server
+                tls_ok, tls_rtt, tls_err = await _probe_node_tls_handshake(
+                    server,
+                    port,
+                    sni=sni,
+                    timeout=timeout,
+                )
+                proto_ok = (
+                    False if _is_tls_cert_error(tls_err) else (True if tls_ok else bool(prev_health.get("protocol_ok", 1)))
+                )
+                return tls_ok, tls_rtt, tls_err, proto_ok
+            tcp_res = await probe_tcp(server, port=port, timeout=timeout)
+            tcp_ok = tcp_res.result == "ok"
+            tcp_rtt = round(tcp_res.rtt_ms, 1) if tcp_res.rtt_ms is not None else None
+            return tcp_ok, tcp_rtt, tcp_res.result, (True if tcp_ok else bool(prev_health.get("protocol_ok", 1)))
 
         async def _probe_one(node: dict[str, Any]) -> dict[str, Any]:
             async with sem:
                 raw_tag = str(node.get("tag") or "")
                 clean_tag = raw_tag.strip()
                 server = str(node.get("server") or "").strip()
-                port = int(node.get("server_port") or 443)
+                try:
+                    port = int(node.get("server_port") or 443)
+                except (TypeError, ValueError):
+                    port = 0
                 proto = str(node.get("protocol") or "").lower()
                 is_udp_proto = proto in ("wireguard", "amneziawg", "hysteria", "hysteria2", "tuic")
                 try:
@@ -2823,11 +2896,12 @@ class VpnLayerOrchestrator:
 
                 clash_tag = raw_tag if raw_tag in proxies else (clean_tag if clean_tag in proxies else None)
                 skip_cb_record = False
-                if clash_available and clash_tag:
+                if not two_phase and clash_available and clash_tag:
                     ok, tunnel_rtt, err_msg = await self._measure_clash_node_delay(clash_client, clash_tag, timeout)  # type: ignore[arg-type]
                     if ok:
                         enriched["alive"] = True
                         enriched["ping_ms"] = tunnel_rtt
+                        enriched["e2e_ping_ms"] = tunnel_rtt
                         enriched["probe_result"] = "ok"
                         enriched["protocol_ok"] = True
                         enriched["tunnel_verified"] = True
@@ -2846,46 +2920,147 @@ class VpnLayerOrchestrator:
                         enriched["protocol_ok"] = proto_ok
                         enriched["tunnel_verified"] = not skip_cb_record
                 else:
-                    raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
-                    tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
-                    reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
-                    use_strict_tls = (
-                        not is_udp_proto
-                        and bool(tls_cfg.get("enabled"))
-                        and not bool(tls_cfg.get("insecure"))
-                        and not bool(reality_cfg.get("enabled"))
+                    p1_ok, p1_rtt, p1_err, p1_proto_ok = await _probe_tcp_or_tls(
+                        node, server, port, is_udp_proto, prev_health
                     )
-                    if use_strict_tls:
-                        sni = str(tls_cfg.get("server_name") or server).strip() or server
-                        tls_ok, tls_rtt, tls_err = await _probe_node_tls_handshake(
-                            server,
-                            port,
-                            sni=sni,
-                            timeout=timeout,
-                        )
-                        enriched["alive"] = tls_ok
-                        enriched["ping_ms"] = tls_rtt
-                        enriched["probe_result"] = tls_err
-                        enriched["protocol_ok"] = (
-                            False if _is_tls_cert_error(tls_err) else (True if tls_ok else bool(prev_health.get("protocol_ok", 1)))
-                        )
-                        enriched["tunnel_verified"] = False
-                    else:
-                        tcp_res = await probe_tcp(server, port=port, timeout=timeout)
-                        tcp_ok = tcp_res.result == "ok"
-                        tcp_rtt = round(tcp_res.rtt_ms, 1) if tcp_res.rtt_ms is not None else None
-                        enriched["alive"] = tcp_ok
-                        enriched["ping_ms"] = tcp_rtt
-                        enriched["probe_result"] = tcp_res.result
-                        enriched["protocol_ok"] = True if tcp_ok else bool(prev_health.get("protocol_ok", 1))
-                        enriched["tunnel_verified"] = False
+                    enriched["alive"] = p1_ok
+                    enriched["tcp_ping_ms"] = p1_rtt
+                    enriched["ping_ms"] = p1_rtt
+                    enriched["probe_result"] = p1_err
+                    enriched["protocol_ok"] = p1_proto_ok
+                    enriched["tunnel_verified"] = False
 
+                enriched["_clash_tag"] = clash_tag
                 enriched["_skip_cb_record"] = skip_cb_record
                 enriched["_prev_cb"] = prev_cb
                 enriched["_prev_health"] = prev_health
                 return enriched
 
         probed = await asyncio.gather(*(_probe_one(n) for n in nodes))
+
+        geo_results: dict[str, str] = {}
+        pref_node_early = str(policy.get("priority_node") or "").strip()
+        if two_phase and (e2e_probe_fn is not None or clash_available):
+            p1_alive = [
+                e for e in probed
+                if e.get("alive") and not e.get("_skip_cb_record") and not e.get("tunnel_verified")
+            ]
+            p1_alive.sort(
+                key=lambda e: (
+                    0 if self._node_region(e) != "ru" else 1,
+                    0 if (pref_node_early and str(e.get("tag") or "").strip() == pref_node_early) else 1,
+                    int(e.get("priority") if e.get("priority") is not None else 100),
+                    float(e.get("tcp_ping_ms") if e.get("tcp_ping_ms") is not None else 99999.0),
+                )
+            )
+            e2e_candidates = p1_alive[:top_n]
+            e2e_timeout = min(max(float(timeout), 2.5), 4.5)
+
+            def _apply_e2e_result(
+                e: dict[str, Any],
+                ok: bool,
+                lat_ms: float | None,
+                err_msg: str,
+                country: str | None = None,
+            ) -> None:
+                t = str(e.get("tag") or "").strip()
+                e["tunnel_verified"] = True
+                if ok:
+                    eff_lat = round(float(lat_ms), 1) if lat_ms is not None else e.get("tcp_ping_ms")
+                    e["alive"] = True
+                    e["e2e_ping_ms"] = eff_lat
+                    e["ping_ms"] = eff_lat
+                    e["probe_result"] = "ok"
+                    e["protocol_ok"] = True
+                    clean_c = str(country or "").strip().upper()
+                    if len(clean_c) == 2 and clean_c.isalpha():
+                        geo_results[t] = clean_c
+                        e["egress_country"] = clean_c
+                else:
+                    e["alive"] = False
+                    e["e2e_ping_ms"] = None
+                    e["ping_ms"] = None
+                    e["probe_result"] = str(err_msg or "e2e_failed")[:120]
+                    e["protocol_ok"] = False
+
+            if e2e_probe_fn is not None and e2e_candidates:
+                e2e_sem = asyncio.Semaphore(6)
+
+                async def _run_custom_e2e(e: dict[str, Any]) -> None:
+                    async with e2e_sem:
+                        try:
+                            res = await e2e_probe_fn(e)
+                        except Exception as exc:
+                            _apply_e2e_result(e, False, None, str(exc) or type(exc).__name__)
+                            return
+                        if not isinstance(res, dict):
+                            _apply_e2e_result(e, False, None, "e2e_empty")
+                            return
+                        _apply_e2e_result(
+                            e,
+                            bool(res.get("ok")),
+                            res.get("latency_ms"),
+                            str(res.get("error") or ("ok" if res.get("ok") else "e2e_failed")),
+                            res.get("country") or res.get("egress_country") or res.get("effective_geo"),
+                        )
+
+                await asyncio.gather(*(_run_custom_e2e(c) for c in e2e_candidates))
+            elif clash_available and vpn_probe_proxy_url and e2e_candidates:
+                orig_sel, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-select")
+                switched_away = False
+                geo_timeout = min(max(float(timeout), 3.0), 4.5)
+                try:
+                    for e in e2e_candidates:
+                        c_tag = e.get("_clash_tag")
+                        if not c_tag:
+                            continue
+                        if c_tag != active_leaf:
+                            ok_sw = await clash_client.select_outbound("vpn-select", c_tag)  # type: ignore[union-attr]
+                            if not ok_sw:
+                                continue
+                            switched_away = True
+                        ok_e2e, e2e_ms, e2e_err = await probe_e2e_http_via_proxy(
+                            vpn_probe_proxy_url,
+                            timeout=e2e_timeout,
+                        )
+                        country_code: str | None = None
+                        if ok_e2e and self._is_geo_check_needed(e.get("_prev_health"), force=force_geo):
+                            country_code = await probe_egress_country_via_proxy(
+                                vpn_probe_proxy_url,
+                                timeout=geo_timeout,
+                            )
+                        _apply_e2e_result(e, ok_e2e, e2e_ms, e2e_err, country_code)
+                finally:
+                    if switched_away and orig_sel:
+                        try:
+                            await clash_client.select_outbound("vpn-select", orig_sel)  # type: ignore[union-attr]
+                        except Exception:
+                            pass
+            elif clash_available and e2e_candidates:
+                clash_sem = asyncio.Semaphore(6)
+
+                async def _run_clash_e2e(e: dict[str, Any]) -> None:
+                    c_tag = e.get("_clash_tag")
+                    if not c_tag:
+                        return
+                    async with clash_sem:
+                        ok_c, c_rtt, c_err = await self._measure_clash_node_delay(clash_client, c_tag, timeout)  # type: ignore[arg-type]
+                        if ok_c:
+                            _apply_e2e_result(e, True, c_rtt, "ok")
+                        else:
+                            probe_err, proto_ok, skip_cb = await self._classify_tunnel_failure(
+                                c_err,
+                                server=str(e.get("server") or "").strip(),
+                                port=int(e.get("server_port") or 443),
+                                is_udp=str(e.get("protocol") or "").lower() in ("wireguard", "amneziawg", "hysteria", "hysteria2", "tuic"),
+                                prev_proto_ok=bool((e.get("_prev_health") or {}).get("protocol_ok", 1)),
+                                timeout=timeout,
+                            )
+                            _apply_e2e_result(e, False, None, probe_err)
+                            e["protocol_ok"] = proto_ok
+                            e["_skip_cb_record"] = skip_cb
+
+                await asyncio.gather(*(_run_clash_e2e(c) for c in e2e_candidates))
 
         # A5 Local channel quorum: if >50% of probed nodes fail simultaneously (or all fail and direct control host is down),
         # treat this cycle as transient channel degradation (`transient_timeout`) without quarantining any node.
@@ -2907,16 +3082,16 @@ class VpnLayerOrchestrator:
 
         live_peers_exist = alive_count > 0 and not channel_outage
 
-        # Empirical Google GeoIP check for live non-RU-by-tag nodes (cached by TTL; soft fallback on error).
-        geo_results: dict[str, str] = {}
+        # Empirical Google/CF GeoIP check for live non-RU-by-tag nodes (cached by TTL; soft fallback on error).
         geo_targets = [
             e
             for e in probed
             if e.get("alive")
             and not e.get("_skip_cb_record")
+            and str(e.get("tag") or "").strip() not in geo_results
             and self._node_region(e) != "ru"
             and self._is_geo_check_needed(e.get("_prev_health"), force=force_geo)
-        ]
+        ][:top_n]
         if geo_targets and (geo_probe_fn is not None or (clash_available and vpn_probe_proxy_url)):
             if geo_probe_fn is not None:
                 async def _run_custom_geo(e: dict[str, Any]) -> tuple[str, str | None]:
@@ -2973,6 +3148,7 @@ class VpnLayerOrchestrator:
 
         geo_now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         for enriched in probed:
+            enriched.pop("_clash_tag", None)
             skip_cb_record = bool(enriched.pop("_skip_cb_record", False))
             prev_cb = str(enriched.pop("_prev_cb", "closed"))
             prev_health = dict(enriched.pop("_prev_health", {}) or {})
@@ -3025,9 +3201,16 @@ class VpnLayerOrchestrator:
         pref_node = str(policy.get("priority_node") or "").strip()
         all_non_ru_tainted = (
             sel_mode != "priority"
-            and any(self._node_region(n) != "ru" and not n.get("is_placeholder") and n.get("enabled", True) for n in probed)
+            and any(
+                n.get("alive")
+                and self._node_region(n) != "ru"
+                and not n.get("is_placeholder")
+                and n.get("enabled", True)
+                for n in probed
+            )
             and not any(
-                self._node_region(n) != "ru"
+                n.get("alive")
+                and self._node_region(n) != "ru"
                 and not n.get("is_placeholder")
                 and n.get("enabled", True)
                 and not is_geo_ru_tainted(n)
@@ -3042,6 +3225,7 @@ class VpnLayerOrchestrator:
             fails = int(n.get("consecutive_fails") or 0)
             is_ru = 1 if self._node_region(n) == "ru" else 0
             is_geo_tainted = 1 if (not all_non_ru_tainted and is_geo_ru_tainted(n)) else 0
+            e2e_rank = 0 if n.get("tunnel_verified") else 1
             base = (
                 1 if n.get("is_placeholder") else 0,
                 0 if n.get("enabled", True) else 1,
@@ -3056,10 +3240,11 @@ class VpnLayerOrchestrator:
                     0 if (pref_node and tag == pref_node) else 1,
                     prio,
                     0 if is_explicit else (is_ru or is_geo_tainted),
+                    e2e_rank,
                     ping,
                     tag,
                 )
-            return (*base, is_ru, is_geo_tainted, ping, prio, tag)
+            return (*base, is_ru, is_geo_tainted, e2e_rank, ping, prio, tag)
 
         probed.sort(key=_probed_sort_key)
         return probed
@@ -3498,15 +3683,27 @@ class VpnLayerOrchestrator:
                 return (0 if (priority_node and t == priority_node) else 1, pr, idx)
 
             eligible_prio = [
-                n for n in real_nodes if self._node_region(n) != "ru" or _prio_meta(n)[2]
+                n
+                for n in real_nodes
+                if (self._node_region(n) != "ru" and not is_geo_ru_tainted(health_map.get(str(n.get("tag") or "").strip())))
+                or _prio_meta(n)[2]
             ]
+            has_non_ru_prio = any(
+                self._node_region(n) != "ru" and not is_geo_ru_tainted(health_map.get(str(n.get("tag") or "").strip()))
+                for n in real_nodes
+            )
             ordered = [n for _idx, n in sorted(enumerate(eligible_prio), key=_prio_sort_key)]
             ordered_tags = [str(n.get("tag") or "").strip() for n in ordered]
             node_by_tag = {str(n.get("tag") or "").strip(): n for n in ordered if str(n.get("tag") or "").strip()}
 
+            active_is_ru_tainted = bool(active_leaf and _is_ru_or_tainted(active_leaf, health_map))
             active_alive = False
             if active_leaf and active_leaf in node_by_tag and active_leaf in proxies:
-                active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
+                if active_is_ru_tainted and has_non_ru_prio:
+                    # Never trap traffic (e.g. Gemini) on an RU-egress priority node if foreign nodes exist.
+                    active_alive = False
+                else:
+                    active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
 
             if active_alive and ordered_tags and active_leaf == ordered_tags[0]:
                 if sel_now != active_leaf:
@@ -4068,6 +4265,10 @@ class VpnLayerOrchestrator:
         vpn_probe_proxy_url: str | None = None,
         geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
         force_geo: bool = False,
+        e2e_top_n: int = 12,
+        phase1_concurrency: int = 24,
+        tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
+        e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> dict[str, Any]:
         """Probe all VPN pool nodes and tg-ws-proxy concurrently to pick fastest healthy node."""
         probed_nodes, tg_info = await asyncio.gather(
@@ -4079,6 +4280,10 @@ class VpnLayerOrchestrator:
                 vpn_probe_proxy_url=vpn_probe_proxy_url,
                 geo_probe_fn=geo_probe_fn,
                 force_geo=force_geo,
+                e2e_top_n=e2e_top_n,
+                phase1_concurrency=phase1_concurrency,
+                tcp_probe_fn=tcp_probe_fn,
+                e2e_probe_fn=e2e_probe_fn,
             ),
             self.check_tg_proxy(port=tg_port, timeout=min(timeout, 0.8)),
         )
@@ -4198,6 +4403,12 @@ class RealtimeConnectionMonitor:
         self._strike_min_window_sec: float = 15.0
         self._strike_max_window_sec: float = 180.0
         self._clock_fn: Callable[[], float] = time.monotonic
+        # Packet D reactive intercept state (unknown direct TCP:443 hangs/resets/16KB stalls)
+        self._packet_d_flows: dict[str, dict[str, Any]] = {}
+        self._packet_d_cooldown_until: dict[str, float] = {}
+        self._packet_d_stalled_history: dict[str, list[float]] = {}
+        self._packet_d_verify_queue: deque[tuple[str, str, str]] = deque(maxlen=64)
+        self._packet_d_cooldown_sec: float = 60.0
 
     def _record_dead_host_backoff(self, dom: str) -> float:
         dom_low = dom.strip().lower()
@@ -4786,30 +4997,46 @@ class RealtimeConnectionMonitor:
                 and proc_name
                 and low_proc not in _INTERNAL_PROXY_PROCESSES
                 and rport not in (53, 123, 137, 138, 1900, 5353, 5355)
-                and not (t_proto == "udp" and rport == 443)
-                and (t_proto == "udp" or rport not in _WEB_PORTS)
             ):
                 chains = c.get("chains") or []
                 via_direct = (not chains) or any(str(ch).lower() == "direct" for ch in chains)
                 if via_direct:
-                    rec = stalled_direct_procs.setdefault(
-                        proc_name,
-                        {"stalled": 0, "healthy": 0, "stalled_16kb": 0, "stalled_udp": 0, "stalled_active_udp": 0},
+                    is_non_quic_or_non_web = (not (t_proto == "udp" and rport == 443)) and (
+                        t_proto == "udp" or rport not in _WEB_PORTS
                     )
-                    if is_16kb_stall:
-                        rec["stalled"] += 1
-                        rec["stalled_16kb"] += 1
-                    elif upload_b > 0 and download_b == 0 and (
-                        (age_sec is None or age_sec >= 5.0)
-                        or (t_proto == "udp" and upload_b >= 400 and (age_sec is None or age_sec >= 4.0))
-                    ):
-                        rec["stalled"] += 1
-                        if t_proto == "udp":
-                            rec["stalled_udp"] += 1
-                            if upload_b >= 400:
-                                rec["stalled_active_udp"] += 1
-                    elif upload_b > 0 and download_b > 0:
-                        rec["healthy"] += 1
+                    if is_healthy or is_non_quic_or_non_web:
+                        rec = stalled_direct_procs.setdefault(
+                            proc_name,
+                            {
+                                "stalled": 0,
+                                "healthy": 0,
+                                "healthy_udp": 0,
+                                "healthy_tcp": 0,
+                                "stalled_16kb": 0,
+                                "stalled_udp": 0,
+                                "stalled_active_udp": 0,
+                            },
+                        )
+                        if is_healthy:
+                            if t_proto == "udp" and rport != 443:
+                                rec["healthy_udp"] += 1
+                            elif t_proto == "tcp" and rport not in _WEB_PORTS:
+                                rec["healthy_tcp"] += 1
+                        if is_non_quic_or_non_web:
+                            if is_16kb_stall:
+                                rec["stalled"] += 1
+                                rec["stalled_16kb"] += 1
+                            elif upload_b > 0 and download_b == 0 and (
+                                (age_sec is None or age_sec >= 5.0)
+                                or (t_proto == "udp" and upload_b >= 400 and (age_sec is None or age_sec >= 4.0))
+                            ):
+                                rec["stalled"] += 1
+                                if t_proto == "udp":
+                                    rec["stalled_udp"] += 1
+                                    if upload_b >= 400:
+                                        rec["stalled_active_udp"] += 1
+                            elif upload_b > 0 and download_b > 0:
+                                rec["healthy"] += 1
 
             clash_flows.append(
                 {
@@ -5118,6 +5345,228 @@ class RealtimeConnectionMonitor:
             self._last_scan = (time.monotonic(), resolved_key, [dict(r) for r in rows_out])
         return rows_out
 
+    def process_packet_d_snapshot(
+        self,
+        clash_conns: Sequence[dict[str, Any]],
+        *,
+        storage: Storage | None = None,
+        backend: Any | None = None,
+        clash_client: ClashApiClient | None = None,
+        net_key: str | None = None,
+        bypass_domains: Sequence[str] | None = None,
+        direct_processes: Sequence[str] | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Packet D: detect unknown direct TCP:443 hangs/resets/16KB stalls and apply instant speculative DPI bypass."""
+        ts = float(self._clock_fn() if now is None else now)
+        from netdoctor.core.bundles import KERNEL_ANTICHEAT_PROCESSES_LOW
+
+        direct_low: set[str] = set(KERNEL_ANTICHEAT_PROCESSES_LOW)
+        for p in direct_processes or ():
+            clean_p = Path(str(p or "").strip().replace("\\", "/")).name.lower()
+            if clean_p:
+                direct_low.add(clean_p)
+        if storage is not None:
+            try:
+                for app_row in storage.get_direct_apps():
+                    bn = Path(str(app_row.get("exe_path") or "").strip().replace("\\", "/")).name.lower()
+                    if bn:
+                        direct_low.add(bn)
+            except Exception:
+                pass
+
+        bypass_low = [str(d or "").strip().lower().lstrip(".") for d in (bypass_domains or ()) if str(d or "").strip()]
+        decided_doms: set[str] = set()
+        eff_nk = net_key or ""
+        if storage is not None:
+            if not eff_nk and backend is not None and hasattr(backend, "_resolve_network_info"):
+                try:
+                    eff_nk, _, _, _ = backend._resolve_network_info(storage)
+                except Exception:
+                    eff_nk = ""
+            if eff_nk:
+                try:
+                    for dec in storage.get_decisions(eff_nk, active_only=True):
+                        if dec.domain:
+                            decided_doms.add(dec.domain.strip().lower().lstrip("."))
+                except Exception:
+                    pass
+
+        def _is_eligible_domain(dom: str, proc: str) -> bool:
+            if not dom or _is_ip_literal(dom):
+                return False
+            if proc in direct_low or proc in _INTERNAL_PROXY_PROCESSES:
+                return False
+            if any(dom == bd or dom.endswith("." + bd) for bd in bypass_low):
+                return False
+            if any(dom == dd or dom.endswith("." + dd) for dd in decided_doms):
+                return False
+            return True
+
+        current_ids: set[str] = set()
+        triggered_by_dom: dict[str, tuple[str, list[str]]] = {}  # dom -> (trigger, [conn_ids])
+        dom_stalled_ids: dict[str, list[str]] = {}
+        new_flows: dict[str, dict[str, Any]] = {}
+
+        with self._lock:
+            prev_flows = dict(self._packet_d_flows)
+            for conn in clash_conns:
+                if not isinstance(conn, dict) or not conn.get("id"):
+                    continue
+                cid = str(conn["id"])
+                chains_low = [str(ch).strip().lower() for ch in (conn.get("chains") or [])]
+                if chains_low and ("direct" not in chains_low or "vpn-select" in chains_low):
+                    continue
+                meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                net_proto = str(meta.get("network") or "tcp").strip().lower()
+                dest_port = str(meta.get("destinationPort") or "").strip()
+                if net_proto != "tcp" or dest_port != "443":
+                    continue
+                dom = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().rstrip(".")
+                raw_proc = str(meta.get("process") or meta.get("processPath") or "").strip()
+                proc_low = Path(raw_proc.replace("\\", "/")).name.lower() if raw_proc else ""
+                if not _is_eligible_domain(dom, proc_low):
+                    continue
+                current_ids.add(cid)
+                try:
+                    up_b = int(conn.get("upload") or 0)
+                except (TypeError, ValueError):
+                    up_b = 0
+                try:
+                    dn_b = int(conn.get("download") or 0)
+                except (TypeError, ValueError):
+                    dn_b = 0
+
+                prev = prev_flows.get(cid)
+                if prev is None:
+                    flow = {
+                        "domain": dom,
+                        "process": proc_low,
+                        "upload": up_b,
+                        "download": dn_b,
+                        "first_seen": ts,
+                        "last_dl_change_ts": ts,
+                        "last_seen": ts,
+                    }
+                else:
+                    dl_changed = dn_b != int(prev.get("download", 0))
+                    flow = {
+                        "domain": dom,
+                        "process": proc_low,
+                        "upload": up_b,
+                        "download": dn_b,
+                        "first_seen": float(prev.get("first_seen", ts)),
+                        "last_dl_change_ts": ts if dl_changed else float(prev.get("last_dl_change_ts", ts)),
+                        "last_seen": ts,
+                    }
+                new_flows[cid] = flow
+
+                age_sec = ts - flow["first_seen"]
+                dl_frozen_sec = ts - flow["last_dl_change_ts"]
+                if up_b > 0 and dn_b == 0 and age_sec >= 2.0:
+                    dom_stalled_ids.setdefault(dom, []).append(cid)
+                    triggered_by_dom.setdefault(dom, ("tls_hang", []))[1].append(cid)
+                elif 1024 <= dn_b <= 32768 and up_b > 0:
+                    if dl_frozen_sec >= 2.5:
+                        dom_stalled_ids.setdefault(dom, []).append(cid)
+                        triggered_by_dom.setdefault(dom, ("16kb_stall", []))[1].append(cid)
+                    else:
+                        dom_stalled_ids.setdefault(dom, []).append(cid)
+
+            # Detect closed/disappeared direct TCP:443 flows with download == 0 (instant_rst)
+            for cid, prev in prev_flows.items():
+                if cid in current_ids:
+                    continue
+                dom = str(prev.get("domain") or "")
+                proc_low = str(prev.get("process") or "")
+                if not _is_eligible_domain(dom, proc_low):
+                    continue
+                prev_dn = int(prev.get("download", 0))
+                prev_up = int(prev.get("upload", 0))
+                if prev_dn == 0 and (prev_up > 0 or (ts - float(prev.get("first_seen", ts))) <= 3.0):
+                    triggered_by_dom.setdefault(dom, ("instant_rst", []))
+
+            # Multi-socket parallel/repeated 16KB stall detection (e.g. audiotwinapp.com >= 2 sockets)
+            for dom, stalled_cids in dom_stalled_ids.items():
+                hist = [t for t in self._packet_d_stalled_history.get(dom, []) if (ts - t) <= 15.0]
+                if len(stalled_cids) >= 2:
+                    hist.append(ts)
+                    triggered_by_dom.setdefault(dom, ("16kb_stall", []))[1].extend(
+                        c for c in stalled_cids if c not in triggered_by_dom[dom][1]
+                    )
+                elif dom in triggered_by_dom:
+                    hist.append(ts)
+                    if len(hist) >= 2 and triggered_by_dom[dom][0] != "tls_hang":
+                        triggered_by_dom[dom] = ("16kb_stall", triggered_by_dom[dom][1])
+                self._packet_d_stalled_history[dom] = hist[-8:]
+
+            self._packet_d_flows = new_flows
+
+            actions_to_run: list[tuple[str, str, list[str]]] = []
+            for dom, (trigger, cids) in triggered_by_dom.items():
+                if ts < float(self._packet_d_cooldown_until.get(dom, 0.0)):
+                    continue
+                self._packet_d_cooldown_until[dom] = ts + float(self._packet_d_cooldown_sec)
+                unique_cids = list(dict.fromkeys(cids))
+                actions_to_run.append((dom, trigger, unique_cids))
+
+        results: list[dict[str, Any]] = []
+        eff_client = clash_client or (getattr(backend, "clash_api", None) if backend is not None else None)
+        for dom, trigger, cids in actions_to_run:
+            preset_id = "tls_syndata_multisplit_seqovl"
+            if backend is not None and hasattr(backend, "select_speculative_dpi_preset"):
+                try:
+                    preset_id = str(backend.select_speculative_dpi_preset(storage=storage, net_key=eff_nk or None) or preset_id)
+                except Exception:
+                    pass
+            hot_ok = False
+            if backend is not None and hasattr(backend, "apply_dpi_route_hot_reload"):
+                try:
+                    hr = backend.apply_dpi_route_hot_reload(
+                        dom,
+                        preset_id,
+                        layer="dpi",
+                        storage=storage,
+                        net_key=eff_nk or None,
+                        save=False,
+                    )
+                    hot_ok = bool(isinstance(hr, dict) and hr.get("ok", True))
+                except Exception:
+                    hot_ok = False
+            closed_cnt = 0
+            if cids and eff_client is not None and hasattr(eff_client, "close_connections_by_ids_sync"):
+                try:
+                    closed_cnt = int(eff_client.close_connections_by_ids_sync(cids))
+                except Exception:
+                    closed_cnt = 0
+            with self._lock:
+                self._packet_d_verify_queue.append((dom, trigger, preset_id))
+            if backend is not None and hasattr(backend, "schedule_packet_d_verification"):
+                try:
+                    backend.schedule_packet_d_verification(dom, trigger, preset_id)
+                except Exception:
+                    pass
+            logging.getLogger(__name__).info(
+                "[PacketD] domain=%s trigger=%s preset=%s closed_ids=%s hot_reload=%s",
+                dom,
+                trigger,
+                preset_id,
+                cids,
+                hot_ok,
+            )
+            self.record_event(dom, "packet-d", f"Packet D ({trigger}) -> {preset_id}", "dpi", preset_id)
+            results.append(
+                {
+                    "domain": dom,
+                    "trigger": trigger,
+                    "preset_id": preset_id,
+                    "closed_ids": cids,
+                    "closed_count": closed_cnt,
+                    "hot_reloaded": hot_ok,
+                }
+            )
+        return results
+
     def record_event(self, domain: str, process: str, action: str, layer: str, strategy_id: str | None) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         with self._lock:
@@ -5376,6 +5825,39 @@ class RealtimeConnectionMonitor:
             bundle_alerts: list[tuple[str, str, bool, bool]] = []
             prot_low = {p.lower() for p in guard["processes"]} if guard["enabled"] else set()
             vpn_low = {p.lower() for p in vpn_procs}
+            from netdoctor.core.bundles import KERNEL_ANTICHEAT_PROCESSES_LOW, load_bundles as _load_b_alerts, match_process_to_bundle as _match_b_alerts
+
+            _direct_mode_low: set[str] = set(KERNEL_ANTICHEAT_PROCESSES_LOW)
+            try:
+                for app_row in storage.get_direct_apps():
+                    bn = Path(str(app_row.get("exe_path") or "").strip().replace("\\", "/")).name.lower()
+                    if bn:
+                        _direct_mode_low.add(bn)
+            except Exception:
+                pass
+            _all_b_alerts = _load_b_alerts(storage=storage)
+            _bm_for_alerts = storage.get_bundle_modes(net_key)
+            for _b in _all_b_alerts:
+                _rec = _bm_for_alerts.get(_b.id) or {}
+                if str(_rec.get("mode") or _b.default_mode or "direct_clean").lower() == "direct_clean" and bool(_rec.get("pinned")):
+                    _direct_mode_low.update(p.lower() for p in _b.processes if p)
+
+            # Packet D reactive intercept on live Clash connections (zero sing-box restart)
+            if clash_client is not None:
+                try:
+                    raw_clash_pktd = (clash_client.get_connections_sync() or {}).get("connections") or []
+                    self.process_packet_d_snapshot(
+                        raw_clash_pktd,
+                        storage=storage,
+                        backend=backend,
+                        clash_client=clash_client,
+                        net_key=net_key,
+                        bypass_domains=set(guard["domains"]) if guard["enabled"] else None,
+                        direct_processes=_direct_mode_low,
+                    )
+                except Exception:
+                    pass
+
             with self._lock:
                 proc_stats = dict(self._last_stalled_direct_procs)
                 optout = set(self._manual_vpn_proc_optout)
@@ -5389,18 +5871,33 @@ class RealtimeConnectionMonitor:
                         or low in prot_low
                         or low in vpn_low
                         or low in optout
+                        or low in _direct_mode_low
                     ):
                         continue
                     is_game_proc = is_game_process(p_name, extra_processes=vpn_procs)
-                    stalled_16kb = int(counts.get("stalled_16kb", 0))
-                    stalled_active_udp = int(counts.get("stalled_active_udp", 0)) if is_game_proc else 0
-                    eff_stalled = (
-                        int(counts.get("stalled", 0))
-                        if is_game_proc
-                        else max(0, int(counts.get("stalled", 0)) - int(counts.get("stalled_udp", 0)))
+                    matched_b_al = _match_b_alerts(p_name, _all_b_alerts)
+                    healthy_udp = int(counts.get("healthy_udp", 0) or 0)
+                    healthy_tcp = int(counts.get("healthy_tcp", 0) or 0)
+                    healthy_any = int(counts.get("healthy", 0) or 0)
+                    stalled_16kb = int(counts.get("stalled_16kb", 0) or 0)
+                    stalled_udp = int(counts.get("stalled_udp", 0) or 0)
+                    total_udp_drop = stalled_udp > 0 and healthy_udp == 0 and healthy_tcp == 0 and healthy_any == 0
+                    stalled_active_udp = (
+                        int(counts.get("stalled_active_udp", 0) or 0)
+                        if (is_game_proc and total_udp_drop)
+                        else 0
                     )
-                    hard_stall = stalled_16kb > 0 or (stalled_active_udp > 0 and is_game_proc)
-                    if counts.get("healthy", 0) > 0 and not hard_stall:
+                    eff_stalled = (
+                        int(counts.get("stalled", 0) or 0)
+                        if (is_game_proc and total_udp_drop)
+                        else max(0, int(counts.get("stalled", 0) or 0) - stalled_udp)
+                    )
+                    # Suppress false Steam/game alerts when live UDP or TCP traffic is healthy.
+                    if matched_b_al is not None and matched_b_al.coupling == "storefront" and (healthy_any > 0 or healthy_tcp > 0 or healthy_udp > 0) and stalled_16kb == 0:
+                        self._proc_stall_strikes.pop(low, None)
+                        continue
+                    hard_stall = stalled_16kb > 0 or (stalled_active_udp > 0 and is_game_proc and total_udp_drop)
+                    if (healthy_any > 0 or healthy_udp > 0 or healthy_tcp > 0) and not hard_stall:
                         self._proc_stall_strikes.pop(low, None)
                     elif eff_stalled >= 1:
                         strikes = self._proc_stall_strikes.get(low, 0) + 1
@@ -5409,7 +5906,7 @@ class RealtimeConnectionMonitor:
                             if low not in self._emitted_bundle_alerts:
                                 self._emitted_bundle_alerts.add(low)
                                 bundle_alerts.append(
-                                    (p_name, low, stalled_16kb > 0, is_game_proc and int(counts.get("stalled_udp", 0)) > 0)
+                                    (p_name, low, stalled_16kb > 0, is_game_proc and total_udp_drop)
                                 )
                         else:
                             self._proc_stall_strikes[low] = strikes
@@ -5745,6 +6242,21 @@ class RealtimeConnectionMonitor:
                                             recovered_direct = True
                                 if not recovered_direct:
                                     fb_source = existing.model_copy(deep=True)
+                                    is_throttle_case = (
+                                        VerdictClass.THROTTLE in report.verdicts
+                                        or "16KB" in reason
+                                    )
+                                    rec_strategy: str | None = None
+                                    if is_throttle_case:
+                                        try:
+                                            v_row = st_local.get_verdict(net_key, dom, Protocol.TLS)
+                                            if v_row is not None:
+                                                for act in v_row.recommended_actions:
+                                                    if act.layer == "dpi" and act.action and act.action != existing.strategy_id and act.action != "strategy_family":
+                                                        rec_strategy = act.action
+                                                        break
+                                        except Exception:
+                                            rec_strategy = None
                                     if not fb_source.fallback_strategies and not has_real_vpn and ordered_tls_ids:
                                         if fb_source.strategy_id in ordered_tls_ids:
                                             idx = ordered_tls_ids.index(fb_source.strategy_id)
@@ -5753,7 +6265,13 @@ class RealtimeConnectionMonitor:
                                             rotated = [sid for sid in ordered_tls_ids if sid != fb_source.strategy_id]
                                         if rotated:
                                             fb_source.fallback_strategies = rotated[:3]
-                                    new_dec = promote_fallback_on_failure(st_local, fb_source, vpn_available=effective_vpn_avail)
+                                    new_dec = promote_fallback_on_failure(
+                                        st_local,
+                                        fb_source,
+                                        vpn_available=effective_vpn_avail,
+                                        recommended_strategy=rec_strategy,
+                                        throttle_mode=is_throttle_case,
+                                    )
                                     action = f"Fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
                             elif (
                                 existing is not None

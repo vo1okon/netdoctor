@@ -87,6 +87,8 @@ def clear_network_fingerprint_cache() -> None:
 
 
 from netdoctor.config_gen import detect_physical_egress_iface
+from netdoctor.paths import hidden_subprocess_kwargs
+
 from netdoctor.models import (
     DnsProbeResult,
     NetworkFingerprint,
@@ -311,7 +313,7 @@ def _arp_mac_for_gateway(gw_ip: str) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=1.5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -356,7 +358,7 @@ def _detect_default_gateway_mac(gw_ip: str | None = None) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=1.5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -1092,6 +1094,7 @@ async def probe_stall(
             return StallProbeResult(
                 result="stall",
                 bytes_read=total_read,
+                throughput_kbps=kbps if total_read > 0 else None,
                 http_status=http_status,
                 geo_block_detected=geo_block,
                 location=location,

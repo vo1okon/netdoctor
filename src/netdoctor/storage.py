@@ -316,6 +316,7 @@ class Storage:
                     CREATE TABLE IF NOT EXISTS subscriptions (
                         id TEXT PRIMARY KEY,
                         url_or_uri TEXT NOT NULL,
+                        name TEXT NOT NULL DEFAULT '',
                         nodes_json TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
                         update_interval_hours REAL,
@@ -558,6 +559,8 @@ class Storage:
                 }
                 with self.conn:
                     if sub_cols_v9:
+                        if "name" not in sub_cols_v9:
+                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN name TEXT NOT NULL DEFAULT ''")
                         if "update_interval_hours" not in sub_cols_v9:
                             self.conn.execute("ALTER TABLE subscriptions ADD COLUMN update_interval_hours REAL")
                         if "last_status" not in sub_cols_v9:
@@ -677,6 +680,8 @@ class Storage:
             }
             if sub_cols:
                 with self.conn:
+                    if "name" not in sub_cols:
+                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN name TEXT NOT NULL DEFAULT ''")
                     if "update_interval_hours" not in sub_cols:
                         self.conn.execute("ALTER TABLE subscriptions ADD COLUMN update_interval_hours REAL")
                     if "last_status" not in sub_cols:
@@ -1044,28 +1049,34 @@ class Storage:
         url_or_uri: str,
         nodes: list[dict[str, Any]],
         *,
+        name: str = "",
         update_interval_hours: float | None = None,
         last_status: str = "ok",
         last_attempt_at: str = "",
         nodes_hash: str = "",
     ) -> None:
+        from netdoctor.vpn import compute_nodes_connection_hash, derive_subscription_name
+
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         attempt_ts = last_attempt_at or now
-        eff_hash = nodes_hash
-        if not eff_hash:
-            from netdoctor.vpn import compute_nodes_connection_hash
-
-            eff_hash = compute_nodes_connection_hash(nodes)
+        eff_hash = nodes_hash or compute_nodes_connection_hash(nodes)
+        explicit_name = str(name or "").strip()
+        fallback_name = derive_subscription_name(url_or_uri, explicit_name)
         with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO subscriptions (
-                    id, url_or_uri, nodes_json, updated_at,
+                    id, url_or_uri, name, nodes_json, updated_at,
                     update_interval_hours, last_status, last_attempt_at, nodes_hash
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url_or_uri = excluded.url_or_uri,
+                    name = CASE
+                        WHEN ? != '' THEN ?
+                        WHEN subscriptions.name != '' THEN subscriptions.name
+                        ELSE excluded.name
+                    END,
                     nodes_json = excluded.nodes_json,
                     updated_at = excluded.updated_at,
                     update_interval_hours = COALESCE(excluded.update_interval_hours, subscriptions.update_interval_hours),
@@ -1076,14 +1087,26 @@ class Storage:
                 (
                     sub_id,
                     url_or_uri,
+                    explicit_name or fallback_name,
                     json.dumps(nodes),
                     now,
                     update_interval_hours,
                     last_status,
                     attempt_ts,
                     eff_hash,
+                    explicit_name,
+                    explicit_name,
                 ),
             )
+
+    def delete_subscription(self, sub_id: str) -> bool:
+        """Delete a stored subscription by id. Returns True if a row was removed."""
+        clean_id = str(sub_id or "").strip()
+        if not clean_id:
+            return False
+        with self._lock, self.conn:
+            cur = self.conn.execute("DELETE FROM subscriptions WHERE id = ?", (clean_id,))
+        return bool(cur.rowcount)
 
     def record_subscription_refresh_attempt(
         self,
@@ -1101,27 +1124,35 @@ class Storage:
             )
 
     def get_subscriptions(self) -> list[dict[str, Any]]:
+        from netdoctor.vpn import derive_subscription_name
+
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT id, url_or_uri, nodes_json, updated_at,
+                SELECT id, url_or_uri, name, nodes_json, updated_at,
                        update_interval_hours, last_status, last_attempt_at, nodes_hash
-                FROM subscriptions ORDER BY id ASC
+                FROM subscriptions ORDER BY updated_at ASC, id ASC
                 """
             ).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "url_or_uri": r["url_or_uri"],
-                "nodes": json.loads(r["nodes_json"]),
-                "updated_at": r["updated_at"],
-                "update_interval_hours": r["update_interval_hours"],
-                "last_status": str(r["last_status"] or ""),
-                "last_attempt_at": str(r["last_attempt_at"] or ""),
-                "nodes_hash": str(r["nodes_hash"] or ""),
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            nodes = json.loads(r["nodes_json"])
+            url_or_uri = str(r["url_or_uri"] or "")
+            out.append(
+                {
+                    "id": r["id"],
+                    "url_or_uri": url_or_uri,
+                    "name": str(r["name"] or "").strip() or derive_subscription_name(url_or_uri),
+                    "nodes": nodes,
+                    "nodes_count": len(nodes),
+                    "updated_at": r["updated_at"],
+                    "update_interval_hours": r["update_interval_hours"],
+                    "last_status": str(r["last_status"] or ""),
+                    "last_attempt_at": str(r["last_attempt_at"] or ""),
+                    "nodes_hash": str(r["nodes_hash"] or ""),
+                }
+            )
+        return out
 
     def clear_vpn_node_health_for_tags(self, tags: list[str] | tuple[str, ...] | set[str]) -> int:
         """Reset health/quarantine state for specific node tags (e.g. after subscription params changed)."""
@@ -1170,19 +1201,34 @@ class Storage:
         return {"enabled": bool(enabled), "interval_hours": hours}
 
     def get_all_subscription_nodes(self) -> list[dict[str, Any]]:
+        from netdoctor.vpn import derive_subscription_name, infer_node_region, node_dedup_key
+
         with self._lock:
-            rows = self.conn.execute("SELECT id, nodes_json FROM subscriptions ORDER BY id ASC").fetchall()
+            rows = self.conn.execute(
+                "SELECT id, url_or_uri, name, nodes_json FROM subscriptions ORDER BY updated_at ASC, id ASC"
+            ).fetchall()
             priorities_map = self.get_vpn_selection_policy()["priorities"]
         all_nodes: list[dict[str, Any]] = []
         seen: set[str] = set()
+        seen_endpoints: set[tuple[Any, ...]] = set()
         for r in rows:
             sub_id = str(r["id"] or "default")
+            sub_url = str(r["url_or_uri"] or "")
+            sub_name = str(r["name"] or "").strip() or derive_subscription_name(sub_url)
             for raw_node in json.loads(r["nodes_json"]):
                 node = dict(raw_node)
+                ep_key = node_dedup_key(node)
+                if ep_key[0] and ep_key[1] > 0:
+                    if ep_key in seen_endpoints:
+                        continue
+                    seen_endpoints.add(ep_key)
                 orig_tag = str(node.get("tag") or "").strip() or "vpn-node"
                 shown_name = str(node.get("display_name") or orig_tag).strip() or orig_tag
                 node["display_name"] = shown_name
                 node_sub_id = str(node.get("subscription_id") or sub_id)
+                node["subscription_id"] = node_sub_id
+                node["sub_url"] = sub_url
+                node["sub_name"] = sub_name
                 if orig_tag in seen:
                     base_tag = f"{node_sub_id}__{orig_tag}"
                     final_tag = base_tag
@@ -1207,8 +1253,6 @@ class Storage:
                     node["priority"] = int(node["priority"])
                 raw_reg = str(node.get("region") or "").strip().lower()
                 if not raw_reg or raw_reg == "other":
-                    from netdoctor.vpn import infer_node_region
-
                     node["region"] = infer_node_region(shown_name, str(node.get("server") or ""))
                 if "enabled" not in node or node.get("enabled") is None:
                     node["enabled"] = True

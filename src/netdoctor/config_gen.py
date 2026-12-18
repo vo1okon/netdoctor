@@ -1962,6 +1962,7 @@ def _collect_singbox_domain_buckets(
     smartdns_domains: list[str] | None = None,
     quic_blocked_domains: list[str] | None = None,
     catalog_map: dict[str, dict[str, Any]] | None = None,
+    bundle_rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute consistent domain buckets for both ruleset payloads and sing-box config."""
     def _is_bypassed(dom: str) -> bool:
@@ -2049,10 +2050,11 @@ def _collect_singbox_domain_buckets(
                 per_dns_override_hosts.update(doms)
 
     cdn_expansions = get_cdn_domain_expansions()
-    non_vpn_decided_domains = {
+    pinned_non_vpn_domains = {
         _norm_domain(d.domain)
         for d in decisions
         if d.status == "active"
+        and getattr(d, "pinned", False)
         and d.protocol != Protocol.QUIC
         and d.layer in ("direct", "dpi")
         and _norm_domain(d.domain)
@@ -2070,7 +2072,7 @@ def _collect_singbox_domain_buckets(
                 clean_cand = _norm_domain(dom_cand)
                 if not clean_cand or _is_bypassed(clean_cand):
                     continue
-                if idx > 0 and clean_cand in non_vpn_decided_domains:
+                if idx > 0 and clean_cand in pinned_non_vpn_domains:
                     continue
                 target_bucket.add(clean_cand)
 
@@ -2144,12 +2146,33 @@ def _collect_singbox_domain_buckets(
         norm_dom = _norm_domain(d.domain)
         if not norm_dom or _is_bypassed(norm_dom):
             continue
-        if (d.protocol == Protocol.QUIC and (d.strategy_id == "quic_fallback_tcp" or d.layer == "vpn")) or d.layer == "dns":
+        if (
+            getattr(d, "status", "active") == "active"
+            and (
+                (d.protocol == Protocol.QUIC and (d.strategy_id == "quic_fallback_tcp" or d.layer in ("dpi", "vpn")))
+                or d.layer in ("dpi", "vpn", "dns")
+            )
+        ):
             for cand in (norm_dom, *get_companion_domains(norm_dom)):
                 clean_c = _norm_domain(cand)
                 if clean_c and not _is_bypassed(clean_c):
                     quic_reject_set.add(clean_c)
-    for qd in [*(quic_blocked_domains or []), *effective_smartdns_hosts, *provider_assigned_hosts]:
+    br_quic = bundle_rules or {}
+    for br_key in ("dpi_auth_domains", "vpn_domains", "tcp_vpn_domains"):
+        for bd in br_quic.get(br_key) or ():
+            norm_bd = _norm_domain(str(bd or ""))
+            if not norm_bd or _is_bypassed(norm_bd):
+                continue
+            for cand in (norm_bd, *get_companion_domains(norm_bd)):
+                clean_c = _norm_domain(cand)
+                if clean_c and not _is_bypassed(clean_c):
+                    quic_reject_set.add(clean_c)
+    for qd in [
+        *get_quic_reject_domains(),
+        *(quic_blocked_domains or []),
+        *effective_smartdns_hosts,
+        *provider_assigned_hosts,
+    ]:
         q_clean = _norm_domain(str(qd or ""))
         if q_clean and not _is_bypassed(q_clean):
             quic_reject_set.add(q_clean)
@@ -2192,6 +2215,7 @@ def build_singbox_rulesets_payload(
         smartdns_domains=smartdns_domains,
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=dns_catalog,
+        bundle_rules=bundle_rules,
     )
     vpn_select_set: set[str] = buckets["vpn_select_set"]
     byedpi_set: set[str] = buckets["byedpi_set"]
@@ -2399,6 +2423,7 @@ def generate_singbox_config(
         smartdns_domains=smartdns_domains,
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=catalog_map,
+        bundle_rules=bundle_rules,
     )
     per_dns_domains: dict[str, list[str]] = buckets["per_dns_domains"]
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]
@@ -3235,7 +3260,28 @@ def generate_singbox_config(
     if bypass_list:
         route_rules.append({"domain_suffix": bypass_list, "outbound": "direct"})
 
-    # 4. Explicit per-app/group VPN & tcp_vpn_udp_direct rules ONLY (0 process rules in 'auto' mode)
+    if use_remote_rulesets:
+        route_rules.append(
+            {
+                "rule_set": ["rs-quic-reject"],
+                "network": "udp",
+                "port": 443,
+                "action": "reject",
+            }
+        )
+    elif quic_reject_domains:
+        route_rules.append(
+            {
+                "domain_suffix": quic_reject_domains,
+                "network": "udp",
+                "port": 443,
+                "action": "reject",
+            }
+        )
+
+    # 4. Explicit per-app/group direct, VPN, & tcp_vpn_udp_direct rules (direct ALWAYS wins over stalled_udp_vpn)
+    from netdoctor.core.bundles import KERNEL_ANTICHEAT_PROCESSES_LOW
+
     def _append_tcp_vpn_udp_direct_rules(match_key: str, match_val: list[str], *, allow_udp_direct: bool) -> None:
         if not match_val:
             return
@@ -3250,11 +3296,57 @@ def generate_singbox_config(
                 r_spec["inbound"] = ["tun-in"]
             route_rules.append(r_spec)
 
+    def _append_stalled_udp_vpn_rules() -> None:
+        if not (has_usable_vpn and bundle_rules):
+            return
+        direct_procs_low = {
+            str(p or "").strip().lower()
+            for p in (bundle_rules.get("direct_processes") or [])
+            if str(p or "").strip()
+        } | KERNEL_ANTICHEAT_PROCESSES_LOW
+        direct_rx_set = {
+            str(rx).strip() for rx in (bundle_rules.get("direct_path_regexes") or []) if str(rx or "").strip()
+        }
+        stalled_udp_procs = [
+            p
+            for p in (bundle_rules.get("stalled_udp_vpn_processes") or [])
+            if str(p or "").strip().lower() not in infra_low
+            and str(p or "").strip().lower() not in direct_procs_low
+            and not is_self_excluded_process(str(p or ""))
+        ]
+        stalled_udp_regexes = [
+            str(rx).strip()
+            for rx in (bundle_rules.get("stalled_udp_vpn_path_regexes") or [])
+            if str(rx or "").strip() and str(rx).strip() not in direct_rx_set
+        ]
+        non_dns_non_quic_udp_ranges = ["1:52", "54:442", "444:65535"]
+        if stalled_udp_procs:
+            r_stalled_udp: dict[str, Any] = {
+                "process_name": stalled_udp_procs,
+                "network": "udp",
+                "port_range": non_dns_non_quic_udp_ranges,
+                "outbound": "vpn-select",
+            }
+            if enable_tun:
+                r_stalled_udp["inbound"] = ["tun-in"]
+            route_rules.append(r_stalled_udp)
+        if stalled_udp_regexes:
+            r_stalled_udp_rx: dict[str, Any] = {
+                "process_path_regex": stalled_udp_regexes,
+                "network": "udp",
+                "port_range": non_dns_non_quic_udp_ranges,
+                "outbound": "vpn-select",
+            }
+            if enable_tun:
+                r_stalled_udp_rx["inbound"] = ["tun-in"]
+            route_rules.append(r_stalled_udp_rx)
+
     if use_remote_rulesets:
         rs_direct_bundle_rule: dict[str, Any] = {"rule_set": ["rs-bundles-direct"], "outbound": "direct"}
         if enable_tun:
             rs_direct_bundle_rule["inbound"] = ["tun-in"]
         route_rules.append(rs_direct_bundle_rule)
+        _append_stalled_udp_vpn_rules()
         rs_vpn_bundle_rule: dict[str, Any] = {"rule_set": ["rs-bundles-vpn"], "outbound": "vpn-select"}
         if enable_tun:
             rs_vpn_bundle_rule["inbound"] = ["tun-in"]
@@ -3284,6 +3376,9 @@ def generate_singbox_config(
             if enable_tun:
                 r_dr["inbound"] = ["tun-in"]
             route_rules.append(r_dr)
+        if bundle_rules.get("direct_domains"):
+            route_rules.append({"domain_suffix": list(bundle_rules["direct_domains"]), "outbound": "direct"})
+        _append_stalled_udp_vpn_rules()
         if bundle_rules.get("vpn_processes"):
             filtered_bp = [
                 p for p in bundle_rules["vpn_processes"]
@@ -3359,14 +3454,6 @@ def generate_singbox_config(
                     "download_detour": "direct",
                 }
             )
-        route_rules.append(
-            {
-                "rule_set": ["rs-quic-reject"],
-                "network": "udp",
-                "port": 443,
-                "action": "reject",
-            }
-        )
         route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
         if has_usable_vpn:
             route_rules.append({"inbound": ["vpn-probe-in"], "outbound": "vpn-select"})
@@ -3377,15 +3464,6 @@ def generate_singbox_config(
         if enable_byedpi:
             route_rules.append({"rule_set": ["rs-byedpi"], "outbound": "byedpi-out"})
     else:
-        if quic_reject_domains:
-            route_rules.append(
-                {
-                    "domain_suffix": quic_reject_domains,
-                    "network": "udp",
-                    "port": 443,
-                    "action": "reject",
-                }
-            )
         if vpn_select_domains:
             route_rules.append({"domain_suffix": vpn_select_domains, "outbound": "vpn-select"})
         if str(telegram_mode or "mtproto").strip().lower() == "transparent" and (

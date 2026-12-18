@@ -3,9 +3,26 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
+
+
+def hidden_subprocess_kwargs(*, new_process_group: bool = False) -> dict[str, Any]:
+    """Return Windows subprocess kwargs that suppress console/conhost popup windows."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if new_process_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    kwargs: dict[str, Any] = {"creationflags": flags}
+    if sys.platform == "win32":
+        si_cls = getattr(subprocess, "STARTUPINFO", None)
+        if si_cls is not None:
+            si = si_cls()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+            si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+            kwargs["startupinfo"] = si
+    return kwargs
 
 
 class AppPaths(NamedTuple):

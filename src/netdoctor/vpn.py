@@ -8,9 +8,13 @@ from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
+import os
+import platform
 import re
 import socket
+import time
 import urllib.parse
+import uuid
 import zlib
 from typing import Any
 
@@ -20,10 +24,16 @@ import yaml
 from netdoctor.models import VpnNode
 
 _SUBSCRIPTION_USER_AGENTS: tuple[str, ...] = (
-    "sing-box/1.14.4",
-    "Happ/1.5.0",
+    "v2rayN/7.0",
+    "Happ/3.0",
+    "ClashMeta",
     "v2rayNG/1.9.0",
-    "ClashMeta/1.19.0",
+    "sing-box/1.14.4",
+)
+
+_HAPP_ENCRYPTED_LINK_ERROR = (
+    "Зашифрованные ссылки happ:// расшифровываются только внутри приложения Happ. "
+    "Используйте обычную https://-ссылку подписки."
 )
 
 _REGION_FLAGS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -38,11 +48,17 @@ _AUTO_SELECT_NODE_RE = re.compile(
     re.IGNORECASE,
 )
 _INFO_BANNER_TAG_RE = re.compile(
-    r"(?:^|\s)(?:истекает|осталось|трафик|подписка|поддержка|канал|обновите|expire[sd]?|remaining|traffic|support|renew)\s*[:：]",
+    r"(?:^|[\s|•·])(?:"
+    r"(?:дата|истекает|осталось|трафик|подписк[аиу]?|поддержк[аи]?|канал|обновит[еь]|продлит[еь]|тариф|баланс|лимит|инфо)"
+    r"|(?:\bexpire[sd]?\b|\bremaining\b|\btraffic\b|\bsupport\b|\brenew\b|\binfo\b|\bsubscription\b|\bchannel\b|\btelegram\b)"
+    r"|\btg\s*:|(?:^|\s)@[a-z0-9_]{3,}|t\.me/"
+    r")",
     re.IGNORECASE,
 )
+_DUMMY_HOSTNAMES: frozenset[str] = frozenset({"example.com", "example.org", "example.net", "none", "null", "fake"})
 _PLACEHOLDER_MARKERS: tuple[str, ...] = ("↙", "↘", "⬇", "↓", "⬆", "===", "───", "———")
 _PLACEHOLDER_SERVER_SUFFIXES: tuple[str, ...] = (".invalid", ".local", ".localhost", ".internal", ".obed", ".lan", ".home", ".arpa")
+_ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 _NON_ROUTABLE_IP_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("0.0.0.0/8"),
@@ -60,13 +76,79 @@ _YOUTUBE_GL_RE = re.compile(r'"INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})"')
 
 
 def is_geo_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
-    """Return True if cached Google GeoIP marks a node as RU."""
+    """Return True if cached Google GeoIP or egress probe marks a node as RU."""
     if not isinstance(health_rec, dict):
         return False
     if health_rec.get("geo_ru_tainted"):
         return True
-    eff = str(health_rec.get("effective_geo") or health_rec.get("egress_country") or "").strip().upper()
+    eff = str(
+        health_rec.get("effective_geo")
+        or health_rec.get("egress_country")
+        or health_rec.get("country")
+        or ""
+    ).strip().upper()
     return eff == "RU"
+
+
+async def probe_e2e_http_via_proxy(
+    proxy_url: str,
+    *,
+    url: str = "https://www.gstatic.com/generate_204",
+    fallback_url: str = "https://cp.cloudflare.com/generate_204",
+    timeout: float = 3.0,
+) -> tuple[bool, float | None, str]:
+    """Measure real end-to-end HTTPS response latency through an active local proxy (Google/Gemini 204 + CF fallback)."""
+    if not proxy_url:
+        return False, None, "no_proxy"
+    targets = [url]
+    if fallback_url and fallback_url != url:
+        targets.append(fallback_url)
+    last_err = "e2e_failed"
+    for target in targets:
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(
+                proxy=proxy_url,
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                resp = await client.get(target, headers={"User-Agent": "netdoctor-probe/1.0"})
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if 200 <= resp.status_code < 400:
+                return True, elapsed_ms, "ok"
+            last_err = f"http_{resp.status_code}"
+        except httpx.TimeoutException:
+            last_err = "timeout"
+        except Exception as exc:
+            last_err = str(exc).strip()[:120] or type(exc).__name__
+    return False, None, last_err
+
+
+async def probe_egress_country_via_proxy(proxy_url: str, *, timeout: float = 3.5) -> str | None:
+    """Detect real exit IP country code via Cloudflare trace, falling back to Google GeoIP."""
+    if not proxy_url:
+        return None
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            resp = await client.get(
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                headers={"User-Agent": "netdoctor-probe/1.0"},
+            )
+        if 200 <= resp.status_code < 400:
+            for line in resp.text.splitlines():
+                if line.startswith("loc="):
+                    code = line[4:].strip().upper()
+                    if len(code) == 2 and code.isalpha():
+                        return code
+    except Exception:
+        pass
+    return await probe_google_geo_via_proxy(proxy_url, timeout=timeout)
 
 
 async def probe_google_geo_via_proxy(proxy_url: str, timeout: float = 4.0) -> str | None:
@@ -120,6 +202,7 @@ def is_placeholder_node(node: VpnNode | dict[str, Any]) -> bool:
     if isinstance(node, VpnNode):
         protocol = str(node.protocol or "").strip().lower()
         server = str(node.server or "").strip()
+        raw_port = node.server_port
         tag = str(node.tag or "").strip()
         display_name = str(node.display_name or "").strip()
         raw_outbound = node.raw_outbound if isinstance(node.raw_outbound, dict) else {}
@@ -127,19 +210,32 @@ def is_placeholder_node(node: VpnNode | dict[str, Any]) -> bool:
         protocol = str(node.get("protocol") or "").strip().lower()
         raw_outbound = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
         server = str(node.get("server") or raw_outbound.get("server") or "").strip()
+        raw_port = node.get("server_port") if node.get("server_port") is not None else raw_outbound.get("server_port")
         tag = str(node.get("tag") or "").strip()
         display_name = str(node.get("display_name") or "").strip()
     else:
         return True
 
+    node_uuid = str(raw_outbound.get("uuid") or raw_outbound.get("id") or "").strip().lower()
+    if node_uuid == _ZERO_UUID:
+        return True
+
     if protocol == "tailscale" and server.lower() == "tailscale":
         return False
+
+    if raw_port is not None:
+        try:
+            port_val = int(raw_port)
+        except (TypeError, ValueError):
+            return True
+        if port_val <= 0 or port_val > 65535:
+            return True
 
     if not server:
         return True
 
     low_srv = server.lower().strip("[]").rstrip(".")
-    if low_srv == "localhost" or low_srv.endswith(_PLACEHOLDER_SERVER_SUFFIXES):
+    if low_srv in _DUMMY_HOSTNAMES or low_srv.endswith(_PLACEHOLDER_SERVER_SUFFIXES):
         return True
     try:
         addr = ipaddress.ip_address(low_srv)
@@ -163,6 +259,34 @@ def is_placeholder_node(node: VpnNode | dict[str, Any]) -> bool:
     if label and _INFO_BANNER_TAG_RE.search(label):
         return True
     return False
+
+
+def _extract_placeholder_message(placeholder_nodes: Sequence[VpnNode]) -> str:
+    for node in placeholder_nodes:
+        raw_label = str(node.display_name or node.tag or "").strip()
+        if not raw_label:
+            continue
+        decoded = urllib.parse.unquote(raw_label).strip()
+        if decoded:
+            return decoded
+    return ""
+
+
+def _filter_placeholder_nodes(nodes: Sequence[VpnNode]) -> list[VpnNode]:
+    valid: list[VpnNode] = []
+    placeholders: list[VpnNode] = []
+    for node in nodes:
+        if is_placeholder_node(node):
+            placeholders.append(node)
+        else:
+            valid.append(node)
+    if valid:
+        return valid
+    if placeholders:
+        msg = _extract_placeholder_message(placeholders)
+        if msg:
+            raise ValueError(f"Панель вернула сообщение: {msg}")
+    return []
 
 
 def has_usable_vpn_nodes(nodes: Sequence[VpnNode | dict[str, Any]]) -> bool:
@@ -398,8 +522,12 @@ def _extract_xray_last_config_outbounds(
     last_config_raw: Any,
     base_tag: str,
     default_server: str,
+    *,
+    first_only: bool = False,
+    prefer_base_tag: bool = False,
+    fallback_tag: str = "xray",
 ) -> list[VpnNode]:
-    """Extract valid proxy outbounds from Amnezia's `xray.last_config` JSON."""
+    """Extract valid proxy outbounds from Amnezia's `xray.last_config` or Xray JSON."""
     if not last_config_raw:
         return []
     last_cfg: Any = last_config_raw
@@ -431,10 +559,13 @@ def _extract_xray_last_config_outbounds(
             except (TypeError, ValueError):
                 port = 443
             ob_tag_raw = str(ob.get("tag") or "").strip()
-            if ob_tag_raw and ob_tag_raw not in ("proxy", "direct", "block"):
+            if prefer_base_tag:
+                node_tag = base_tag or ob_tag_raw or fallback_tag
+            elif ob_tag_raw and ob_tag_raw not in ("proxy", "direct", "block", "dns"):
                 node_tag = ob_tag_raw
             else:
-                node_tag = base_tag if not nodes else f"{base_tag}-{idx}"
+                tag_seed = base_tag or fallback_tag
+                node_tag = tag_seed if not nodes else f"{tag_seed}-{idx}"
             ob_copy = dict(ob)
             ob_copy["tag"] = node_tag
             ob_copy["server"] = server
@@ -448,11 +579,13 @@ def _extract_xray_last_config_outbounds(
                     raw_outbound=ob_copy,
                 )
             )
+            if first_only:
+                break
             continue
 
         # Support Xray-core format inside last_config
         proto = str(ob.get("protocol") or "").strip().lower()
-        if proto not in ("vless", "vmess", "trojan", "shadowsocks", "hysteria", "hysteria2"):
+        if proto not in ("vless", "vmess", "trojan", "shadowsocks", "wireguard", "hysteria", "hysteria2"):
             continue
 
         settings = ob.get("settings")
@@ -490,12 +623,47 @@ def _extract_xray_last_config_outbounds(
                 flow = str(user.get("flow") or "").strip()
                 if flow:
                     outbound["flow"] = flow
+                enc = str(user.get("encryption") or "").strip()
+                if enc and enc.lower() != "none":
+                    outbound["encryption"] = enc
             else:
-                outbound["security"] = str(user.get("security") or "auto")
+                outbound["security"] = str(user.get("security") or user.get("encryption") or "auto")
                 try:
                     outbound["alter_id"] = int(user.get("alterId") or 0)
                 except (TypeError, ValueError):
                     outbound["alter_id"] = 0
+        elif proto == "wireguard":
+            priv_key = str(settings.get("secretKey") or settings.get("privateKey") or "").strip()
+            peers = settings.get("peers")
+            first_peer = peers[0] if isinstance(peers, list) and peers and isinstance(peers[0], dict) else {}
+            raw_ep = str(first_peer.get("endpoint") or "").strip()
+            ep_host, ep_port = _parse_host_port(raw_ep, 51820) if raw_ep else ("", 51820)
+            server = str(ep_host or default_server).strip()
+            port = ep_port or 51820
+            if not server or not priv_key:
+                continue
+            raw_addrs = settings.get("address") or ["10.0.0.2/32"]
+            if isinstance(raw_addrs, list):
+                local_addrs = [str(a).strip() for a in raw_addrs if str(a).strip()]
+            else:
+                local_addrs = [a.strip() for a in str(raw_addrs).split(",") if a.strip()]
+            outbound = {
+                "type": "wireguard",
+                "server": server,
+                "server_port": port,
+                "local_address": local_addrs or ["10.0.0.2/32"],
+                "private_key": priv_key,
+                "peer_public_key": str(first_peer.get("publicKey") or ""),
+            }
+            mtu = _parse_int_opt(settings.get("mtu"))
+            if mtu:
+                outbound["mtu"] = mtu
+            psk = str(first_peer.get("preSharedKey") or "").strip()
+            if psk:
+                outbound["pre_shared_key"] = psk
+            reserved = settings.get("reserved")
+            if isinstance(reserved, list) and reserved:
+                outbound["reserved"] = reserved
         elif proto in ("hysteria", "hysteria2"):
             hs = stream.get("hysteriaSettings") if isinstance(stream.get("hysteriaSettings"), dict) else {}
             ts = stream.get("tlsSettings") if isinstance(stream.get("tlsSettings"), dict) else {}
@@ -549,13 +717,21 @@ def _extract_xray_last_config_outbounds(
                 outbound["method"] = str(srv.get("method") or "chacha20-ietf-poly1305")
 
         ob_tag_raw = str(ob.get("tag") or "").strip()
-        if ob_tag_raw and ob_tag_raw not in ("proxy", "direct", "block"):
-            node_tag = f"{base_tag}-{ob_tag_raw}"
+        if prefer_base_tag:
+            node_tag = base_tag or ob_tag_raw or fallback_tag
+        elif base_tag:
+            if ob_tag_raw and ob_tag_raw not in ("proxy", "direct", "block", "dns"):
+                node_tag = f"{base_tag}-{ob_tag_raw}"
+            else:
+                node_tag = base_tag if not nodes else f"{base_tag}-{idx}"
         else:
-            node_tag = base_tag if not nodes else f"{base_tag}-{idx}"
+            if ob_tag_raw and ob_tag_raw not in ("direct", "block", "dns"):
+                node_tag = ob_tag_raw
+            else:
+                node_tag = fallback_tag if not nodes else f"{fallback_tag}-{idx}"
         outbound["tag"] = node_tag
 
-        if out_proto != "hysteria2":
+        if out_proto not in ("hysteria2", "wireguard"):
             # Convert Xray streamSettings -> sing-box tls + transport
             security = str(stream.get("security") or "").strip().lower()
             if security == "reality":
@@ -585,7 +761,7 @@ def _extract_xray_last_config_outbounds(
                 alpn = _parse_alpn(ts.get("alpn"))
                 if alpn:
                     tls_obj["alpn"] = alpn
-                if _is_truthy_flag(ts.get("allowInsecure")):
+                if _is_truthy_flag(ts.get("allowInsecure")) or _is_truthy_flag(ts.get("insecure")):
                     tls_obj["insecure"] = True
                 outbound["tls"] = tls_obj
 
@@ -593,7 +769,7 @@ def _extract_xray_last_config_outbounds(
             if net == "ws":
                 ws = stream.get("wsSettings") if isinstance(stream.get("wsSettings"), dict) else {}
                 headers = ws.get("headers") if isinstance(ws.get("headers"), dict) else {}
-                ws_host = str(headers.get("Host") or headers.get("host") or server)
+                ws_host = str(ws.get("host") or headers.get("Host") or headers.get("host") or server)
                 _apply_v2ray_transport(outbound, "ws", ws_host, str(ws.get("path") or "/"), "")
             elif net == "grpc":
                 gs = stream.get("grpcSettings") if isinstance(stream.get("grpcSettings"), dict) else {}
@@ -619,6 +795,8 @@ def _extract_xray_last_config_outbounds(
                 raw_outbound=outbound,
             )
         )
+        if first_only:
+            break
 
     return nodes
 
@@ -1686,121 +1864,181 @@ def _append_deduped_xray_nodes(
         nodes.append(n)
 
 
+def _strip_leading_comment_lines(text: str) -> str:
+    """Drop leading empty lines and `#`-prefixed metadata lines (e.g. `#profile-title:`)."""
+    lines = text.lstrip("\ufeff").splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        break
+    return "\n".join(lines[idx:]).strip()
+
+
+def _parse_json_subscription(text: str, subscription_id: str) -> list[VpnNode] | None:
+    """Parse Sing-box JSON or Xray/Happ JSON array/object; return None if not valid JSON."""
+    if not text.startswith(("{", "[")):
+        return None
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+
+    nodes: list[VpnNode] = []
+    seen_json_tags: set[str] = set()
+    if isinstance(data, list):
+        for idx, item in enumerate(data):
+            if not isinstance(item, dict):
+                continue
+            # Support native sing-box outbound objects directly inside a JSON array.
+            ob_type = str(item.get("type") or "").strip().lower()
+            if ob_type and ob_type not in ("direct", "block", "dns", "selector", "urltest") and item.get("server"):
+                server = str(item.get("server") or "").strip()
+                port = _parse_int_opt(item.get("server_port")) or 443
+                raw_tag = str(item.get("tag") or item.get("remarks") or f"{ob_type}-{idx}").strip()
+                tag = _dedup_tag(raw_tag, seen_json_tags, idx)
+                ob_copy = dict(item)
+                ob_copy["tag"] = tag
+                nodes.append(
+                    _make_vpn_node(
+                        tag=tag,
+                        protocol=ob_type,
+                        server=server,
+                        server_port=port,
+                        raw_outbound=ob_copy,
+                        subscription_id=subscription_id,
+                    )
+                )
+                continue
+            remarks = str(item.get("remarks") or "").strip()
+            extracted = _extract_xray_last_config_outbounds(
+                item,
+                base_tag=remarks,
+                default_server="",
+                first_only=True,
+                prefer_base_tag=True,
+                fallback_tag=f"xray-{idx}",
+            )
+            _append_deduped_xray_nodes(extracted, nodes, seen_json_tags, subscription_id, idx)
+        return _filter_placeholder_nodes(nodes)
+
+    if isinstance(data, dict):
+        outbounds = data.get("outbounds") or []
+        endpoints = data.get("endpoints") or []
+        for idx, ob in enumerate(outbounds):
+            if not isinstance(ob, dict):
+                continue
+            ob_type = str(ob.get("type") or "")
+            if ob_type in ("direct", "block", "dns", "selector", "urltest", ""):
+                continue
+            server = str(ob.get("server") or "")
+            port = _parse_int_opt(ob.get("server_port")) or 443
+            tag = _dedup_tag(str(ob.get("tag") or f"{ob_type}-{idx}"), seen_json_tags, idx)
+            ob_copy = dict(ob)
+            ob_copy["tag"] = tag
+            nodes.append(
+                _make_vpn_node(
+                    tag=tag,
+                    protocol=ob_type,
+                    server=server,
+                    server_port=port,
+                    raw_outbound=ob_copy,
+                    subscription_id=subscription_id,
+                )
+            )
+        for idx, ep in enumerate(endpoints):
+            if not isinstance(ep, dict):
+                continue
+            ep_type = str(ep.get("type") or "")
+            if ep_type not in ("wireguard", "tailscale"):
+                continue
+            if ep_type == "tailscale":
+                tag = _dedup_tag(str(ep.get("tag") or f"tailscale-ep-{idx}"), seen_json_tags, idx)
+                ep_copy = dict(ep)
+                ep_copy["tag"] = tag
+                nodes.append(
+                    _make_vpn_node(
+                        tag=tag,
+                        protocol="tailscale",
+                        server=str(ep.get("control_url") or "tailscale"),
+                        server_port=443,
+                        raw_outbound=ep_copy,
+                        subscription_id=subscription_id,
+                    )
+                )
+                continue
+            peers = ep.get("peers") or []
+            first_peer = peers[0] if isinstance(peers, list) and peers and isinstance(peers[0], dict) else {}
+            server = str(first_peer.get("address") or ep.get("server") or "")
+            port = _parse_int_opt(first_peer.get("port") or ep.get("server_port")) or 51820
+            tag = _dedup_tag(str(ep.get("tag") or f"wireguard-ep-{idx}"), seen_json_tags, idx)
+            ep_copy = dict(ep)
+            ep_copy["tag"] = tag
+            nodes.append(
+                _make_vpn_node(
+                    tag=tag,
+                    protocol="wireguard",
+                    server=server,
+                    server_port=port,
+                    raw_outbound=ep_copy,
+                    subscription_id=subscription_id,
+                )
+            )
+        if not nodes and isinstance(data.get("outbounds"), list):
+            remarks = str(data.get("remarks") or "").strip()
+            extracted = _extract_xray_last_config_outbounds(
+                data,
+                base_tag=remarks,
+                default_server="",
+                first_only=False,
+                prefer_base_tag=False,
+                fallback_tag="xray",
+            )
+            _append_deduped_xray_nodes(extracted, nodes, seen_json_tags, subscription_id, 0)
+        return _filter_placeholder_nodes(nodes)
+
+    return None
+
+
 def parse_subscription_payload(payload: str, subscription_id: str = "default") -> list[VpnNode]:
     """Parse subscription text (raw URI lines, base64 URI list, WireGuard/AWG .conf, Clash YAML, Amnezia vpn://, Sing-box JSON, or Xray JSON)."""
-    text = payload.lstrip("\ufeff").strip()
+    raw_text = payload.lstrip("\ufeff").strip()
+    if not raw_text:
+        return []
+    if "\n" not in raw_text and "\r" not in raw_text:
+        low_raw = raw_text.lower()
+        if low_raw.startswith("happ://") and not low_raw.startswith("happ://add/"):
+            raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
+
+    text = _strip_leading_comment_lines(raw_text)
     if not text:
         return []
 
     # 1. Check if it's Sing-box JSON config or Xray/Happ JSON array/object
-    if text.startswith(("{", "[")):
-        try:
-            data = json.loads(text)
-            nodes: list[VpnNode] = []
-            seen_json_tags: set[str] = set()
-            if isinstance(data, list):
-                for idx, item in enumerate(data):
-                    if not isinstance(item, dict):
-                        continue
-                    remarks = str(item.get("remarks") or item.get("tag") or f"xray-{idx}").strip()
-                    extracted = _extract_xray_last_config_outbounds(
-                        item,
-                        base_tag=remarks,
-                        default_server="",
-                    )
-                    _append_deduped_xray_nodes(extracted, nodes, seen_json_tags, subscription_id, idx)
-                return [n for n in nodes if not is_placeholder_node(n)]
-            if isinstance(data, dict):
-                outbounds = data.get("outbounds") or []
-                endpoints = data.get("endpoints") or []
-                for idx, ob in enumerate(outbounds):
-                    if not isinstance(ob, dict):
-                        continue
-                    ob_type = str(ob.get("type") or "")
-                    if ob_type in ("direct", "block", "dns", "selector", "urltest", ""):
-                        continue
-                    server = str(ob.get("server") or "")
-                    port = _parse_int_opt(ob.get("server_port")) or 443
-                    tag = _dedup_tag(str(ob.get("tag") or f"{ob_type}-{idx}"), seen_json_tags, idx)
-                    ob_copy = dict(ob)
-                    ob_copy["tag"] = tag
-                    nodes.append(
-                        _make_vpn_node(
-                            tag=tag,
-                            protocol=ob_type,
-                            server=server,
-                            server_port=port,
-                            raw_outbound=ob_copy,
-                            subscription_id=subscription_id,
-                        )
-                    )
-                for idx, ep in enumerate(endpoints):
-                    if not isinstance(ep, dict):
-                        continue
-                    ep_type = str(ep.get("type") or "")
-                    if ep_type not in ("wireguard", "tailscale"):
-                        continue
-                    if ep_type == "tailscale":
-                        tag = _dedup_tag(str(ep.get("tag") or f"tailscale-ep-{idx}"), seen_json_tags, idx)
-                        ep_copy = dict(ep)
-                        ep_copy["tag"] = tag
-                        nodes.append(
-                            _make_vpn_node(
-                                tag=tag,
-                                protocol="tailscale",
-                                server=str(ep.get("control_url") or "tailscale"),
-                                server_port=443,
-                                raw_outbound=ep_copy,
-                                subscription_id=subscription_id,
-                            )
-                        )
-                        continue
-                    peers = ep.get("peers") or []
-                    first_peer = peers[0] if isinstance(peers, list) and peers and isinstance(peers[0], dict) else {}
-                    server = str(first_peer.get("address") or ep.get("server") or "")
-                    port = _parse_int_opt(first_peer.get("port") or ep.get("server_port")) or 51820
-                    tag = _dedup_tag(str(ep.get("tag") or f"wireguard-ep-{idx}"), seen_json_tags, idx)
-                    ep_copy = dict(ep)
-                    ep_copy["tag"] = tag
-                    nodes.append(
-                        _make_vpn_node(
-                            tag=tag,
-                            protocol="wireguard",
-                            server=server,
-                            server_port=port,
-                            raw_outbound=ep_copy,
-                            subscription_id=subscription_id,
-                        )
-                    )
-                if not nodes and isinstance(data.get("outbounds"), list):
-                    remarks = str(data.get("remarks") or data.get("tag") or "xray").strip()
-                    extracted = _extract_xray_last_config_outbounds(
-                        data,
-                        base_tag=remarks,
-                        default_server="",
-                    )
-                    _append_deduped_xray_nodes(extracted, nodes, seen_json_tags, subscription_id, 0)
-                return [n for n in nodes if not is_placeholder_node(n)]
-        except Exception:
-            pass
+    json_nodes = _parse_json_subscription(text, subscription_id)
+    if json_nodes is not None:
+        return json_nodes
 
     # 1b. Raw WireGuard / AmneziaWG INI configuration
     low_text = text.lower()
     if "[interface]" in low_text and "[peer]" in low_text:
         wg_nodes = _parse_wireguard_conf(text, subscription_id=subscription_id)
         if wg_nodes:
-            return [n for n in wg_nodes if not is_placeholder_node(n)]
+            return _filter_placeholder_nodes(wg_nodes)
 
     # 1c. Clash / Mihomo YAML subscription
     if "proxies:" in low_text:
+        yaml_nodes: list[VpnNode] = []
         try:
             yaml_data = yaml.safe_load(text)
             if isinstance(yaml_data, dict) and isinstance(yaml_data.get("proxies"), list):
                 yaml_nodes = _parse_clash_yaml_proxies(yaml_data, subscription_id=subscription_id)
-                if yaml_nodes:
-                    return [n for n in yaml_nodes if not is_placeholder_node(n)]
         except Exception:
-            pass
+            yaml_nodes = []
+        if yaml_nodes:
+            return _filter_placeholder_nodes(yaml_nodes)
 
     # 2. If not starting with a known scheme, try base64 decoding (Happ / V2Ray subscription format)
     known_prefixes = (
@@ -1830,13 +2068,18 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
     if not any(text.lower().startswith(p) for p in known_prefixes):
         try:
             decoded = base64.b64decode(_pad_b64(text)).decode("utf-8", errors="replace").lstrip("\ufeff")
-            if any(p in decoded.lower() for p in known_prefixes):
-                text = decoded
+            decoded_body = _strip_leading_comment_lines(decoded)
+            decoded_json_nodes = _parse_json_subscription(decoded_body, subscription_id)
+            if decoded_json_nodes is not None:
+                return decoded_json_nodes
+            if any(p in decoded_body.lower() for p in known_prefixes):
+                text = decoded_body
         except Exception:
             pass
 
     # 3. Parse line by line (isolate malformed URIs so one broken line never drops a subscription)
     nodes = []
+    placeholders: list[VpnNode] = []
     seen_tags: set[str] = set()
     for idx, line in enumerate(text.splitlines()):
         line = line.strip()
@@ -1852,11 +2095,16 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
             continue
         for n in decoded_nodes:
             if is_placeholder_node(n):
+                placeholders.append(n)
                 continue
             n.subscription_id = subscription_id
             n.tag = _dedup_tag(n.tag, seen_tags, idx)
             n.raw_outbound["tag"] = n.tag
             nodes.append(n)
+    if not nodes and placeholders:
+        msg = _extract_placeholder_message(placeholders)
+        if msg:
+            raise ValueError(f"Панель вернула сообщение: {msg}")
     return nodes
 
 
@@ -1868,12 +2116,18 @@ def _unwrap_subscription_deeplink(raw_input: str) -> str:
             inner = val[len(prefix) :].strip()
             if inner.lower().startswith(("http%3a", "https%3a")):
                 inner = urllib.parse.unquote(inner)
+            if inner.lower().startswith("happ://"):
+                raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
             return inner
+    if low.startswith("happ://"):
+        raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
     if low.startswith("sing-box://import-remote-profile"):
         parsed = urllib.parse.urlsplit(val)
         qs = urllib.parse.parse_qs(parsed.query)
         target_url = qs.get("url", [""])[0].strip()
         if target_url:
+            if target_url.lower().startswith("happ://"):
+                raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
             return target_url
     return val
 
@@ -1980,6 +2234,112 @@ def compute_nodes_connection_hash(nodes: Sequence[VpnNode | dict[str, Any]]) -> 
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def derive_subscription_id(url_or_uri: str, existing_subs: Sequence[dict[str, Any]] | None = None) -> str:
+    """Return existing sub_id if URL/URI is already saved (unwrapping deeplinks), else a stable unique sub_<hash> ID."""
+    raw = str(url_or_uri or "").strip()
+    norm = _unwrap_subscription_deeplink(raw)
+    for s in existing_subs or ():
+        existing_raw = str(s.get("url_or_uri") or "").strip()
+        if (existing_raw == raw or _unwrap_subscription_deeplink(existing_raw) == norm) and str(s.get("id") or "").strip():
+            return str(s["id"]).strip()
+    return f"sub_{hashlib.sha1(norm.encode('utf-8')).hexdigest()[:10]}"
+
+
+def derive_subscription_name(url_or_uri: str, explicit_name: str = "") -> str:
+    """Derive a concise human-readable alias for a subscription URL or inline URI."""
+    clean_name = str(explicit_name or "").strip()
+    if clean_name:
+        return clean_name[:40]
+    unwrapped = _unwrap_subscription_deeplink(str(url_or_uri or "").strip())
+    low = unwrapped.lower()
+    if low.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(unwrapped)
+        return (parsed.hostname or "subscription")[:40]
+    if "://" in unwrapped:
+        parsed = urllib.parse.urlsplit(unwrapped)
+        frag = urllib.parse.unquote(parsed.fragment or "").strip()
+        if frag:
+            return frag[:40]
+        if parsed.hostname:
+            return f"{parsed.scheme}:{parsed.hostname}"[:40]
+    return "manual"
+
+
+def node_dedup_key(node: VpnNode | dict[str, Any]) -> tuple[Any, ...]:
+    """Return canonical tuple for deduplication without collapsing distinct nodes on the same relay server:port."""
+    if isinstance(node, VpnNode):
+        raw_ob = node.raw_outbound if isinstance(node.raw_outbound, dict) else {}
+        server = str(node.server or raw_ob.get("server") or "").strip().lower()
+        raw_port = node.server_port
+        proto = str(node.protocol or "").strip().lower()
+        disp = str(node.display_name or node.tag or "").strip().lower()
+        node_transport = str(node.transport or "").strip().lower()
+    else:
+        raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
+        server = str(node.get("server") or raw_ob.get("server") or "").strip().lower()
+        raw_port = node.get("server_port") if node.get("server_port") is not None else raw_ob.get("server_port")
+        proto = str(node.get("protocol") or "").strip().lower()
+        disp = str(node.get("display_name") or node.get("tag") or "").strip().lower()
+        node_transport = str(node.get("transport") or "").strip().lower()
+    try:
+        port = int(raw_port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    cred = str(
+        raw_ob.get("uuid")
+        or raw_ob.get("id")
+        or raw_ob.get("password")
+        or raw_ob.get("private_key")
+        or raw_ob.get("auth")
+        or ""
+    ).strip().lower()
+    if not cred:
+        user = str(raw_ob.get("username") or "").strip().lower()
+        pwd = str(raw_ob.get("password") or "").strip().lower()
+        cred = f"{user}:{pwd}" if (user or pwd) else proto
+    tls_obj = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
+    sni = str(tls_obj.get("server_name") or "").strip().lower()
+    reality_obj = tls_obj.get("reality") if isinstance(tls_obj.get("reality"), dict) else {}
+    if reality_obj.get("enabled"):
+        security_key = f"reality:{str(reality_obj.get('public_key') or '').strip()}:{str(reality_obj.get('short_id') or '').strip().lower()}"
+    elif tls_obj.get("enabled"):
+        security_key = "tls"
+    else:
+        security_key = "none"
+    tr_obj = raw_ob.get("transport") if isinstance(raw_ob.get("transport"), dict) else {}
+    tr_type = str(tr_obj.get("type") or node_transport or "").strip().lower()
+    path_or_svc = str(tr_obj.get("path") or tr_obj.get("service_name") or tr_obj.get("host") or "").strip().lower()
+    flow = str(raw_ob.get("flow") or "").strip().lower()
+    return (server, port, proto, cred, sni, path_or_svc, flow, tr_type, security_key, disp)
+
+
+def _get_device_hwid() -> str:
+    env_hwid = os.environ.get("NETDOCTOR_HWID", "").strip()
+    if env_hwid:
+        return env_hwid
+    seed = ""
+    try:
+        import winreg  # type: ignore[import-not-found]
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+            val, _ = winreg.QueryValueEx(key, "MachineGuid")
+            seed = str(val or "").strip()
+    except Exception:
+        seed = ""
+    if not seed:
+        seed = f"{uuid.getnode()}:{platform.node()}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+
+
+def _subscription_request_headers(user_agent: str) -> dict[str, str]:
+    return {
+        "User-Agent": user_agent,
+        "x-hwid": _get_device_hwid(),
+        "x-device-os": "Windows",
+        "x-ver-os": platform.version() or "10.0",
+        "x-device-model": "PC",
+    }
+
+
 async def _fetch_via_client(
     url_or_uri: str,
     *,
@@ -2003,13 +2363,17 @@ async def _fetch_via_client(
         client_kw["proxy"] = proxy_url
 
     last_resp: httpx.Response | None = None
+    last_parse_error: ValueError | None = None
     saw_html_or_empty = False
+    best_nodes: list[VpnNode] = []
+    best_interval: float | None = None
+    prev_body_hash: str | None = None
     async with httpx.AsyncClient(**client_kw) as client:
         client_ref.append(client)
         for user_agent in _SUBSCRIPTION_USER_AGENTS:
             resp = await client.get(
                 url_or_uri,
-                headers={"User-Agent": user_agent},
+                headers=_subscription_request_headers(user_agent),
             )
             last_resp = resp
             if resp.is_success:
@@ -2017,11 +2381,37 @@ async def _fetch_via_client(
                 if not body.strip():
                     saw_html_or_empty = True
                     continue
-                nodes = parse_subscription_payload(body, subscription_id=subscription_id)
+                body_hash = hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()
+                if prev_body_hash is not None and body_hash == prev_body_hash and best_nodes:
+                    # Static endpoint ignores User-Agent; stop early instead of redundant fetches.
+                    break
+                prev_body_hash = body_hash
+                try:
+                    nodes = parse_subscription_payload(body, subscription_id=subscription_id)
+                except ValueError as exc:
+                    last_parse_error = exc
+                    continue
                 if nodes:
-                    return nodes, _parse_profile_update_interval(resp.headers)
+                    if len(nodes) > len(best_nodes):
+                        best_nodes = nodes
+                        best_interval = _parse_profile_update_interval(resp.headers)
+                    is_sb_dict = False
+                    stripped_body = body.lstrip("\ufeff").strip()
+                    if stripped_body.startswith("{"):
+                        try:
+                            parsed_obj = json.loads(stripped_body)
+                            is_sb_dict = isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("outbounds"), list)
+                        except Exception:
+                            is_sb_dict = False
+                    if user_agent != "sing-box/1.14.4" and len(best_nodes) >= 2 and not is_sb_dict:
+                        return best_nodes, best_interval
+                    continue
                 if _looks_like_html_payload(body):
                     saw_html_or_empty = True
+    if best_nodes:
+        return best_nodes, best_interval
+    if last_parse_error is not None:
+        raise last_parse_error
     if last_resp is not None and not last_resp.is_success:
         last_resp.raise_for_status()
     if saw_html_or_empty:

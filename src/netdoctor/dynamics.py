@@ -43,19 +43,33 @@ def promote_fallback_on_failure(
     decision: Decision,
     *,
     vpn_available: bool = True,
+    recommended_strategy: str | None = None,
+    throttle_mode: bool = False,
 ) -> Decision:
     """Handle failure policy:
     1. Increment consecutive_fails.
-    2. If fallback strategies exist, promote the first fallback to active strategy_id.
-    3. If no fallbacks remain, escalate layer to 'vpn' only when usable VPN exists; otherwise rotate DPI strategies.
+    2. If a distinct recommended_strategy is provided (e.g. from verdict), promote it first.
+    3. Otherwise if fallback strategies exist, promote the first fallback to active strategy_id.
+    4. If no fallbacks remain, escalate layer to 'vpn' only when usable VPN exists; otherwise rotate DPI strategies.
     """
     decision.consecutive_fails += 1
     decision.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    if decision.fallback_strategies:
+    rec_clean = str(recommended_strategy or "").strip()
+    if rec_clean and rec_clean != decision.strategy_id and decision.protocol == Protocol.TLS:
+        # Remove recommended from fallback list if present so we don't try it twice
+        decision.fallback_strategies = [s for s in decision.fallback_strategies if s != rec_clean]
+        decision.layer = "dpi"
+        decision.strategy_id = rec_clean
+        decision.ttfb_ms = None
+        decision.throughput_kbps = None
+        decision.status = "degraded" if throttle_mode else "active"
+    elif decision.fallback_strategies:
         next_strat = decision.fallback_strategies.pop(0)
         decision.strategy_id = next_strat
-        decision.status = "active"
+        decision.ttfb_ms = None
+        decision.throughput_kbps = None
+        decision.status = "degraded" if throttle_mode else "active"
     elif decision.protocol == Protocol.QUIC:
         decision.layer = "dpi"
         decision.strategy_id = "quic_fallback_tcp"
@@ -82,7 +96,9 @@ def promote_fallback_on_failure(
             decision.layer = "dpi"
             decision.strategy_id = rotated[0]
             decision.fallback_strategies = rotated[1:3]
-            decision.status = "active"
+            decision.ttfb_ms = None
+            decision.throughput_kbps = None
+            decision.status = "degraded" if throttle_mode else "active"
         else:
             if decision.layer == "vpn":
                 decision.layer = "direct"

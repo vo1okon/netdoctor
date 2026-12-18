@@ -27,6 +27,7 @@ from netdoctor.config_gen import (
 )
 from netdoctor.core.services import get_companion_domains
 from netdoctor.models import Decision, Protocol, Strategy, VerdictClass
+from netdoctor.paths import hidden_subprocess_kwargs
 from netdoctor.probes import (
     DEFAULT_SRC_PORT_ALLOCATOR,
     SrcPortAllocator,
@@ -287,7 +288,7 @@ async def live_winws2_strategy_evaluator(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(new_process_group=True),
         )
         clear_bypass_active_cache()
         try:
@@ -389,7 +390,7 @@ async def run_blockcheck2_for_domain(
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(new_process_group=True),
         )
         try:
             out, err = proc.communicate(timeout=timeout)
@@ -835,23 +836,66 @@ async def run_strategy_pipeline(
     async def _try_dpi() -> tuple[Decision | None, bool]:
         if "dpi" not in allowed or is_geo_or_ai:
             return None, False
+        is_throttle = bool(eff_verdicts is not None and VerdictClass.THROTTLE in eff_verdicts)
         pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
+        if is_throttle:
+            _throttle_strong = (
+                "tls_syndata_multisplit_seqovl",
+                "tls_alt1_199_fake_fakedsplit",
+                "tls_hostfakesplit_ozon",
+                "tls_alt12_1104_sferum_seqovl",
+                "tls_rostelecom_multidisorder",
+            )
+            _weak_throttle = {"tls_simple_fake_badseq"}
+            pool.sort(
+                key=lambda s: (
+                    2 if s.id in _weak_throttle else (0 if s.id in _throttle_strong else 1),
+                    _throttle_strong.index(s.id) if s.id in _throttle_strong else 50,
+                    _PRIORITY_ORDER.get(s.id, 50),
+                    s.id,
+                )
+            )
         if not pool:
             return None, False
         if evaluator is not None:
             ev_dec = await _run_evaluator_loop(network_key, dom_clean, eff_ip, pool, protocol, min_success_rate, evaluator, early_stop)
-            tried.append({"layer": "dpi", "strategy_id": ev_dec.strategy_id if ev_dec else None, "ok": ev_dec is not None, "latency_ms": ev_dec.ttfb_ms if ev_dec else None, "error": "" if ev_dec else "evaluator_failed"})
+            if ev_dec is not None and is_throttle and (ev_dec.throughput_kbps is None or ev_dec.throughput_kbps <= 0):
+                tried.append({"layer": "dpi", "strategy_id": ev_dec.strategy_id, "ok": False, "latency_ms": ev_dec.ttfb_ms, "error": "throttle_unverified"})
+                ev_dec = None
+            else:
+                tried.append({"layer": "dpi", "strategy_id": ev_dec.strategy_id if ev_dec else None, "ok": ev_dec is not None, "latency_ms": ev_dec.ttfb_ms if ev_dec else None, "error": "" if ev_dec else "evaluator_failed"})
             return ev_dec, False
         if dpi_probe_fn is not None:
-            for strat in build_parallel_dpi_waves(pool, wave_size=prof["wave_size"], max_waves=1)[0]:
+            for strat in build_parallel_dpi_waves(pool, wave_size=prof["wave_size"], max_waves=1, verdicts=eff_verdicts)[0]:
                 p_res = dict(await _maybe_await(dpi_probe_fn(strat)))
+                raw_kbps = p_res.get("throughput_kbps")
+                kbps_val = float(raw_kbps) if raw_kbps is not None else None
                 ok_p = bool(p_res.get("ok"))
+                if ok_p and is_throttle and (kbps_val is None or kbps_val <= 0):
+                    tried.append({"layer": "dpi", "strategy_id": strat.id, "ok": False, "latency_ms": p_res.get("latency_ms"), "error": "throttle_no_throughput"})
+                    continue
                 tried.append({"layer": "dpi", "strategy_id": strat.id, "ok": ok_p, "latency_ms": p_res.get("latency_ms"), "error": str(p_res.get("error") or "")})
                 if ok_p:
-                    return Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="dpi", strategy_id=strat.id, fallback_strategies=_diverse_fallbacks(pool, strat.id, strat.family), ttfb_ms=p_res.get("latency_ms")), False
+                    return Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="dpi", strategy_id=strat.id, fallback_strategies=_diverse_fallbacks(pool, strat.id, strat.family), ttfb_ms=p_res.get("latency_ms"), throughput_kbps=kbps_val), False
             return None, False
         if dpi_wave_fn is not None:
-            w_dec = await _maybe_await(dpi_wave_fn(dom_clean, eff_ip, network_key, storage=storage, deep_search=bool(deep_search or prof["deep_search"])))
+            w_sig = inspect.signature(dpi_wave_fn)
+            has_req_tp = "require_throughput" in w_sig.parameters
+            w_kw: dict[str, Any] = {"storage": storage, "deep_search": bool(deep_search or prof["deep_search"])}
+            if has_req_tp:
+                w_kw["require_throughput"] = is_throttle
+            if "verdicts" in w_sig.parameters:
+                w_kw["verdicts"] = eff_verdicts
+            w_dec = await _maybe_await(dpi_wave_fn(dom_clean, eff_ip, network_key, **w_kw))
+            if (
+                isinstance(w_dec, Decision)
+                and w_dec.layer == "dpi"
+                and is_throttle
+                and (has_req_tp or w_dec.strategy_id == "tls_simple_fake_badseq")
+                and (w_dec.throughput_kbps is None or w_dec.throughput_kbps <= 0)
+            ):
+                tried.append({"layer": "dpi", "strategy_id": w_dec.strategy_id, "ok": False, "latency_ms": w_dec.ttfb_ms, "error": "throttle_no_throughput"})
+                return None, False
         else:
             if not allow_live_dpi or not eff_ip or eff_ip == "127.0.0.1" or not (Path(bin_dir).resolve() / "winws2.exe").is_file():
                 return None, False
@@ -861,7 +905,11 @@ async def run_strategy_pipeline(
             w_dec = await evaluate_domain_parallel_waves(
                 eff_ph, eff_ip, network_key, candidates=pool, storage=storage, bin_dir=bin_dir, configs_dir=configs_dir, iface=iface,
                 wave_timeout=float(prof["wave_timeout"]), wave_size=int(prof["wave_size"]), max_waves=int(prof["max_waves"]), deep_search=bool(deep_search or prof["deep_search"]),
+                require_throughput=is_throttle, verdicts=eff_verdicts,
             )
+            if isinstance(w_dec, Decision) and w_dec.layer == "dpi" and is_throttle and (w_dec.throughput_kbps is None or w_dec.throughput_kbps <= 0):
+                tried.append({"layer": "dpi", "strategy_id": w_dec.strategy_id, "ok": False, "latency_ms": w_dec.ttfb_ms, "error": "throttle_no_throughput"})
+                return None, False
         if isinstance(w_dec, Decision) and w_dec.layer == "dpi" and w_dec.strategy_id:
             w_dec = w_dec.model_copy(update={"domain": dom_clean, "probe_host": opt_ph})
             tried.append({"layer": "dpi", "strategy_id": w_dec.strategy_id, "ok": True, "latency_ms": w_dec.ttfb_ms, "error": ""})
@@ -955,7 +1003,7 @@ async def evaluate_domains_live_batch(
                     cmd = _build_winws2_eval_cmd(winws2_exe, strat, _expand_winws2_domains(domains_list), iface=effective_iface)
                     proc = subprocess.Popen(
                         cmd, cwd=str(bin_path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        **hidden_subprocess_kwargs(new_process_group=True),
                     )
                     clear_bypass_active_cache()
                     try:
@@ -1009,11 +1057,13 @@ def build_parallel_dpi_waves(
     wave_size: int = 8,
     max_waves: int | None = None,
     deep_search: bool = False,
+    verdicts: list[VerdictClass] | None = None,
 ) -> list[list[Strategy]]:
-    """Build 2 orthogonal waves (Wave 1: top-2 DB winners + diverse families incl. Kyber/hostfakesplit/seqovl/badseq; Wave 2: deep variants)."""
+    """Build 2 orthogonal waves (Wave 1: top-2 DB winners + diverse families; on THROTTLE prefers strong seqovl/fakedsplit over simple fake)."""
     pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
     if not pool:
         return []
+    is_throttle = bool(verdicts and VerdictClass.THROTTLE in verdicts)
     slot_cap = max(2, min(int(wave_size), 8))
     by_id = {s.id: s for s in pool}
 
@@ -1021,15 +1071,31 @@ def build_parallel_dpi_waves(
     used_ids: set[str] = set()
     used_families: set[str] = set()
 
-    # Slots 1-2: top-2 win-rate strategies for current network_key directly from netdoctor.db
-    if storage is not None and network_key and hasattr(storage, "get_top_strategies_for_network"):
-        for sid in storage.get_top_strategies_for_network(network_key, limit=2):
-            strat = by_id.get(sid)
-            if strat is not None and strat.id not in used_ids:
+    if is_throttle:
+        for strong_id in (
+            "tls_syndata_multisplit_seqovl",
+            "tls_alt1_199_fake_fakedsplit",
+            "tls_hostfakesplit_ozon",
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_rostelecom_multidisorder",
+        ):
+            strat = by_id.get(strong_id)
+            if strat is not None and strat.id not in used_ids and len(wave1) < slot_cap:
                 wave1.append(strat)
                 used_ids.add(strat.id)
                 used_families.add(strat.family)
-                if len(wave1) >= 2:
+
+    # Slots 1-2: top-2 win-rate strategies for current network_key directly from netdoctor.db
+    if storage is not None and network_key and hasattr(storage, "get_top_strategies_for_network"):
+        for sid in storage.get_top_strategies_for_network(network_key, limit=2):
+            if is_throttle and sid == "tls_simple_fake_badseq":
+                continue
+            strat = by_id.get(sid)
+            if strat is not None and strat.id not in used_ids and len(wave1) < slot_cap:
+                wave1.append(strat)
+                used_ids.add(strat.id)
+                used_families.add(strat.family)
+                if not is_throttle and len(wave1) >= 2:
                     break
 
     # Remaining slots of Wave 1: one best representative per orthogonal family (guaranteeing Kyber, hostfakesplit, seqovl, badseq)
@@ -1228,6 +1294,8 @@ async def evaluate_domain_parallel_waves(
     probe_fn: Callable[..., Awaitable[dict[str, Any] | Any]] | None = None,
     launcher_fn: Callable[[list[str], Path], Any] | None = None,
     use_plan_b: bool = False,
+    require_throughput: bool = False,
+    verdicts: list[VerdictClass] | None = None,
 ) -> Decision | None:
     """Test DPI strategies in parallel waves (SrcPort 62000-62999, Happy Eyeballs FIRST_COMPLETED, early stop)."""
     waves = build_parallel_dpi_waves(
@@ -1238,6 +1306,7 @@ async def evaluate_domain_parallel_waves(
         wave_size=wave_size,
         max_waves=max_waves,
         deep_search=deep_search,
+        verdicts=verdicts,
     )
     if not waves:
         return None
@@ -1259,7 +1328,7 @@ async def evaluate_domain_parallel_waves(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(new_process_group=True),
         )
 
     async def _run_slot(strat: Strategy, src_port: int) -> tuple[Strategy, bool, float, float]:
@@ -1380,6 +1449,8 @@ async def evaluate_domain_parallel_waves(
                         strat, ok, ttfb, kbps = task.result()
                     except Exception:
                         continue
+                    if ok and require_throughput and kbps <= 0.0:
+                        ok = False
                     if ok:
                         winners.append((strat, ttfb, kbps))
                         if grace_deadline is None and pending:
@@ -1395,7 +1466,10 @@ async def evaluate_domain_parallel_waves(
                 await asyncio.gather(*pending, return_exceptions=True)
 
             if winners:
-                winners.sort(key=lambda item: (item[0].tier, -item[2], item[1]))
+                if require_throughput:
+                    winners.sort(key=lambda item: (-item[2], item[0].tier, item[1]))
+                else:
+                    winners.sort(key=lambda item: (item[0].tier, -item[2], item[1]))
                 win_strat, win_ttfb, win_kbps = winners[0]
                 return Decision(
                     network_key=network_key,

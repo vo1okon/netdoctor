@@ -17,6 +17,8 @@ from typing import Any
 
 import psutil
 
+from netdoctor.paths import hidden_subprocess_kwargs
+
 __all__ = [
     "NetdoctorTrayIcon",
     "acquire_single_instance_mutex",
@@ -447,7 +449,7 @@ def _run_schtasks(args: list[str]) -> tuple[int, str, str]:
         ["schtasks", *args],
         capture_output=True,
         timeout=15,
-        creationflags=creationflags,
+        **hidden_subprocess_kwargs(),
         check=False,
     )
     return (
@@ -1351,7 +1353,7 @@ def create_gui_shortcut(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=15,
-            creationflags=creationflags,
+            **hidden_subprocess_kwargs(),
             check=False,
         )
     except Exception as exc:

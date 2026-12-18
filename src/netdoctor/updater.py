@@ -33,6 +33,8 @@ GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/late
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 DEFAULT_CHECK_TTL_SEC = 12 * 3600
 UPDATE_CACHE_SETTING_KEY = "update_check_cache"
+from netdoctor.paths import hidden_subprocess_kwargs
+
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _SEMVER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:[-.](.+))?$")
@@ -326,7 +328,7 @@ def _run_cmd(cmd: list[str], *, cwd: Path, timeout: float = 120.0) -> subprocess
         env=env,
         stdin=subprocess.DEVNULL,
         timeout=timeout,
-        creationflags=_NO_WINDOW,
+        **hidden_subprocess_kwargs(),
     )
 
 
