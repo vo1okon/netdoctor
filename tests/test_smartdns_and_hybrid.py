@@ -339,7 +339,7 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     eng.trigger_apply_configs()
 
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
-    assert sb_cfg["dns"].get("independent_cache") is True
+    assert "independent_cache" not in sb_cfg["dns"]
     assert sb_cfg["dns"]["servers"][0]["tag"] == "dns-doh"
     assert sb_cfg["dns"]["servers"][0]["server"] == "185.222.222.222"
 

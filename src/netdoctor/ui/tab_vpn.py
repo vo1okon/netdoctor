@@ -114,8 +114,8 @@ def build_vpn_tab(app: Any) -> None:
     row1.pack(fill="x", padx=12, pady=(8, 5))
     app.make_button(
         row1,
-        "Обновить список",
-        app.on_refresh_subscriptions,
+        "Обновить все",
+        app.on_refresh_all_subscriptions,
         "neutral",
         font=FONT_SMALL_B,
         padx=9,
@@ -130,17 +130,49 @@ def build_vpn_tab(app: Any) -> None:
         font=FONT_SMALL_B,
         padx=10,
         pady=4,
-        tooltip="Добавить ссылку на подписку (URL) или ключ vless://, vmess://, trojan://, ss://.",
+        tooltip="Добавить ссылку на подписку (URL) или ключ vless://, vmess://, trojan://, ss:// к существующим (не затирает старые).",
     ).pack(side="right", padx=(8, 0))
-    tk.Label(row1, text="Ссылка / ключ:", bg=CARD, fg=MUTED, font=FONT_SMALL_B).pack(side="left", padx=(0, 8))
+    tk.Label(row1, text="Имя:", bg=CARD, fg=MUTED, font=FONT_SMALL_B).pack(side="left", padx=(0, 4))
+    app.sub_name_var = tk.StringVar()
+    sub_name_entry = app.make_entry(row1, app.sub_name_var, 13)
+    sub_name_entry.pack(side="left", ipady=3, padx=(0, 8))
+    tk.Label(row1, text="Ссылка / ключ:", bg=CARD, fg=MUTED, font=FONT_SMALL_B).pack(side="left", padx=(0, 6))
     app.sub_var = tk.StringVar()
     sub_entry = app.make_entry(row1, app.sub_var, 20)
     sub_entry.pack(side="left", ipady=3, fill="x", expand=True)
     sub_entry.bind("<Return>", lambda _e: app.on_add_subscription())
 
+    app.vpn_sub_alert_lbl = tk.Label(
+        vpn_card,
+        text="",
+        bg=CARD,
+        fg=ERR_TEXT,
+        font=FONT_SMALL,
+        anchor="w",
+        justify="left",
+    )
+    app._bind_responsive_wrap(app.vpn_sub_alert_lbl, min_wrap=220, pad=24)
+
+    subs_list_wrap = tk.Frame(vpn_card, bg=CARD, highlightthickness=1, highlightbackground=BORDER_LIGHT)
+    subs_list_wrap.pack(fill="x", padx=12, pady=(0, 5))
+    app.vpn_subs_tree = app.make_tree(subs_list_wrap, ("name", "nodes", "updated", "status"), height=3)
+    for cid, title, width in (
+        ("name", "Подписка / Домен", 220),
+        ("nodes", "Нод", 58),
+        ("updated", "Обновлено", 120),
+        ("status", "Статус", 260),
+    ):
+        app.vpn_subs_tree.heading(cid, text=title)
+        app.vpn_subs_tree.column(cid, width=width, anchor="w", stretch=cid in ("name", "status"))  # type: ignore[arg-type]
+    app.vpn_subs_tree.tag_configure("ok", foreground=OK_TEXT)
+    app.vpn_subs_tree.tag_configure("warn", foreground=WARN_TEXT)
+    app.vpn_subs_tree.tag_configure("bad", foreground=ERR_TEXT)
+    app.vpn_subs_tree.bind("<<TreeviewSelect>>", lambda _e: app.on_vpn_sub_tree_select())
+    app._scrolled(subs_list_wrap, app.vpn_subs_tree, horizontal=False)
+
     row_subs = tk.Frame(vpn_card, bg=CARD)
     row_subs.pack(fill="x", padx=12, pady=(0, 6))
-    tk.Label(row_subs, text="Подписка:", bg=CARD, fg=MUTED, font=FONT_SMALL_B).pack(side="left", padx=(0, 8))
+    tk.Label(row_subs, text="Фильтр:", bg=CARD, fg=MUTED, font=FONT_SMALL_B).pack(side="left", padx=(0, 8))
     app.vpn_sub_sel_var = tk.StringVar(value="Все подписки (0)")
     app.vpn_sub_sel_cb = ttk.Combobox(
         row_subs,
@@ -150,6 +182,7 @@ def build_vpn_tab(app: Any) -> None:
         width=34,
     )
     app.vpn_sub_sel_cb.pack(side="left", fill="x", expand=True)
+    app.vpn_sub_sel_cb.bind("<<ComboboxSelected>>", lambda _e: app.on_vpn_sub_filter_change())
     app.make_button(
         row_subs,
         "Удалить подписку",
@@ -158,7 +191,7 @@ def build_vpn_tab(app: Any) -> None:
         font=FONT_SMALL_B,
         padx=9,
         pady=3,
-        tooltip="Удалить выбранную в списке подписку (остальные подписки сохранятся).",
+        tooltip="Удалить выбранную подписку и только её узлы (остальные подписки сохранятся).",
     ).pack(side="right", padx=(8, 0))
 
     tk.Frame(vpn_card, bg=BORDER_LIGHT, height=1).pack(fill="x", padx=12)

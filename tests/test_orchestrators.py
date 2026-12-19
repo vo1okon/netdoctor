@@ -244,6 +244,7 @@ def test_gui_backend_autopilot_and_orchestrator_summary(
     net_key = _seed_db(db_path)
     st = Storage(db_path)
     try:
+        st.set_setting("active_dns_id", "cloudflare")
         st.save_network_profile(
             net_key,
             base_dns_id="cloudflare",
@@ -283,7 +284,7 @@ def test_gui_backend_autopilot_and_orchestrator_summary(
         app.update_idletasks()
         snap = backend.get_status_snapshot()
         app.apply_snapshot(snap)
-        assert "1.1.1.1" in app.card_dns_val.cget("text")
+        assert "Cloudflare" in app.card_dns_val.cget("text")
         assert "1 сайтов" in app.card_dpi_val.cget("text")
 
         app.populate_connections_table(
@@ -533,8 +534,8 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     backend.trigger_apply_configs()
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     server_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
-    # Global default kept intact and per-provider SmartDNS domains route via dns-smartdns-<id>
-    assert server_by_tag["dns-doh"]["server"] == "1.1.1.1"
+    # Global default kept intact (Quad9) and per-provider SmartDNS domains route via dns-smartdns-<id>
+    assert server_by_tag["dns-doh"]["server"] == "9.9.9.9"
     for pid in ("malw_link", "malw_link_2", "geohide_eu"):
         assert f"dns-smartdns-{pid}" in server_by_tag
     assert "dns-bezmezhau" not in server_by_tag
@@ -1797,6 +1798,11 @@ def test_run_diag_sync_rotates_fallback_when_bypass_active_and_dpi_still_fails(
     monkeypatch.setattr(gb_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(gb_mod, "detect_network_fingerprint", fake_net)
     monkeypatch.setattr(gb_mod, "run_domain_probes", fake_probes)
+
+    async def _fake_roll_none(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(orch_mod.DnsLayerOrchestrator, "roll_dns_for_domain", _fake_roll_none)
     monkeypatch.setattr(backend, "trigger_apply_configs", lambda iface=None: {})
     monkeypatch.setattr(backend, "_reload_running_services", lambda **kw: None)
 

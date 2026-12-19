@@ -202,17 +202,28 @@ async def check_for_updates(
             if (
                 isinstance(cached, dict)
                 and cached.get("ok") is True
-                and cached.get("current_version") == current_version
                 and cached.get("checked_at")
             ):
-                try:
-                    checked_dt = datetime.fromisoformat(str(cached["checked_at"]))
-                    if checked_dt.tzinfo is None:
-                        checked_dt = checked_dt.replace(tzinfo=timezone.utc)
-                    if (now_dt - checked_dt).total_seconds() < ttl_sec:
-                        return {**cached, "cached": True, "install_mode": install_mode}
-                except ValueError:
-                    pass
+                cached_cur = str(cached.get("current_version") or "").strip()
+                cached_latest = str(cached.get("latest_version") or "").strip()
+                still_newer = bool(cached_latest and is_newer_version(cached_latest, current_version))
+                if cached_cur != current_version or (bool(cached.get("update_available")) and not still_newer):
+                    storage.set_setting(UPDATE_CACHE_SETTING_KEY, "")
+                else:
+                    try:
+                        checked_dt = datetime.fromisoformat(str(cached["checked_at"]))
+                        if checked_dt.tzinfo is None:
+                            checked_dt = checked_dt.replace(tzinfo=timezone.utc)
+                        if (now_dt - checked_dt).total_seconds() < ttl_sec:
+                            return {
+                                **cached,
+                                "current_version": current_version,
+                                "update_available": still_newer,
+                                "cached": True,
+                                "install_mode": install_mode,
+                            }
+                    except ValueError:
+                        pass
 
     base_result: dict[str, Any] = {
         "ok": False,
@@ -437,6 +448,138 @@ def ensure_python_deps(
     return True, missing, ""
 
 
+def _resolve_site_packages_dir(root: Path, site_packages: Path | None = None) -> Path | None:
+    if site_packages is not None:
+        return Path(site_packages)
+    win_sp = root / ".venv" / "Lib" / "site-packages"
+    if win_sp.is_dir():
+        return win_sp
+    for posix_sp in (root / ".venv" / "lib").glob("python*/site-packages"):
+        if posix_sp.is_dir():
+            return posix_sp
+    purelib = Path(sysconfig.get_path("purelib")).resolve()
+    if purelib.is_dir() and purelib.is_relative_to(root.resolve()):
+        return purelib
+    return None
+
+
+def _remove_stale_netdoctor_metadata(sp: Path, root: Path) -> None:
+    if sp.is_dir():
+        patterns = (
+            "netdoctor-*.dist-info",
+            "~etdoctor-*.dist-info",
+            "netdoctor-*.egg-info",
+            "~etdoctor-*.egg-info",
+            "__editable__*netdoctor*",
+        )
+        seen: set[Path] = set()
+        for pat in patterns:
+            for stale in sp.glob(pat):
+                if stale in seen:
+                    continue
+                seen.add(stale)
+                if stale.is_dir():
+                    shutil.rmtree(stale, ignore_errors=True)
+                else:
+                    stale.unlink(missing_ok=True)
+    src_egg = root / "src" / "netdoctor.egg-info"
+    if src_egg.is_dir():
+        shutil.rmtree(src_egg, ignore_errors=True)
+
+
+def _generate_missing_entrypoints(root: Path, console_scripts: dict[str, str], gui_scripts: dict[str, str]) -> None:
+    scripts_dir = root / ".venv" / "Scripts"
+    if not scripts_dir.is_dir():
+        return
+    missing_console = [f"{name} = {target}" for name, target in console_scripts.items() if not (scripts_dir / f"{name}.exe").is_file()]
+    missing_gui = [f"{name} = {target}" for name, target in gui_scripts.items() if not (scripts_dir / f"{name}.exe").is_file()]
+    if not missing_console and not missing_gui:
+        return
+    try:
+        from pip._vendor.distlib.scripts import ScriptMaker
+    except Exception:  # noqa: BLE001
+        return
+    maker = ScriptMaker(None, str(scripts_dir))
+    maker.clobber = False
+    maker.set_mode = False
+    maker.variants = {""}
+    maker.executable = str(scripts_dir / "python.exe")
+    if missing_console:
+        maker.make_multiple(missing_console)
+    if missing_gui:
+        pyw = scripts_dir / "pythonw.exe"
+        maker.executable = str(pyw if pyw.is_file() else (scripts_dir / "python.exe"))
+        maker.make_multiple(missing_gui, options={"gui": True})
+
+
+def sync_editable_metadata(
+    root: Path | None = None,
+    *,
+    site_packages: Path | None = None,
+    create_entrypoints: bool = False,
+) -> tuple[bool, str]:
+    """Clean stale/duplicate netdoctor metadata and write fresh editable .pth/.dist-info without setuptools."""
+    resolved = resolve_repo_root(root)
+    pyproject_file = resolved / "pyproject.toml"
+    if not pyproject_file.is_file():
+        return False, "pyproject.toml not found"
+    try:
+        data = tomllib.loads(pyproject_file.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return False, f"Failed to read pyproject.toml: {exc}"
+    project = data.get("project") if isinstance(data, dict) else {}
+    if not isinstance(project, dict):
+        return False, "Invalid pyproject.toml [project]"
+    new_version = str(project.get("version") or "").strip()
+    if not new_version:
+        return False, "Missing project.version in pyproject.toml"
+    console_scripts = {
+        str(k): str(v) for k, v in (project.get("scripts") or {}).items() if k and v
+    } if isinstance(project.get("scripts"), dict) else {}
+    gui_scripts = {
+        str(k): str(v) for k, v in (project.get("gui-scripts") or {}).items() if k and v
+    } if isinstance(project.get("gui-scripts"), dict) else {}
+
+    sp = _resolve_site_packages_dir(resolved, site_packages)
+    if sp is not None and sp.is_dir():
+        _remove_stale_netdoctor_metadata(sp, resolved)
+        src_dir = (resolved / "src").resolve()
+        (sp / f"__editable__.netdoctor-{new_version}.pth").write_text(f"{src_dir}\n", encoding="utf-8")
+        recreated_dist = sp / f"netdoctor-{new_version}.dist-info"
+        recreated_dist.mkdir(parents=True, exist_ok=True)
+        (recreated_dist / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: netdoctor\nVersion: {new_version}\n",
+            encoding="utf-8",
+        )
+        (recreated_dist / "WHEEL").write_text(
+            "Wheel-Version: 1.0\nGenerator: netdoctor-updater\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            encoding="utf-8",
+        )
+        ep_lines: list[str] = []
+        if console_scripts:
+            ep_lines.append("[console_scripts]")
+            ep_lines.extend(f"{k} = {v}" for k, v in console_scripts.items())
+            ep_lines.append("")
+        if gui_scripts:
+            ep_lines.append("[gui_scripts]")
+            ep_lines.extend(f"{k} = {v}" for k, v in gui_scripts.items())
+            ep_lines.append("")
+        if ep_lines:
+            (recreated_dist / "entry_points.txt").write_text("\n".join(ep_lines), encoding="utf-8")
+    if create_entrypoints:
+        _generate_missing_entrypoints(resolved, console_scripts, gui_scripts)
+    return True, f"synced editable metadata to {new_version}"
+
+
+def _is_setuptools_build_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return (
+        "setuptools" in low
+        or "build dependencies" in low
+        or "no matching distribution found for setuptools" in low
+    )
+
+
 def _sync_editable_metadata_fallback(
     root: Path,
     *,
@@ -444,7 +587,7 @@ def _sync_editable_metadata_fallback(
     dist_path_override: Path | None = None,
     site_packages_override: Path | None = None,
 ) -> tuple[bool, str]:
-    """Install any missing dependencies directly and sync/recreate editable .dist-info when GUI exe is locked."""
+    """Install any missing dependencies directly and sync/recreate editable .dist-info when GUI exe is locked or setuptools is missing."""
     try:
         new_version, _ = _parse_pyproject_meta(root)
     except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -455,11 +598,19 @@ def _sync_editable_metadata_fallback(
         return False, deps_err
 
     dist_dir = dist_path_override
-    if dist_dir is None:
+    if dist_dir is None and site_packages_override is None:
         try:
             raw_path = getattr(importlib_distribution("netdoctor"), "_path", None)
             if raw_path is not None:
-                dist_dir = Path(raw_path)
+                cand_dir = Path(raw_path)
+                real_sp = _resolve_site_packages_dir(root, None)
+                running_purelib = Path(sysconfig.get_path("purelib")).resolve()
+                # Never mutate the live .venv when running against a temp/external repo root.
+                if cand_dir.parent.resolve() != running_purelib or (
+                    real_sp is not None and real_sp.resolve() == running_purelib
+                ):
+                    if real_sp is None or cand_dir.parent.resolve() != real_sp.resolve():
+                        dist_dir = cand_dir
         except PackageNotFoundError:
             dist_dir = None
 
@@ -478,30 +629,17 @@ def _sync_editable_metadata_fallback(
                 meta_file.write_text(updated_meta, encoding="utf-8")
         if dist_dir.name.endswith(".dist-info"):
             target_dir = dist_dir.with_name(f"netdoctor-{new_version}.dist-info")
-            if target_dir != dist_dir and not target_dir.exists():
+            if target_dir != dist_dir:
+                if target_dir.exists():
+                    shutil.rmtree(target_dir, ignore_errors=True)
                 dist_dir.rename(target_dir)
-    elif new_version:
-        sp = site_packages_override or Path(sysconfig.get_path("purelib"))
-        if sp.is_dir():
-            for stale in list(sp.glob("netdoctor-*.dist-info")) + list(sp.glob("__editable__*netdoctor*")):
-                if stale.is_dir():
-                    shutil.rmtree(stale, ignore_errors=True)
-                else:
-                    stale.unlink(missing_ok=True)
-            src_dir = (root / "src").resolve()
-            (sp / f"__editable__.netdoctor-{new_version}.pth").write_text(f"{src_dir}\n", encoding="utf-8")
-            recreated_dist = sp / f"netdoctor-{new_version}.dist-info"
-            recreated_dist.mkdir(parents=True, exist_ok=True)
-            (recreated_dist / "METADATA").write_text(
-                f"Metadata-Version: 2.1\nName: netdoctor\nVersion: {new_version}\n",
-                encoding="utf-8",
-            )
-            (recreated_dist / "WHEEL").write_text(
-                "Wheel-Version: 1.0\nGenerator: netdoctor-updater\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-                encoding="utf-8",
-            )
+        return True, f"synced editable metadata to {new_version or 'current'}"
 
-    return True, f"synced editable metadata to {new_version or 'current'}"
+    return sync_editable_metadata(
+        root,
+        site_packages=site_packages_override,
+        create_entrypoints=(site_packages_override is None),
+    )
 
 
 def _run_pip_install(
@@ -510,13 +648,15 @@ def _run_pip_install(
     cwd: Path,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run pip install and recover cleanly when Windows locks running netdoctor-gui.exe (WinError 32)."""
+    """Run pip install and recover cleanly when Windows locks running netdoctor-gui.exe (WinError 32) or setuptools is unavailable."""
     proc = _run_cmd(cmd, cwd=cwd, timeout=timeout)
-    if proc.returncode != 0 and _is_locked_exe_pip_error(_cmd_err(proc)):
-        ok, detail = _sync_editable_metadata_fallback(cwd, timeout=timeout)
-        if ok:
-            return subprocess.CompletedProcess(cmd, 0, stdout=detail, stderr="")
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=detail)
+    if proc.returncode != 0:
+        err_text = _cmd_err(proc)
+        if _is_locked_exe_pip_error(err_text) or _is_setuptools_build_error(err_text):
+            ok, detail = _sync_editable_metadata_fallback(cwd, timeout=timeout)
+            if ok:
+                return subprocess.CompletedProcess(cmd, 0, stdout=detail, stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=detail)
     return proc
 
 
@@ -560,12 +700,16 @@ def _ensure_src_site_packages(project_root: Path, *, site_packages: Path | None 
         stale_pkg = sp_resolved / "netdoctor"
         if stale_pkg.exists() or stale_pkg.is_symlink():
             try:
-                if stale_pkg.resolve() == src_pkg_resolved:
-                    continue
-                if stale_pkg.is_symlink() or not stale_pkg.is_dir():
-                    stale_pkg.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(stale_pkg)
+                if stale_pkg.resolve() != src_pkg_resolved:
+                    if stale_pkg.is_symlink() or not stale_pkg.is_dir():
+                        stale_pkg.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(stale_pkg)
+            except OSError:
+                pass
+        if (root / "pyproject.toml").is_file():
+            try:
+                sync_editable_metadata(root, site_packages=sp_resolved, create_entrypoints=False)
             except OSError:
                 pass
 

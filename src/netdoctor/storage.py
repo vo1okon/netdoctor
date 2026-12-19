@@ -1272,6 +1272,53 @@ class Storage:
 
         return has_usable_vpn_nodes(nodes)
 
+    def get_foreign_vpn_status(self) -> tuple[bool, str]:
+        """Return (has_live_foreign_vpn, reason_code) where reason_code in {'ok','dpi_only','no_vpn','only_ru_vpn','all_foreign_dead'}."""
+        with self._lock:
+            stack_mode = self.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            if stack_mode == "dpi_only":
+                return False, "dpi_only"
+            nodes = self.get_all_subscription_nodes()
+            health_map = self.get_vpn_node_health_map()
+        from netdoctor.vpn import infer_node_region, is_geo_ru_tainted, is_placeholder_node
+
+        real_nodes = [n for n in nodes if n.get("enabled", True) and not is_placeholder_node(n)]
+        if not real_nodes:
+            return False, "no_vpn"
+        now_utc = datetime.now(timezone.utc)
+        foreign_nodes: list[dict[str, Any]] = []
+        for n in real_nodes:
+            tag = str(n.get("tag") or "").strip()
+            hrec = health_map.get(tag) or {}
+            reg = str(n.get("region") or "").strip().lower() or infer_node_region(
+                str(n.get("display_name") or tag),
+                str(n.get("server") or ""),
+            )
+            if reg == "ru" or is_geo_ru_tainted(hrec):
+                continue
+            foreign_nodes.append(n)
+        if not foreign_nodes:
+            return False, "only_ru_vpn"
+        alive_foreign = 0
+        for n in foreign_nodes:
+            tag = str(n.get("tag") or "").strip()
+            hrec = health_map.get(tag) or {}
+            if str(hrec.get("cb_state") or "closed") == "open":
+                q_until_raw = str(hrec.get("quarantined_until") or "").strip()
+                expired = False
+                if q_until_raw:
+                    try:
+                        q_dt = parse_iso_utc(q_until_raw)
+                        expired = q_dt is not None and now_utc >= q_dt
+                    except Exception:
+                        expired = False
+                if not expired:
+                    continue
+            alive_foreign += 1
+        if alive_foreign == 0:
+            return False, "all_foreign_dead"
+        return True, "ok"
+
     def upsert_vpn_node_health(self, record: dict[str, Any]) -> None:
         node_tag = str(record.get("node_tag") or record.get("tag") or "").strip()
         if not node_tag:

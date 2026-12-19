@@ -26,10 +26,11 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: true
+    no_split: true
     domains:
       - discord.com
-    companion_domains:
       - discord.gg
+    companion_domains:
       - discordapp.com
       - discord.media
       - discordapp.net

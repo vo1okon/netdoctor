@@ -444,7 +444,6 @@ def _quote_win_path(value: str | Path) -> str:
 
 
 def _run_schtasks(args: list[str]) -> tuple[int, str, str]:
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.run(
         ["schtasks", *args],
         capture_output=True,
@@ -1346,7 +1345,6 @@ def create_gui_shortcut(
 
     script = "; ".join(lines)
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],

@@ -2304,6 +2304,34 @@ def scan_singbox_log_for_x509(log_path: Path, last_offset: int = 0) -> tuple[set
     return bad_tags, new_offset
 
 
+def scan_singbox_log_for_bridge_timeouts(
+    log_path: Path,
+    last_offset: int = 0,
+    xray_port: int = 18100,
+) -> tuple[int, int]:
+    """Count newly appended local Xray bridge dial/timeout/refused/EOF errors in sing-box.log."""
+    if not log_path.is_file():
+        return 0, 0
+    try:
+        size = log_path.stat().st_size
+        start = last_offset if 0 <= last_offset <= size else max(0, size - 65536)
+        if start == 0 and size > 65536:
+            start = size - 65536
+        with log_path.open("rb") as fh:
+            fh.seek(start)
+            chunk = fh.read(131072)
+            new_offset = fh.tell()
+    except OSError:
+        return 0, last_offset
+    text = chunk.decode("utf-8", errors="ignore").lower()
+    needle = f"127.0.0.1:{int(xray_port)}"
+    count = 0
+    for line in text.splitlines():
+        if needle in line and any(k in line for k in ("i/o timeout", "connection refused", "connectex", "eof", "reset")):
+            count += 1
+    return count, new_offset
+
+
 async def _probe_node_tls_handshake(
     server: str,
     port: int,
@@ -2732,8 +2760,8 @@ class VpnLayerOrchestrator:
         if _is_tls_cert_error(err_msg):
             return _format_tls_x509_error(err_msg), False, False
         err_low = str(err_msg or "").lower()
-        if "127.0.0.1" in err_low and ("refused" in err_low or "reset" in err_low or "10061" in err_low):
-            return "bridge_unavailable", prev_proto_ok, False
+        if "127.0.0.1" in err_low and ("refused" in err_low or "reset" in err_low or "10061" in err_low or "i/o timeout" in err_low):
+            return "bridge_unavailable", prev_proto_ok, True
         if is_udp or not server:
             return err_msg, prev_proto_ok, False
         if any(k in err_low for k in ("eof", "reset", "tls", "x509", "handshake", "protocol", "unexpected")):
@@ -3413,6 +3441,7 @@ class VpnLayerOrchestrator:
         failback_cooldown_sec: float = 60.0,
         failover_cooldown_sec: float = 35.0,
         control_host_check_fn: Any | None = None,
+        geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
     ) -> dict[str, Any]:
         """Automatically verify active VPN node health via Clash API and perform fast failover or priority failback."""
         proxies = await clash_client.get_proxies()
@@ -3705,6 +3734,26 @@ class VpnLayerOrchestrator:
                 else:
                     active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
 
+            if active_alive and active_leaf in node_by_tag and geo_probe_fn is not None and has_non_ru_prio:
+                try:
+                    live_geo = await geo_probe_fn(node_by_tag[active_leaf])
+                    clean_geo = str(live_geo or "").strip().upper()
+                    if clean_geo:
+                        h_cur = dict(health_map.get(active_leaf) or {})
+                        h_cur["node_tag"] = active_leaf
+                        h_cur["subscription_id"] = str(node_by_tag[active_leaf].get("subscription_id") or "default")
+                        h_cur["effective_geo"] = clean_geo
+                        h_cur["egress_country"] = clean_geo
+                        h_cur["geo_ru_tainted"] = clean_geo == "RU"
+                        h_cur["geo_checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        storage.upsert_vpn_node_health(h_cur)
+                        health_map[active_leaf] = h_cur
+                        if clean_geo == "RU":
+                            active_is_ru_tainted = True
+                            active_alive = False
+                except Exception:  # noqa: BLE001
+                    pass
+
             if active_alive and ordered_tags and active_leaf == ordered_tags[0]:
                 if sel_now != active_leaf:
                     await clash_client.select_outbound(selector_tag, active_leaf)
@@ -3729,6 +3778,7 @@ class VpnLayerOrchestrator:
                     for n in ordered[:active_rank]
                     if str(n.get("tag") or "").strip() in proxies
                     and (force or not _is_quarantined_tag(str(n.get("tag") or "").strip()))
+                    and not (has_non_ru_prio and _is_ru_or_tainted(str(n.get("tag") or "").strip(), health_map))
                 ]
                 top_alive: dict[str, Any] | None = None
                 if higher_candidates:
@@ -3738,6 +3788,7 @@ class VpnLayerOrchestrator:
                             n
                             for n in ordered[:active_rank]
                             if probed_results.get(str(n.get("tag") or "").strip(), {}).get("alive")
+                            and not (has_non_ru_prio and _is_ru_or_tainted(str(n.get("tag") or "").strip(), health_map))
                         ),
                         None,
                     )
@@ -5395,7 +5446,7 @@ class RealtimeConnectionMonitor:
         def _is_eligible_domain(dom: str, proc: str) -> bool:
             if not dom or _is_ip_literal(dom):
                 return False
-            if proc in direct_low or proc in _INTERNAL_PROXY_PROCESSES:
+            if proc in direct_low or proc in _INTERNAL_PROXY_PROCESSES or (proc and is_game_process(proc)):
                 return False
             if any(dom == bd or dom.endswith("." + bd) for bd in bypass_low):
                 return False
@@ -6008,7 +6059,7 @@ class RealtimeConnectionMonitor:
                 return any(low == p or low.endswith("." + p) for p in pinned_domains)
 
             eligible: list[tuple[str, str, str, Decision | None]] = []
-            now_cd = time.monotonic()
+            now_cd = float(self._clock_fn())
             with self._lock:
                 for dom, proc_name, reason in candidates:
                     existing = (
@@ -6062,7 +6113,7 @@ class RealtimeConnectionMonitor:
                         prev_f = ex_dec.consecutive_fails
                         cd_s = min(300.0, self.cooldown_sec * (2 ** min(max(prev_f, 0), 4)))
                     with self._lock:
-                        self.cooldown_until[domain_key] = time.monotonic() + cd_s
+                        self.cooldown_until[domain_key] = float(self._clock_fn()) + cd_s
 
                 async def _heal_one(dom: str, proc_name: str, reason: str, existing: Decision | None) -> None:
                     nonlocal any_saved, dpi_or_vpn_changed, winws2_changed, singbox_changed, has_new_domain, bypass_fell
@@ -6351,6 +6402,45 @@ class RealtimeConnectionMonitor:
                                         _set_post_cooldown(dom, existing)
                                         return
                                     # H4: NEVER silently write unverified pool[0] when 0 DPI strategies pass
+                                    is_geo_fail = (
+                                        (VerdictClass.GEO_BLOCK in report.verdicts)
+                                        or is_geoblock_or_ai_domain(dom)
+                                        or (not can_try_dpi and allow_dns_step)
+                                    )
+                                    if is_geo_fail and not can_try_dpi:
+                                        _f_ok, _f_reason = st_local.get_foreign_vpn_status() if hasattr(st_local, "get_foreign_vpn_status") else (effective_vpn_avail, "no_vpn")
+                                        if _f_reason == "no_vpn":
+                                            geo_err = "SmartDNS недоступен, VPN не настроен"
+                                        elif _f_reason == "only_ru_vpn":
+                                            geo_err = "SmartDNS недоступен, нет зарубежных VPN-нод (только RU)"
+                                        else:
+                                            geo_err = "SmartDNS недоступен, нет живых зарубежных VPN-нод"
+                                        st_local.save_verdict(
+                                            net_key,
+                                            build_empirical_verdict_report(
+                                                dom,
+                                                probes,
+                                                empirical_verdict,
+                                                recommended_layer="direct",
+                                                recommended_action="no_foreign_vpn",
+                                                network=net,
+                                                bypass_active=bypass,
+                                            ),
+                                            protocol=Protocol.TLS,
+                                        )
+                                        try:
+                                            st_local.record_domain_test(
+                                                net_key,
+                                                dom,
+                                                ok=False,
+                                                stage="geo_escalation",
+                                                error=geo_err,
+                                            )
+                                        except Exception:
+                                            pass
+                                        self.record_event(dom, proc_name, geo_err, "direct", None)
+                                        _set_post_cooldown(dom, existing)
+                                        return
                                     st_local.save_verdict(
                                         net_key,
                                         build_empirical_verdict_report(

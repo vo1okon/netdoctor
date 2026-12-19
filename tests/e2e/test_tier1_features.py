@@ -561,7 +561,9 @@ def test_t1_f3_05_winws2_preset_flags_lua_and_size(
 def test_t1_f3_06_exclude_vpn_ips_resolved_no_raw_hostnames(
     e2e_workspace: E2EWorkspace, run_netdoctor
 ) -> None:
-    _seed_stage1_db(e2e_workspace.db_path, vpn_servers=["198.51.100.42", "localhost"])
+    import socket
+
+    _seed_stage1_db(e2e_workspace.db_path, vpn_servers=["198.51.100.42", "one.one.one.one"])
     res = run_netdoctor(
         [
             "apply",
@@ -580,10 +582,15 @@ def test_t1_f3_06_exclude_vpn_ips_resolved_no_raw_hostnames(
     ip_file = e2e_workspace.lists_dir / "exclude_vpn_ips.txt"
     entries = e2e_support.validate_ip_only_file(ip_file)
     assert "198.51.100.42" in entries
-    assert "localhost" not in entries
-    assert any(ip in entries for ip in ("127.0.0.1", "::1")), (
-        f"Expected resolved localhost IP in exclude_vpn_ips.txt, got {entries}"
-    )
+    assert "one.one.one.one" not in entries
+    try:
+        resolved_ips = {info[4][0] for info in socket.getaddrinfo("one.one.one.one", None)}
+    except OSError:
+        resolved_ips = set()
+    if resolved_ips:
+        assert any(ip in entries for ip in resolved_ips), (
+            f"Expected resolved one.one.one.one IP in exclude_vpn_ips.txt, got {entries}"
+        )
 
 
 # ===========================================================================

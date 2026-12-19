@@ -131,7 +131,7 @@ async def test_t3_02_f2_x_f3_fake_censor_diag_and_sub_add_propagate_to_configs(
 
     sub_uris = (
         "vless://11111111-2222-3333-4444-555555555555@198.51.100.77:443?security=tls#IP-Node\n"
-        "trojan://pass@localhost:443?sni=localhost#Host-Node"
+        "trojan://pass@edge-de.vpn-node.org:443?sni=edge-de.vpn-node.org#Host-Node"
     )
     assert (
         run_netdoctor(
@@ -157,7 +157,7 @@ async def test_t3_02_f2_x_f3_fake_censor_diag_and_sub_add_propagate_to_configs(
     assert apply_res.returncode == 0, f"apply --no-start failed: {apply_res.stderr}"
 
     ip_entries = e2e_support.validate_ip_only_file(e2e_workspace.lists_dir / "exclude_vpn_ips.txt")
-    assert "198.51.100.77" in ip_entries and "localhost" not in ip_entries
+    assert "198.51.100.77" in ip_entries and "edge-de.vpn-node.org" not in ip_entries
 
     sb_cfg = e2e_support.load_json_no_bom(e2e_workspace.configs_dir / "sing-box.json")
     out_tags = {o["tag"] for o in sb_cfg["outbounds"]}

@@ -564,14 +564,14 @@ def test_gui_update_bar_badge_and_service_tab_fit(tmp_path: Path) -> None:
                 "ok": True,
                 "update_available": True,
                 "current_version": netdoctor.__version__,
-                "latest_version": "0.2.0",
+                "latest_version": "9.9.9",
                 "install_mode": "git",
-                "download_url": "https://github.com/vo1okon/netdoctor/archive/refs/tags/v0.2.0.zip",
+                "download_url": "https://github.com/vo1okon/netdoctor/archive/refs/tags/v9.9.9.zip",
             },
             silent=True,
         )
         assert gui_app.update_badge_btn.winfo_manager()
-        assert "0.2.0" in gui_app.update_badge_btn.cget("text")
+        assert "9.9.9" in gui_app.update_badge_btn.cget("text")
         assert gui_app.apply_update_btn.winfo_manager()
 
         gui_app._select_tab(gui_app.tab_service)

@@ -73,6 +73,7 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "recommended_dns": (str(item.get("recommended_dns")).strip() if item.get("recommended_dns") else None),
                     "geo_sensitive": bool(item.get("geo_sensitive", False)),
                     "quic_reject": bool(item.get("quic_reject", False)),
+                    "no_split": bool(item.get("no_split", False)),
                     "domains": domains,
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
@@ -123,6 +124,19 @@ def get_companion_domains(domain: str, path: str | Path | None = None) -> tuple[
                     seen.add(cand)
                     out.append(cand)
     return tuple(out)
+
+
+def is_no_split_cluster_domain(domain: str, path: str | Path | None = None) -> bool:
+    """Return True when `domain` belongs to a cluster configured with `no_split: true` or `geo_sensitive: true`."""
+    low = _clean_dom(domain)
+    if not low:
+        return False
+    for cl in load_service_catalog(path).get("clusters") or ():
+        if not (cl.get("no_split") or cl.get("geo_sensitive")):
+            continue
+        if any(low == d or low.endswith("." + d) for d in (*cl["domains"], *cl["companion_domains"])):
+            return True
+    return False
 
 
 def get_cdn_domain_expansions(path: str | Path | None = None) -> dict[str, tuple[str, ...]]:

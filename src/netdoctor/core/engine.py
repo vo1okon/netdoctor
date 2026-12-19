@@ -106,6 +106,7 @@ from netdoctor.orchestrators import (
     is_geoblock_or_ai_domain,
     is_smartdns_server,
     parse_windows_hosts_file,
+    scan_singbox_log_for_bridge_timeouts,
     scan_singbox_log_for_x509,
 )
 from netdoctor.presets import (
@@ -161,11 +162,13 @@ from netdoctor.supervisor import (
     verify_binaries,
 )
 from netdoctor.updater import (
+    _build_python_env,
     apply_app_update,
     check_for_updates,
     detect_install_mode,
     ensure_python_deps,
     find_missing_python_deps,
+    resolve_repo_root,
 )
 from netdoctor.tray import (
     _decode_process_output,
@@ -327,12 +330,12 @@ def _build_gui_cli_args(
 def resolve_gui_launcher(python_exe: Path | None = None) -> tuple[str, list[str]]:
     """Resolve the preferred non-console Windows GUI executable and module prefix."""
     py_exe = (python_exe or Path(sys.executable)).resolve()
-    gui_exe = py_exe.with_name("netdoctor-gui.exe")
-    if gui_exe.is_file():
-        return (str(gui_exe), [])
     pyw = py_exe.with_name("pythonw.exe")
     if pyw.is_file():
         return (str(pyw), ["-m", "netdoctor.gui"])
+    gui_exe = py_exe.with_name("netdoctor-gui.exe")
+    if gui_exe.is_file():
+        return (str(gui_exe), [])
     return (str(py_exe), ["-m", "netdoctor.gui"])
 
 
@@ -395,6 +398,8 @@ def elevate_gui(
 ) -> dict[str, Any]:
     """Launch an elevated GUI instance natively via Win32 ShellExecuteW('runas') without a console."""
     cwd = Path(working_dir).resolve() if working_dir is not None else resolve_workspace_root(db_path)
+    src_root = cwd if (cwd / "src" / "netdoctor").is_dir() else resolve_repo_root()
+    elev_env = _build_python_env(src_root, prepend_src=True)
     if sys.platform == "win32":
         launcher, prefix_args = resolve_gui_launcher()
         all_args = [
@@ -412,7 +417,10 @@ def elevate_gui(
             ),
         ]
         params = subprocess.list2cmdline(all_args)
+        prev_pythonpath = os.environ.get("PYTHONPATH")
         try:
+            if (src_root / "src").is_dir():
+                os.environ["PYTHONPATH"] = elev_env["PYTHONPATH"]
             shell32 = ctypes.WinDLL("shell32", use_last_error=True)
             shell32.ShellExecuteW.argtypes = [
                 wintypes.HWND,
@@ -463,6 +471,11 @@ def elevate_gui(
                 "error": str(exc),
                 "command": [launcher, *all_args],
             }
+        finally:
+            if prev_pythonpath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = prev_pythonpath
 
     cmd = build_elevate_command(
         db_path=db_path,
@@ -480,6 +493,7 @@ def elevate_gui(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=elev_env,
             **hidden_subprocess_kwargs(),
         )
         return {"ok": True, "launched": True, "pid": proc.pid, "command": cmd}
@@ -501,6 +515,8 @@ def launch_gui_detached(
 ) -> dict[str, Any]:
     """Spawn the non-console GUI process detached from the caller's console."""
     cwd = Path(working_dir).resolve() if working_dir is not None else resolve_workspace_root(db_path)
+    src_root = cwd if (cwd / "src" / "netdoctor").is_dir() else resolve_repo_root()
+    env = _build_python_env(src_root, prepend_src=True)
     launcher, prefix_args = resolve_gui_launcher()
     cmd = [
         launcher,
@@ -522,6 +538,7 @@ def launch_gui_detached(
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -802,6 +819,7 @@ class NetdoctorEngine:
         self._sub_event_cooldowns: dict[str, float] = {}
         self._last_sub_auto_check_ts: float = 0.0
         self._singbox_x509_log_offset: int = 0
+        self._singbox_bridge_log_offset: int = 0
         self._last_vpn_reconcile_ts: float = 0.0
         self._last_reactive_vpn_trigger_ts: float = 0.0
         self._reactive_vpn_errors: deque[tuple[float, str]] = deque()
@@ -1571,16 +1589,34 @@ class NetdoctorEngine:
         *,
         net_key: str | None = None,
         include_live: bool = True,
+        run_packet_d: bool = True,
     ) -> dict[str, Any]:
         """Single source of truth for both `all_connections` (all layers + live) and `active_connections`."""
         proc_state = self._collect_processes_state()
         clash_client = self.clash_api if bool((proc_state.get("sing-box") or {}).get("running")) else None
         if include_live and clash_client is not None:
             self.flush_mismatched_direct_connections(clash_client=clash_client, include_dpi=False)
+        pktd_actions: list[dict[str, Any]] = []
         storage = Storage(self.db_path)
         try:
             resolved_key, _, _, _ = self._resolve_network_info(storage, net_key=net_key)
             decision_rows = self._query_domain_rows(storage, resolved_key)
+            if include_live and run_packet_d and clash_client is not None and not self._stopping:
+                active_preset_id = storage.get_setting("active_zapret_preset_id", "auto").strip()
+                if not active_preset_id or active_preset_id == "auto":
+                    try:
+                        guard = build_unlocker_protection_context(storage=storage, hosts_path=self.hosts_path)
+                        raw_clash = (clash_client.get_connections_sync() or {}).get("connections") or []
+                        pktd_actions = self.orchestrator.monitor.process_packet_d_snapshot(
+                            raw_clash,
+                            storage=storage,
+                            backend=self,
+                            clash_client=clash_client,
+                            net_key=resolved_key,
+                            bypass_domains=set(guard["domains"]) if guard["enabled"] else None,
+                        )
+                    except Exception:
+                        pktd_actions = []
             active_connections = (
                 self.orchestrator.monitor.scan_active_connections(
                     storage=storage,
@@ -1602,6 +1638,7 @@ class NetdoctorEngine:
             "all_connections": all_connections,
             "active_connections": active_connections,
             "events": events,
+            "packet_d_actions": pktd_actions,
         }
 
     def scan_live_connections(self) -> dict[str, Any]:
@@ -4256,6 +4293,11 @@ class NetdoctorEngine:
             net_key, _, _, _ = self._resolve_network_info(storage)
             strategies = storage.get_strategies()
             has_real_vpn = storage.has_usable_vpn()
+            foreign_vpn_ok, foreign_vpn_reason = (
+                storage.get_foreign_vpn_status()
+                if hasattr(storage, "get_foreign_vpn_status")
+                else (has_real_vpn, "ok" if has_real_vpn else "no_vpn")
+            )
             stack_mode = storage.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
             can_dns = stack_mode != "dpi_only"
             norm_dom = normalize_domain_etld1(dom)
@@ -4364,6 +4406,7 @@ class NetdoctorEngine:
             )
             return _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if (sb_running or probe_fn is not None) else None)
 
+        eff_vpn_avail = foreign_vpn_ok if is_geoblock_or_ai_domain(dom) else has_real_vpn
         winner: Decision | None = None
         pipe_res: dict[str, Any] = {"tried": [], "budget": budget, "requires_admin": False, "skipped": None}
         st_pipe = Storage(self.db_path)
@@ -4378,7 +4421,7 @@ class NetdoctorEngine:
                     storage=st_pipe,
                     bin_dir=self.bin_dir,
                     configs_dir=self.configs_dir,
-                    vpn_available=has_real_vpn,
+                    vpn_available=eff_vpn_avail,
                     can_dns=can_dns,
                     timeout=timeout,
                     existing_decision=existing,
@@ -4388,7 +4431,7 @@ class NetdoctorEngine:
                     direct_probe_fn=_direct_probe,
                     dns_roll_fn=_dns_roll_and_verify if can_dns else None,
                     dpi_probe_fn=(lambda _strat: _test(proxy_url=None)) if probe_fn is not None else None,
-                    vpn_probe_fn=_vpn_verify if has_real_vpn else None,
+                    vpn_probe_fn=_vpn_verify if eff_vpn_avail else None,
                     fallback_to_degraded=False,
                 )
             )
@@ -4463,6 +4506,33 @@ class NetdoctorEngine:
                     self.apply_dpi_route_hot_reload(dom, None, layer="dns", probe_host=winner.probe_host)
                 _save_and_apply(winner, reload_winws=False, reload_sb=True)
 
+        failure_reason = ""
+        if winner is None:
+            dns_failed = any(t.get("layer") == "dns" and not t.get("ok") for t in tried)
+            if dns_failed or is_geoblock_or_ai_domain(dom):
+                if foreign_vpn_reason == "no_vpn":
+                    failure_reason = "SmartDNS недоступен, VPN не настроен"
+                elif foreign_vpn_reason == "only_ru_vpn":
+                    failure_reason = "SmartDNS недоступен, нет зарубежных VPN-нод (только RU)"
+                elif foreign_vpn_reason == "all_foreign_dead" or any(t.get("layer") == "vpn" and not t.get("ok") for t in tried):
+                    failure_reason = "SmartDNS недоступен, нет живых зарубежных VPN-нод"
+                elif dns_failed:
+                    failure_reason = "SmartDNS недоступен"
+            if failure_reason:
+                st_err = Storage(self.db_path)
+                try:
+                    st_err.record_domain_test(
+                        net_key,
+                        dom,
+                        ok=False,
+                        stage="geo_escalation",
+                        error=failure_reason,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    st_err.close()
+
         return {
             "ok": winner is not None,
             "domain": dom,
@@ -4476,6 +4546,7 @@ class NetdoctorEngine:
             "hot_reloaded": hot_reloaded,
             "requires_admin": bool(pipe_res.get("requires_admin")),
             "skipped": pipe_res.get("skipped"),
+            "failure_reason": failure_reason,
             "rows": self.get_domain_rows(net_key=net_key),
         }
 
@@ -5453,7 +5524,7 @@ class NetdoctorEngine:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
                 vpn_nodes = [VpnNode(**n) for n in raw_vpn_nodes]
                 game_filter = storage.get_setting("game_filter", "0") == "1"
-                raw_active_id = storage.get_setting("active_dns_id", "cloudflare").strip()
+                raw_active_id = storage.get_setting("active_dns_id", "quad9").strip()
                 dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
                 is_manual_dns = dns_mode == "manual"
                 active_dns = self.orchestrator.dns.get_active_dns(storage)
@@ -5465,18 +5536,29 @@ class NetdoctorEngine:
                 if not is_manual_dns and is_filtered_dns_server(base_dns):
                     base_dns = None
                 cached_active = self._cached_dns_pings.get(active_id)
+                base_id_c = str(base_dns.get("id") or "").strip() if isinstance(base_dns, dict) else ""
+                cached_base = self._cached_dns_pings.get(base_id_c) if base_id_c else None
+                base_is_clean_doh = (
+                    isinstance(base_dns, dict)
+                    and not is_smartdns_server(base_dns)
+                    and str(base_dns.get("doh_url") or "").strip().startswith("https://")
+                    and (is_manual_dns or not is_filtered_dns_server(base_dns))
+                    and not (isinstance(cached_base, dict) and cached_base.get("alive") is False)
+                )
                 needs_doh_validation = (
                     active_cat != "custom"
                     and not (is_manual_dns and not is_smartdns_server(active_dns) and raw_active_id == active_id)
+                    and not (is_smartdns_server(active_dns) and base_is_clean_doh)
                     and (
                         is_smartdns_server(active_dns)
                         or active_filtered_blocked
                         or raw_active_id != active_id
                         or not active_doh.startswith("https://")
-                        or not isinstance(cached_active, dict)
-                        or cached_active.get("alive") is not True
+                        or (isinstance(cached_active, dict) and cached_active.get("alive") is False)
                     )
                 )
+                if is_smartdns_server(active_dns) and base_is_clean_doh and not needs_doh_validation:
+                    active_dns = dict(base_dns)  # type: ignore[arg-type]
                 if needs_doh_validation:
                     pref_doh = (
                         None
@@ -6508,6 +6590,28 @@ class NetdoctorEngine:
             name="netdoctor-smartdns-check",
             daemon=True,
         ).start()
+
+    def _check_xray_bridge_tcp_healthy(self, xray_cfg: Path, timeout: float = 0.6) -> bool:
+        """Verify local Xray SOCKS5 inbound responds to a SOCKS5 no-auth greeting."""
+        host = "127.0.0.1"
+        port = int(getattr(self, "_xray_base_port", 18100) or 18100)
+        try:
+            data = json.loads(xray_cfg.read_text(encoding="utf-8-sig"))
+            for ib in data.get("inbounds") or []:
+                if isinstance(ib, dict) and str(ib.get("protocol") or "").lower() == "socks" and ib.get("port"):
+                    host = str(ib.get("listen") or "127.0.0.1").strip() or "127.0.0.1"
+                    port = int(ib["port"])
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(b"\x05\x01\x00")
+                reply = sock.recv(2)
+                return reply == b"\x05\x00"
+        except OSError:
+            return False
 
     def _restart_xray(self) -> dict[str, Any]:
         """Start or reload managed xray.exe SOCKS5 Reality bridge via ProcessSupervisor."""
@@ -7549,20 +7653,34 @@ class NetdoctorEngine:
         xray_running = bool((procs.get("xray") or {}).get("running"))
         xray_exe = self.bin_dir.resolve() / "xray.exe"
         xray_cfg = self.configs_dir / "xray.json"
-        if xray_running:
-            with self._lock:
-                self._service_fail_counts.pop("xray", None)
-                self._service_retry_ts.pop("xray", None)
-        elif (
+        xray_needed = (
             desired_stack_active
             and stack_mode != "dpi_only"
             and xray_exe.is_file()
             and self._has_xray_inbounds(xray_cfg)
-        ):
+        )
+        bridge_errs = 0
+        if xray_needed and sb_running:
+            bridge_errs, self._singbox_bridge_log_offset = scan_singbox_log_for_bridge_timeouts(
+                self.logs_dir / "sing-box.log",
+                self._singbox_bridge_log_offset,
+                int(getattr(self, "_xray_base_port", 18100) or 18100),
+            )
+        xray_bridge_ok = xray_running and (not xray_needed or self._check_xray_bridge_tcp_healthy(xray_cfg))
+        if xray_bridge_ok:
+            with self._lock:
+                self._service_fail_counts.pop("xray", None)
+                self._service_retry_ts.pop("xray", None)
+            if bridge_errs >= 2 and sb_running:
+                try:
+                    self.notify_active_vpn_stalls(tunnel_down=True)
+                except Exception:
+                    pass
+        elif xray_needed:
             if _try_recover_aux("xray", self._restart_xray):
                 restarted.append("xray")
                 xray_running = True
-            elif sb_running:
+            if sb_running:
                 try:
                     self.notify_active_vpn_stalls(tunnel_down=True)
                 except Exception:
@@ -8332,6 +8450,24 @@ class NetdoctorEngine:
                     return {"ok": True, "skipped": "singbox_stopped"}
                 self._vpn_reconciling = True
 
+            xray_exe = self.bin_dir.resolve() / "xray.exe"
+            xray_cfg = self.configs_dir / "xray.json"
+            if (
+                xray_exe.is_file()
+                and self._has_xray_inbounds(xray_cfg)
+                and not self._check_xray_bridge_tcp_healthy(xray_cfg)
+            ):
+                now_xr = time.monotonic()
+                if now_xr >= self._service_retry_ts.get("xray", 0.0):
+                    xr_res = self._restart_xray()
+                    if xr_res.get("ok"):
+                        self._service_fail_counts.pop("xray", None)
+                        self._service_retry_ts.pop("xray", None)
+                    else:
+                        fails = self._service_fail_counts.get("xray", 0) + 1
+                        self._service_fail_counts["xray"] = fails
+                        self._service_retry_ts["xray"] = now_xr + min(60.0, float(15 * (2 ** min(fails - 1, 2))))
+
             x509_rebuild_needed = False
             x509_log_subs: set[str] = set()
             nodes: list[dict[str, Any]] = []
@@ -8732,11 +8868,14 @@ class NetdoctorEngine:
 
     def restart_gui_process(self) -> dict[str, Any]:
         """Spawn a detached replacement GUI process to complete an in-app update."""
+        ws_root = resolve_workspace_root(self.db_path)
+        working_dir = ws_root if (ws_root / "src" / "netdoctor").is_dir() else resolve_repo_root()
         return launch_gui_detached(
             db_path=self.db_path,
             configs_dir=self.configs_dir,
             lists_dir=self.lists_dir,
             logs_dir=self.logs_dir,
+            working_dir=working_dir,
             bin_dir=self.bin_dir,
             replace_pid=os.getpid(),
         )

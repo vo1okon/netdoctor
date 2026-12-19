@@ -2290,7 +2290,6 @@ class ProcessSupervisor:
             log_path = self.logs_dir / f"{name}.log"
             # Pre-start safe rotation/truncation before opening RotatingFileHandler (no os.rename on open child handle)
             _safe_prestart_rotate_log(log_path, max_bytes=self._log_max_bytes)
-            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | _NO_WINDOW
 
             def _spawn_with_pump() -> tuple[subprocess.Popen[bytes], int]:
                 try:

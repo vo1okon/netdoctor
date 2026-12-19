@@ -1009,12 +1009,15 @@ def generate_winws2_tcp_config(
 
     palette_strats, palette_index = build_dpi_palette(strategies, isp_best_tls=isp_best_tls)
 
+    from netdoctor.core.services import is_no_split_cluster_domain
+
     vpn_cluster_doms: set[str] = set()
     for d in decisions:
         dom = (d.domain or "").strip().lower()
         if d.layer == "vpn" and d.protocol != Protocol.QUIC and d.status == "active" and dom:
             vpn_cluster_doms.add(dom)
-            vpn_cluster_doms.update(get_companion_domains(dom))
+            if is_no_split_cluster_domain(dom):
+                vpn_cluster_doms.update(get_companion_domains(dom))
 
     def _is_vpn_dom(dom: str) -> bool:
         return dom in vpn_cluster_doms
@@ -2049,12 +2052,22 @@ def _collect_singbox_domain_buckets(
             if isinstance(eff_cat.get(dns_id), dict):
                 per_dns_override_hosts.update(doms)
 
+    from netdoctor.core.services import is_no_split_cluster_domain
+
     cdn_expansions = get_cdn_domain_expansions()
     pinned_non_vpn_domains = {
         _norm_domain(d.domain)
         for d in decisions
         if d.status == "active"
         and getattr(d, "pinned", False)
+        and d.protocol != Protocol.QUIC
+        and d.layer in ("direct", "dpi")
+        and _norm_domain(d.domain)
+    }
+    non_vpn_decided_domains = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.status == "active"
         and d.protocol != Protocol.QUIC
         and d.layer in ("direct", "dpi")
         and _norm_domain(d.domain)
@@ -2067,12 +2080,14 @@ def _collect_singbox_domain_buckets(
             # Only expand companions from primary cluster domains; never expand backwards
             # from a companion domain (e.g. lh3.googleusercontent.com -> youtube.com).
             expanded = [norm_dom, *cdn_expansions.get(norm_dom, ())]
+            no_split = is_no_split_cluster_domain(norm_dom)
+            respect_set = pinned_non_vpn_domains if no_split else non_vpn_decided_domains
             target_bucket = byedpi_set if (d.strategy_id == "byedpi-out" and enable_byedpi) else vpn_select_set
             for idx, dom_cand in enumerate(expanded):
                 clean_cand = _norm_domain(dom_cand)
                 if not clean_cand or _is_bypassed(clean_cand):
                     continue
-                if idx > 0 and clean_cand in pinned_non_vpn_domains:
+                if idx > 0 and clean_cand in respect_set:
                     continue
                 target_bucket.add(clean_cand)
 
@@ -2910,7 +2925,6 @@ def generate_singbox_config(
         "servers": dns_servers,
         "rules": dns_rules,
         "final": "dns-local",
-        "independent_cache": True,
     }
 
     # 2. Inbounds (safe mixed TUN + MTU 1380 by default, IPv6 enabled only when host has global IPv6)

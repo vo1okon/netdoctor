@@ -153,7 +153,7 @@ async def test_t4_02_scenario_diagnostic_to_config_pipeline(
 
     sub_payload = (
         "vless://11111111-2222-3333-4444-555555555555@198.51.100.88:443?security=tls#S2-IP\n"
-        "trojan://secret@localhost:443?sni=localhost#S2-Host"
+        "trojan://secret@edge-de.vpn-node.org:443?sni=edge-de.vpn-node.org#S2-Host"
     )
     assert (
         run_netdoctor(
@@ -179,7 +179,7 @@ async def test_t4_02_scenario_diagnostic_to_config_pipeline(
     assert apply_res.returncode == 0, f"apply --no-start failed: {apply_res.stderr}"
 
     ip_entries = e2e_support.validate_ip_only_file(e2e_workspace.lists_dir / "exclude_vpn_ips.txt")
-    assert "198.51.100.88" in ip_entries and "localhost" not in ip_entries
+    assert "198.51.100.88" in ip_entries and "edge-de.vpn-node.org" not in ip_entries
 
     tokens = e2e_support.parse_winws2_tokens(e2e_workspace.configs_dir / "winws2_tcp_preset.txt")
     assert any(t.startswith("--wf-raw-part=") for t in tokens)

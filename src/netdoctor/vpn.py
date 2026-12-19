@@ -286,6 +286,7 @@ def _filter_placeholder_nodes(nodes: Sequence[VpnNode]) -> list[VpnNode]:
         msg = _extract_placeholder_message(placeholders)
         if msg:
             raise ValueError(f"Панель вернула сообщение: {msg}")
+        raise ValueError("Панель вернула заглушку 0.0.0.0 (возможно, лимит устройств HWID или истекла подписка)")
     return []
 
 
@@ -2413,6 +2414,26 @@ async def _fetch_via_client(
     if last_parse_error is not None:
         raise last_parse_error
     if last_resp is not None and not last_resp.is_success:
+        err_body = (last_resp.text or "").strip()
+        if err_body:
+            panel_msg = ""
+            try:
+                err_json = json.loads(err_body.lstrip("\ufeff"))
+                if isinstance(err_json, dict):
+                    for key in ("detail", "message", "error", "msg"):
+                        val = err_json.get(key)
+                        if isinstance(val, str) and val.strip():
+                            panel_msg = val.strip()
+                            break
+            except Exception:
+                pass
+            if not panel_msg:
+                try:
+                    parse_subscription_payload(err_body, subscription_id=subscription_id)
+                except ValueError as p_exc:
+                    panel_msg = str(p_exc)
+            if panel_msg:
+                raise ValueError(f"HTTP {last_resp.status_code}: {urllib.parse.unquote(panel_msg)}")
         last_resp.raise_for_status()
     if saw_html_or_empty:
         raise ValueError("Subscription returned empty or HTML payload without valid nodes")

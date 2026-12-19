@@ -35,7 +35,7 @@ from netdoctor.tray import (
     terminate_pid_gracefully,
     write_app_icon,
 )
-from netdoctor.updater import GITHUB_REPO_URL, find_missing_python_deps
+from netdoctor.updater import GITHUB_REPO_URL, find_missing_python_deps, is_newer_version
 from netdoctor.ui.tab_dns import build_dns_tab
 from netdoctor.ui.tab_home import build_home_tab, dismiss_onboarding
 from netdoctor.ui.tab_logs import build_logs_tab
@@ -222,7 +222,7 @@ class NetdoctorGuiApp(tk.Tk):
 
     SNAPSHOT_INTERVAL_MS = 5000
     LOG_INTERVAL_MS = 2000
-    REALTIME_INTERVAL_MS = 3000
+    REALTIME_INTERVAL_MS = 1500
 
     def __init__(
         self,
@@ -3655,10 +3655,13 @@ class NetdoctorGuiApp(tk.Tk):
 
     def populate_vpn_table(self, nodes: list[dict[str, Any]]) -> None:
         active_vpn_node = self._active_vpn_node_from_snap()
-        signature = repr((nodes, self._vpn_policy, active_vpn_node))
+        subs_meta = (self.last_snapshot or {}).get("subscriptions_meta") or []
+        filter_sub_id = getattr(self, "_vpn_filter_sub_id", None)
+        signature = repr((nodes, self._vpn_policy, active_vpn_node, subs_meta, filter_sub_id))
         if signature == self._vpn_signature:
             return
         self._vpn_signature = signature
+        self._populate_vpn_subs_tree(subs_meta)
         prev_node = self._selected_vpn_node()
         prev_sel_tag = str(prev_node.get("tag") or "").strip() if isinstance(prev_node, dict) else ""
 
@@ -3672,7 +3675,13 @@ class NetdoctorGuiApp(tk.Tk):
         ph_cnt = 0
         restore_iid: str | None = None
 
-        for i, node in enumerate(nodes):
+        filtered_nodes = (
+            [n for n in nodes if str(n.get("subscription_id") or "") == filter_sub_id]
+            if filter_sub_id
+            else nodes
+        )
+
+        for i, node in enumerate(filtered_nodes):
             iid = f"n{i}"
             self._vpn_nodes_by_iid[iid] = node
             tag_str = str(node.get("tag") or "").strip()
@@ -3717,38 +3726,53 @@ class NetdoctorGuiApp(tk.Tk):
 
             cb_state = str(node.get("cb_state") or "closed")
             proto_ok = node.get("protocol_ok", True)
+            consec_fails = int(node.get("consecutive_fails") or 0)
             last_err = str(node.get("last_error") or node.get("probe_result") or "").strip()
+            eff_geo = str(node.get("effective_geo") or "").strip().upper()
+            orig_reg = str(node.get("region") or "other").strip().upper()
+            geo_ru_tainted = bool(node.get("geo_ru_tainted"))
+            is_ru_exit = geo_ru_tainted or eff_geo == "RU" or orig_reg == "RU"
+            region_txt = f"{orig_reg}→RU" if ((geo_ru_tainted or eff_geo == "RU") and orig_reg != "RU") else (eff_geo or orig_reg)
+
             if is_ph:
                 health_txt = "ℹ Служебный (не сервер)"
                 row_tag = "muted"
             elif not enabled:
                 health_txt = "⏸ Отключён"
                 row_tag = "muted"
+            elif "bridge_unavailable" in last_err.lower():
+                health_txt = "🟠 Мост Xray перезапускается"
+                row_tag = "warn"
             elif cb_state == "open":
                 if "x509" in last_err.lower() or "cert" in last_err.lower():
                     short_err = last_err[:42] + ("…" if len(last_err) > 42 else "")
-                    health_txt = f"🔴 {short_err}"
+                    health_txt = f"🔴 Мёртв ({short_err})"
                 elif not proto_ok:
-                    health_txt = "🔴 Карантин (block)"
+                    health_txt = "🔴 Мёртв / Карантин (block)"
                 elif "timeout" in last_err.lower():
-                    health_txt = "🔴 Карантин (таймаут)"
+                    health_txt = "🔴 Мёртв / Карантин (таймаут)"
                 else:
-                    health_txt = "🔴 Карантин"
+                    health_txt = "🔴 Мёртв / Карантин"
                 row_tag = "bad"
             elif cb_state == "half_open":
                 health_txt = "🟡 Проверка восстановления"
                 row_tag = "warn"
-            elif node.get("alive") is False:
-                short_err = last_err[:28] if last_err and last_err != "ok" else "недоступен"
-                health_txt = f"🟠 Сбой ({short_err})"
+            elif node.get("alive") is False or (consec_fails > 0 and node.get("alive") is not True):
+                short_err = last_err[:28] if last_err and last_err != "ok" else "таймаут"
+                health_txt = f"🔴 Недоступен ({short_err})"
+                row_tag = "bad"
+            elif is_ru_exit:
+                health_txt = "⚠ Активен (RU-выход)" if is_active else "⚠ RU-выход"
                 row_tag = "warn"
+                if node.get("alive"):
+                    alive_cnt += 1
             elif node.get("alive"):
                 health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
                 row_tag = "ok"
                 alive_cnt += 1
             else:
-                health_txt = "🟢 Активен" if is_active else "● Готов"
-                row_tag = "ok"
+                health_txt = "🟢 Активен" if is_active else "⚪ Не проверен"
+                row_tag = "ok" if is_active else "muted"
 
             source_lbl = str(node.get("sub_name") or node.get("subscription_id") or "—").strip()
             self.vpn_tree.insert(
@@ -3759,7 +3783,7 @@ class NetdoctorGuiApp(tk.Tk):
                     prio_txt,
                     shown,
                     source_lbl,
-                    str(node.get("region") or "other").upper(),
+                    region_txt,
                     node.get("protocol", ""),
                     node.get("transport", "tcp"),
                     endpoint,
@@ -3780,7 +3804,6 @@ class NetdoctorGuiApp(tk.Tk):
         alive_lbl = f", доступных: {alive_cnt}" if alive_cnt else ""
         ph_lbl = f", служебных: {ph_cnt}" if ph_cnt else ""
         sub_lbl = ""
-        subs_meta = (self.last_snapshot or {}).get("subscriptions_meta") or []
         if subs_meta:
             if len(subs_meta) == 1:
                 s0 = subs_meta[0]
@@ -4072,12 +4095,12 @@ class NetdoctorGuiApp(tk.Tk):
 
     def _apply_update_check_result(self, info: dict[str, Any], *, silent: bool = False) -> None:
         self._last_update_info = dict(info or {})
-        cur = str(info.get("current_version") or __version__)
-        latest = str(info.get("latest_version") or cur)
+        cur = str(__version__)
+        latest = str(info.get("latest_version") or cur).strip()
         mode_raw = str(info.get("install_mode") or "portable")
         mode_label = "git" if mode_raw == "git" else "ZIP"
 
-        if info.get("ok") and info.get("update_available"):
+        if info.get("ok") and info.get("update_available") and is_newer_version(latest, cur):
             self.version_info_label.configure(
                 text=f"Версия: v{cur} ({mode_label}) · Доступно обновление v{latest}",
                 fg=ACCENT,
@@ -4283,7 +4306,9 @@ class NetdoctorGuiApp(tk.Tk):
             self.log_console(f"{msg} [{tried_s}]")
             self.set_status(msg, OK_TEXT)
         else:
-            if res.get("skipped") == "unresolvable_dns":
+            if res.get("failure_reason"):
+                msg = f"{domain}: {res['failure_reason']}"
+            elif res.get("skipped") == "unresolvable_dns":
                 msg = f"{domain}: домен не резолвится по DNS"
             elif res.get("requires_admin"):
                 msg = f"{domain}: подбор DPI требует прав Администратора"
@@ -4356,6 +4381,48 @@ class NetdoctorGuiApp(tk.Tk):
             done,
         )
 
+    def _show_vpn_sub_alert(self, msg: str, color: str = ERR_TEXT) -> None:
+        if not hasattr(self, "vpn_sub_alert_lbl"):
+            return
+        clean = str(msg or "").strip()
+        if clean:
+            self.vpn_sub_alert_lbl.configure(text=f"⚠ {clean}", fg=color)
+            if not self.vpn_sub_alert_lbl.winfo_manager():
+                self.vpn_sub_alert_lbl.pack(fill="x", padx=12, pady=(0, 4))
+        elif self.vpn_sub_alert_lbl.winfo_manager():
+            self.vpn_sub_alert_lbl.pack_forget()
+
+    def _populate_vpn_subs_tree(self, subs_meta: list[dict[str, Any]]) -> None:
+        if not hasattr(self, "vpn_subs_tree"):
+            return
+        prev_sel = self.vpn_subs_tree.selection()
+        prev_id = str(prev_sel[0]) if prev_sel else ""
+        self.vpn_subs_tree.delete(*self.vpn_subs_tree.get_children())
+        err_msgs: list[str] = []
+        for s in subs_meta:
+            sid = str(s.get("id") or "").strip()
+            if not sid:
+                continue
+            name = str(s.get("name") or sid).strip()
+            cnt = int(s.get("nodes_count") or 0)
+            upd = format_updated(str(s.get("updated_at") or ""))
+            raw_st = str(s.get("last_status") or "ok").strip()
+            if raw_st.startswith("error:"):
+                st_txt = raw_st[6:].strip() or "ошибка обновления"
+                tag = "bad"
+                err_msgs.append(f"{name}: {st_txt}")
+            elif cnt == 0:
+                st_txt = "⚠ нет серверов"
+                tag = "warn"
+            else:
+                st_txt = "✔ ОК"
+                tag = "ok"
+            self.vpn_subs_tree.insert("", "end", iid=sid, values=(name, cnt, upd, st_txt), tags=(tag,))
+        if prev_id and self.vpn_subs_tree.exists(prev_id):
+            self.vpn_subs_tree.selection_set(prev_id)
+        if err_msgs:
+            self._show_vpn_sub_alert("; ".join(err_msgs[:2]), ERR_TEXT)
+
     def _sync_vpn_subs_combo(self, subs_meta: list[dict[str, Any]]) -> None:
         if not hasattr(self, "vpn_sub_sel_cb") or not hasattr(self, "vpn_sub_sel_var"):
             return
@@ -4363,7 +4430,7 @@ class NetdoctorGuiApp(tk.Tk):
         labels: list[str] = [all_lbl]
         by_label: dict[str, str] = {}
         prev_val = str(self.vpn_sub_sel_var.get() or "")
-        prev_id = getattr(self, "_vpn_subs_by_label", {}).get(prev_val)
+        prev_id = getattr(self, "_vpn_subs_by_label", {}).get(prev_val) or getattr(self, "_vpn_filter_sub_id", None)
         selected_lbl = all_lbl
         for s in subs_meta:
             sid = str(s.get("id") or "").strip()
@@ -4384,26 +4451,92 @@ class NetdoctorGuiApp(tk.Tk):
         self.vpn_sub_sel_var.set(selected_lbl)
 
     def _selected_subscription_id(self) -> str | None:
+        if hasattr(self, "vpn_subs_tree"):
+            sel = self.vpn_subs_tree.selection()
+            if sel:
+                return str(sel[0])
         if not hasattr(self, "vpn_sub_sel_var"):
             return None
         val = str(self.vpn_sub_sel_var.get() or "")
         return getattr(self, "_vpn_subs_by_label", {}).get(val)
+
+    def on_vpn_sub_tree_select(self) -> None:
+        if not hasattr(self, "vpn_subs_tree"):
+            return
+        sel = self.vpn_subs_tree.selection()
+        sid = str(sel[0]) if sel else None
+        self._vpn_filter_sub_id = sid
+        if hasattr(self, "vpn_sub_sel_var"):
+            for lbl, mapped_id in getattr(self, "_vpn_subs_by_label", {}).items():
+                if mapped_id == sid:
+                    self.vpn_sub_sel_var.set(lbl)
+                    break
+        self._vpn_signature = ""
+        self.populate_vpn_table((self.last_snapshot or {}).get("vpn_nodes") or [])
+
+    def on_vpn_sub_filter_change(self) -> None:
+        val = str(self.vpn_sub_sel_var.get() or "") if hasattr(self, "vpn_sub_sel_var") else ""
+        sid = getattr(self, "_vpn_subs_by_label", {}).get(val)
+        self._vpn_filter_sub_id = sid
+        if hasattr(self, "vpn_subs_tree"):
+            if sid and self.vpn_subs_tree.exists(sid):
+                self.vpn_subs_tree.selection_set(sid)
+            else:
+                self.vpn_subs_tree.selection_remove(self.vpn_subs_tree.selection())
+        self._vpn_signature = ""
+        self.populate_vpn_table((self.last_snapshot or {}).get("vpn_nodes") or [])
 
     def on_add_subscription(self) -> None:
         value = self.sub_var.get().strip()
         if not value:
             self.set_status("Введите URL подписки или URI узла", WARN_TEXT)
             return
+        alias = self.sub_name_var.get().strip() if hasattr(self, "sub_name_var") else ""
 
         def done(count: int) -> None:
             self.log_console(f"Подписка добавлена: {count} узлов")
             if count:
                 self.sub_var.set("")
+                if hasattr(self, "sub_name_var"):
+                    self.sub_name_var.set("")
+                self._show_vpn_sub_alert("")
+                self.set_status(f"Подписка добавлена ({count} узлов)", OK_TEXT)
             else:
-                self.set_status("Узлы не найдены в подписке", WARN_TEXT)
+                msg = "Узлы не найдены в подписке"
+                self._show_vpn_sub_alert(msg, WARN_TEXT)
+                self.set_status(msg, WARN_TEXT)
             self._after_change()
 
-        self.run_bg("Добавление подписки", lambda: self.backend.add_vpn_subscription(value), done)
+        def failed(exc: Exception) -> None:
+            msg = str(exc).strip() or "Ошибка добавления подписки"
+            self._show_vpn_sub_alert(msg, ERR_TEXT)
+            self.set_status(msg, ERR_TEXT)
+            self.log_console(f"[VPN] Ошибка добавления подписки: {msg}")
+
+        self.run_bg(
+            "Добавление подписки",
+            lambda: self.backend.add_vpn_subscription(value, name=alias),
+            done,
+            on_err=failed,
+        )
+
+    def on_refresh_all_subscriptions(self) -> None:
+        def done(results: dict[str, int]) -> None:
+            self.log_console("Все подписки обновлены: " + json.dumps(results, ensure_ascii=False))
+            self._show_vpn_sub_alert("")
+            self._after_change()
+
+        def failed(exc: Exception) -> None:
+            msg = str(exc).strip() or "Ошибка обновления подписок"
+            self._show_vpn_sub_alert(msg, ERR_TEXT)
+            self.set_status(msg, ERR_TEXT)
+
+        self.run_bg(
+            "Обновление всех подписок",
+            lambda: self.backend.refresh_vpn_subscriptions(sub_id=None),
+            done,
+            on_err=failed,
+        )
 
     def on_refresh_subscriptions(self) -> None:
         sel_sub_id = self._selected_subscription_id()
@@ -4427,6 +4560,9 @@ class NetdoctorGuiApp(tk.Tk):
         def done(deleted: bool) -> None:
             if deleted:
                 self.log_console(f"Подписка удалена: {sel_sub_id}")
+                if getattr(self, "_vpn_filter_sub_id", None) == sel_sub_id:
+                    self._vpn_filter_sub_id = None
+                self._show_vpn_sub_alert("")
                 self._after_change()
             else:
                 self.set_status("Подписка не найдена", WARN_TEXT)
@@ -6050,6 +6186,14 @@ def main(argv: list[str] | None = None) -> int:
     workspace_root = _resolve_workspace_root(args.db)
     if workspace_root != Path.cwd().resolve():
         os.chdir(workspace_root)
+    local_src = workspace_root / "src"
+    if (local_src / "netdoctor").is_dir():
+        src_str = str(local_src.resolve())
+        norm_src = os.path.normcase(os.path.normpath(src_str))
+        sys.path[:] = [
+            src_str,
+            *[p for p in sys.path if os.path.normcase(os.path.normpath(p)) != norm_src],
+        ]
 
     db_resolved = _resolve_arg_path(args.db, workspace_root)
     configs_resolved = _resolve_arg_path(args.configs_dir, workspace_root)
