@@ -25,7 +25,7 @@ from netdoctor.config_gen import (
 )
 from netdoctor.core import calibration as cal_mod
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.core.ruleset_server import RuleSetServer
+from netdoctor.config_gen import DEFAULT_RULESET_TAGS
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -332,7 +332,6 @@ def test_wintun_ru_locale_and_windivert_foreign_service_cleanup(tmp_path: Path, 
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     eng.logs_dir.mkdir(parents=True, exist_ok=True)
     (eng.logs_dir / "sing-box.log").write_text(
@@ -393,8 +392,6 @@ def test_httpx_trust_env_false_and_supervisor_meta_adoption(tmp_path: Path, monk
         {
             "clash_api_addr": "127.0.0.1:19123",
             "clash_api_secret": "persisted-clash-secret",
-            "ruleset_token": "persisted-rs-token",
-            "ruleset_port": 19199,
             "mixed_port": 2180,
             "vpn_probe_port": 2181,
             "byedpi_port": 10909,
@@ -402,7 +399,6 @@ def test_httpx_trust_env_false_and_supervisor_meta_adoption(tmp_path: Path, monk
     )
     meta = read_supervisor_meta(logs_dir=logs_dir)
     assert meta["clash_api_secret"] == "persisted-clash-secret"
-    assert meta["ruleset_token"] == "persisted-rs-token"
 
     monkeypatch.setattr(
         "netdoctor.core.engine.inspect_supervisor_state",
@@ -417,8 +413,6 @@ def test_httpx_trust_env_false_and_supervisor_meta_adoption(tmp_path: Path, monk
     )
     assert eng.clash_api.secret == "persisted-clash-secret"
     assert eng.clash_api.controller_addr == "127.0.0.1:19123"
-    assert eng.ruleset_server.token == "persisted-rs-token"
-    assert eng.ruleset_server.preferred_port == 19199
     assert eng._mixed_port == 2180
     assert eng._vpn_probe_port == 2181
     assert eng._byedpi_port == 10909
@@ -433,7 +427,6 @@ def test_reload_requires_admin_and_dynamic_ports_with_fixed_tg_port(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr("netdoctor.core.engine._is_admin", lambda: False)
     monkeypatch.setattr(

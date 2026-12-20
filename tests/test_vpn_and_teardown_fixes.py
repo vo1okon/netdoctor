@@ -405,10 +405,10 @@ def test_watchdog_idle_stopping_guards_and_auto_heal_reloads_singbox(
     mon._clock_fn = lambda: fake_now[0]
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
 
-    # H5: confirmed failure with no existing decision heals immediately on first tick
+    # H5: confirmed failure with no existing decision heals immediately on first tick via local rule_sets
     out = asyncio.run(mon.auto_heal_connections(backend=backend, max_domains_per_tick=1))
     assert out["healed"] and out["healed"][0]["layer"] == "vpn"
-    assert sb_reloads == ["sing-box"]
+    assert sb_reloads == []
     assert winws_reloads == []
 
 
@@ -606,7 +606,7 @@ async def test_selector_never_picks_vpn_when_vpn_unavailable(
 
 @pytest.mark.asyncio
 async def test_canary_and_fallback_rotate_dpi_instead_of_vpn_when_no_vpn(tmp_path: Path) -> None:
-    from netdoctor.dynamics import promote_fallback_on_failure, run_canary_cycle
+    from netdoctor.dynamics import promote_fallback_on_failure
     from netdoctor.selector import DEFAULT_STRATEGIES
 
     st = Storage(tmp_path / "canary_novpn.db")
@@ -629,14 +629,6 @@ async def test_canary_and_fallback_rotate_dpi_instead_of_vpn_when_no_vpn(tmp_pat
         assert promoted.layer == "dpi"
         assert promoted.strategy_id != "vpn-select"
         assert promoted.strategy_id != "tls_alt1_199_fake_fakedsplit"
-
-        promoted.fallback_strategies = []
-        st.save_decision(promoted)
-        summary = await run_canary_cycle(st, network=net, probe_fn=lambda _dom: asyncio.sleep(0, result=False))
-        assert "discord.com" in summary["promoted"]
-        after = st.get_decisions(net_key)[0]
-        assert after.layer == "dpi"
-        assert after.strategy_id != "vpn-select"
     finally:
         st.close()
 
@@ -731,8 +723,8 @@ def test_gui_backend_diag_and_apply_never_route_unpinned_vpn_without_active_vpn(
     assert rows_dpi_only[0]["strategy_id"] != "vpn-select"
 
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
-    vpn_rules = [r for r in sb_cfg["route"]["rules"] if r.get("outbound") == "vpn-select"]
-    vpn_suffixes = {dom for r in vpn_rules for dom in (r.get("domain_suffix") or [])}
+    rs_vpn_doc = json.loads((tmp_path / "configs" / "rules" / "rs-vpn.json").read_text(encoding="utf-8"))
+    vpn_suffixes = {dom for r in rs_vpn_doc["rules"] for dom in (r.get("domain_suffix") or [])}
     assert "stale-auto.example" not in vpn_suffixes
     assert "explicit-pin.example" in vpn_suffixes
 
@@ -769,7 +761,7 @@ def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 13
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 14
         assert st2.get_setting("preferred_ai_node", "") == ""
         decs = st2.get_decisions(nk)
         assert len(decs) == 1 and decs[0].strategy_id == "vpn-select"
@@ -822,7 +814,7 @@ def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -
         decisions=[Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-ai")],
         vpn_nodes=nodes,
         output_path=sb_path,
-        ruleset_base_url="http://127.0.0.1:19091/tok",
+        ruleset_dir=tmp_path / "rules",
     )
     raw_json = sb_path.read_text(encoding="utf-8")
     for banned in ("vpn-ai", "vpn-ai-auto", "rs-vpn-ai", "vpn-ai-probe-in", "2082", "ut-default-ru"):

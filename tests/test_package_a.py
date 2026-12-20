@@ -190,7 +190,6 @@ def test_a1_auto_mode_has_no_process_rules_and_no_winws2_black_hole(tmp_path: Pa
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     st = Storage(eng.db_path)
     try:
@@ -225,9 +224,9 @@ def test_a1_auto_mode_has_no_process_rules_and_no_winws2_black_hole(tmp_path: Pa
     rules = sb_cfg["route"]["rules"]
     rule_sets = sb_cfg["route"].get("rule_set") or []
 
-    # 1. rs-bundles-direct is completely absent from sing-box default path
-    assert all(rs.get("tag") != "rs-bundles-direct" for rs in rule_sets)
-    assert all(r.get("rule_set") != ["rs-bundles-direct"] for r in rules)
+    # 1. No bundle direct process_name rules in auto mode (only local Discord process_path_regex if Discord is running on host)
+    rs_dir_doc = json.loads((eng.configs_dir / "rules" / "rs-apps-direct.json").read_text(encoding="utf-8"))
+    assert not any(r.get("process_name") for r in rs_dir_doc["rules"])
 
     # 2. In 'auto' mode, NO process rules exist for Discord/browsers/games in sing-box
     for r in rules:
@@ -262,19 +261,22 @@ def test_a1_auto_mode_has_no_process_rules_and_no_winws2_black_hole(tmp_path: Pa
     )
     assert routes_inv.get("discordapp.net", 0) > 0
 
-    # 4. Explicit 'vpn' mode routes the dynamic app group as one piece to vpn-select + dns-vpn
+    # 4. Explicit 'vpn' mode routes the dynamic app group as one piece to vpn-select + dns-vpn via rs-apps-vpn
     eng.set_app_route_mode(r"C:\Games\MyGame\game.exe", "vpn")
     sb_cfg_vpn = json.loads((eng.configs_dir / "sing-box.json").read_text(encoding="utf-8"))
-    vpn_proc_rules = [
-        r for r in sb_cfg_vpn["route"]["rules"]
-        if r.get("outbound") == "vpn-select" and any(p.lower() == "game.exe" for p in (r.get("process_name") or ()))
-    ]
-    assert vpn_proc_rules, "Explicit route_mode='vpn' must route game.exe to vpn-select"
-    dns_vpn_rules = [
-        r for r in sb_cfg_vpn["dns"]["rules"]
-        if r.get("server") == "dns-vpn" and any(p.lower() == "game.exe" for p in (r.get("process_name") or ()))
-    ]
-    assert dns_vpn_rules, "Explicit route_mode='vpn' must route game.exe DNS to dns-vpn"
+    assert any(
+        r.get("outbound") == "vpn-select" and r.get("rule_set") == ["rs-apps-vpn"]
+        for r in sb_cfg_vpn["route"]["rules"]
+    ), "Explicit route_mode='vpn' must route rs-apps-vpn to vpn-select"
+    rs_apps_vpn = json.loads((eng.configs_dir / "rules" / "rs-apps-vpn.json").read_text(encoding="utf-8"))
+    assert any(
+        any(p.lower() == "game.exe" for p in (r.get("process_name") or ()))
+        for r in rs_apps_vpn["rules"]
+    ), "Explicit route_mode='vpn' must route game.exe to rs-apps-vpn"
+    assert any(
+        r.get("server") == "dns-vpn" and "rs-apps-vpn" in (r.get("rule_set") or ())
+        for r in sb_cfg_vpn["dns"]["rules"]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -511,20 +513,28 @@ def test_a5_vpn_quorum_over_50pct_transient_no_quarantine(tmp_path: Path) -> Non
 
         fake_clash.measure_node_delay = _delay
 
-        # 2 of 3 nodes fail (>50% quorum) -> channel outage -> transient_timeout, 0 strikes, NO quarantine even after 4 cycles
-        for _ in range(4):
-            res = asyncio.run(orch.probe_vpn_nodes(nodes, clash_client=fake_clash, storage=st))
-            by_tag = {r["tag"]: r for r in res}
-            assert by_tag["N1"]["probe_result"] == "transient_timeout"
-            assert by_tag["N2"]["probe_result"] == "transient_timeout"
-            assert by_tag["N1"]["cb_state"] == "closed"
-            assert by_tag["N1"]["consecutive_fails"] == 0
-            assert by_tag["N1"]["protocol_ok"] is True
+        from unittest.mock import AsyncMock
 
+        # Stage 1: >50% failing with alive peer (N3 ok) is NOT channel_outage (only all-down + control host down triggers transient_timeout)
+        for _ in range(4):
+            res = asyncio.run(orch.probe_vpn_nodes(nodes, clash_client=fake_clash, storage=st, control_host_check_fn=AsyncMock(return_value=False)))
+            by_tag = {r["tag"]: r for r in res}
+            assert by_tag["N1"]["probe_result"] != "transient_timeout"
+            assert by_tag["N2"]["probe_result"] != "transient_timeout"
+
+        # When ALL nodes fail and control host is down -> transient_timeout, 0 strikes, closed CB
+        async def _all_fail(_tag: str, **_kw):
+            return {"ok": False, "delay_ms": None, "error": "timeout", "controller_error": False}
+
+        fake_clash.measure_node_delay = _all_fail
+        prev_fails = st.get_vpn_node_health_map()["N1"]["consecutive_fails"]
+        st.set_vpn_node_cb_state("N1", "closed")
+        res_outage = asyncio.run(orch.probe_vpn_nodes(nodes, clash_client=fake_clash, storage=st, control_host_check_fn=AsyncMock(return_value=False)))
+        by_tag_out = {r["tag"]: r for r in res_outage}
+        assert by_tag_out["N1"]["probe_result"] == "transient_timeout"
+        assert by_tag_out["N1"]["cb_state"] == "closed"
         hmap = st.get_vpn_node_health_map()
-        assert hmap["N1"]["last_error"] == "transient_timeout"
-        assert hmap["N1"]["cb_state"] == "closed"
-        assert hmap["N1"]["consecutive_fails"] == 0
+        assert hmap["N1"]["consecutive_fails"] == prev_fails
     finally:
         st.close()
 
@@ -602,7 +612,6 @@ def test_a5_reactive_trigger_short_debounce(tmp_path: Path, monkeypatch: pytest.
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     called_intervals: list[float] = []
     monkeypatch.setattr(
@@ -629,7 +638,6 @@ def test_a5_single_host_errors_never_trigger_failover(tmp_path: Path, monkeypatc
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     reconcile_calls: list[Any] = []
     monkeypatch.setattr(
@@ -685,7 +693,6 @@ def test_a5_multi_host_errors_with_alive_204_probe_sets_60s_cooldown(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     st = Storage(eng.db_path)
     try:
@@ -756,7 +763,6 @@ def test_a5_multi_host_errors_with_dead_204_probe_failover_ru_guard_and_90s_cool
             lists_dir=tmp_path / f"{name}_lists",
             logs_dir=tmp_path / f"{name}_logs",
             bin_dir=tmp_path / f"{name}_bin",
-            ruleset_port=0,
         )
         st = Storage(eng.db_path)
         try:
@@ -1012,7 +1018,7 @@ def test_winws2_strategy_search_bypasses_restart_storm_guard(tmp_path: Path) -> 
         sup.stop_all()
 
 
-def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
     import netdoctor.orchestrators as orch_mod
     from netdoctor.config_gen import build_singbox_rulesets_payload
@@ -1073,7 +1079,11 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(monkeypatch
             strategy_id="vpn-ai",
         ),
     ]
-    payload = build_singbox_rulesets_payload(decs, smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"])
+    payload = build_singbox_rulesets_payload(
+        decs,
+        smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"],
+        routing_mode="no_vpn",
+    )
     assert "rs-vpn-ai" not in payload
     rs_vpn = payload["rs-vpn"][0]["domain_suffix"]
     assert "chatgpt.com" in rs_vpn
@@ -1106,11 +1116,11 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(monkeypatch
         doh_server="77.88.8.8",
         dns_catalog={"yandex": yandex_dns},
         base_dns=yandex_dns,
-        ruleset_base_url="http://127.0.0.1:19091/t",
+        ruleset_dir=tmp_path / "rules",
         enable_tun=False,
     )
     dns_servers_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
-    assert dns_servers_by_tag["dns-vpn"]["server"] == "9.9.9.9"
+    assert dns_servers_by_tag["dns-vpn"]["server"] == "1.1.1.1"
     assert dns_servers_by_tag["dns-vpn"]["detour"] == "vpn-select"
     assert any(
         r.get("server") == "dns-vpn" and "rs-vpn" in (r.get("rule_set") or [])

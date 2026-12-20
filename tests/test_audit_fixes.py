@@ -17,15 +17,16 @@ import yaml
 
 from netdoctor.clash_api import ClashApiClient
 from netdoctor.config_gen import (
+    DEFAULT_RULESET_TAGS,
     build_singbox_rulesets_payload,
     extract_blob_args,
     generate_singbox_config,
     generate_winws2_tcp_config,
     generate_winws2_udp_config,
     needs_xray_bridge,
+    write_singbox_rulesets_atomic,
 )
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.core.ruleset_server import RuleSetServer
 from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, VerdictClass, VpnNode
 from netdoctor.orchestrators import VpnLayerOrchestrator
 from netdoctor.probes import _build_quic_initial_packet
@@ -44,7 +45,6 @@ def _make_engine(tmp_path: Path) -> NetdoctorEngine:
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
         bundles_path=Path("configs/bundles.yaml"),
-        ruleset_port=0,
     )
     st = Storage(eng.db_path)
     try:
@@ -80,40 +80,37 @@ def test_siege_bundle_never_in_rule0_and_vpn_order_and_sanitize(tmp_path: Path) 
 
     assert eng.get_vpn_processes() == ["RainbowSix.exe", "upc.exe", "CustomApp.exe"]
 
-    eng.ruleset_server.start()
-    try:
-        # Toggle RainbowSix.exe ON -> synchronizes ubisoft bundle to vpn
+    # Toggle RainbowSix.exe ON -> synchronizes ubisoft bundle to vpn
+    res = eng.toggle_vpn_process("RainbowSix.exe")
+    if not res["enabled"]:
+        # Was present, so first toggle removed it; toggle back ON to test add sync
         res = eng.toggle_vpn_process("RainbowSix.exe")
-        if not res["enabled"]:
-            # Was present, so first toggle removed it; toggle back ON to test add sync
-            res = eng.toggle_vpn_process("RainbowSix.exe")
-        assert res["enabled"] is True
+    assert res["enabled"] is True
 
-        sb_cfg = json.loads((eng.configs_dir / "sing-box.json").read_text(encoding="utf-8"))
-        rules = sb_cfg["route"]["rules"]
-        rule0_procs = {p.lower() for p in (rules[0].get("process_name") or [])}
-        assert "rainbowsix.exe" not in rule0_procs
-        assert "upc.exe" not in rule0_procs
-        assert "beservice.exe" not in rule0_procs
+    sb_cfg = json.loads((eng.configs_dir / "sing-box.json").read_text(encoding="utf-8"))
+    rules = sb_cfg["route"]["rules"]
+    rule0_procs = {p.lower() for p in (rules[0].get("process_name") or [])}
+    assert "rainbowsix.exe" not in rule0_procs
+    assert "upc.exe" not in rule0_procs
+    assert "beservice.exe" not in rule0_procs
 
-        rs_vpn_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-bundles-vpn"])
-        vpn_proc_idx = next(
-            i
-            for i, r in enumerate(rules)
-            if r.get("outbound") == "vpn-select" and r.get("process_name") and not r.get("ip_cidr")
-        )
-        rs_dir_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-bundles-direct"])
-        assert rs_dir_idx < rs_vpn_idx < vpn_proc_idx
+    rs_dir_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-apps-direct"])
+    rs_apps_vpn_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-apps-vpn"])
+    rs_vpn_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-vpn"])
+    assert rs_dir_idx < rs_apps_vpn_idx < rs_vpn_idx
 
-        # Switching ubisoft bundle away from vpn strips its processes from vpn_processes AND hot-updates RuleSetServer
-        eng.set_bundle_mode("ubisoft", "direct_dpi")
-        assert "RainbowSix.exe" not in eng.get_vpn_processes()
-        assert "CustomApp.exe" in eng.get_vpn_processes()
-        body = json.loads(urllib.request.urlopen(eng.ruleset_server.url_for("rs-bundles-vpn"), timeout=3).read().decode("utf-8"))
-        vpn_procs_served = [p.lower() for r in body["rules"] for p in (r.get("process_name") or ())]
-        assert "rainbowsix.exe" not in vpn_procs_served
-    finally:
-        eng.ruleset_server.stop()
+    body_before = json.loads((eng.configs_dir / "rules" / "rs-apps-vpn.json").read_text(encoding="utf-8"))
+    vpn_procs_before = [p.lower() for r in body_before["rules"] for p in (r.get("process_name") or ())]
+    assert {"rainbowsix.exe", "upc.exe", "customapp.exe"}.issubset(set(vpn_procs_before))
+
+    # Switching ubisoft bundle away from vpn strips its processes from vpn_processes AND updates local rule_set JSON
+    eng.set_bundle_mode("ubisoft", "direct_dpi")
+    assert "RainbowSix.exe" not in eng.get_vpn_processes()
+    assert "CustomApp.exe" in eng.get_vpn_processes()
+    body = json.loads((eng.configs_dir / "rules" / "rs-apps-vpn.json").read_text(encoding="utf-8"))
+    vpn_procs_served = [p.lower() for r in body["rules"] for p in (r.get("process_name") or ())]
+    assert "rainbowsix.exe" not in vpn_procs_served
+    assert "customapp.exe" in vpn_procs_served
 
 
 def test_winws2_base_exclude_dpi_auth_domains_and_base_preset_merge(tmp_path: Path) -> None:
@@ -201,33 +198,29 @@ def test_vpn_xhttp_smartdns_dns_vpn_subscription_and_bridge_unavailable(tmp_path
     assert len(sub_nodes) == 1 and sub_nodes[0].tag == "good"
 
     rs_payload = build_singbox_rulesets_payload(
-        [Decision(network_key="AS1:home:d", domain="ai-one.example", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns")]
+        [Decision(network_key="AS1:home:d", domain="ai-one.example", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns")],
+        routing_mode="no_vpn",
     )
     assert "ai-one.example" in rs_payload["rs-smartdns"][0]["domain_suffix"]
 
-    srv = RuleSetServer(preferred_port=0)
-    base_url = srv.start()
-    try:
-        sb_path = tmp_path / "sing-box.json"
-        sb_cfg = generate_singbox_config(
-            decisions=[],
-            vpn_nodes=[node],
-            output_path=sb_path,
-            base_dns=None,
-            primary_is_smartdns=False,
-            ruleset_base_url=base_url,
-            clash_api_secret="test-secret-123",
-            xray_bridge_ports={node.tag: 18100},
-        )
-        assert any(s["tag"] == "dns-vpn" and s.get("detour") == "vpn-select" for s in sb_cfg["dns"]["servers"])
-        assert any(ib.get("tag") == "vpn-probe-in" and ib.get("listen_port") == 2081 for ib in sb_cfg["inbounds"])
-        assert {"inbound": ["vpn-probe-in"], "outbound": "vpn-select"} in sb_cfg["route"]["rules"]
-        sb_exe = Path("bin/sing-box.exe")
-        if sb_exe.is_file():
-            proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
-            assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
-    finally:
-        srv.stop()
+    sb_path = tmp_path / "sing-box.json"
+    sb_cfg = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=[node],
+        output_path=sb_path,
+        base_dns=None,
+        primary_is_smartdns=False,
+        ruleset_dir=tmp_path / "rules",
+        clash_api_secret="test-secret-123",
+        xray_bridge_ports={node.tag: 18100},
+    )
+    assert any(s["tag"] == "dns-vpn" and s.get("detour") == "vpn-select" for s in sb_cfg["dns"]["servers"])
+    assert any(ib.get("tag") == "vpn-probe-in" and ib.get("listen_port") == 2081 for ib in sb_cfg["inbounds"])
+    assert {"inbound": ["vpn-probe-in"], "outbound": "vpn-probe"} in sb_cfg["route"]["rules"]
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
 
     vpn_orch = VpnLayerOrchestrator()
     fake_clash = MagicMock(spec=ClashApiClient)
@@ -256,17 +249,6 @@ def test_security_localhost_auth_download_guards_and_ui_fixes(tmp_path: Path, mo
     applied = eng.trigger_apply_configs()
     sb_cfg = json.loads(Path(applied["singbox_config"]).read_text(encoding="utf-8"))
     assert sb_cfg["experimental"]["clash_api"]["secret"] == eng.clash_api.secret
-
-    srv = RuleSetServer(preferred_port=0)
-    srv.start()
-    try:
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/rs-vpn.json", timeout=2)
-        assert exc.value.code == 403
-        with urllib.request.urlopen(srv.url_for("rs-vpn"), timeout=2) as ok_resp:
-            assert ok_resp.status == 200
-    finally:
-        srv.stop()
 
     with pytest.raises(ValueError, match="SHA-256"):
         asyncio.run(
@@ -360,45 +342,59 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
     from netdoctor.orchestrators import DnsLayerOrchestrator
 
     cat_map = {s["id"]: s for s in DnsLayerOrchestrator().get_all_dns_servers()}
-    srv = RuleSetServer(preferred_port=0)
-    base_url = srv.start()
-    try:
-        sb_path = tmp_path / "sing-box.json"
-        decs = [
-            Decision(network_key="AS1:home:d", domain="chatgpt.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns"),
-            Decision(network_key="AS1:home:d", domain="discord.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
-        ]
-        sb_cfg = generate_singbox_config(
-            decisions=decs,
-            vpn_nodes=[
-                VpnNode(
-                    tag="FI-1",
-                    protocol="vless",
-                    server="198.51.100.11",
-                    server_port=443,
-                    raw_outbound={"type": "vless", "tag": "FI-1", "server": "198.51.100.11", "server_port": 443},
-                )
-            ],
-            output_path=sb_path,
-            doh_server="1.1.1.1",
-            dns_catalog=cat_map,
-            base_dns=cat_map["cf_security"],
-            primary_is_smartdns=False,
-            smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
-            ruleset_base_url=base_url,
-            tun_interface_name="netdoctor-tun2",
-        )
-        assert any(s["tag"] == "dns-smartdns" for s in sb_cfg["dns"]["servers"])
-        assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-        assert any(r.get("rule_set") == ["rs-vpn"] for r in sb_cfg["dns"]["rules"])
-        tun_ib = next(ib for ib in sb_cfg["inbounds"] if ib.get("tag") == "tun-in")
-        assert tun_ib["interface_name"] == "netdoctor-tun2"
-        sb_exe = Path("bin/sing-box.exe")
-        if sb_exe.is_file():
-            proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
-            assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
-    finally:
-        srv.stop()
+    sb_path = tmp_path / "sing-box.json"
+    decs = [
+        Decision(network_key="AS1:home:d", domain="chatgpt.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns"),
+        Decision(network_key="AS1:home:d", domain="discord.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
+    ]
+    sb_cfg = generate_singbox_config(
+        decisions=decs,
+        vpn_nodes=[
+            VpnNode(
+                tag="FI-1",
+                protocol="vless",
+                server="198.51.100.11",
+                server_port=443,
+                raw_outbound={"type": "vless", "tag": "FI-1", "server": "198.51.100.11", "server_port": 443},
+            )
+        ],
+        output_path=sb_path,
+        doh_server="1.1.1.1",
+        dns_catalog=cat_map,
+        base_dns=cat_map["cf_security"],
+        primary_is_smartdns=False,
+        smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
+        ruleset_dir=tmp_path / "rules",
+        tun_interface_name="netdoctor-tun2",
+    )
+    assert sb_cfg["dns"]["final"] == "dns-vpn"
+    assert any(s["tag"] == "dns-vpn" and s.get("detour") == "vpn-select" for s in sb_cfg["dns"]["servers"])
+    assert any("rs-vpn" in (r.get("rule_set") or []) for r in sb_cfg["dns"]["rules"])
+    assert {"protocol": ["tls", "http", "quic"], "outbound": "vpn-select"} in sb_cfg["route"]["rules"]
+    tun_ib = next(ib for ib in sb_cfg["inbounds"] if ib.get("tag") == "tun-in")
+    assert tun_ib["interface_name"] == "netdoctor-tun2"
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
+
+    # SmartDNS rules are emitted in no_vpn mode
+    sb_no_vpn = generate_singbox_config(
+        decisions=decs,
+        vpn_nodes=[],
+        output_path=tmp_path / "sing-box-novpn.json",
+        doh_server="1.1.1.1",
+        dns_catalog=cat_map,
+        base_dns=cat_map["cf_security"],
+        primary_is_smartdns=False,
+        smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
+        ruleset_dir=tmp_path / "rules_novpn",
+        tun_interface_name="netdoctor-tun2",
+        routing_mode="no_vpn",
+    )
+    assert sb_no_vpn["dns"]["final"] == "dns-local"
+    assert any(s["tag"] == "dns-smartdns" for s in sb_no_vpn["dns"]["servers"])
+    assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns", "strategy": "ipv4_only"} in sb_no_vpn["dns"]["rules"]
 
 
 def test_calibration_clean_ubisoft_mojang_pass_guard_and_cryptography_dep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -667,38 +663,18 @@ def test_cloud_game_udp_dpi_payload_all_and_match_udp_stall_escalation(
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: False)
 
-    # Block 1: healthy lobby UDP must NOT trigger a false stalled_udp alert when mixed with a 1-way UDP socket.
+    # Block 1: healthy lobby UDP must NOT trigger a false alert when mixed with a 1-way UDP socket.
     asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
     asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
     assert not any(a.get("bundle_id") == "ubisoft" for a in eng.orchestrator.monitor.pending_bundle_alerts)
 
-    # Total UDP drop (no healthy bidirectional UDP/TCP) DOES escalate ubisoft -> stalled_udp alert.
+    # Without stalled_udp auto-escalation, UDP-only sockets never fire false stalled_udp alerts
     mock_clash.get_connections_sync.return_value["connections"] = [
         c for c in mock_clash.get_connections_sync.return_value["connections"] if int(c.get("download") or 0) == 0
     ]
     asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
     asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
-    r6_alert = next(a for a in eng.orchestrator.monitor.pending_bundle_alerts if a.get("bundle_id") == "ubisoft")
-    assert r6_alert["stalled_udp"] is True
-
-    # 4. With Cloud UDP DPI already active + stalled_udp, bundle escalation skips direct_dpi -> vpn
-    eng._last_game_udp_dpi = True
-    seen_modes: list[str] = []
-
-    def _probe_all_ok(_dom: str, *, proxy_url: str | None = None, timeout: float = 3.0) -> dict[str, object]:
-        cur = next(b["mode"] for b in eng.get_bundles_status()["bundles"] if b["id"] == "ubisoft")
-        seen_modes.append(cur)
-        return {"ok": True, "latency_ms": 20.0}
-
-    esc = eng.find_best_bypass_for_bundle(
-        "ubisoft",
-        probe_fn=_probe_all_ok,
-        udp_check_fn=lambda: {"ok": True, "reason": ""},
-        allow_downshift=False,
-    )
-    assert esc["ok"] is True
-    assert esc["mode"] == "vpn"
-    assert "direct_dpi" not in seen_modes
+    assert not any(a.get("bundle_id") == "ubisoft" for a in eng.orchestrator.monitor.pending_bundle_alerts)
 
 
 def test_domain_picker_orthogonal_families_no_degraded_poison_and_pending_details(

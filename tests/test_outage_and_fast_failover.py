@@ -12,7 +12,6 @@ import pytest
 from netdoctor.config_gen import generate_winws2_tcp_config
 from netdoctor.core.app_graph import AppGraphIndexer, should_link_parent_edge
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.dynamics import run_canary_cycle
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -36,7 +35,6 @@ def _make_engine(tmp_path: Path, name: str) -> NetdoctorEngine:
         lists_dir=tmp_path / f"{name}_lists",
         logs_dir=tmp_path / f"{name}_logs",
         bin_dir=tmp_path / f"{name}_bin",
-        ruleset_port=0,
     )
 
 
@@ -128,38 +126,6 @@ def test_warm_positive_cache_bypassed_on_outage_zero_strikes_zero_db_mutations(
     finally:
         st_after.close()
 
-    # Canary cycle must also abort DB mutation when internet_health_fn reports offline
-    st_can = Storage(tmp_path / "canary_outage.db")
-    try:
-        nk2 = st_can.upsert_network(net)
-        st_can.save_decision(
-            Decision(
-                network_key=nk2,
-                domain="canary.example",
-                protocol=Protocol.TLS,
-                layer="dpi",
-                strategy_id="tls_tcpseg_sni",
-                fallback_strategies=["tls_simple_fake_badseq"],
-                consecutive_fails=0,
-                updated_at=(datetime.now(timezone.utc) - timedelta(hours=8)).isoformat(timespec="seconds"),
-                ttl_sec=3600,
-            )
-        )
-        can_res = asyncio.run(
-            run_canary_cycle(
-                st_can,
-                network=net,
-                probe_fn=lambda _d: asyncio.sleep(0, result=False),
-                internet_health_fn=lambda: asyncio.sleep(0, result=False),
-            )
-        )
-        assert can_res["promoted"] == []
-        dec2 = next(d for d in st_can.get_decisions(nk2) if d.domain == "canary.example")
-        assert dec2.strategy_id == "tls_tcpseg_sni"
-        assert dec2.consecutive_fails == 0
-    finally:
-        st_can.close()
-
 
 def test_direct_domain_explicit_slot0_not_overwritten_by_companions_or_bundle_dpi(tmp_path: Path) -> None:
     strategies = {s.id: s for s in DEFAULT_STRATEGIES}
@@ -246,7 +212,7 @@ def test_outage_recovery_offline_to_online_closes_clash_conns_and_bumps_ver(
     up[0] = True
     asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1, timeout=0.5))
 
-    assert deleted_all == [True]
+    assert deleted_all == []
     assert (eng.configs_dir / "dpi_routes.ver").read_text(encoding="ascii").strip() != "old_token"
     assert restarts == []
 

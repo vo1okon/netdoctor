@@ -180,9 +180,6 @@ class NetdoctorController:
     def trigger_stop(self) -> list[str]:
         return self.backend.stop_services()
 
-    def trigger_revalidate(self) -> dict[str, Any]:
-        return self.backend.trigger_revalidate()
-
 
 def _ensure_windows_tcl_env() -> None:
     """Resolve non-ASCII Windows TCL_LIBRARY / TK_LIBRARY paths to 8.3 short paths.
@@ -2412,25 +2409,37 @@ class NetdoctorGuiApp(tk.Tk):
         threading.Thread(target=runner, name="gui-snapshot", daemon=True).start()
 
     def _watchdog_only_async(self) -> None:
-        """Lightweight tray-mode watchdog tick skipping full snapshot/UI redraws."""
+        """Lightweight tray-mode watchdog tick including active-node VPN heartbeat without full UI redraws."""
         if self._refreshing or self._closed or self._exiting or not hasattr(self.backend, "ensure_services_healthy"):
             return
         self._refreshing = True
 
-        def done(wd: dict[str, Any] | None) -> None:
+        def done(payload: tuple[dict[str, Any] | None, dict[str, Any] | None]) -> None:
+            wd, vpn_rec = payload
             self._refreshing = False
             if isinstance(wd, dict) and wd.get("restarted"):
                 cnt = wd.get("restarts_count", 1)
                 self.log_console(f"[WATCHDOG/tray] Перезапуск {', '.join(wd['restarted'])} (#{cnt})")
             elif isinstance(wd, dict) and wd.get("fallback_switched_to"):
                 self.log_console(f"[WATCHDOG/tray] Автооткат пресета -> {wd.get('fallback_switched_to')}")
+            if isinstance(vpn_rec, dict) and not vpn_rec.get("skipped"):
+                act = str(vpn_rec.get("action") or "")
+                if act in ("failover", "failover_priority", "failback_priority", "return_to_auto"):
+                    self.log_console(f"[VPN/tray] {act}: {vpn_rec.get('previous')} -> {vpn_rec.get('selected')}")
 
         def runner() -> None:
+            wd: dict[str, Any] | None = None
+            vpn_rec: dict[str, Any] | None = None
             try:
                 wd = self.backend.ensure_services_healthy()
             except Exception:  # noqa: BLE001
                 wd = None
-            self._post(done, wd)
+            if hasattr(self.backend, "reconcile_vpn_health"):
+                try:
+                    vpn_rec = self.backend.reconcile_vpn_health(min_interval_sec=30.0)
+                except Exception:  # noqa: BLE001
+                    vpn_rec = None
+            self._post(done, (wd, vpn_rec))
 
         threading.Thread(target=runner, name="gui-watchdog", daemon=True).start()
 
@@ -2534,15 +2543,18 @@ class NetdoctorGuiApp(tk.Tk):
         pending = snap.get("pending_changes") or {}
         pending_details = snap.get("pending_changes_details") or {}
         p_cnt = int(pending.get("count") or 0)
-        if p_cnt > 0:
+        pending_core = bool(snap.get("pending_core_reload"))
+        if p_cnt > 0 or pending_core:
             p_items = [str(x).strip() for x in (pending_details.get("items") or []) if str(x).strip()]
             p_summary = str(pending_details.get("summary") or "").strip()
-            if p_summary:
+            if pending_core and any("Обновлены серверы" in x for x in p_items):
+                btn_lbl = "Обновлены серверы — перезапустить ядро"
+            elif p_summary:
                 if len(p_summary) > 30:
                     p_summary = p_summary[:29].rstrip() + "…"
                 btn_lbl = f"Применить: {p_summary}"
             else:
-                btn_lbl = f"Применить ({p_cnt})"
+                btn_lbl = f"Применить ({max(1, p_cnt)})"
             self._restyle_button(self.apply_pending_btn, btn_lbl, "warn")
             if hasattr(self, "_apply_pending_tip"):
                 self._apply_pending_tip.text = (
@@ -2661,12 +2673,15 @@ class NetdoctorGuiApp(tk.Tk):
         if "stack_mode" in snap:
             dpi_only = str(snap["stack_mode"]) == "dpi_only"
             self.dpi_only_var.set(dpi_only)
-            if hasattr(self, "home_stack_mode_var"):
-                self._stack_mode_syncing = True
-                try:
-                    self.home_stack_mode_var.set(self._stack_mode_labels[1 if dpi_only else 0])
-                finally:
-                    self._stack_mode_syncing = False
+            self._stack_mode_syncing = True
+            try:
+                lbl = self._stack_mode_labels[1 if dpi_only else 0]
+                if hasattr(self, "home_stack_mode_var"):
+                    self.home_stack_mode_var.set(lbl)
+                if hasattr(self, "settings_stack_mode_var"):
+                    self.settings_stack_mode_var.set(lbl)
+            finally:
+                self._stack_mode_syncing = False
         if "tun_stack" in snap and str(snap["tun_stack"]) in ("gvisor", "mixed", "system"):
             self.tun_stack_var.set(str(snap["tun_stack"]))
         if "expert_mode" in snap and bool(snap["expert_mode"]) != self._expert_mode:
@@ -3173,6 +3188,7 @@ class NetdoctorGuiApp(tk.Tk):
             bool(row.get("pinned")),
             row.get("success_rate"),
             row.get("test_total"),
+            row.get("last_test_layer"),
             row.get("last_tested_at"),
             tuple(row.get("verdicts") or ()),
             row.get("status"),
@@ -3223,7 +3239,8 @@ class NetdoctorGuiApp(tk.Tk):
         t_tot = int(row.get("test_total") or 0)
         t_pass = int(row.get("test_passed") or 0)
         sr = row.get("success_rate")
-        w.insert("end", "\nТесты доступности\n", "h")
+        cur_layer_lbl = str(row.get("layer") or "—")
+        w.insert("end", f"\nТесты доступности (слой: {cur_layer_lbl})\n", "h")
         if t_tot > 0 and sr is not None:
             tag = "ok" if float(sr) >= 80.0 else ("warn" if float(sr) >= 40.0 else "bad")
             w.insert("end", f"  Успешность: {float(sr):.0f}% ({t_pass}/{t_tot})", tag)
@@ -3235,9 +3252,11 @@ class NetdoctorGuiApp(tk.Tk):
             for rt in (row.get("recent_tests") or [])[:3]:
                 mark = "✔" if rt.get("ok") else "✖"
                 ms_s = f"{float(rt['latency_ms']):.0f}ms" if rt.get("latency_ms") is not None else rt.get("stage", "")
+                rt_layer = str(rt.get("layer") or "").strip()
+                layer_s = f"/{rt_layer}" if rt_layer else ""
                 w.insert(
                     "end",
-                    f"    {mark} {format_updated(rt.get('tested_at'))}  [{rt.get('stage') or 'https'}]  {ms_s}\n",
+                    f"    {mark} {format_updated(rt.get('tested_at'))}  [{rt.get('stage') or 'https'}{layer_s}]  {ms_s}\n",
                     "ok" if rt.get("ok") else "bad",
                 )
         else:
@@ -3767,8 +3786,19 @@ class NetdoctorGuiApp(tk.Tk):
                 if node.get("alive"):
                     alive_cnt += 1
             elif node.get("alive"):
-                health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
-                row_tag = "ok"
+                tcaps = node.get("target_caps") if isinstance(node.get("target_caps"), dict) else {}
+                clean_eg = node.get("clean_egress")
+                if clean_eg is None:
+                    clean_eg = tcaps.get("clean_egress")
+                if clean_eg is False:
+                    health_txt = "⚠ Активен (капча/гео)" if is_active else "⚠ Капча/геоблок"
+                    row_tag = "warn"
+                elif clean_eg is True:
+                    health_txt = "🟢 Активен (чистый)" if is_active else "🟢 Чистый"
+                    row_tag = "ok"
+                else:
+                    health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
+                    row_tag = "ok"
                 alive_cnt += 1
             else:
                 health_txt = "🟢 Активен" if is_active else "⚪ Не проверен"
@@ -4268,16 +4298,6 @@ class NetdoctorGuiApp(tk.Tk):
             self._after_change()
 
         self.run_bg("Проверка базового списка сайтов", lambda: self.backend.run_diag_sync(None, budget="interactive"), done)
-
-    def on_revalidate(self) -> None:
-        def done(summary: dict[str, Any]) -> None:
-            self.log_console(
-                f"Канарейка: проверено={len(summary.get('checked', []))}, "
-                f"promoted={summary.get('promoted')}, expired={summary.get('expired')}"
-            )
-            self._after_change()
-
-        self.run_bg("Канарейка (проверка решений)", self.backend.trigger_revalidate, done)
 
     def _apply_domain_bypass_result(self, domain: str, res: dict[str, Any]) -> None:
         rows = res.get("rows")
@@ -5438,18 +5458,29 @@ class NetdoctorGuiApp(tk.Tk):
             return
         self.run_bg("Подключение Telegram прокси", self.backend.get_telegram_proxy_info, _finish)
 
+    def on_settings_stack_mode_selected(self) -> None:
+        if getattr(self, "_stack_mode_syncing", False):
+            return
+        want_dpi_only = self.settings_stack_mode_var.get() == self._stack_mode_labels[1]
+        if bool(self.dpi_only_var.get()) != want_dpi_only:
+            self.dpi_only_var.set(want_dpi_only)
+            self.on_toggle_dpi_only()
+
     def on_toggle_dpi_only(self) -> None:
         dpi_only = bool(self.dpi_only_var.get())
         mode = "dpi_only" if dpi_only else "hybrid"
-        if hasattr(self, "home_stack_mode_var"):
-            self._stack_mode_syncing = True
-            try:
-                self.home_stack_mode_var.set(self._stack_mode_labels[1 if dpi_only else 0])
-            finally:
-                self._stack_mode_syncing = False
+        self._stack_mode_syncing = True
+        try:
+            lbl = self._stack_mode_labels[1 if dpi_only else 0]
+            if hasattr(self, "home_stack_mode_var"):
+                self.home_stack_mode_var.set(lbl)
+            if hasattr(self, "settings_stack_mode_var"):
+                self.settings_stack_mode_var.set(lbl)
+        finally:
+            self._stack_mode_syncing = False
 
         def done(res: dict[str, Any]) -> None:
-            txt = "Без VPN (только обход DPI + TG)" if res.get("stack_mode") == "dpi_only" else "Гибрид (Обход DPI + точечный VPN)"
+            txt = "Без VPN (DPI)" if res.get("stack_mode") == "dpi_only" else "С VPN (VPN-first)"
             self.log_console(f"Режим маршрутизации: {txt}")
             self.set_status(f"Режим маршрутизации: {txt}", OK_TEXT)
             self._after_change()

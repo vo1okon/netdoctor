@@ -1399,7 +1399,7 @@ def read_supervisor_meta(
     state_path: str | Path | None = None,
     logs_dir: str | Path = Path("logs"),
 ) -> dict[str, Any]:
-    """Read optional runtime metadata (e.g. Clash secret, RuleSet token, dynamic ports) from supervisor_state.json."""
+    """Read optional runtime metadata (e.g. Clash secret, dynamic ports) from supervisor_state.json."""
     resolved_state = Path(state_path) if state_path is not None else (Path(logs_dir) / "supervisor_state.json")
     if not resolved_state.is_file():
         return {}
@@ -2148,7 +2148,7 @@ class ProcessSupervisor:
         }
 
     def set_runtime_meta(self, meta: dict[str, Any]) -> None:
-        """Persist runtime metadata (Clash secret, RuleSet token, dynamic ports) alongside running processes."""
+        """Persist runtime metadata (Clash secret, dynamic ports) alongside running processes."""
         with self._lock, _STATE_LOCK:
             self._meta.update({k: v for k, v in (meta or {}).items() if v is not None})
             self._save_state()

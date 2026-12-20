@@ -18,11 +18,10 @@ import httpx
 import pytest
 import yaml
 
-from netdoctor.config_gen import generate_singbox_config
+from netdoctor.config_gen import generate_singbox_config, write_singbox_rulesets_atomic
 from netdoctor.core.bundles import clear_bundles_cache, load_bundles
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.core.ruleset_server import RuleSetServer
-from netdoctor.dynamics import is_decision_expired, resolve_winws2_log_path, run_canary_cycle
+from netdoctor.dynamics import is_decision_expired, resolve_winws2_log_path
 from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import (
     Decision,
@@ -187,7 +186,6 @@ def test_part_a1_x509_hard_rejected_from_singbox_and_sub_auto_update(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     eng._sub_event_cooldowns["sub1"] = time.monotonic()
     r_cd = eng.refresh_subscriptions_auto(force_sub_ids={"sub1"}, reason="x509", event_cooldown_sec=1800.0)
@@ -252,70 +250,6 @@ def test_item13_utc_timestamps_canary_tcp_log_and_downshift_layers(
     assert resolve_winws2_log_path(logs_dir).name == "winws2.log"
     (logs_dir / "winws2-tcp.log").write_text("split\n", encoding="utf-8")
     assert resolve_winws2_log_path(logs_dir).name == "winws2-tcp.log"
-
-    # 3. run_canary_cycle sets layer according to chosen_downshift.tier (0 -> direct)
-    db = tmp_path / "canary.db"
-    st = Storage(db)
-    try:
-        net = NetworkFingerprint(asn=1, kind=NetworkKind.HOME, isp="Test")
-        nk = st.upsert_network(net)
-        old_ts = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat(timespec="seconds")
-        st.save_decision(
-            Decision(
-                network_key=nk,
-                domain="site.example",
-                protocol=Protocol.TLS,
-                layer="dpi",
-                strategy_id="tls_alt1_199_fake_fakedsplit",
-                updated_at=old_ts,
-                ttl_sec=60,
-            )
-        )
-
-        async def _always_ok(_dom: str) -> bool:
-            return True
-
-        async def _pick_direct(_dom: str, strat: Strategy) -> bool:
-            return strat.tier == 0
-
-        monkeypatch.setattr(
-            dyn_mod,
-            "DEFAULT_STRATEGIES",
-            [
-                Strategy(
-                    id="direct",
-                    family="direct",
-                    protocol=Protocol.TLS,
-                    tier=0,
-                    args_template=[],
-                    description="Direct",
-                ),
-                Strategy(
-                    id="tls_alt1_199_fake_fakedsplit",
-                    family="fake",
-                    protocol=Protocol.TLS,
-                    tier=2,
-                    args_template=["--lua-desync=fake"],
-                    description="Fake",
-                ),
-            ],
-        )
-
-        res = asyncio.run(
-            run_canary_cycle(
-                st,
-                network=net,
-                probe_fn=_always_ok,
-                winws2_log_path=logs_dir / "winws2.log",
-                downshift_probe_fn=_pick_direct,
-            )
-        )
-        assert "site.example" in res["downshifted"]
-        saved = st.get_decisions(nk, active_only=True)[0]
-        assert saved.layer == "direct"
-        assert saved.strategy_id is None
-    finally:
-        st.close()
 
 
 def test_item7_binary_sha256_verification_and_updater_rollback(
@@ -431,19 +365,15 @@ def test_items16_17_caches_hmac_ssrf_and_theme_polish(
     _ = detect_bypass_active(use_cache=True)
     assert detect_bypass_active(use_cache=False) in (True, False)
 
-    # 3. RuleSetServer exact segment / hmac.compare_digest check
-    srv = RuleSetServer(preferred_port=0, token="secret-tok-123")
-    srv.update_rulesets({"rs-vpn": [{"domain_suffix": ["example.com"]}]})
-    base = srv.start()
-    try:
-        bad_url = base.rsplit("/", 1)[0] + "/secret-tok-123-evil/rs-vpn.json"
-        with pytest.raises(urllib.error.HTTPError) as exc_i:
-            urllib.request.urlopen(bad_url, timeout=2.0)
-        assert exc_i.value.code == 403
-        with urllib.request.urlopen(srv.url_for("rs-vpn"), timeout=2.0) as resp:
-            assert resp.status == 200
-    finally:
-        srv.stop()
+    # 3. Local rule_sets atomic write skips unchanged files
+    _, rs_hashes, changed = write_singbox_rulesets_atomic(tmp_path / "rules_w2", {"rs-vpn": [{"domain_suffix": ["example.com"]}]})
+    assert "rs-vpn" in changed
+    _, _, changed_again = write_singbox_rulesets_atomic(
+        tmp_path / "rules_w2",
+        {"rs-vpn": [{"domain_suffix": ["example.com"]}]},
+        prev_hashes=rs_hashes,
+    )
+    assert changed_again == []
 
     # 4. SSRF IPv4-mapped IPv6 & DNS fail-closed
     assert _is_non_public_ip("::ffff:127.0.0.1") is True
@@ -463,7 +393,6 @@ def test_items16_17_caches_hmac_ssrf_and_theme_polish(
         lists_dir=tmp_path / "lists_t",
         logs_dir=tmp_path / "logs_t",
         bin_dir=tmp_path / "bin_t",
-        ruleset_port=0,
     )
     app = NetdoctorGuiApp(backend, auto_start=False)
     try:

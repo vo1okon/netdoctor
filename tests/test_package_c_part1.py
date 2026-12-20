@@ -182,7 +182,6 @@ def test_c1_find_best_bypass_domain_app_bundle_and_background_guard(tmp_path: Pa
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng, "trigger_apply_configs", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(eng, "_reload_running_services", lambda *a, **kw: {"ok": True})
@@ -240,7 +239,6 @@ def test_c2_unified_connections_snapshot_preserves_all_layers_and_merges_live(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
 
     live_rows = [
@@ -330,7 +328,6 @@ def test_c2_and_c3_headless_gui_buttons_unified_pipeline_errors_and_github(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
 
     try:
@@ -537,7 +534,6 @@ def test_c1_diagnostic_report_ip_block_no_summary_attr_error(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng, "trigger_apply_configs", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(eng, "_reload_running_services", lambda *a, **kw: {"ok": True})

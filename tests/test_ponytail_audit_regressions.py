@@ -14,11 +14,10 @@ import pytest
 
 from netdoctor.clash_api import ClashApiClient
 from netdoctor.classifier import classify_probes
-from netdoctor.config_gen import generate_singbox_config, generate_winws2_udp_config
+from netdoctor.config_gen import generate_singbox_config, generate_winws2_udp_config, write_singbox_rulesets_atomic
 from netdoctor.core.calibration import calibrate_network
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.core.ruleset_server import RuleSetServer
-from netdoctor.dynamics import _default_canary_probe, run_canary_cycle
+from netdoctor.dynamics import _default_canary_probe
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -230,18 +229,6 @@ def test_orchestrator_cooldown_failed_switch_exclusions_and_dynamics_pinned(tmp_
     assert "comment" not in parsed["processes"]
     assert "example.org" in parsed["domains"]
 
-    st = Storage(tmp_path / "dyn.db")
-    try:
-        net = NetworkFingerprint(asn=1, kind=NetworkKind.HOME, isp="TestISP", gateway_mac="11:22:33:44:55:66")
-        nk = st.upsert_network(net)
-        st.save_decision(Decision(network_key=nk, domain="pinned.example", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select", pinned=True))
-        summary = asyncio.run(run_canary_cycle(st, network=net, probe_fn=AsyncMock(return_value=False)))
-        assert "pinned.example" not in summary["promoted"]
-        dec = next(d for d in st.get_decisions(nk) if d.domain == "pinned.example")
-        assert dec.layer == "vpn" and dec.pinned is True
-    finally:
-        st.close()
-
     # Clash API edge cases
     client = ClashApiClient()
     assert client.unwrap_proxies({"proxies": {"type": "Selector", "now": "A"}}) == {
@@ -292,7 +279,7 @@ def test_orchestrator_cooldown_failed_switch_exclusions_and_dynamics_pinned(tmp_
         st2.close()
 
 
-def test_probes_quic_rfc9001_tls_alert_classifier_selector_and_misc() -> None:
+def test_probes_quic_rfc9001_tls_alert_classifier_selector_and_misc(tmp_path: Path) -> None:
     pkt = _build_quic_initial_packet("youtube.com")
     assert len(pkt) >= 1200
     assert b"QUIC_INITIAL_SNI" not in pkt
@@ -336,10 +323,8 @@ def test_probes_quic_rfc9001_tls_alert_classifier_selector_and_misc() -> None:
     assert is_newer_version("1.2.3+build1", "1.2.2") is True
     assert is_newer_version("1.2.3-rc10", "1.2.3-rc2") is True
 
-    # RuleSetServer binds cleanly without SO_REUSEADDR hijacking
-    srv = RuleSetServer(preferred_port=0)
-    try:
-        url = srv.start()
-        assert url.startswith("http://127.0.0.1:")
-    finally:
-        srv.stop()
+    # Local rule_sets write atomically and skip unchanged writes
+    paths, hashes, changed = write_singbox_rulesets_atomic(tmp_path / "rules", {"rs-vpn": [{"domain_suffix": ["example.com"]}]})
+    assert "rs-vpn" in changed and paths["rs-vpn"].is_file()
+    _, _, changed2 = write_singbox_rulesets_atomic(tmp_path / "rules", {"rs-vpn": [{"domain_suffix": ["example.com"]}]}, prev_hashes=hashes)
+    assert changed2 == []

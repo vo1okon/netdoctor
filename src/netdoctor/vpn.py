@@ -151,6 +151,33 @@ async def probe_egress_country_via_proxy(proxy_url: str, *, timeout: float = 3.5
     return await probe_google_geo_via_proxy(proxy_url, timeout=timeout)
 
 
+async def probe_clean_egress_via_proxy(
+    proxy_url: str,
+    *,
+    timeout: float = 3.5,
+) -> tuple[str | None, bool | None]:
+    """Return `(effective_geo, clean_egress)` where `clean_egress` checks a strict geo-sensitive target."""
+    geo = await probe_egress_country_via_proxy(proxy_url, timeout=timeout)
+    if not geo or geo.upper() == "RU":
+        return geo, False if (geo and geo.upper() == "RU") else None
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            resp = await client.get(
+                "https://gemini.google.com/",
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"},
+            )
+        loc = str(resp.headers.get("location") or "").lower()
+        blocked = resp.status_code >= 400 or "/sorry" in loc or "unavailable" in loc
+        return geo, not blocked
+    except Exception:
+        return geo, None
+
+
 async def probe_google_geo_via_proxy(proxy_url: str, timeout: float = 4.0) -> str | None:
     """Empirically detect Google's country assignment (INNERTUBE_CONTEXT_GL) through `proxy_url`."""
     if not proxy_url:

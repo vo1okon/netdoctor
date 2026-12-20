@@ -148,7 +148,6 @@ def test_preflight_checks_and_av_error_formatting(tmp_path: Path, monkeypatch: p
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     (eng.bin_dir / "lua").mkdir(parents=True)
     for fn in ("winws2.exe", "WinDivert.dll", "cygwin1.dll", "sing-box.exe"):

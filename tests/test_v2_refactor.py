@@ -25,7 +25,7 @@ from netdoctor.config_gen import (
 )
 from netdoctor.core.bundles import compile_bundle_rules, expand_running_bundle_processes, load_bundles
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.core.ruleset_server import RuleSetServer
+from netdoctor.config_gen import write_singbox_rulesets_atomic
 from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import (
     Decision,
@@ -77,80 +77,62 @@ def test_singbox_v2_config_and_live_ruleset_server_check(tmp_path: Path) -> None
         vpn_processes=["customgame.exe"],
     )
 
-    srv = RuleSetServer(preferred_port=0)
-    base_url = srv.start()
-    try:
-        srv.update_rulesets(payload)
-        out_path = tmp_path / "sing-box.json"
-        cfg = generate_singbox_config(
-            decs,
-            vpn_nodes,
-            output_path=out_path,
-            ruleset_base_url=base_url,
-            bundle_rules=compiled,
-            quic_blocked_domains=list(QUIC_HOSTLIST_DOMAINS),
-            vpn_processes=["customgame.exe"],
-        )
+    rules_dir = tmp_path / "rules"
+    write_singbox_rulesets_atomic(rules_dir, payload)
+    out_path = tmp_path / "sing-box.json"
+    cfg = generate_singbox_config(
+        decs,
+        vpn_nodes,
+        output_path=out_path,
+        ruleset_dir=rules_dir,
+        bundle_rules=compiled,
+        quic_blocked_domains=list(QUIC_HOSTLIST_DOMAINS),
+        vpn_processes=["customgame.exe"],
+    )
 
-        tun_in = next(ib for ib in cfg["inbounds"] if ib.get("type") == "tun")
-        assert tun_in["stack"] == "mixed"
-        assert tun_in["mtu"] == 1380
-        assert cfg["dns"]["final"] == "dns-local"
+    tun_in = next(ib for ib in cfg["inbounds"] if ib.get("type") == "tun")
+    assert tun_in["stack"] == "mixed"
+    assert tun_in["mtu"] == 1380
+    assert cfg["dns"]["final"] == "dns-vpn"
 
-        ob_tags = {ob.get("tag") for ob in cfg["outbounds"]}
-        assert "tg-ws-out" not in ob_tags
+    ob_tags = {ob.get("tag") for ob in cfg["outbounds"]}
+    assert "tg-ws-out" not in ob_tags
 
-        rules = cfg["route"]["rules"]
-        # Ensure no blanket 1024:65535 GAME_BYPASS_PORTS rule exists
-        assert not any("1024:65535" in str(r.get("port_range") or "") for r in rules)
+    rules = cfg["route"]["rules"]
+    # Ensure no blanket 1024:65535 GAME_BYPASS_PORTS rule exists
+    assert not any("1024:65535" in str(r.get("port_range") or "") for r in rules)
 
-        # proc_bypass_rule must precede sniff and hijack-dns
-        idx_proc_bypass = next(
-            i for i, r in enumerate(rules) if r.get("outbound") == "direct" and r.get("process_name")
-        )
-        idx_sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
-        idx_hijack = next(i for i, r in enumerate(rules) if r.get("action") == "hijack-dns")
-        assert idx_proc_bypass < idx_sniff < idx_hijack
+    # proc_bypass_rule must precede sniff and hijack-dns
+    idx_proc_bypass = next(
+        i for i, r in enumerate(rules) if r.get("outbound") == "direct" and r.get("process_name")
+    )
+    idx_sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
+    idx_hijack = next(i for i, r in enumerate(rules) if r.get("action") == "hijack-dns")
+    assert idx_proc_bypass < idx_sniff < idx_hijack
 
-        # Remote HTTP rule_sets present
-        rule_sets = cfg["route"]["rule_set"]
-        assert rule_sets
-        assert all(rs["type"] == "remote" and rs["format"] == "source" for rs in rule_sets)
-        assert any(rs["tag"] == "rs-quic-reject" for rs in rule_sets)
+    # Local source rule_sets present
+    rule_sets = cfg["route"]["rule_set"]
+    assert rule_sets
+    assert all(rs["type"] == "local" and rs["format"] == "source" for rs in rule_sets)
+    assert any(rs["tag"] == "rs-quic-reject" for rs in rule_sets)
 
-        # Verify RuleSetServer serves ETag & 304 Not Modified & live hot updates
-        rs_url = srv.url_for("rs-bundles-vpn")
-        with urllib.request.urlopen(rs_url, timeout=3) as resp:
-            assert resp.status == 200
-            etag = resp.headers.get("ETag")
-            assert etag
-            body = json.loads(resp.read().decode("utf-8"))
-            assert body["version"] == 3
-            assert any("upc.exe" in p for r in body["rules"] for p in (r.get("process_name") or []))
+    body = json.loads((rules_dir / "rs-apps-vpn.json").read_text(encoding="utf-8"))
+    assert body["version"] == 3
+    assert any("upc.exe" in p for r in body["rules"] for p in (r.get("process_name") or []))
 
-        dns_vpn_url = srv.url_for("rs-bundles-dns-vpn")
-        with urllib.request.urlopen(dns_vpn_url, timeout=3) as resp_d:
-            body_d = json.loads(resp_d.read().decode("utf-8"))
-            assert any("ubisoft" in d for r in body_d["rules"] for d in (r.get("domain_suffix") or []))
+    body_v = json.loads((rules_dir / "rs-vpn.json").read_text(encoding="utf-8"))
+    assert any("ubisoft" in d or "instagram.com" in d for r in body_v["rules"] for d in (r.get("domain_suffix") or []))
 
-        req_304 = urllib.request.Request(rs_url, headers={"If-None-Match": etag})
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(req_304, timeout=3)
-        assert exc_info.value.code == 304
+    payload["rs-apps-vpn"] = [{"domain_suffix": ["hot-reloaded-domain.example"]}]
+    _, _, changed = write_singbox_rulesets_atomic(rules_dir, payload)
+    assert "rs-apps-vpn" in changed
+    body2 = json.loads((rules_dir / "rs-apps-vpn.json").read_text(encoding="utf-8"))
+    assert body2["rules"][0]["domain_suffix"] == ["hot-reloaded-domain.example"]
 
-        payload["rs-bundles-vpn"] = [{"domain_suffix": ["hot-reloaded-domain.example"]}]
-        srv.update_rulesets(payload)
-        with urllib.request.urlopen(rs_url, timeout=3) as resp2:
-            assert resp2.status == 200
-            body2 = json.loads(resp2.read().decode("utf-8"))
-            assert body2["rules"][0]["domain_suffix"] == ["hot-reloaded-domain.example"]
-
-        sb_exe = Path("bin/sing-box.exe")
-        if sb_exe.is_file():
-            proc = subprocess.run([str(sb_exe), "check", "-c", str(out_path)], capture_output=True, text=True, timeout=15)
-            assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
-    finally:
-        srv.stop()
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        proc = subprocess.run([str(sb_exe), "check", "-c", str(out_path)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
 
 
 def test_winws2_v2_circular_pass_discord_lock_and_game_cloud(tmp_path: Path) -> None:
@@ -361,7 +343,6 @@ def test_orchestrator_16kb_stall_cdn_guard_and_bundle_alert(tmp_path: Path, monk
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"winws2": {"running": True}, "sing-box": {"running": True}})
     monkeypatch.setattr(eng.clash_api, "get_connections_sync", mock_clash.get_connections_sync)
@@ -385,9 +366,10 @@ def test_orchestrator_16kb_stall_cdn_guard_and_bundle_alert(tmp_path: Path, monk
 
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: False)
+    mock_clash.get_connections_sync.return_value["connections"][0]["upload"] = 700
     res = asyncio.run(eng.orchestrator.monitor.auto_heal_connections(eng, max_domains_per_tick=0))
-    assert any(a.get("bundle_id") == "ubisoft" for a in eng.orchestrator.monitor.pending_bundle_alerts)
-    assert any(e.get("layer") == "recommend" for e in res["events"])
+    # Stage 1: UDP-only stalled sockets on upc.exe no longer fire false stalled_udp alerts
+    assert not any(a.get("bundle_id") == "ubisoft" for a in eng.orchestrator.monitor.pending_bundle_alerts)
     assert not hasattr(mon, "auto_vpn_procs")
 
 
@@ -412,7 +394,6 @@ def test_start_autopilot_triggers_calibration_when_uncalibrated(tmp_path: Path, 
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     res = eng.start_autopilot()
     assert called == [True]
@@ -426,7 +407,6 @@ def test_gui_progressive_disclosure_and_cleanliness(tmp_path: Path, monkeypatch:
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     try:
         app = NetdoctorGuiApp(backend=eng, auto_start=False)
@@ -585,7 +565,6 @@ def test_find_best_bypass_for_bundle_and_xray_dns_fix(tmp_path: Path, monkeypatc
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng, "trigger_apply_configs", lambda iface=None: {"ok": True})
     monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"winws2": {"running": False}, "sing-box": {"running": False}})
@@ -740,7 +719,6 @@ def test_telegram_two_layer_mode_winws2_singbox_and_settings_ui(tmp_path: Path, 
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     # Verify engine defaults to mtproto & writes no --ipset=ipset-telegram.txt in split winws2-tcp preset
     eng.trigger_apply_configs()

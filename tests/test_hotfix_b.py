@@ -112,7 +112,6 @@ def test_h1_split_winws2_tcp_udp_no_monolith_and_watchdog(tmp_path: Path, monkey
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     applied = eng.trigger_apply_configs()
     assert applied["zapret_mode"] == "auto"
@@ -306,7 +305,6 @@ def test_h3_smartdns_ai_domains_honest_geoblock_and_cdn_apex(tmp_path: Path, mon
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     res_app = eng.find_best_bypass_for_app(
         r"c:\apps\helper\helper.exe",
@@ -435,7 +433,6 @@ def test_h4_probe_stall_short_clean_eof_no_pool0_cleanup_and_stderr(
             lists_dir=tmp_path / "lists",
             logs_dir=tmp_path / "logs",
             bin_dir=bin_dir,
-            ruleset_port=0,
         )
         mon = RealtimeConnectionMonitor()
         monkeypatch.setattr("netdoctor.orchestrators._is_admin", lambda: True)
@@ -558,7 +555,6 @@ def test_h5_fast_triage_delta_16kb_stall_parallel_heal_and_raw_tcp(tmp_path: Pat
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     eng.app_graph.record_failed_socket(r"C:\Games\BlockGame\client.exe", "203.0.113.77:25565", "stalled")
     vpn_res = eng.find_best_bypass_for_app(

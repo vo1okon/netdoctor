@@ -22,6 +22,23 @@ _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 
 
+DEFAULT_RU_DIRECT_DOMAINS: tuple[str, ...] = (
+    "ru",
+    "su",
+    "xn--p1ai",
+    "vk.com",
+    "yandex.com",
+    "yandex.net",
+    "yastatic.net",
+    "gosuslugi.ru",
+    "sberbank.ru",
+    "tbank.ru",
+    "ozon.ru",
+    "wildberries.ru",
+    "avito.ru",
+)
+
+
 def _clean_dom(raw: Any) -> str:
     return str(raw or "").strip().lower().strip(".")
 
@@ -46,10 +63,22 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             return cached[1]
 
     if not p.is_file():
-        data: dict[str, Any] = {"shared_cloud_hosts": [], "clusters": []}
+        data: dict[str, Any] = {
+            "multi_tenant_cdn_suffixes": (),
+            "shared_cloud_hosts": (),
+            "ru_direct_domains": DEFAULT_RU_DIRECT_DOMAINS,
+            "clusters": [],
+        }
     else:
         raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        shared = tuple(_clean_dom(x) for x in (raw.get("shared_cloud_hosts") or ()) if _clean_dom(x))
+        raw_cdn = raw.get("multi_tenant_cdn_suffixes")
+        if raw_cdn is None:
+            raw_cdn = raw.get("shared_cloud_hosts")
+        cdn_suffixes = tuple(_clean_dom(x) for x in (raw_cdn or ()) if _clean_dom(x))
+        raw_ru = raw.get("ru_direct_domains")
+        ru_direct = tuple(
+            dict.fromkeys(_clean_dom(x) for x in (raw_ru if raw_ru is not None else DEFAULT_RU_DIRECT_DOMAINS) if _clean_dom(x))
+        )
         clusters: list[dict[str, Any]] = []
         for item in raw.get("clusters") or ():
             if not isinstance(item, dict):
@@ -73,13 +102,17 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "recommended_dns": (str(item.get("recommended_dns")).strip() if item.get("recommended_dns") else None),
                     "geo_sensitive": bool(item.get("geo_sensitive", False)),
                     "quic_reject": bool(item.get("quic_reject", False)),
-                    "no_split": bool(item.get("no_split", False)),
                     "domains": domains,
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
                 }
             )
-        data = {"shared_cloud_hosts": shared, "clusters": clusters}
+        data = {
+            "multi_tenant_cdn_suffixes": cdn_suffixes,
+            "shared_cloud_hosts": cdn_suffixes,
+            "ru_direct_domains": ru_direct,
+            "clusters": clusters,
+        }
 
     with _LOCK:
         if len(_CACHE) > 8:
@@ -88,20 +121,29 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
     return data
 
 
-def get_shared_cloud_hosts(path: str | Path | None = None) -> frozenset[str]:
-    """Return multi-tenant cloud suffixes whose subdomains must never collapse to eTLD+1."""
-    return frozenset(load_service_catalog(path).get("shared_cloud_hosts") or ())
+def get_multi_tenant_cdn_suffixes(path: str | Path | None = None) -> frozenset[str]:
+    """Return unified multi-tenant CDN/cloud suffixes from configs/services.yaml."""
+    return frozenset(load_service_catalog(path).get("multi_tenant_cdn_suffixes") or ())
 
 
-def is_shared_cloud_host(domain: str, path: str | Path | None = None) -> bool:
-    """Return True when `domain` is a concrete subdomain of a shared cloud suffix."""
+def is_multi_tenant_cdn_host(domain: str, path: str | Path | None = None) -> bool:
+    """Return True when `domain` is a concrete subdomain of a multi-tenant CDN/cloud suffix."""
     low = _clean_dom(domain)
     if not low or "." not in low:
         return False
-    for sfx in get_shared_cloud_hosts(path):
+    for sfx in get_multi_tenant_cdn_suffixes(path):
         if low.endswith("." + sfx) and low != sfx:
             return True
     return False
+
+
+def get_ru_direct_domains(path: str | Path | None = None) -> tuple[str, ...]:
+    """Return compact RU/direct domain suffixes from configs/services.yaml."""
+    return tuple(load_service_catalog(path).get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS)
+
+
+get_shared_cloud_hosts = get_multi_tenant_cdn_suffixes
+is_shared_cloud_host = is_multi_tenant_cdn_host
 
 
 def get_companion_domains(domain: str, path: str | Path | None = None) -> tuple[str, ...]:
@@ -124,19 +166,6 @@ def get_companion_domains(domain: str, path: str | Path | None = None) -> tuple[
                     seen.add(cand)
                     out.append(cand)
     return tuple(out)
-
-
-def is_no_split_cluster_domain(domain: str, path: str | Path | None = None) -> bool:
-    """Return True when `domain` belongs to a cluster configured with `no_split: true` or `geo_sensitive: true`."""
-    low = _clean_dom(domain)
-    if not low:
-        return False
-    for cl in load_service_catalog(path).get("clusters") or ():
-        if not (cl.get("no_split") or cl.get("geo_sensitive")):
-            continue
-        if any(low == d or low.endswith("." + d) for d in (*cl["domains"], *cl["companion_domains"])):
-            return True
-    return False
 
 
 def get_cdn_domain_expansions(path: str | Path | None = None) -> dict[str, tuple[str, ...]]:

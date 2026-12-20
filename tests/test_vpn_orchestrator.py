@@ -498,7 +498,8 @@ def test_gui_backend_priority_methods_startup_sync_and_gui_rendering(
     monkeypatch.setattr(orch_mod.VpnLayerOrchestrator, "check_tg_proxy", lambda self, **kw: asyncio.sleep(0, result={"alive": False}))
     probed = backend.probe_all_vpn_nodes()
     assert any(n["tag"] == "🇪🇺📶 Автовыбор WIFI" and n["is_placeholder"] for n in probed)
-    assert proxies["vpn-select"]["now"] == "NL-Second"
+    # Stage 1 invariant: probe_all_vpn_nodes MUST NOT mutate live vpn-select
+    assert proxies["vpn-select"]["now"] == "direct"
 
     # Switch back to auto mode -> returns selector to vpn-auto when vpn-auto points to an alive node
     proxies["vpn-auto"]["now"] = "NL-Second"

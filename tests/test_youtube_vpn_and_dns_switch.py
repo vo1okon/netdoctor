@@ -28,7 +28,6 @@ def _make_engine(tmp_path: Path) -> tuple[NetdoctorEngine, str]:
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     return eng, nk
 

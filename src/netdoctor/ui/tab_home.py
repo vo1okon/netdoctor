@@ -462,8 +462,8 @@ def build_home_tab(app: Any) -> None:
     app.home_preset_cb.bind("<<ComboboxSelected>>", lambda _e: _on_home_preset_selected(app))
 
     app._stack_mode_labels = (
-        "Гибридный (Обход DPI + точечный VPN)",
-        "Только обход DPI (без VPN-туннеля)",
+        "С VPN (VPN-first)",
+        "Без VPN (DPI)",
     )
     app.home_stack_mode_var = tk.StringVar(value=app._stack_mode_labels[0])
     app.home_stack_mode_cb = ttk.Combobox(

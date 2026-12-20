@@ -16,7 +16,7 @@ import netdoctor.orchestrators as orch_mod
 from netdoctor.cli import app as cli_app
 from netdoctor.config_gen import generate_singbox_config
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.core.ruleset_server import DEFAULT_RULESET_TAGS, RuleSetServer
+from netdoctor.config_gen import DEFAULT_RULESET_TAGS, write_singbox_rulesets_atomic
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -125,7 +125,6 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
 
     # Phase 1: comss_dns fails Proxy Validation, malw_link passes -> dns-smartdns selects malw_link
@@ -154,6 +153,22 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
             "rtt_ms": None,
         }
 
+    # Phase 0: In VPN-first mode, SmartDNS is disabled and traffic routes via dns-vpn + catch-all vpn-select
+    res0 = eng.check_and_failover_smartdns_sync(force=True, probe_fn=probe_malw_wins)
+    assert res0["skipped"] == "vpn_first_mode"
+    eng.trigger_apply_configs()
+    sb0 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
+    assert sb0["dns"]["final"] == "dns-vpn"
+    assert not any(s["tag"].startswith("dns-smartdns") for s in sb0["dns"]["servers"])
+    assert any(r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select" for r in sb0["route"]["rules"])
+
+    # Phase 1 (dpi_only / no_vpn mode): comss_dns fails Proxy Validation, malw_link passes -> dns-smartdns selects malw_link
+    st_mode = Storage(db_path)
+    try:
+        st_mode.set_setting("stack_mode", "dpi_only")
+    finally:
+        st_mode.close()
+
     res1 = eng.check_and_failover_smartdns_sync(force=True, probe_fn=probe_malw_wins)
     assert res1["ok"] is True
     assert res1["active_id"] == "malw_link"
@@ -161,10 +176,12 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
 
     sb1 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     srvs1 = {s["tag"]: s for s in sb1["dns"]["servers"]}
-    assert srvs1["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
-    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("server") == "dns-smartdns-malw_link" for r in sb1["dns"]["rules"])
+    assert srvs1["dns-smartdns"]["server"] == "179.254.166.171"
+    rs_sd1 = json.loads((tmp_path / "configs" / "rules" / "rs-smartdns.json").read_text(encoding="utf-8"))
+    assert any("chatgpt.com" in (r.get("domain_suffix") or []) for r in rs_sd1["rules"])
+    assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-smartdns" for r in sb1["dns"]["rules"])
 
-    # Phase 2: ALL SmartDNS fail -> dns-smartdns removed, rs-smartdns routes via dns-vpn + vpn-select
+    # Phase 2: ALL SmartDNS fail -> dns-smartdns removed, decision escalates to vpn-select for VPN-first mode
     async def probe_all_dead(domain: str, srv: dict[str, Any]) -> dict[str, Any]:
         return {
             "dns_id": srv["id"],
@@ -185,9 +202,18 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
 
     sb2_path = tmp_path / "configs" / "sing-box.json"
     sb2 = json.loads(sb2_path.read_text(encoding="utf-8"))
-    assert not any(s["tag"] == "dns-smartdns" for s in sb2["dns"]["servers"])
-    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("server") == "dns-vpn" for r in sb2["dns"]["rules"])
-    assert any(r.get("domain_suffix") and "chatgpt.com" in r["domain_suffix"] and r.get("outbound") == "vpn-select" for r in sb2["route"]["rules"])
+    assert not any(s["tag"].startswith("dns-smartdns") for s in sb2["dns"]["servers"])
+
+    st_hyb = Storage(db_path)
+    try:
+        st_hyb.set_setting("stack_mode", "hybrid")
+    finally:
+        st_hyb.close()
+    eng.trigger_apply_configs()
+    sb_vpn = json.loads(sb2_path.read_text(encoding="utf-8"))
+    assert sb_vpn["dns"]["final"] == "dns-vpn"
+    assert not any(s["tag"].startswith("dns-smartdns") for s in sb_vpn["dns"]["servers"])
+    assert any(r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
 
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():
@@ -211,7 +237,7 @@ def test_db_migration_v8_normalizes_legacy_smartdns_decisions(tmp_path: Path) ->
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 13
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 14
         decs = {d.domain: d for d in st2.get_decisions(nk)}
         assert decs["chatgpt.com"].strategy_id == "smartdns"
         assert decs["chatgpt.com"].fallback_strategies == []
@@ -223,16 +249,8 @@ def test_db_migration_v8_normalizes_legacy_smartdns_decisions(tmp_path: Path) ->
 
 def test_tcp_vpn_udp_direct_cli_ruleset_server_and_singbox_check(tmp_path: Path) -> None:
     assert "rs-bundles-tcp-vpn" in DEFAULT_RULESET_TAGS
-    srv = RuleSetServer(preferred_port=0)
-    base_url = srv.start()
-    try:
-        import urllib.request
-
-        with urllib.request.urlopen(f"{base_url}/rs-bundles-tcp-vpn.json", timeout=3.0) as resp:
-            assert resp.status == 200
-            assert json.loads(resp.read().decode("utf-8"))["rules"] == []
-    finally:
-        srv.stop()
+    paths, _, _ = write_singbox_rulesets_atomic(tmp_path / "rules_chk", {})
+    assert json.loads(paths["rs-bundles-tcp-vpn"].read_text(encoding="utf-8")) == {"version": 3, "rules": []}
 
     db_path = tmp_path / "siege.db"
     _seed_hybrid_db(db_path, with_vpn=True)
@@ -262,9 +280,11 @@ def test_tcp_vpn_udp_direct_cli_ruleset_server_and_singbox_check(tmp_path: Path)
     sb_path = tmp_path / "configs" / "sing-box.json"
     sb_cfg = json.loads(sb_path.read_text(encoding="utf-8"))
     rules = sb_cfg["route"]["rules"]
-    assert any(r.get("process_name") and "RainbowSix.exe" in r["process_name"] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select" for r in rules)
-    assert any(r.get("process_name") and "RainbowSix.exe" in r["process_name"] and r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in rules)
-    assert any(r.get("process_name") and "RainbowSix.exe" in r["process_name"] and r.get("network") == "udp" and r.get("outbound") == "direct" for r in rules)
+    rs_tv = json.loads((tmp_path / "configs" / "rules" / "rs-bundles-tcp-vpn.json").read_text(encoding="utf-8"))
+    assert any("RainbowSix.exe" in (r.get("process_name") or []) for r in rs_tv["rules"])
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select" for r in rules)
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in rules)
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("outbound") == "direct" for r in rules)
 
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():
@@ -315,11 +335,12 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     assert chosen_manual["alive"] is True
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
 
-    # Engine with poisoned active_dns_id='bezmezhau' replaces it with clean unfiltered live DoH and enables independent_cache
+    # Engine with poisoned active_dns_id='bezmezhau' replaces it with clean unfiltered live DoH (in no_vpn/dpi_only mode for SmartDNS rules)
     db_path = tmp_path / "doh_heal.db"
     nk = _seed_hybrid_db(db_path, with_vpn=True)
     st = Storage(db_path)
     try:
+        st.set_setting("stack_mode", "dpi_only")
         st.set_setting("active_dns_id", "bezmezhau")
         st.save_decision(Decision(network_key=nk, domain="custom-site.example", protocol=Protocol.TLS, layer="dns", strategy_id="dns:google"))
     finally:
@@ -331,8 +352,8 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
+    eng._smartdns_healthy = True
     monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", fake_probe_doh)
     flushed: list[bool] = []
     monkeypatch.setattr(eng, "flush_windows_dns_cache", lambda: (flushed.append(True), {"ok": True})[1])
@@ -345,7 +366,7 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
 
     # dns-smartdns / rs-smartdns rule must precede ordinary per-domain dns-google rule
     dns_rules = sb_cfg["dns"]["rules"]
-    idx_smart = next(i for i, r in enumerate(dns_rules) if r.get("server") in ("dns-smartdns", "dns-doh") and r.get("rule_set") == ["rs-smartdns"] or "chatgpt.com" in (r.get("domain_suffix") or []))
+    idx_smart = next(i for i, r in enumerate(dns_rules) if r.get("rule_set") == ["rs-smartdns"] or "chatgpt.com" in (r.get("domain_suffix") or []))
     idx_per_dns = next(i for i, r in enumerate(dns_rules) if r.get("server") == "dns-google")
     assert idx_smart < idx_per_dns
 

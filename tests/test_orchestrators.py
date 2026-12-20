@@ -360,7 +360,8 @@ def test_builtin_36_dns_catalog_custom_dns_game_filter_and_presets(
     assert sb_cfg["dns"]["servers"][0]["server"] == "203.0.113.77"
     assert sb_cfg["dns"]["servers"][0]["type"] == "udp"
 
-    # Selecting DoH AI server updates active_smartdns_id and sing-box dns-smartdns (after verified SmartDNS health)
+    # Selecting DoH AI server updates active_smartdns_id and sing-box dns-smartdns (in no_vpn/dpi_only mode after verified SmartDNS health)
+    backend.set_stack_mode("dpi_only")
     backend._smartdns_healthy = True
     comss = backend.select_dns_server("comss_dns")
     assert comss["ip"] == "91.107.124.176"
@@ -450,8 +451,8 @@ def test_builtin_36_dns_catalog_custom_dns_game_filter_and_presets(
 
     ai_res = backend.apply_service_preset("ai")
     assert ai_res["selected_dns"]["category"] == "ai_bypass"
-    row_domains = {r["domain"] for r in backend.get_domain_rows()}
-    assert {"chatgpt.com", "openai.com", "claude.ai"}.issubset(row_domains)
+    passed_domains = set(ai_res["smartdns_check"]["passed_domains"])
+    assert {"chatgpt.com", "openai.com", "claude.ai"}.issubset(passed_domains)
 
     # Mock flushdns subprocess safely
     monkeypatch.setattr(
@@ -531,7 +532,7 @@ def test_per_domain_dns_rolling_and_singbox_rules(
         bin_dir=tmp_path / "bin",
     )
     backend._smartdns_healthy = True
-    backend.trigger_apply_configs()
+    backend.set_stack_mode("dpi_only")
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     server_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
     # Global default kept intact (Quad9) and per-provider SmartDNS domains route via dns-smartdns-<id>
@@ -540,12 +541,11 @@ def test_per_domain_dns_rolling_and_singbox_rules(
         assert f"dns-smartdns-{pid}" in server_by_tag
     assert "dns-bezmezhau" not in server_by_tag
 
-    rule_chatgpt = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns-malw_link")
-    rule_claude = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns-malw_link_2")
-    rule_grok = next(r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-smartdns-geohide_eu")
-    assert "chatgpt.com" in rule_chatgpt["domain_suffix"]
-    assert "claude.ai" in rule_claude["domain_suffix"]
-    assert "grok.com" in rule_grok["domain_suffix"]
+    rules_dir = tmp_path / "configs" / "rules"
+    for pid, dom in (("malw_link", "chatgpt.com"), ("malw_link_2", "claude.ai"), ("geohide_eu", "grok.com")):
+        assert any(r.get("rule_set") == [f"rs-smartdns-{pid}"] and r.get("server") == f"dns-smartdns-{pid}" for r in sb_cfg["dns"]["rules"])
+        rs_doc = json.loads((rules_dir / f"rs-smartdns-{pid}.json").read_text(encoding="utf-8"))
+        assert any(dom in (r.get("domain_suffix") or []) for r in rs_doc["rules"])
 
     cat = backend.get_dns_catalog()
 
@@ -905,7 +905,7 @@ async def test_tier3_batch_eval_circular_parser_and_byedpi_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from netdoctor.config_gen import build_main_tcp_windivert_filter, generate_singbox_config, generate_winws2_udp_config
-    from netdoctor.dynamics import parse_circular_rotations, run_canary_cycle
+    from netdoctor.dynamics import parse_circular_rotations
     from netdoctor.selector import evaluate_domains_live_batch
     import netdoctor.selector as sel_mod
 
@@ -1122,14 +1122,16 @@ def test_youtube_cdn_ag_dns_protection_and_doh_probe_fix(tmp_path: Path, monkeyp
         net_key: str = "",
         hosts_path: Any = None,
         clash_client: Any = None,
+        clash_connections: Any = None,
     ) -> list[dict[str, Any]]:
         captured["clash_client"] = clash_client
+        captured["clash_connections"] = clash_connections
         return []
 
     monkeypatch.setattr(mon, "scan_active_connections", fake_scan)
     heal_res = asyncio.run(mon.auto_heal_connections(backend=heal_backend))
     assert heal_res["healed"] == []
-    assert isinstance(captured["clash_client"], _FakeClash)
+    assert captured["clash_connections"] is not None
 
 
 def test_clash_synthesis_stalled_singbox_log_failures_and_unknown_domain_auto_heal(

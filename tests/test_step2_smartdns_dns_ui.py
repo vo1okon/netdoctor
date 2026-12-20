@@ -46,6 +46,7 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     st = Storage(db_path)
     try:
         nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        st.set_setting("stack_mode", "dpi_only")
         st.set_setting("active_dns_id", "dnssb")
         st.set_setting(f"base_dns_id:{nk}", "dnssb")
         st.set_setting("dns_selection_mode", "auto")
@@ -65,7 +66,6 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
 
     async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
@@ -80,42 +80,45 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
 
     # Even before check_and_failover_smartdns_sync runs (_smartdns_healthy is None),
     # active smartdns:<provider> decisions generate real dns-smartdns-<id> servers and rules!
-    eng.ruleset_server.start()
+    eng.trigger_apply_configs()
+    sb_path = tmp_path / "configs" / "sing-box.json"
+    sb_cfg = json.loads(sb_path.read_text(encoding="utf-8"))
+
+    srv_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
+    assert "dns-smartdns-comss_dns" in srv_by_tag
+    assert "dns-smartdns-malw_link" in srv_by_tag
+    assert srv_by_tag["dns-smartdns-comss_dns"]["server"] == "91.107.124.176"
+    assert srv_by_tag["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
+    # Identical base_dns and active_dns should not emit duplicate dns-base
+    assert "dns-base" not in srv_by_tag
+    assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-malw_link"], "server": "dns-smartdns-malw_link", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+
+    # Anti-flapping vpn-auto check
+    out_by_tag = {o["tag"]: o for o in sb_cfg["outbounds"]}
+    assert out_by_tag["vpn-auto"]["interval"] == "10m"
+    assert out_by_tag["vpn-auto"]["tolerance"] == 200
+
+    # Global SmartDNS disable -> no dns-smartdns-* servers; in VPN-first mode DNS goes via dns-vpn + catch-all vpn-select
+    eng.set_smartdns_enabled(False)
+    sb_off = json.loads(sb_path.read_text(encoding="utf-8"))
+    assert not any(s["tag"].startswith("dns-smartdns") for s in sb_off["dns"]["servers"])
+
+    st_hyb = Storage(db_path)
     try:
-        eng.trigger_apply_configs()
-        sb_path = tmp_path / "configs" / "sing-box.json"
-        sb_cfg = json.loads(sb_path.read_text(encoding="utf-8"))
-
-        srv_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
-        assert "dns-smartdns-comss_dns" in srv_by_tag
-        assert "dns-smartdns-malw_link" in srv_by_tag
-        assert srv_by_tag["dns-smartdns-comss_dns"]["server"] == "91.107.124.176"
-        assert srv_by_tag["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
-        # Identical base_dns and active_dns should not emit duplicate dns-base
-        assert "dns-base" not in srv_by_tag
-        assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-        assert {"rule_set": ["rs-smartdns-malw_link"], "server": "dns-smartdns-malw_link", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-
-        # Anti-flapping vpn-auto check
-        out_by_tag = {o["tag"]: o for o in sb_cfg["outbounds"]}
-        assert out_by_tag["vpn-auto"]["interval"] == "10m"
-        assert out_by_tag["vpn-auto"]["tolerance"] == 200
-
-        # Global SmartDNS disable -> no dns-smartdns-* servers; both DNS and route go synchronously to VPN
-        eng.set_smartdns_enabled(False)
-        sb_off = json.loads(sb_path.read_text(encoding="utf-8"))
-        assert not any(s["tag"].startswith("dns-smartdns") for s in sb_off["dns"]["servers"])
-        assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-vpn" for r in sb_off["dns"]["rules"])
-        assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("outbound") == "vpn-select" for r in sb_off["route"]["rules"])
-        rs_vpn = eng.ruleset_server.get_ruleset_bytes("rs-vpn")
-        assert rs_vpn is not None and b"deepl.com" in rs_vpn[0] and b"claude.ai" in rs_vpn[0]
-
-        sb_exe = Path("bin/sing-box.exe")
-        if sb_exe.is_file():
-            proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
-            assert proc.returncode == 0, proc.stderr
+        st_hyb.set_setting("stack_mode", "hybrid")
     finally:
-        eng.ruleset_server.stop()
+        st_hyb.close()
+    eng.trigger_apply_configs()
+    sb_vpn = json.loads(sb_path.read_text(encoding="utf-8"))
+    assert sb_vpn["dns"]["final"] == "dns-vpn"
+    assert not any(s["tag"].startswith("dns-smartdns") for s in sb_vpn["dns"]["servers"])
+    assert any(r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
+
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
 
 
 def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
@@ -147,7 +150,6 @@ def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", all_fail)
     eng.trigger_apply_configs()

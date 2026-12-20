@@ -123,57 +123,6 @@ def test_block1_game_protection_hysteresis_ordering_and_safe_flush(
         st.upsert_app(r"e:\steamlibrary\steamapps\common\path of exile 2\pathofexilesteam.exe", route_mode="direct")
         st.upsert_app(r"e:\steamlibrary\steamapps\common\counter-strike global offensive\game\bin\win64\cs2.exe", route_mode="direct")
 
-        # 1) Direct-mode game + process with live bidirectional UDP/TCP MUST NEVER enter stalled_udp_vpn
-        with eng.orchestrator.monitor._lock:
-            eng.orchestrator.monitor._last_stalled_direct_procs["PathOfExileSteam.exe"] = {
-                "stalled_udp": 5, "healthy_udp": 0, "healthy_tcp": 1, "healthy": 0, "stalled_16kb": 0
-            }
-            eng.orchestrator.monitor._last_stalled_direct_procs["livegame.exe"] = {
-                "stalled_udp": 2, "healthy_udp": 1, "healthy_tcp": 0, "healthy": 0, "stalled_16kb": 0
-            }
-            eng.orchestrator.monitor._last_stalled_direct_procs["activetcp.exe"] = {
-                "stalled_udp": 2, "healthy_udp": 0, "healthy_tcp": 1, "healthy": 0, "stalled_16kb": 0
-            }
-            # Truly dead UDP-only process
-            eng.orchestrator.monitor._last_stalled_direct_procs["deadudpapp.exe"] = {
-                "stalled_udp": 2, "healthy_udp": 0, "healthy_tcp": 0, "healthy": 0, "stalled_16kb": 0
-            }
-
-        with caplog.at_level(logging.INFO, logger="netdoctor.core.engine"):
-            c1 = eng._compile_dynamic_routing_rules(st, nk)
-            assert c1["stalled_udp_vpn_processes"] == []  # hysteresis: 1st hit pending
-            c2 = eng._compile_dynamic_routing_rules(st, nk)
-
-        assert c2["stalled_udp_vpn_processes"] == ["deadudpapp.exe"]
-        assert "PathOfExileSteam.exe" not in c2["stalled_udp_vpn_processes"]
-        assert "livegame.exe" not in c2["stalled_udp_vpn_processes"]
-        assert "activetcp.exe" not in c2["stalled_udp_vpn_processes"]
-        assert any("stalled_udp_vpn: ADDED process=deadudpapp.exe" in r.message for r in caplog.records)
-
-        # Sticky TTL: disappears from snapshot for a tick -> STILL active (no flapping!)
-        with eng.orchestrator.monitor._lock:
-            eng.orchestrator.monitor._last_stalled_direct_procs.pop("deadudpapp.exe", None)
-        c3 = eng._compile_dynamic_routing_rules(st, nk)
-        assert c3["stalled_udp_vpn_processes"] == ["deadudpapp.exe"]
-
-        # Recover with live bidirectional UDP -> immediately REMOVED & logged
-        with eng.orchestrator.monitor._lock:
-            eng.orchestrator.monitor._last_stalled_direct_procs["deadudpapp.exe"] = {
-                "stalled_udp": 0, "healthy_udp": 1, "healthy_tcp": 0, "healthy": 1, "stalled_16kb": 0
-            }
-        with caplog.at_level(logging.INFO, logger="netdoctor.core.engine"):
-            c4 = eng._compile_dynamic_routing_rules(st, nk)
-        assert c4["stalled_udp_vpn_processes"] == []
-        assert any("stalled_udp_vpn: REMOVED process=deadudpapp.exe" in r.message for r in caplog.records)
-
-        # Restore deadudpapp for sing-box.json ordering + real binary check
-        with eng.orchestrator.monitor._lock:
-            eng.orchestrator.monitor._last_stalled_direct_procs["deadudpapp.exe"] = {
-                "stalled_udp": 2, "healthy_udp": 0, "healthy_tcp": 0, "healthy": 0, "stalled_16kb": 0
-            }
-        eng._compile_dynamic_routing_rules(st, nk)
-        c_final = eng._compile_dynamic_routing_rules(st, nk)
-
         # Gemini VPN + QUIC reject decisions
         gemini_decs = [
             Decision(network_key=nk, domain="gemini.google.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
@@ -181,63 +130,27 @@ def test_block1_game_protection_hysteresis_ordering_and_safe_flush(
         ]
         for gd in gemini_decs:
             st.save_decision(gd)
+        c_final = eng._compile_dynamic_routing_rules(st, nk)
         sb_path = tmp_path / "mega_singbox.json"
         cfg = generate_singbox_config(
             decisions=gemini_decs,
             vpn_nodes=_sample_vpn_nodes(),
             output_path=sb_path,
             bundle_rules=c_final,
-            ruleset_base_url="http://127.0.0.1:19191/rulesets",
+            ruleset_dir=tmp_path / "rules",
         )
-        rules = cfg["route"]["rules"]
-        idx_dir = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-bundles-direct"])
-        idx_stalled = next(
-            i for i, r in enumerate(rules)
-            if r.get("outbound") == "vpn-select" and r.get("port_range") and "deadudpapp.exe" in (r.get("process_name") or [])
-        )
-        assert idx_dir < idx_stalled, "direct rules MUST precede stalled_udp_vpn rules"
-
-        # Inline mode: direct_processes rule strictly precedes stalled_udp_vpn
-        cfg_inline = generate_singbox_config(
-            decisions=gemini_decs,
-            vpn_nodes=_sample_vpn_nodes(),
-            output_path=tmp_path / "mega_singbox_inline.json",
-            bundle_rules=c_final,
-            ruleset_base_url=None,
-        )
-        i_rules = cfg_inline["route"]["rules"]
-        idx_dp = next(
-            i for i, r in enumerate(i_rules)
-            if r.get("outbound") == "direct" and "pathofexilesteam.exe" in [p.lower() for p in (r.get("process_name") or [])]
-        )
-        idx_i_stalled = next(
-            i for i, r in enumerate(i_rules)
-            if r.get("outbound") == "vpn-select" and r.get("port_range") and "deadudpapp.exe" in (r.get("process_name") or [])
-        )
-        assert idx_dp < idx_i_stalled
-
         # Real Gemini DNS & route rules present
         rs_payload = build_singbox_rulesets_payload(gemini_decs, bundle_rules=c_final)
         vpn_doms = {d for r in rs_payload["rs-vpn"] for d in r.get("domain_suffix", [])}
         assert {"gemini.google.com", "generativelanguage.googleapis.com"}.issubset(vpn_doms)
-        assert any(r.get("rule_set") == ["rs-vpn"] and r.get("server") == "dns-vpn" and r.get("strategy") == "ipv4_only" for r in cfg["dns"]["rules"])
+        assert any(
+            set(r.get("rule_set") or ()) >= {"rs-vpn", "rs-apps-vpn"}
+            and r.get("server") == "dns-vpn"
+            and r.get("strategy") == "ipv4_only"
+            for r in cfg["dns"]["rules"]
+        )
         quic_doms = {d for r in rs_payload["rs-quic-reject"] for d in r.get("domain_suffix", [])}
         assert {"gemini.google.com", "generativelanguage.googleapis.com"}.issubset(quic_doms)
-
-        # Safe flush: NEVER kills direct-mode PoE 2 bare-IP or deadudpapp TCP socket, NEVER triggers reload_singbox
-        conns = [
-            {"id": "poe-bare-ip", "chains": ["direct"], "metadata": {"host": "", "process": "PathOfExileSteam.exe", "network": "tcp", "destinationPort": "21273"}},
-            {"id": "poe-udp", "chains": ["direct"], "metadata": {"host": "", "process": "PathOfExileSteam.exe", "network": "udp", "destinationPort": "21273"}},
-            {"id": "cs2-sdr", "chains": ["direct"], "metadata": {"host": "", "process": "cs2.exe", "network": "udp", "destinationPort": "27015"}},
-            {"id": "dead-tcp-keep", "chains": ["direct"], "metadata": {"host": "", "process": "deadudpapp.exe", "network": "tcp", "destinationPort": "443"}},
-            {"id": "dead-udp-kill", "chains": ["direct"], "metadata": {"host": "", "process": "deadudpapp.exe", "network": "udp", "destinationPort": "19000"}},
-            {"id": "gemini-direct-kill", "chains": ["direct"], "metadata": {"host": "gemini.google.com", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-        ]
-        deleted: list[str] = []
-        mock_clash = _make_mock_clash_client(conns, deleted)
-        closed = eng.flush_mismatched_direct_connections(clash_client=mock_clash, include_dpi=False)
-        assert closed == 2
-        assert set(deleted) == {"dead-udp-kill", "gemini-direct-kill"}
         assert reload_calls == []
     finally:
         st.close()
@@ -454,80 +367,6 @@ def test_block2_priority_mode_fails_over_from_ru_tainted_node(tmp_path: Path) ->
         st.close()
 
 
-# ====================================================================
-# BLOCK 3: Packet D Reactive Intercept & Throttle Fix
-# ====================================================================
-
-
-def test_block3_packet_d_tls_hang_instant_rst_and_16kb_stall(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    db_path = tmp_path / "b3_pktd.db"
-    st = Storage(db_path)
-    try:
-        nk = st.upsert_network(NetworkFingerprint(asn=100, kind=NetworkKind.HOME, isp="ISP"))
-        st.upsert_app(r"c:\games\poe2\pathofexilesteam.exe", route_mode="direct")
-
-        hot_reloads: list[tuple[str, str]] = []
-        verify_enqueued: list[tuple[str, str, str]] = []
-        deleted_ids: list[str] = []
-
-        class _FakeBackend:
-            def __init__(self) -> None:
-                self.clash_api = _make_mock_clash_client(
-                    [
-                        {"id": "hang-1", "chains": ["direct"], "metadata": {"host": "hung.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-                        {"id": "st-1", "chains": ["direct"], "metadata": {"host": "audiotwinapp.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-                        {"id": "st-2", "chains": ["direct"], "metadata": {"host": "audiotwinapp.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-                        {"id": "poe-ok", "chains": ["direct"], "metadata": {"host": "game.example", "process": "pathofexilesteam.exe", "network": "tcp", "destinationPort": "443"}},
-                    ],
-                    deleted_ids,
-                )
-
-            def select_speculative_dpi_preset(self, storage: Any = None, net_key: str | None = None) -> str:
-                return "tls_syndata_multisplit_seqovl"
-
-            def apply_dpi_route_hot_reload(self, dom: str, preset_id: str, **kw: Any) -> dict[str, Any]:
-                hot_reloads.append((dom, preset_id))
-                return {"ok": True, "hot_reloaded": True, "restarted": False}
-
-            def schedule_packet_d_verification(self, dom: str, trigger: str, preset_id: str) -> None:
-                verify_enqueued.append((dom, trigger, preset_id))
-
-        mon = RealtimeConnectionMonitor()
-        backend = _FakeBackend()
-
-        # t=100.0: first snapshot seeds active flows (including a flow that will vanish -> instant_rst)
-        snap1 = [
-            {"id": "rst-1", "chains": ["direct"], "upload": 300, "download": 0, "metadata": {"host": "rst.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-            {"id": "hang-1", "chains": ["direct"], "upload": 512, "download": 0, "metadata": {"host": "hung.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-            {"id": "st-1", "chains": ["direct"], "upload": 512, "download": 16384, "metadata": {"host": "audiotwinapp.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-            {"id": "st-2", "chains": ["direct"], "upload": 512, "download": 16384, "metadata": {"host": "audiotwinapp.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-            {"id": "poe-ok", "chains": ["direct"], "upload": 512, "download": 0, "metadata": {"host": "game.example", "process": "pathofexilesteam.exe", "network": "tcp", "destinationPort": "443"}},
-        ]
-        res1 = mon.process_packet_d_snapshot(snap1, storage=st, backend=backend, net_key=nk, now=100.0)
-        # Parallel >=2 16KB stalled sockets trigger immediately!
-        assert any(r["domain"] == "audiotwinapp.example" and r["trigger"] == "16kb_stall" for r in res1)
-
-        # t=102.6: rst-1 disappeared with download==0 (instant_rst), hang-1 hung >= 2.0s (tls_hang), poe-ok untouched!
-        snap2 = [
-            {"id": "hang-1", "chains": ["direct"], "upload": 512, "download": 0, "metadata": {"host": "hung.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-            {"id": "poe-ok", "chains": ["direct"], "upload": 512, "download": 0, "metadata": {"host": "game.example", "process": "pathofexilesteam.exe", "network": "tcp", "destinationPort": "443"}},
-        ]
-        with caplog.at_level(logging.INFO):
-            res2 = mon.process_packet_d_snapshot(snap2, storage=st, backend=backend, net_key=nk, now=102.6)
-
-        triggers = {r["domain"]: r["trigger"] for r in res2}
-        assert triggers["rst.example"] == "instant_rst"
-        assert triggers["hung.example"] == "tls_hang"
-        assert "game.example" not in triggers
-        assert "poe-ok" not in deleted_ids
-        assert {"hang-1", "st-1", "st-2"}.issubset(set(deleted_ids))
-        assert {d for d, _ in hot_reloads} == {"audiotwinapp.example", "rst.example", "hung.example"}
-        assert {d for d, _, _ in verify_enqueued} == {"audiotwinapp.example", "rst.example", "hung.example"}
-        assert any("[PacketD]" in rec.message for rec in caplog.records)
-    finally:
-        st.close()
-
-
 def test_block3_throttle_forbids_active_without_throughput_and_uses_recommended(tmp_path: Path) -> None:
     pool = [
         Strategy(id="tls_simple_fake_badseq", family="fake", protocol=Protocol.TLS, tier=2, args_template=["--lua-desync=fake"]),
@@ -632,7 +471,7 @@ def test_block4_no_window_steam_banner_quad9_and_version(tmp_path: Path) -> None
     mon = RealtimeConnectionMonitor()
     with mon._lock:
         mon._last_stalled_direct_procs["steam.exe"] = {
-            "stalled": 2, "healthy": 0, "healthy_udp": 1, "healthy_tcp": 2, "stalled_16kb": 0, "stalled_udp": 2, "stalled_active_udp": 2
+            "stalled": 2, "healthy": 0, "healthy_udp": 1, "healthy_tcp": 2, "stalled_16kb": 0
         }
 
     _db_path = db_path

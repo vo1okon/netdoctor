@@ -630,9 +630,11 @@ def test_xray_bridge_config_and_singbox_mtu_and_scoped_sniff(tmp_path: Path) -> 
 
     xray_path = tmp_path / "xray.json"
     xcfg, bridge_ports = generate_xray_bridge_config(nodes, output_path=xray_path)
-    assert bridge_ports == {"NL-Reality": 18100, "DE-xhttp": 18101}
+    assert set(bridge_ports.keys()) == {"NL-Reality", "DE-xhttp"}
+    assert all(18100 <= p < 19000 for p in bridge_ports.values())
+    assert len(set(bridge_ports.values())) == 2
     assert xray_path.is_file()
-    assert [ib["port"] for ib in xcfg["inbounds"]] == [18100, 18101]
+    assert {ib["port"] for ib in xcfg["inbounds"]} == set(bridge_ports.values())
     assert xcfg["outbounds"][0] == {"protocol": "freedom", "tag": "direct"}
     assert xcfg["dns"]["servers"][0] == "localhost"
     assert xcfg["outbounds"][1]["streamSettings"]["security"] == "reality"
@@ -641,8 +643,8 @@ def test_xray_bridge_config_and_singbox_mtu_and_scoped_sniff(tmp_path: Path) -> 
     sb_path = tmp_path / "sing-box.json"
     sb_cfg = generate_singbox_config([], vpn_nodes=nodes, output_path=sb_path, xray_bridge_ports=bridge_ports)
     obs = {o["tag"]: o for o in sb_cfg["outbounds"] if isinstance(o, dict) and o.get("tag")}
-    assert obs["NL-Reality"] == {"type": "socks", "tag": "NL-Reality", "server": "127.0.0.1", "server_port": 18100, "version": "5"}
-    assert obs["DE-xhttp"] == {"type": "socks", "tag": "DE-xhttp", "server": "127.0.0.1", "server_port": 18101, "version": "5"}
+    assert obs["NL-Reality"] == {"type": "socks", "tag": "NL-Reality", "server": "127.0.0.1", "server_port": bridge_ports["NL-Reality"], "version": "5"}
+    assert obs["DE-xhttp"] == {"type": "socks", "tag": "DE-xhttp", "server": "127.0.0.1", "server_port": bridge_ports["DE-xhttp"], "version": "5"}
     assert obs["PL-TLS"]["type"] == "vless"
     assert obs["FI-Hy2"]["type"] == "hysteria2"
 
@@ -785,7 +787,7 @@ def test_watchdog_gateway_change_two_tick_debounce(
         lambda: {"winws2": {"running": True}, "sing-box": {"running": True}, "tg-ws-proxy": {"running": True}},
     )
     reloads: list[str] = []
-    monkeypatch.setattr(backend, "reload_singbox", lambda iface=None, **_kw: (reloads.append("sing-box"), {"ok": True})[1])
+    monkeypatch.setattr(backend, "reload_singbox_if_changed", lambda iface=None, **_kw: (reloads.append("sing-box"), {"ok": True, "reloaded": True})[1])
     monkeypatch.setattr(backend, "reload_winws2", lambda iface=None, **_kw: (reloads.append("winws2"), {"ok": True})[1])
 
     cur_gw = "11:10.0.0.1"
@@ -1414,7 +1416,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     )
     vless_ob = next(o for o in sb_cfg["outbounds"] if o.get("tag") == "FI-VLESS")
     assert vless_ob["packet_encoding"] == "xudp"
-    assert sb_cfg["dns"]["final"] == "dns-local"
+    assert sb_cfg["dns"]["final"] == "dns-vpn"
     assert any(s["tag"] in ("dns-base", "dns-doh") and s["server"] == "9.9.9.9" for s in sb_cfg["dns"]["servers"])
     assert any(
         s["tag"] == "dns-vpn" and s["server"] == "9.9.9.9" and s.get("detour") == "vpn-select"
@@ -1422,6 +1424,33 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     )
     assert any(s["tag"] == "dns-doh" and s.get("server") != "141.133.184.24" for s in sb_cfg["dns"]["servers"])
     assert {"process_name": ["RainbowSix.exe", "upc.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+
+    # SmartDNS split is active in no_vpn mode (dns.final == dns-local)
+    sb_no_vpn = generate_singbox_config(
+        decisions=[
+            Decision(network_key="AS8402:home:m", domain="gemini.google.com", protocol=Protocol.TLS, layer="dns"),
+        ],
+        vpn_nodes=[node],
+        output_path=tmp_path / "sb_novpn.json",
+        doh_server="141.133.184.24",
+        primary_is_smartdns=True,
+        smartdns_domains=["gemini.google.com", "chatgpt.com"],
+        routing_mode="no_vpn",
+        base_dns={
+            "id": "quad9",
+            "name": "Quad9",
+            "ip": "9.9.9.9",
+            "category": "security",
+            "badges": ["DoH"],
+            "doh_url": "https://dns.quad9.net/dns-query",
+        },
+    )
+    assert sb_no_vpn["dns"]["final"] == "dns-local"
+    assert any(s["tag"] == "dns-smartdns" for s in sb_no_vpn["dns"]["servers"])
+    assert any(
+        r.get("server") == "dns-smartdns" and "gemini.google.com" in (r.get("domain_suffix") or [])
+        for r in sb_no_vpn["dns"]["rules"]
+    )
 
     # When base_dns is None and VPN is present, VPN DNS falls back to tunneled dns-vpn (detour: vpn-select)
     sb_fallback_dns = generate_singbox_config(
@@ -1435,7 +1464,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     )
     dns_vpn_srv = next(s for s in sb_fallback_dns["dns"]["servers"] if s["tag"] == "dns-vpn")
     assert dns_vpn_srv["detour"] == "vpn-select"
-    assert dns_vpn_srv["server"] == "9.9.9.9"
+    assert dns_vpn_srv["server"] == "1.1.1.1"
     assert not any(s.get("server") == "141.133.184.24" for s in sb_fallback_dns["dns"]["servers"])
     assert {"process_name": ["AnyGame.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_fallback_dns["dns"]["rules"]
 

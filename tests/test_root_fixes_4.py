@@ -79,7 +79,6 @@ def test_reload_running_services_skips_restart_when_hashes_unchanged(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     applied = eng.trigger_apply_configs()
     eng._last_winws2_hash = eng._winws2_split_hash(applied)
@@ -233,7 +232,6 @@ def test_calibration_uses_fast_triage_and_game_tcp443_heals_dpi_without_vpn(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     st_g = Storage(eng.db_path)
     try:
@@ -453,7 +451,6 @@ def test_no_restart_storm_smartdns_live_ruleset_and_adopted_hashes(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     eng.bin_dir.mkdir(parents=True, exist_ok=True)
     (eng.bin_dir / "winws2.exe").write_bytes(b"MZ")
@@ -482,119 +479,131 @@ def test_no_restart_storm_smartdns_live_ruleset_and_adopted_hashes(
     finally:
         st.close()
 
-    eng.ruleset_server.start()
+    applied = eng.trigger_apply_configs()
+    eng._record_winws2_hashes(applied)
+    import hashlib
+
+    eng._last_singbox_hash = hashlib.sha256(Path(applied["singbox_config"]).read_bytes()).hexdigest()
+    eng._last_xray_hash = ""
+
+    # Adopted hashes prevent spurious restart on first _reload_running_services
+    eng_adopted = engine_mod.NetdoctorEngine(
+        db_path=eng.db_path,
+        configs_dir=eng.configs_dir,
+        lists_dir=eng.lists_dir,
+        logs_dir=eng.logs_dir,
+        bin_dir=eng.bin_dir,
+    )
+    eng_adopted._hydrate_adopted_hashes({"sing-box": {"running": True}, "winws2-tcp": {"running": True}, "winws2-udp": {"running": True}})
+    assert eng_adopted._last_singbox_hash == eng._last_singbox_hash
+    assert eng_adopted._last_winws2_hash == eng._last_winws2_hash
+
+    # SmartDNS failover tick updates local rule_sets live with ZERO sing-box restart
+    sb_reloads: list[str] = []
+    winws_reloads: list[str] = []
+    monkeypatch.setattr(engine_mod, "_is_admin", lambda: True)
+    monkeypatch.setattr(
+        eng,
+        "_collect_processes_state",
+        lambda: {"winws2-tcp": {"running": True, "pid": 10}, "winws2-udp": {"running": True, "pid": 11}, "sing-box": {"running": True, "pid": 12}},
+    )
+    monkeypatch.setattr(eng, "reload_singbox", lambda *_a, **_kw: sb_reloads.append("sb") or {"ok": True})
+    monkeypatch.setattr(eng, "reload_singbox_if_changed", lambda *_a, **_kw: sb_reloads.append("sb_if") or {"ok": True})
+    monkeypatch.setattr(eng, "reload_winws2_if_changed", lambda *_a, **_kw: winws_reloads.append("winws") or {"ok": True})
+
+    async def _all_dead(_dom: str, srv: dict[str, Any]) -> dict[str, Any]:
+        return {"dns_id": srv["id"], "ok": False, "proxy_valid": False, "rtt_ms": None}
+
+    # In VPN-first mode SmartDNS failover skips cleanly; in dpi_only mode it runs with ZERO sing-box restart
+    sd_skip = eng.check_and_failover_smartdns_sync(force=True, probe_fn=_all_dead)
+    assert sd_skip["skipped"] == "vpn_first_mode"
+    assert sb_reloads == []
+    rs_sd_doc = json.loads((eng.configs_dir / "rules" / "rs-smartdns.json").read_text(encoding="utf-8"))
+    assert rs_sd_doc["rules"] == []
+    assert not (eng.configs_dir / "rules" / "rs-vpn-ai.json").exists()
+
+    st_mode = Storage(eng.db_path)
     try:
-        applied = eng.trigger_apply_configs()
-        eng._record_winws2_hashes(applied)
-        import hashlib
-
-        eng._last_singbox_hash = hashlib.sha256(Path(applied["singbox_config"]).read_bytes()).hexdigest()
-        eng._last_xray_hash = ""
-
-        # Adopted hashes prevent spurious restart on first _reload_running_services
-        eng_adopted = engine_mod.NetdoctorEngine(
-            db_path=eng.db_path,
-            configs_dir=eng.configs_dir,
-            lists_dir=eng.lists_dir,
-            logs_dir=eng.logs_dir,
-            bin_dir=eng.bin_dir,
-            ruleset_port=0,
-        )
-        eng_adopted._hydrate_adopted_hashes({"sing-box": {"running": True}, "winws2-tcp": {"running": True}, "winws2-udp": {"running": True}})
-        assert eng_adopted._last_singbox_hash == eng._last_singbox_hash
-        assert eng_adopted._last_winws2_hash == eng._last_winws2_hash
-
-        # SmartDNS failover tick updates RuleSetServer live with ZERO sing-box restart
-        sb_reloads: list[str] = []
-        winws_reloads: list[str] = []
-        monkeypatch.setattr(engine_mod, "_is_admin", lambda: True)
-        monkeypatch.setattr(
-            eng,
-            "_collect_processes_state",
-            lambda: {"winws2-tcp": {"running": True, "pid": 10}, "winws2-udp": {"running": True, "pid": 11}, "sing-box": {"running": True, "pid": 12}},
-        )
-        monkeypatch.setattr(eng, "reload_singbox", lambda *_a, **_kw: sb_reloads.append("sb") or {"ok": True})
-        monkeypatch.setattr(eng, "reload_singbox_if_changed", lambda *_a, **_kw: sb_reloads.append("sb_if") or {"ok": True})
-        monkeypatch.setattr(eng, "reload_winws2_if_changed", lambda *_a, **_kw: winws_reloads.append("winws") or {"ok": True})
-
-        async def _all_dead(_dom: str, srv: dict[str, Any]) -> dict[str, Any]:
-            return {"dns_id": srv["id"], "ok": False, "proxy_valid": False, "rtt_ms": None}
-
-        sd_res = eng.check_and_failover_smartdns_sync(force=True, probe_fn=_all_dead)
-        assert sd_res["fallback_to_vpn"] is True
-        assert sb_reloads == []
-        rs_sd_doc = json.loads(eng.ruleset_server.get_ruleset_bytes("rs-smartdns")[0])
-        assert rs_sd_doc["rules"] == []
-        rs_vpn_doc = json.loads(eng.ruleset_server.get_ruleset_bytes("rs-vpn")[0])
-        assert "chatgpt.com" in rs_vpn_doc["rules"][0]["domain_suffix"]
-        assert eng.ruleset_server.get_ruleset_bytes("rs-vpn-ai") is None
-
-        # auto_heal_connections DPI -> VPN escalation uses Lua hot-swap + RuleSetServer, zero full restarts
-        mon = eng.orchestrator.monitor
-        monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
-        monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
-        monkeypatch.setattr(orch_mod, "detect_network_fingerprint", lambda **_kw: asyncio.sleep(0, result=net))
-        monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
-        monkeypatch.setattr(
-            mon,
-            "scan_active_connections",
-            lambda *_a, **_kw: [
-                {
-                    "domain": "blocked.example",
-                    "protocol": "tls",
-                    "remote_port": 443,
-                    "process": "chrome.exe",
-                    "health": "needs_fix",
-                    "socket_status": "SYN_SENT",
-                    "layer": "dpi",
-                    "has_decision": True,
-                }
-            ],
-        )
-        monkeypatch.setattr(
-            orch_mod,
-            "run_domain_probes",
-            lambda dom, **_kw: asyncio.sleep(
-                0,
-                result=ProbesSummary(
-                    domain=dom,
-                    dns=DnsProbeResult(domain=dom, system="ok", doh="ok", doh_ips=["203.0.113.99"]),
-                    tcp=TcpProbeResult(target_ip="203.0.113.99", result="timeout"),
-                    tls=TlsProbeResult(real_sni="timeout", neutral_sni="timeout"),
-                ),
-            ),
-        )
-        fake_now = [1000.0]
-        mon._clock_fn = lambda: fake_now[0]
-        asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1))
-        fake_now[0] += 20.0
-        mon.cooldown_until.clear()
-        ah_res = asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1))
-        assert ah_res["healed"] and ah_res["healed"][0]["layer"] == "vpn"
-        assert sb_reloads == []
-        assert winws_reloads == []
-        rs_vpn_doms = json.loads(eng.ruleset_server.get_ruleset_bytes("rs-vpn")[0])["rules"][0]["domain_suffix"]
-        assert "blocked.example" in rs_vpn_doms
-        assert "blocked.example\t" not in (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="ascii")
-
-        # reload_winws2 restarts only changed sibling
-        restarted_svcs: list[str] = []
-
-        class _FakeProc:
-            pid = 999
-            def poll(self):
-                return None
-
-        eng._supervisor = SimpleNamespace(
-            reload_process=lambda svc_name, *_a, **_kw: (restarted_svcs.append(svc_name), _FakeProc())[1],
-            stop_process=lambda *_a, **_kw: None,
-        )
-        eng._last_winws2_svc_hashes["winws2-udp"] = "stale-udp-hash"
-        r_w = eng.reload_winws2()
-        assert r_w["ok"] is True
-        assert restarted_svcs == ["winws2-udp"]
+        st_mode.set_setting("stack_mode", "dpi_only")
     finally:
-        eng.ruleset_server.stop()
+        st_mode.close()
+    sd_res = eng.check_and_failover_smartdns_sync(force=True, probe_fn=_all_dead)
+    assert sd_res["fallback_to_vpn"] is True
+    assert sd_res["ok"] is False
+    assert sb_reloads == []
+
+    st_mode2 = Storage(eng.db_path)
+    try:
+        st_mode2.set_setting("stack_mode", "hybrid")
+    finally:
+        st_mode2.close()
+    eng.sync_rulesets_live()
+    assert sb_reloads == []
+
+    # auto_heal_connections DPI -> VPN escalation uses Lua hot-swap + local rule_sets, zero full restarts
+    mon = eng.orchestrator.monitor
+    monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
+    monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
+    monkeypatch.setattr(orch_mod, "detect_network_fingerprint", lambda **_kw: asyncio.sleep(0, result=net))
+    monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        mon,
+        "scan_active_connections",
+        lambda *_a, **_kw: [
+            {
+                "domain": "blocked.example",
+                "protocol": "tls",
+                "remote_port": 443,
+                "process": "chrome.exe",
+                "health": "needs_fix",
+                "socket_status": "SYN_SENT",
+                "layer": "dpi",
+                "has_decision": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "run_domain_probes",
+        lambda dom, **_kw: asyncio.sleep(
+            0,
+            result=ProbesSummary(
+                domain=dom,
+                dns=DnsProbeResult(domain=dom, system="ok", doh="ok", doh_ips=["203.0.113.99"]),
+                tcp=TcpProbeResult(target_ip="203.0.113.99", result="timeout"),
+                tls=TlsProbeResult(real_sni="timeout", neutral_sni="timeout"),
+            ),
+        ),
+    )
+    fake_now = [1000.0]
+    mon._clock_fn = lambda: fake_now[0]
+    asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1))
+    fake_now[0] += 20.0
+    mon.cooldown_until.clear()
+    ah_res = asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=1))
+    assert ah_res["healed"] and ah_res["healed"][0]["layer"] == "vpn"
+    assert sb_reloads == []
+    assert winws_reloads == []
+    rs_vpn_doms = json.loads((eng.configs_dir / "rules" / "rs-vpn.json").read_text(encoding="utf-8"))["rules"][0]["domain_suffix"]
+    assert "blocked.example" in rs_vpn_doms
+    assert "blocked.example\t" not in (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="ascii")
+
+    # reload_winws2 restarts only changed sibling
+    restarted_svcs: list[str] = []
+
+    class _FakeProc:
+        pid = 999
+        def poll(self):
+            return None
+
+    eng._supervisor = SimpleNamespace(
+        reload_process=lambda svc_name, *_a, **_kw: (restarted_svcs.append(svc_name), _FakeProc())[1],
+        stop_process=lambda *_a, **_kw: None,
+    )
+    eng._last_winws2_svc_hashes["winws2-udp"] = "stale-udp-hash"
+    r_w = eng.reload_winws2()
+    assert r_w["ok"] is True
+    assert restarted_svcs == ["winws2-udp"]
 
 
 def test_discord_cluster_no_split_and_game_launcher_dpi_without_vpn(tmp_path: Path) -> None:
@@ -610,9 +619,12 @@ def test_discord_cluster_no_split_and_game_launcher_dpi_without_vpn(tmp_path: Pa
         Decision(network_key="AS1:home:", domain="discord.gg", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
         Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
     ]
-    payload = build_singbox_rulesets_payload(decisions=decs)
+    payload = build_singbox_rulesets_payload(decisions=decs, has_usable_vpn=True, routing_mode="vpn_first")
     rs_vpn_doms = set(payload["rs-vpn"][0]["domain_suffix"])
-    assert {"discord.com", "discord.gg", "discordapp.com", "discord.media"}.issubset(rs_vpn_doms)
+    rs_dir_doms = set(payload["rs-direct"][0]["domain_suffix"])
+    assert "discord.gg" in rs_vpn_doms
+    assert "discord.com" not in rs_vpn_doms
+    assert "discord.com" in rs_dir_doms
 
     _, _, routes = generate_winws2_tcp_config(
         decisions=decs,
@@ -621,9 +633,9 @@ def test_discord_cluster_no_split_and_game_launcher_dpi_without_vpn(tmp_path: Pa
         configs_dir=tmp_path / "configs",
         bin_dir=tmp_path / "bin",
     )
-    assert "discord.com" not in routes
+    assert routes.get("discord.com", 0) > 0
+    assert routes.get("discordapp.com", 0) > 0
     assert "discord.gg" not in routes
-    assert "discordapp.com" not in routes
 
 
 def test_empirical_smartdns_fallback_to_unified_vpn(
@@ -645,7 +657,6 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     st = Storage(db_path)
     try:
@@ -686,21 +697,22 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
             "rtt_ms": 45.0 if srv["id"] == "comss_dns" else None,
         }
 
+    # In VPN-first mode SmartDNS failover is skipped; in dpi_only/no_vpn mode it runs empirical probes
+    chk_skip = eng.check_and_failover_smartdns_sync(force=True, probe_fn=fake_pool_probe)
+    assert chk_skip["skipped"] == "vpn_first_mode"
+
+    st_dpi = Storage(db_path)
+    try:
+        st_dpi.set_setting("stack_mode", "dpi_only")
+    finally:
+        st_dpi.close()
     chk_res = eng.check_and_failover_smartdns_sync(force=True, probe_fn=fake_pool_probe)
     assert chk_res["ok"] is True
+    assert chk_res["active_id"] == "comss_dns"
     assert "gemini.google.com" in chk_res["failed_domains"]
     assert "claude.ai" in chk_res["passed_domains"]
-    st_after = Storage(db_path)
-    try:
-        decs_after = {d.domain: d for d in st_after.get_decisions(nk, active_only=True)}
-        assert decs_after["gemini.google.com"].layer == "vpn"
-        assert decs_after["gemini.google.com"].strategy_id == "vpn-select"
-        assert decs_after["claude.ai"].layer == "dns"
-        assert decs_after["claude.ai"].strategy_id == "smartdns:comss_dns"
-    finally:
-        st_after.close()
 
-    # Companion split-IP exclusion still closes clients6.google.com when gemini.google.com is on unified VPN
+    # Companion split-IP exclusion closes aistudio.google.com via gemini.google.com VPN while keeping explicit DPI
     stale_decs = [
         Decision(network_key=nk, domain="clients6.google.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_rostelecom_multidisorder"),
         Decision(network_key=nk, domain="aistudio.google.com", protocol=Protocol.TLS, layer="dns", strategy_id="dns:stormycloud"),
@@ -711,11 +723,17 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
         VpnNode(tag="EU-1", name="EU-1", protocol="vless", server="198.51.100.1", server_port=443, raw_outbound={"type": "vless", "server": "198.51.100.1", "server_port": 443, "uuid": "u"}),
         VpnNode(tag="EU-2", name="EU-2", protocol="vless", server="198.51.100.2", server_port=443, raw_outbound={"type": "vless", "server": "198.51.100.2", "server_port": 443, "uuid": "u"}),
     ]
-    rs = build_singbox_rulesets_payload(stale_decs, smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"], has_usable_vpn=True)
+    rs = build_singbox_rulesets_payload(
+        stale_decs,
+        smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"],
+        has_usable_vpn=True,
+        routing_mode="no_vpn",
+    )
     assert "rs-vpn-ai" not in rs
     vpn_doms = set(rs["rs-vpn"][0]["domain_suffix"])
     smart_doms = set(rs["rs-smartdns"][0]["domain_suffix"])
-    assert {"gemini.google.com", "aistudio.google.com", "clients6.google.com"}.issubset(vpn_doms)
+    assert {"gemini.google.com", "aistudio.google.com"}.issubset(vpn_doms)
+    assert "clients6.google.com" not in vpn_doms
     assert "clients6.google.com" not in smart_doms
     assert "claude.ai" in smart_doms
 
@@ -729,8 +747,8 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
     assert "vpn-auto" in vpn_sel_ob["outbounds"]
 
     _, _, routes = generate_winws2_tcp_config(decisions=stale_decs, strategies={s.id: s for s in DEFAULT_STRATEGIES}, lists_dir=tmp_path / "lists", configs_dir=tmp_path / "configs", bin_dir=tmp_path / "bin")
-    assert "clients6.google.com" not in routes
-    assert "aistudio.google.com" not in routes
+    assert routes.get("clients6.google.com", 0) > 0
+    assert routes.get("aistudio.google.com") == 0
 
     # Per-cluster validate_and_select_smartdns splits passed vs failed geo_sensitive clusters empirically
     async def _cluster_probe(dom: str, srv: dict[str, Any]) -> dict[str, Any]:
@@ -757,15 +775,15 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
         vpn_nodes=vpn_nodes,
         output_path=tmp_path / "sb_rs.json",
         smartdns_domains=["chatgpt.com", "claude.ai"],
-        ruleset_base_url="http://127.0.0.1:19191/rulesets",
+        ruleset_dir=tmp_path / "rules",
     )
     assert not any(ib.get("tag") == "vpn-ai-probe-in" or ib.get("listen_port") == 2082 for ib in cfg_rs["inbounds"])
     assert not any(rs_item.get("tag") == "rs-vpn-ai" for rs_item in cfg_rs["route"]["rule_set"])
     r_list = cfg_rs["route"]["rules"]
     idx_quic = next(i for i, r in enumerate(r_list) if r.get("rule_set") == ["rs-quic-reject"])
     idx_vpn = next(i for i, r in enumerate(r_list) if r.get("rule_set") == ["rs-vpn"])
-    idx_probe_in = next(i for i, r in enumerate(r_list) if r.get("inbound") == ["vpn-probe-in"] and r.get("outbound") == "vpn-select")
-    assert idx_quic < idx_vpn < idx_probe_in
+    idx_probe_in = next(i for i, r in enumerate(r_list) if r.get("inbound") == ["vpn-probe-in"] and r.get("outbound") == "vpn-probe")
+    assert idx_probe_in < idx_quic < idx_vpn
 
     # QUIC DPI decision for chatgpt.com must NOT evict chatgpt.com from slot 0 (VERDICT_PASS) in dpi_routes.tsv
     st_q = Storage(db_path)
@@ -799,7 +817,7 @@ def test_live_radar_skips_active_vpn_and_blocks_dead_host_escalation(
     st.close()
 
     eng = engine_mod.NetdoctorEngine(
-        db_path=db_path, configs_dir=tmp_path / "configs", lists_dir=tmp_path / "lists", logs_dir=logs_dir, bin_dir=tmp_path / "bin", ruleset_port=0
+        db_path=db_path, configs_dir=tmp_path / "configs", lists_dir=tmp_path / "lists", logs_dir=logs_dir, bin_dir=tmp_path / "bin"
     )
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
@@ -910,7 +928,7 @@ def test_api_github_no_dpi_failed_and_discord_quic_no_vpn_proc(
     st.close()
 
     eng = engine_mod.NetdoctorEngine(
-        db_path=db_path, configs_dir=tmp_path / "configs", lists_dir=tmp_path / "lists", logs_dir=logs_dir, bin_dir=tmp_path / "bin", ruleset_port=0
+        db_path=db_path, configs_dir=tmp_path / "configs", lists_dir=tmp_path / "lists", logs_dir=logs_dir, bin_dir=tmp_path / "bin"
     )
     eng.trigger_apply_configs()
     # On clean DB Discord.exe stays in direct_dpi, NOT in vpn-proc
@@ -1045,7 +1063,6 @@ def test_winws2_udp_first_packet_only_game_desync(tmp_path: Path) -> None:
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     gf = eng.set_game_filter(True)
     assert gf["game_filter"] is True

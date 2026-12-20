@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from netdoctor.core.services import get_default_probe_host, is_shared_cloud_host
+from netdoctor.core.services import get_default_probe_host, is_multi_tenant_cdn_host
 from netdoctor.self_exclusion import is_barrier_process, is_generic_install_root, is_wrapper_service_exe
 from netdoctor.models import (
     Decision,
@@ -25,7 +25,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 13
+CURRENT_DB_VERSION = 14
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -91,10 +91,6 @@ _PRESERVED_FUNCTIONAL_DOMAINS: frozenset[str] = frozenset(
 _SKIP_ETLD_SUFFIXES: tuple[str, ...] = (
     ".in-addr.arpa",
     ".ip6.arpa",
-    ".1e100.net",
-    ".akamaitechnologies.com",
-    ".googleusercontent.com",
-    ".amazonaws.com",
     ".local",
     ".localhost",
 )
@@ -125,7 +121,7 @@ def normalize_domain_etld1(domain: str) -> str:
         pass
     if any(clean.endswith(sfx) for sfx in _SKIP_ETLD_SUFFIXES):
         return clean
-    if is_shared_cloud_host(clean):
+    if is_multi_tenant_cdn_host(clean):
         return clean
     for preserved in _PRESERVED_FUNCTIONAL_DOMAINS:
         if clean == preserved or clean.endswith("." + preserved):
@@ -365,6 +361,7 @@ class Storage:
                         domain TEXT NOT NULL,
                         service_group TEXT NOT NULL DEFAULT '',
                         preset_id TEXT NOT NULL DEFAULT '',
+                        layer TEXT NOT NULL DEFAULT '',
                         strategy_id TEXT NOT NULL DEFAULT '',
                         ok INTEGER NOT NULL,
                         status_code INTEGER,
@@ -722,6 +719,22 @@ class Storage:
                         self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_ru_tainted INTEGER NOT NULL DEFAULT 0")
                     if "geo_checked_at" not in vnh_cols:
                         self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_checked_at TEXT NOT NULL DEFAULT ''")
+            if ver < 14:
+                with self.conn:
+                    dt_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(domain_tests)").fetchall()
+                    }
+                    if dt_cols and "layer" not in dt_cols:
+                        self.conn.execute("ALTER TABLE domain_tests ADD COLUMN layer TEXT NOT NULL DEFAULT ''")
+                    self.conn.execute("PRAGMA user_version = 14")
+            dt_cols_guard = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(domain_tests)").fetchall()
+            }
+            if dt_cols_guard and "layer" not in dt_cols_guard:
+                with self.conn:
+                    self.conn.execute("ALTER TABLE domain_tests ADD COLUMN layer TEXT NOT NULL DEFAULT ''")
 
     def upsert_network(self, net: NetworkFingerprint) -> str:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -1577,6 +1590,7 @@ class Storage:
         ok: bool,
         service_group: str = "",
         preset_id: str = "",
+        layer: str = "",
         strategy_id: str = "",
         status_code: int | None = None,
         latency_ms: float | None = None,
@@ -1586,20 +1600,22 @@ class Storage:
     ) -> dict[str, Any]:
         ts = tested_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         clean_dom = domain.strip().lower()
+        clean_layer = (layer or "").strip().lower()
         with self._lock, self.conn:
             cur = self.conn.execute(
                 """
                 INSERT INTO domain_tests (
-                    network_key, domain, service_group, preset_id, strategy_id,
+                    network_key, domain, service_group, preset_id, layer, strategy_id,
                     ok, status_code, latency_ms, stage, error, tested_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     network_key,
                     clean_dom,
                     service_group.strip(),
                     preset_id.strip(),
+                    clean_layer,
                     strategy_id.strip(),
                     1 if ok else 0,
                     int(status_code) if status_code is not None else None,
@@ -1628,6 +1644,7 @@ class Storage:
             "domain": clean_dom,
             "service_group": service_group.strip(),
             "preset_id": preset_id.strip(),
+            "layer": clean_layer,
             "strategy_id": strategy_id.strip(),
             "ok": bool(ok),
             "status_code": status_code,
@@ -1641,18 +1658,24 @@ class Storage:
         self,
         network_key: str,
         window: int = 10,
+        domain_layers: dict[str, str] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """Aggregate recent test pass/fail stats and success rate (%) per domain."""
+        """Aggregate recent test pass/fail stats and success rate (%) per domain, optionally filtered by active layer."""
         win = max(int(window), 1)
+        layer_map = {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in (domain_layers or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT id, domain, service_group, preset_id, strategy_id,
+                SELECT id, domain, service_group, preset_id, layer, strategy_id,
                        ok, status_code, latency_ms, stage, error, tested_at
                 FROM (
-                    SELECT id, domain, service_group, preset_id, strategy_id,
+                    SELECT id, domain, service_group, preset_id, layer, strategy_id,
                            ok, status_code, latency_ms, stage, error, tested_at,
-                           ROW_NUMBER() OVER (PARTITION BY domain ORDER BY id DESC) AS rn
+                           ROW_NUMBER() OVER (PARTITION BY domain, layer ORDER BY id DESC) AS rn
                     FROM domain_tests
                     WHERE network_key = ?
                 )
@@ -1665,6 +1688,10 @@ class Storage:
         grouped: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
             dom = str(r["domain"]).lower()
+            row_layer = str(r["layer"] or "").strip().lower()
+            cur_layer = layer_map.get(dom)
+            if cur_layer and row_layer != cur_layer:
+                continue
             bucket = grouped.setdefault(dom, [])
             if len(bucket) < win:
                 bucket.append(
@@ -1673,6 +1700,7 @@ class Storage:
                         "domain": dom,
                         "service_group": str(r["service_group"] or ""),
                         "preset_id": str(r["preset_id"] or ""),
+                        "layer": row_layer,
                         "strategy_id": str(r["strategy_id"] or ""),
                         "ok": bool(r["ok"]),
                         "status_code": r["status_code"],
@@ -1699,6 +1727,7 @@ class Storage:
                 "last_ok": latest["ok"],
                 "last_status_code": latest["status_code"],
                 "last_latency_ms": latest["latency_ms"],
+                "last_layer": latest["layer"],
                 "last_stage": latest["stage"],
                 "last_error": latest["error"],
                 "last_tested_at": latest["tested_at"],
@@ -1707,9 +1736,14 @@ class Storage:
             }
         return stats
 
-    def get_overall_test_summary(self, network_key: str, window: int = 10) -> dict[str, Any]:
+    def get_overall_test_summary(
+        self,
+        network_key: str,
+        window: int = 10,
+        domain_layers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Compute overall domain & key-service connectivity success rates."""
-        per_dom = self.get_domain_test_stats(network_key, window=window)
+        per_dom = self.get_domain_test_stats(network_key, window=window, domain_layers=domain_layers)
         if not per_dom:
             return {
                 "tested_domains": 0,

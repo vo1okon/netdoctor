@@ -268,11 +268,6 @@ def cmd_apply(
         logs_dir=logs_dir,
     )
     stack_mode = backend.get_stack_mode()
-    ruleset_started = False
-    if not no_start and stack_mode != "dpi_only":
-        backend.ruleset_server.start()
-        ruleset_started = True
-
     try:
         try:
             applied = backend.trigger_apply_configs(iface=iface, strategy_filter=profile)
@@ -379,8 +374,7 @@ def cmd_apply(
                 except (ValueError, OSError):
                     pass
     finally:
-        if ruleset_started:
-            backend.ruleset_server.stop()
+        pass
 
 
 @app.command("stop")
@@ -621,45 +615,6 @@ def cmd_sub_update(
         return
     for sub_id, count in results.items():
         console.print(f"[green]Subscription '{sub_id}':[/green] {count} VPN nodes")
-
-
-@app.command("daemon")
-def cmd_daemon(
-    db_path: str = typer.Option("netdoctor.db", "--db", help="Path to SQLite database"),
-    configs_dir: str = typer.Option("configs", "--configs-dir", help="Output directory for generated configs"),
-    lists_dir: str = typer.Option("lists", "--lists-dir", help="Output directory for winws2 hostlists"),
-    bin_dir: str = typer.Option("bin", "--bin-dir", help="Directory containing external binaries"),
-    logs_dir: str = typer.Option("logs", "--logs-dir", help="Directory for process logs and supervisor state"),
-    interval: float = typer.Option(60.0, "--interval", help="Seconds between canary cycles"),
-    iterations: int = typer.Option(1, "--iterations", help="Number of cycles (0 = run indefinitely)"),
-    domain: list[str] | None = typer.Option(None, "--domain", help="Optional domain filter for canary probes"),
-) -> None:
-    """Run periodic canary checks, TTL expiry detection, and fallback promotion."""
-
-    eng = NetdoctorEngine(
-        db_path=db_path,
-        configs_dir=configs_dir,
-        lists_dir=lists_dir,
-        bin_dir=bin_dir,
-        logs_dir=logs_dir,
-    )
-    cycle = 0
-    while iterations == 0 or cycle < iterations:
-        cycle += 1
-        try:
-            summary = eng.trigger_revalidate(domains=domain)
-        except Exception as exc:  # noqa: BLE001
-            if iterations != 0:
-                raise
-            console.print(f"[yellow]Canary cycle {cycle} error:[/yellow] {exc}")
-            time.sleep(interval)
-            continue
-        console.print(
-            f"[cyan]Canary cycle {cycle}:[/cyan] net={summary['network_key']}, "
-            f"checked={len(summary['checked'])}, promoted={summary['promoted']}, expired={summary['expired']}"
-        )
-        if iterations == 0 or cycle < iterations:
-            time.sleep(interval)
 
 
 @app.command("cleanup-db")

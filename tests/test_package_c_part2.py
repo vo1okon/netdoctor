@@ -208,7 +208,6 @@ def test_c5_all_4_route_modes_end_to_end_db_config_rulesets_no_udp_restart(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     from netdoctor.supervisor import ProcessSupervisor, validate_singbox_config
 
@@ -254,27 +253,28 @@ def test_c5_all_4_route_modes_end_to_end_db_config_rulesets_no_udp_restart(
     # 3. tcp_vpn_udp_direct: TCP -> vpn-select + dns-vpn (rs-bundles-tcp-vpn), UDP -> direct
     backend.set_app_route_mode(r"c:\games\siege\upc.exe", "tcp_vpn_udp_direct")
     sb_tv = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
-    tv_proc_rules = [r for r in sb_tv["route"]["rules"] if "upc.exe" in (r.get("process_name") or [])]
-    assert any(r.get("network") == "tcp" and r.get("outbound") == "vpn-select" for r in tv_proc_rules)
-    assert any(r.get("network") == "udp" and r.get("outbound") == "direct" for r in tv_proc_rules)
-    assert any("dns-vpn" == r.get("server") and "upc.exe" in (r.get("process_name") or []) for r in sb_tv["dns"]["rules"])
+    rs_tv_pre = json.loads((tmp_path / "configs" / "rules" / "rs-bundles-tcp-vpn.json").read_text(encoding="utf-8"))
+    assert any("upc.exe" in (r.get("process_name") or []) for r in rs_tv_pre["rules"])
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select" for r in sb_tv["route"]["rules"])
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("outbound") == "direct" for r in sb_tv["route"]["rules"])
+    assert sb_tv["dns"]["final"] == "dns-vpn"
+    assert any(r.get("server") == "dns-vpn" and set(r.get("rule_set") or []) >= {"rs-vpn", "rs-apps-vpn"} for r in sb_tv["dns"]["rules"])
     if has_sb_exe:
         assert validate_singbox_config(sb_bin_dir, tmp_path / "configs" / "sing-box.json")[0]
     backend.sync_rulesets_live()
-    rs_tv = json.loads(backend.ruleset_server._rulesets["rs-bundles-tcp-vpn"][0].decode("utf-8"))
+    rs_tv = json.loads((tmp_path / "configs" / "rules" / "rs-bundles-tcp-vpn.json").read_text(encoding="utf-8"))
     rs_tv_procs = {p for rule in (rs_tv.get("rules") or []) for p in (rule.get("process_name") or [])}
     assert {"upc.exe", "rainbowsix.exe"} <= rs_tv_procs
 
     # 4. vpn: whole dynamic group (TCP + UDP) -> vpn-select + dns-vpn
     backend.set_app_route_mode(r"c:\games\siege\upc.exe", "vpn")
     sb_vpn = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
-    vpn_proc_rules = [r for r in sb_vpn["route"]["rules"] if "upc.exe" in (r.get("process_name") or [])]
-    assert any(r.get("outbound") == "vpn-select" and "network" not in r for r in vpn_proc_rules)
-    assert any("dns-vpn" == r.get("server") and "upc.exe" in (r.get("process_name") or []) for r in sb_vpn["dns"]["rules"])
+    assert any(r.get("outbound") == "vpn-select" and r.get("rule_set") == ["rs-apps-vpn"] for r in sb_vpn["route"]["rules"])
+    assert any(r.get("server") == "dns-vpn" and set(r.get("rule_set") or []) >= {"rs-vpn", "rs-apps-vpn"} for r in sb_vpn["dns"]["rules"])
     if has_sb_exe:
         assert validate_singbox_config(sb_bin_dir, tmp_path / "configs" / "sing-box.json")[0]
     backend.sync_rulesets_live()
-    rs_vpn = json.loads(backend.ruleset_server._rulesets["rs-bundles-vpn"][0].decode("utf-8"))
+    rs_vpn = json.loads((tmp_path / "configs" / "rules" / "rs-apps-vpn.json").read_text(encoding="utf-8"))
     rs_vpn_procs = {p for rule in (rs_vpn.get("rules") or []) for p in (rule.get("process_name") or [])}
     assert {"upc.exe", "rainbowsix.exe"} <= rs_vpn_procs
     assert udp_restarts == []
@@ -328,7 +328,7 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     )
     st = Storage(db_path)
     try:
-        assert st.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_DB_VERSION == 13
+        assert st.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_DB_VERSION == 14
         nk = st.upsert_network(NetworkFingerprint(asn=12389, kind=NetworkKind.HOME, isp="TestISP"))
         st.upsert_strategies(DEFAULT_STRATEGIES)
         st.save_subscription("sub-1", "vless://node", [vpn_node.model_dump()])
@@ -348,7 +348,6 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     from netdoctor.config_gen import generate_singbox_config
     from netdoctor.supervisor import ProcessSupervisor, validate_singbox_config
@@ -382,48 +381,36 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     assert "ubisoft.com\t" not in routes_direct
     assert "ubi.com\t" not in routes_direct
 
-    # Inline sing-box.json: process direct rule strictly BEFORE VPN/SmartDNS domain rules
+    # local rule_set sing-box.json: direct app rule strictly BEFORE VPN domain rules
     sb_inline = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     r_rules = sb_inline["route"]["rules"]
-    idx_dir_route = next(
-        i for i, r in enumerate(r_rules)
-        if r.get("outbound") == "direct" and "upc.exe" in (r.get("process_name") or []) and "network" not in r
-    )
-    idx_vpn_route = next(
-        i for i, r in enumerate(r_rules)
-        if r.get("outbound") == "vpn-select" and "ubisoft.com" in (r.get("domain_suffix") or [])
-    )
+    idx_dir_route = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "direct" and r.get("rule_set") == ["rs-apps-direct"])
+    idx_vpn_route = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "vpn-select" and r.get("rule_set") == ["rs-vpn"])
     assert idx_dir_route < idx_vpn_route
 
     d_rules = sb_inline["dns"]["rules"]
-    idx_dir_dns = next(
-        i for i, r in enumerate(d_rules)
-        if r.get("server") == "dns-doh" and "upc.exe" in (r.get("process_name") or [])
-    )
-    idx_vpn_dns = next(
-        i for i, r in enumerate(d_rules)
-        if str(r.get("server") or "").startswith("dns-vpn") or "dns-smartdns" in str(r.get("server") or "")
-    )
+    idx_dir_dns = next(i for i, r in enumerate(d_rules) if r.get("server") == "dns-local" and "rs-apps-direct" in (r.get("rule_set") or []))
+    idx_vpn_dns = next(i for i, r in enumerate(d_rules) if str(r.get("server") or "").startswith("dns-vpn"))
     assert idx_dir_dns < idx_vpn_dns
     if has_sb_exe:
         assert validate_singbox_config(sb_bin_dir, tmp_path / "configs" / "sing-box.json")[0]
 
-    # Remote ruleset mode: rs-bundles-direct strictly BEFORE rs-vpn & rs-smartdns*
+    # Remote ruleset mode: rs-apps-direct strictly BEFORE rs-vpn
     remote_cfg_path = tmp_path / "configs" / "sing-box-remote.json"
     sb_remote = generate_singbox_config(
         decs,
         vpn_nodes=[vpn_node],
         output_path=remote_cfg_path,
-        ruleset_base_url="http://127.0.0.1:19091",
+        ruleset_dir=tmp_path / "rules",
         bundle_rules=compiled,
         smartdns_domains=["openai.com"],
         smartdns_available=True,
     )
-    assert any(rs.get("tag") == "rs-bundles-direct" for rs in sb_remote["route"]["rule_set"])
+    assert any(rs.get("tag") == "rs-apps-direct" for rs in sb_remote["route"]["rule_set"])
     rem_r_rules = sb_remote["route"]["rules"]
     idx_rs_dir_route = next(
         i for i, r in enumerate(rem_r_rules)
-        if r.get("rule_set") == ["rs-bundles-direct"] and r.get("outbound") == "direct"
+        if r.get("rule_set") == ["rs-apps-direct"] and r.get("outbound") == "direct"
     )
     idx_rs_vpn_route = next(
         i for i, r in enumerate(rem_r_rules)
@@ -434,18 +421,18 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     rem_d_rules = sb_remote["dns"]["rules"]
     idx_rs_dir_dns = next(
         i for i, r in enumerate(rem_d_rules)
-        if r.get("rule_set") == ["rs-bundles-direct"] and r.get("server") == "dns-doh"
+        if "rs-apps-direct" in (r.get("rule_set") or []) and r.get("server") == "dns-local"
     )
     idx_rs_vpn_dns = next(
         i for i, r in enumerate(rem_d_rules)
-        if r.get("rule_set") == ["rs-vpn"] or any(str(t).startswith("rs-smartdns") for t in (r.get("rule_set") or []))
+        if "rs-vpn" in (r.get("rule_set") or []) or any(str(t).startswith("rs-smartdns") for t in (r.get("rule_set") or []))
     )
     assert idx_rs_dir_dns < idx_rs_vpn_dns
     if has_sb_exe:
         assert validate_singbox_config(sb_bin_dir, remote_cfg_path)[0]
 
     backend.sync_rulesets_live()
-    rs_dir = json.loads(backend.ruleset_server._rulesets["rs-bundles-direct"][0].decode("utf-8"))
+    rs_dir = json.loads((tmp_path / "configs" / "rules" / "rs-apps-direct.json").read_text(encoding="utf-8"))
     rs_dir_procs = {p for rule in (rs_dir.get("rules") or []) for p in (rule.get("process_name") or [])}
     assert {"upc.exe", "rainbowsix.exe"} <= rs_dir_procs
     assert not any("domain_suffix" in rule for rule in (rs_dir.get("rules") or []))
@@ -469,7 +456,6 @@ def test_c5_background_auto_heal_never_changes_app_route_mode(tmp_path: Path, in
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     res = backend.find_best_bypass_for_app(
         exe,
@@ -507,7 +493,6 @@ def test_c4_c5_headless_gui_app_groups_mode_switcher_and_fix_button(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     try:
         app = NetdoctorGuiApp(backend=backend, auto_start=False)
@@ -578,7 +563,6 @@ def test_c4_bundles_scroll_preserves_widgets_and_mousewheel_scrolls_canvas(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     try:
         app = NetdoctorGuiApp(backend=backend, auto_start=False)

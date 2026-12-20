@@ -87,7 +87,7 @@ def test_db_v10_to_v11_migration_and_geo_persistence(tmp_path: Path) -> None:
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 13
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 14
         st2.upsert_vpn_node_health(
             {
                 "node_tag": "🇵🇱 польшa ^^",
@@ -155,7 +155,7 @@ def test_vpn_auto_excludes_polish_node_with_effective_geo_ru_and_fallback_when_a
     cfg = generate_singbox_config(
         decisions=[],
         vpn_nodes=nodes,
-        ruleset_base_url=None,
+        ruleset_dir=None,
         geo_ru_tainted_tags={"🇵🇱 польшa ^^"},
     )
     outbounds = {o["tag"]: o for o in cfg["outbounds"]}
@@ -170,7 +170,7 @@ def test_vpn_auto_excludes_polish_node_with_effective_geo_ru_and_fallback_when_a
         cfg_all_tainted = generate_singbox_config(
             decisions=[],
             vpn_nodes=nodes,
-            ruleset_base_url=None,
+            ruleset_dir=None,
             geo_ru_tainted_tags={"🇵🇱 польшa ^^", "🇳🇱 нидерланды"},
         )
     out_all = {o["tag"]: o for o in cfg_all_tainted["outbounds"]}
@@ -242,7 +242,6 @@ def test_dns_catalog_roles_and_clean_unfiltered_auto_selection(
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", fake_probe_doh)
     eng.trigger_apply_configs()
@@ -340,7 +339,13 @@ def test_differential_smartdns_pool_cf_403_challenge_and_per_provider_rulesets(
         Decision(network_key="net1", domain="chatgpt.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:malw_link"),
         Decision(network_key="net1", domain="gemini.google.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
     ]
-    payload = build_singbox_rulesets_payload(decisions, dns_catalog=catalog, smartdns_available=True, has_usable_vpn=True)
+    payload = build_singbox_rulesets_payload(
+        decisions,
+        dns_catalog=catalog,
+        smartdns_available=True,
+        has_usable_vpn=True,
+        routing_mode="no_vpn",
+    )
     assert "claude.ai" in payload["rs-smartdns-comss_dns"][0]["domain_suffix"]
     assert "chatgpt.com" in payload["rs-smartdns-malw_link"][0]["domain_suffix"]
     assert "gemini.google.com" in payload["rs-vpn"][0]["domain_suffix"]
@@ -350,16 +355,27 @@ def test_differential_smartdns_pool_cf_403_challenge_and_per_provider_rulesets(
         decisions=decisions,
         vpn_nodes=[_make_vless_node("🇳🇱 NL", "95.179.10.10", "eu")],
         dns_catalog=catalog,
-        ruleset_base_url="http://127.0.0.1:19091/tok",
+        ruleset_dir=tmp_path / "rules",
         smartdns_available=True,
+        routing_mode="no_vpn",
     )
     dns_srvs = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
     assert dns_srvs["dns-smartdns-comss_dns"]["server"] == "91.107.124.176"
     assert dns_srvs["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
     rs_tags = {r["tag"] for r in sb_cfg["route"]["rule_set"]}
-    assert {"rs-smartdns-comss_dns", "rs-smartdns-malw_link", "rs-vpn"} <= rs_tags
+    assert {"rs-smartdns-comss_dns", "rs-smartdns-malw_link"} <= rs_tags
     assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
     assert {"rule_set": ["rs-smartdns-malw_link"], "server": "dns-smartdns-malw_link", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+
+    sb_cfg_vpn = generate_singbox_config(
+        decisions=decisions,
+        vpn_nodes=[_make_vless_node("🇳🇱 NL", "95.179.10.10", "eu")],
+        dns_catalog=catalog,
+        ruleset_dir=tmp_path / "rules_vpn",
+        smartdns_available=True,
+    )
+    assert sb_cfg_vpn["dns"]["final"] == "dns-vpn"
+    assert "rs-vpn" in {r["tag"] for r in sb_cfg_vpn["route"]["rule_set"]}
 
     _args, _pal, routes = generate_winws2_tcp_config(
         decisions=decisions,

@@ -69,7 +69,6 @@ def _make_engine(tmp_path: Path) -> tuple[NetdoctorEngine, str]:
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     return eng, nk
 
@@ -482,7 +481,7 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_pat
     ]
     cat_map = {s["id"]: dict(s) for s in DnsLayerOrchestrator().get_all_dns_servers()}
 
-    # 1. Even when primary_is_smartdns=True, rs-smartdns MUST point to dns-smartdns (never dns-doh)
+    # 1. In no_vpn mode, even when primary_is_smartdns=True, rs-smartdns MUST point to dns-smartdns (never dns-doh)
     cfg_primary = generate_singbox_config(
         decisions=[],
         vpn_nodes=vpn_nodes,
@@ -490,7 +489,8 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_pat
         dns_catalog=cat_map,
         primary_is_smartdns=True,
         smartdns_domains=["chatgpt.com", "deepl.com"],
-        ruleset_base_url="http://127.0.0.1:19091/tok",
+        ruleset_dir=tmp_path / "rules",
+        routing_mode="no_vpn",
     )
     dns_srv_tags = {s["tag"]: s for s in cfg_primary["dns"]["servers"]}
     assert "dns-smartdns" in dns_srv_tags
@@ -504,7 +504,7 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_pat
         for r in cfg_primary["route"]["rules"]
     )
 
-    # 2. When no working SmartDNS is available, rs-smartdns routes via dns-vpn + vpn-select (never dns-doh or direct)
+    # 2. In VPN-first mode (or when no working SmartDNS is available), SmartDNS is disabled and traffic routes via dns-vpn + vpn-select
     dead_cat = {
         k: ({**v, "alive": False} if v.get("category") == "ai_bypass" else dict(v))
         for k, v in cat_map.items()
@@ -516,16 +516,16 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_pat
         dns_catalog=dead_cat,
         primary_is_smartdns=False,
         smartdns_domains=["chatgpt.com", "deepl.com"],
-        ruleset_base_url="http://127.0.0.1:19091/tok",
+        ruleset_dir=tmp_path / "rules",
         smartdns_available=False,
     )
-    assert not any(s["tag"] == "dns-smartdns" for s in cfg_dead["dns"]["servers"])
+    assert not any(s["tag"].startswith("dns-smartdns") for s in cfg_dead["dns"]["servers"])
     assert not any(
         r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-doh"
         for r in cfg_dead["dns"]["rules"]
     )
-    assert {"rule_set": ["rs-smartdns"], "server": "dns-vpn", "strategy": "ipv4_only"} in cfg_dead["dns"]["rules"]
-    assert {"rule_set": ["rs-smartdns"], "outbound": "vpn-select"} in cfg_dead["route"]["rules"]
+    assert cfg_dead["dns"]["final"] == "dns-vpn"
+    assert {"protocol": ["tls", "http", "quic"], "outbound": "vpn-select"} in cfg_dead["route"]["rules"]
 
 
 def test_discord_probe_clean_eof_short_200_and_404_pass_while_403_and_truncated_fail(
@@ -612,7 +612,7 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
     import sqlite3
     import subprocess
     from netdoctor.models import VpnNode
-    from netdoctor.core.ruleset_server import RuleSetServer
+    from netdoctor.config_gen import write_singbox_rulesets_atomic
     from netdoctor.storage import CURRENT_DB_VERSION
 
     # 1. Verify v6->v7 migration upgrades apps CHECK constraint and persists tcp_vpn_udp_direct
@@ -629,7 +629,7 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 13
+        assert st2.get_schema_version() == CURRENT_DB_VERSION == 14
         assert st2.set_app_route_mode(r"c:\games\r6s\rainbowsix.exe", "tcp_vpn_udp_direct") is True
         assert [a["exe_path"] for a in st2.get_tcp_vpn_apps()] == [r"c:\games\r6s\rainbowsix.exe"]
         st2.set_bundle_mode(nk, "ubisoft", "tcp_vpn_udp_direct")
@@ -644,7 +644,6 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     st3 = Storage(db_file)
     try:
@@ -665,30 +664,26 @@ def test_tcp_vpn_udp_direct_mode_storage_singbox_and_direct_dpi_hot_reload(tmp_p
     ]
     payload = build_singbox_rulesets_payload([], bundle_rules=compiled)
     assert any("RainbowSix.exe" in (r.get("process_name") or []) for r in payload["rs-bundles-tcp-vpn"])
-    assert any("RainbowSix.exe" in (r.get("process_name") or []) for r in payload["rs-bundles-dns-vpn"])
+    assert "rs-apps-vpn" in payload and "rs-bundles-dns-vpn" not in payload
 
-    srv = RuleSetServer(preferred_port=0)
-    base_url = srv.start()
-    try:
-        srv.update_rulesets(payload)
-        sb_out = tmp_path / "sb_tcp_vpn.json"
-        cfg = generate_singbox_config(
-            [],
-            vpn_nodes,
-            output_path=sb_out,
-            bundle_rules=compiled,
-            ruleset_base_url=base_url,
-        )
-        rules = cfg["route"]["rules"]
-        assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select" for r in rules)
-        assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in rules)
-        assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("outbound") == "direct" for r in rules)
-        sb_exe = Path("bin/sing-box.exe")
-        if sb_exe.is_file():
-            proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_out)], capture_output=True, text=True, timeout=15)
-            assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
-    finally:
-        srv.stop()
+    rules_dir = tmp_path / "rules"
+    write_singbox_rulesets_atomic(rules_dir, payload)
+    sb_out = tmp_path / "sb_tcp_vpn.json"
+    cfg = generate_singbox_config(
+        [],
+        vpn_nodes,
+        output_path=sb_out,
+        bundle_rules=compiled,
+        ruleset_dir=rules_dir,
+    )
+    rules = cfg["route"]["rules"]
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select" for r in rules)
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in rules)
+    assert any(r.get("rule_set") == ["rs-bundles-tcp-vpn"] and r.get("network") == "udp" and r.get("outbound") == "direct" for r in rules)
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_out)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
 
     # 3. Verify apply_dpi_route_hot_reload preserves direct_dpi bundle auth_domains in dpi_routes.tsv
     st4 = Storage(db_file)

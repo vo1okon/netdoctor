@@ -1,22 +1,90 @@
-# Declarative service clusters and multi-tenant cloud hosts (Single Source of Truth)
-shared_cloud_hosts:
+# Declarative service clusters, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
+multi_tenant_cdn_suffixes:
   - storage.googleapis.com
   - googleapis.com
   - googleusercontent.com
   - cloudfront.net
   - amazonaws.com
+  - akamai.net
   - akamaiedge.net
   - akamaized.net
+  - akamaihd.net
+  - akamaitechnologies.com
   - fastly.net
+  - fastlylb.net
   - azureedge.net
   - edgekey.net
   - edgesuite.net
+  - cloudflare.net
+  - gstatic.com
+  - msedge.net
+  - trafficmanager.net
+  - 1e100.net
+  - jsdelivr.net
+  - unpkg.com
+  - cdnjs.com
   - workers.dev
   - pages.dev
   - r2.dev
   - github.io
   - netlify.app
   - vercel.app
+
+ru_direct_domains:
+  - ru
+  - su
+  - xn--p1ai
+  - vk.com
+  - vk.me
+  - userapi.com
+  - vkvideo.ru
+  - yandex.com
+  - yandex.net
+  - yastatic.net
+  - ya.ru
+  - ok.ru
+  - mycdn.me
+  - mail.ru
+  - imgsmail.ru
+  - gosuslugi.ru
+  - esia.gosuslugi.ru
+  - sberbank.ru
+  - sber.ru
+  - tbank.ru
+  - tinkoff.ru
+  - vtb.ru
+  - alfabank.ru
+  - gazprombank.ru
+  - raiffeisen.ru
+  - ozon.ru
+  - wildberries.ru
+  - wb.ru
+  - avito.ru
+  - kinopoisk.ru
+  - rutube.ru
+  - 2gis.com
+  - kaspersky.com
+  - drweb.com
+  - nalog.gov.ru
+  - mos.ru
+  - pochta.ru
+  - rzd.ru
+  - hh.ru
+  - dzen.ru
+  - pikabu.ru
+  - habr.com
+  - selectel.org
+  - timeweb.com
+  - reg.ru
+  - beget.com
+  - mts.ru
+  - megafon.ru
+  - beeline.ru
+  - rt.ru
+  - tele2.ru
+  - rostelecom.ru
+  - max.ru
+  - sferum.ru
 
 clusters:
   - id: discord
@@ -26,7 +94,6 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: true
-    no_split: true
     domains:
       - discord.com
       - discord.gg

@@ -20,7 +20,6 @@ from netdoctor.clash_api import ClashApiClient
 from netdoctor.config_gen import generate_singbox_config
 from netdoctor.core import engine as engine_mod
 from netdoctor.core.engine import NetdoctorEngine, launch_gui_detached, resolve_gui_launcher
-from netdoctor.core.ruleset_server import RuleSetServer
 from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, VpnNode
 from netdoctor.orchestrators import VpnLayerOrchestrator, scan_singbox_log_for_bridge_timeouts
@@ -155,7 +154,6 @@ def test_block1_update_cache_invalidated_and_badge_hidden(tmp_path: Path) -> Non
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     try:
         app = NetdoctorGuiApp(backend=eng, auto_start=False)
@@ -251,7 +249,6 @@ def test_block2_multi_sub_gui_statuses_and_decoded_errors(tmp_path: Path, monkey
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     try:
         app = NetdoctorGuiApp(backend=eng, auto_start=False)
@@ -396,7 +393,6 @@ def test_block2_smartdns_timeout_explicit_reason_without_foreign_vpn(tmp_path: P
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     monkeypatch.setattr(eng, "_resolve_network_info", lambda _st=None, **_kw: (nk, "TestISP", 12389, "home"))
 
@@ -422,71 +418,8 @@ def test_block2_smartdns_timeout_explicit_reason_without_foreign_vpn(tmp_path: P
 
 
 # ====================================================================
-# BLOCK 3: Live Runtime Packet D Integration + Clean sing-box 1.14 Check
+# BLOCK 3: Clean sing-box 1.14 Check with local fsnotify rule_sets
 # ====================================================================
-
-
-def test_block3_live_packet_d_hot_reload_preserves_game_sockets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db_path = tmp_path / "pktd_live.db"
-    _seed_db(db_path)
-    eng = NetdoctorEngine(
-        db_path=db_path,
-        configs_dir=tmp_path / "configs",
-        lists_dir=tmp_path / "lists",
-        logs_dir=tmp_path / "logs",
-        bin_dir=tmp_path / "bin",
-        ruleset_port=0,
-    )
-    reload_sb_called = []
-    reload_w_called = []
-    verify_calls = []
-    deleted_ids: list[str] = []
-
-    monkeypatch.setattr(eng, "reload_singbox", lambda *a, **kw: reload_sb_called.append(True) or {"ok": True})
-    monkeypatch.setattr(eng, "reload_winws2", lambda *a, **kw: reload_w_called.append(True) or {"ok": True})
-    monkeypatch.setattr(eng, "schedule_packet_d_verification", lambda dom, trig, pid: verify_calls.append((dom, trig, pid)))
-    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
-    monkeypatch.setattr(eng, "flush_mismatched_direct_connections", lambda **_kw: 0)
-
-    clock = [1000.0]
-    eng.orchestrator.monitor._clock_fn = lambda: clock[0]
-
-    conns_state = [
-        {"id": "br-hang", "chains": ["direct"], "upload": 400, "download": 0, "metadata": {"host": "stalled.example", "process": "chrome.exe", "network": "tcp", "destinationPort": "443"}},
-        {"id": "poe-sock", "chains": ["direct"], "upload": 400, "download": 0, "metadata": {"host": "realm.example", "process": "PathOfExile.exe", "network": "tcp", "destinationPort": "443"}},
-        {"id": "cs2-sock", "chains": ["direct"], "upload": 400, "download": 0, "metadata": {"host": "valve.example", "process": "cs2.exe", "network": "tcp", "destinationPort": "443"}},
-    ]
-
-    class _FakeClashSync:
-        def get_connections_sync(self) -> dict[str, Any]:
-            return {"connections": list(conns_state)}
-
-        def close_connections_by_ids_sync(self, cids: list[str]) -> int:
-            deleted_ids.extend(cids)
-            return len(cids)
-
-    eng.clash_api = _FakeClashSync()  # type: ignore[assignment]
-
-    # Tick 1 seeds flows
-    snap1 = eng.get_connections_snapshot(include_live=True, run_packet_d=True)
-    assert snap1["packet_d_actions"] == []
-
-    # Tick 2 (+2.5s): chrome stalled socket triggers hot-reload + selective close; PoE & CS2 stay untouched!
-    clock[0] = 1002.5
-    snap2 = eng.get_connections_snapshot(include_live=True, run_packet_d=True)
-    actions = snap2["packet_d_actions"]
-    assert len(actions) == 1
-    assert actions[0]["domain"] == "stalled.example"
-    assert actions[0]["trigger"] == "tls_hang"
-    assert actions[0]["hot_reloaded"] is True
-    assert "br-hang" in deleted_ids
-    assert "poe-sock" not in deleted_ids
-    assert "cs2-sock" not in deleted_ids
-    assert reload_sb_called == []
-    assert reload_w_called == []
-    assert verify_calls and verify_calls[0][0] == "stalled.example"
-    assert (tmp_path / "configs" / "dpi_routes.tsv").is_file()
-    assert (tmp_path / "configs" / "dpi_routes.ver").is_file()
 
 
 def test_block3_singbox_114_check_zero_warnings(tmp_path: Path) -> None:
@@ -494,36 +427,32 @@ def test_block3_singbox_114_check_zero_warnings(tmp_path: Path) -> None:
     if not sb_exe.is_file():
         pytest.skip("bin/sing-box.exe not present")
 
-    srv = RuleSetServer(preferred_port=0)
-    base_url = srv.start()
-    try:
-        sb_path = tmp_path / "sing-box.json"
-        cfg = generate_singbox_config(
-            decisions=[
-                Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
-            ],
-            vpn_nodes=[
-                VpnNode(
-                    tag="DE-1",
-                    protocol="vless",
-                    server="198.51.100.1",
-                    server_port=443,
-                    raw_outbound={"type": "vless", "tag": "DE-1", "server": "198.51.100.1", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555"},
-                )
-            ],
-            output_path=sb_path,
-            ruleset_base_url=base_url,
-            clash_api_secret="test-secret-abc",
-        )
-        assert "independent_cache" not in cfg["dns"]
-        proc = subprocess.run(
-            [str(sb_exe), "check", "-c", str(sb_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        combined = (proc.stdout or "") + (proc.stderr or "")
-        assert proc.returncode == 0, combined
-        assert "WARN" not in combined.upper() and "DEPRECATED" not in combined.upper(), combined
-    finally:
-        srv.stop()
+    sb_path = tmp_path / "sing-box.json"
+    cfg = generate_singbox_config(
+        decisions=[
+            Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
+        ],
+        vpn_nodes=[
+            VpnNode(
+                tag="DE-1",
+                protocol="vless",
+                server="198.51.100.1",
+                server_port=443,
+                raw_outbound={"type": "vless", "tag": "DE-1", "server": "198.51.100.1", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555"},
+            )
+        ],
+        output_path=sb_path,
+        ruleset_dir=tmp_path / "rules",
+        clash_api_secret="test-secret-abc",
+    )
+    assert "independent_cache" not in cfg["dns"]
+    assert all(rs["type"] == "local" and rs["format"] == "source" for rs in cfg["route"]["rule_set"])
+    proc = subprocess.run(
+        [str(sb_exe), "check", "-c", str(sb_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 0, combined
+    assert "WARN" not in combined.upper() and "DEPRECATED" not in combined.upper(), combined

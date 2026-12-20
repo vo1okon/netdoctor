@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from netdoctor.core.services import get_multi_tenant_cdn_suffixes
 from netdoctor.self_exclusion import (
     is_barrier_process,
     is_generic_install_root,
@@ -28,39 +29,19 @@ APP_ROUTE_MODES: tuple[str, ...] = ("auto", "direct", "direct_dpi", "tcp_vpn_udp
 APP_EDGE_KINDS: tuple[str, ...] = ("parent", "publisher", "shared_domain")
 
 # Common shared CDNs/cloud infra that must never link unrelated apps via app_domains
-SHARED_CDN_DOMAINS: frozenset[str] = frozenset(
+SHARED_CDN_DOMAINS: frozenset[str] = get_multi_tenant_cdn_suffixes() | frozenset(
     {
         "cloudflare.com",
-        "cloudflare.net",
         "cloudflare-dns.com",
         "cloudflareinsights.com",
-        "akamai.net",
-        "akamaiedge.net",
-        "akamaihd.net",
-        "akamaitechnologies.com",
-        "edgesuite.net",
-        "edgekey.net",
-        "googleapis.com",
-        "gstatic.com",
-        "googleusercontent.com",
         "google-analytics.com",
         "googletagmanager.com",
-        "fastly.net",
-        "fastlylb.net",
-        "cloudfront.net",
-        "amazonaws.com",
-        "azureedge.net",
-        "msedge.net",
-        "trafficmanager.net",
         "windowsupdate.com",
         "digicert.com",
         "sectigo.com",
         "letsencrypt.org",
         "ocsp.pki.goog",
         "pki.goog",
-        "jsdelivr.net",
-        "unpkg.com",
-        "cdnjs.com",
         "sentry.io",
         "datadoghq.com",
     }

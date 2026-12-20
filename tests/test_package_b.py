@@ -617,7 +617,6 @@ def test_b4_integration_auto_app_stale_vpn_no_black_hole(tmp_path: Path) -> None
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
-        ruleset_port=0,
     )
     st = Storage(db_path)
     nk = eng._resolve_network_info(st)[0]
@@ -703,12 +702,8 @@ def test_b4_integration_auto_app_stale_vpn_no_black_hole(tmp_path: Path) -> None
     import json
 
     sb_cfg_b = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
-    vpn_route_doms = [
-        d
-        for rule in sb_cfg_b["route"]["rules"]
-        if rule.get("outbound") == "vpn-select"
-        for d in (rule.get("domain_suffix") or [])
-    ]
+    rs_vpn_doc = json.loads((tmp_path / "configs" / "rules" / "rs-vpn.json").read_text(encoding="utf-8"))
+    vpn_route_doms = [d for r in rs_vpn_doc["rules"] for d in (r.get("domain_suffix") or [])]
     assert "discordapp.com" in vpn_route_doms or "cdn.discordapp.com" in vpn_route_doms
     excl_file = tmp_path / "lists" / "exclude_unlocker_domains.txt"
     if excl_file.is_file():
@@ -778,6 +773,10 @@ def test_b4_integration_mixed_raw_sockets_app_vpn_whole_group(tmp_path: Path) ->
         if rule.get("outbound") == "vpn-select"
         for d in (rule.get("domain_suffix") or [])
     }
+    rs_avpn = json.loads((tmp_path / "configs" / "rules" / "rs-apps-vpn.json").read_text(encoding="utf-8"))
+    vpn_procs = {p.lower() for r in rs_avpn["rules"] for p in (r.get("process_name") or [])}
+    rs_vpn = json.loads((tmp_path / "configs" / "rules" / "rs-vpn.json").read_text(encoding="utf-8"))
+    vpn_doms = {d.lower() for r in rs_vpn["rules"] for d in (r.get("domain_suffix") or [])}
     assert {"launcher.exe", "game.exe", "anticheat.exe"} <= vpn_procs
     assert {"auth.mygame.example", "match.mygame.example"} <= vpn_doms
     # No port-splitting on process rules (applies to all TCP & UDP ports)
@@ -785,19 +784,9 @@ def test_b4_integration_mixed_raw_sockets_app_vpn_whole_group(tmp_path: Path) ->
         if rule.get("outbound") == "vpn-select" and rule.get("process_name"):
             assert "port" not in rule and "port_range" not in rule
 
-    dns_rules = sb_cfg["dns"]["rules"]
-    dns_vpn_procs = {
-        p.lower()
-        for rule in dns_rules
-        if rule.get("server") == "dns-vpn"
-        for p in (rule.get("process_name") or [])
-    }
-    dns_vpn_doms = {
-        d.lower()
-        for rule in dns_rules
-        if rule.get("server") == "dns-vpn"
-        for d in (rule.get("domain_suffix") or [])
-    }
-    assert {"launcher.exe", "game.exe", "anticheat.exe"} <= dns_vpn_procs
-    assert {"auth.mygame.example", "match.mygame.example"} <= dns_vpn_doms
+    assert sb_cfg["dns"]["final"] == "dns-vpn"
+    assert any(
+        r.get("server") == "dns-vpn" and set(r.get("rule_set") or []) >= {"rs-vpn", "rs-apps-vpn"}
+        for r in sb_cfg["dns"]["rules"]
+    )
 

@@ -2,13 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+import os
+import subprocess
 import threading
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable
 
 import httpx
+
+from netdoctor.paths import hidden_subprocess_kwargs
+
+
+def _flush_windows_dns_cache_quiet() -> None:
+    """Silently flush Windows DNS cache after switching active vpn-select node."""
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(
+            ["ipconfig", "/flushdns"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 class ClashApiClient:
@@ -19,6 +40,7 @@ class ClashApiClient:
         controller_addr: str = "127.0.0.1:19090",
         secret: str = "",
         timeout: float = 3.0,
+        flush_dns_on_switch: bool = True,
     ) -> None:
         raw_addr = (controller_addr or "127.0.0.1:19090").strip().rstrip("/")
         if raw_addr.startswith(("http://", "https://")):
@@ -28,6 +50,7 @@ class ClashApiClient:
         self.controller_addr = raw_addr
         self.secret = secret
         self.timeout = float(timeout)
+        self.flush_dns_on_switch = bool(flush_dns_on_switch)
         self._headers: dict[str, str] = {"Authorization": f"Bearer {secret}"} if secret else {}
         self._sync_lock = threading.Lock()
         self._sync_client: httpx.Client | None = None
@@ -226,7 +249,10 @@ class ClashApiClient:
                     f"/proxies/{self._quote(selector_tag)}",
                     json={"name": target_tag},
                 )
-                return 200 <= resp.status_code < 300
+                ok = 200 <= resp.status_code < 300
+                if ok and selector_tag == "vpn-select" and self.flush_dns_on_switch:
+                    await asyncio.to_thread(_flush_windows_dns_cache_quiet)
+                return ok
         except Exception:
             return False
 
@@ -314,7 +340,10 @@ class ClashApiClient:
                     f"/proxies/{self._quote(selector_tag)}",
                     json={"name": target_tag},
                 )
-            return 200 <= resp.status_code < 300
+            ok = 200 <= resp.status_code < 300
+            if ok and selector_tag == "vpn-select" and self.flush_dns_on_switch:
+                _flush_windows_dns_cache_quiet()
+            return ok
         except Exception:
             return False
 

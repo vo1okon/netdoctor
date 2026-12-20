@@ -93,10 +93,29 @@ def build_settings_tab(app: Any) -> None:
         )
         row.pack(fill="x", padx=14, pady=3)
 
-    # 4. Telegram mode choice row (Basic Settings — Section 5.2)
+    # 4. Routing mode choice row (2-mode switcher: VPN-first vs No-VPN DPI)
+    mode_row = tk.Frame(basic, bg=CARD)
+    mode_row.pack(fill="x", padx=14, pady=4)
+    tk.Label(mode_row, text="4. Режим маршрутизации:", bg=CARD, fg=FG_SOFT, font=FONT_SMALL_B).pack(side="left")
+    app._stack_mode_labels = (
+        "С VPN (VPN-first)",
+        "Без VPN (DPI)",
+    )
+    app.settings_stack_mode_var = tk.StringVar(value=app._stack_mode_labels[0])
+    app.settings_stack_mode_cb = ttk.Combobox(
+        mode_row,
+        textvariable=app.settings_stack_mode_var,
+        values=app._stack_mode_labels,
+        state="readonly",
+        width=22,
+    )
+    app.settings_stack_mode_cb.pack(side="right")
+    app.settings_stack_mode_cb.bind("<<ComboboxSelected>>", lambda _e: app.on_settings_stack_mode_selected())
+
+    # 5. Telegram mode choice row (Basic Settings — Section 5.2)
     tg_row = tk.Frame(basic, bg=CARD)
     tg_row.pack(fill="x", padx=14, pady=4)
-    tk.Label(tg_row, text="4. Режим Telegram:", bg=CARD, fg=FG_SOFT, font=FONT_SMALL_B).pack(side="left")
+    tk.Label(tg_row, text="5. Режим Telegram:", bg=CARD, fg=FG_SOFT, font=FONT_SMALL_B).pack(side="left")
     app.settings_tg_open_btn = app.make_button(
         tg_row,
         "Подключить в 1 клик",
@@ -123,10 +142,10 @@ def build_settings_tab(app: Any) -> None:
     app.settings_tg_mode_cb.pack(side="right")
     app.settings_tg_mode_cb.bind("<<ComboboxSelected>>", lambda _e: app.on_settings_telegram_mode_selected())
 
-    # 5. Theme toggle row
+    # 6. Theme toggle row
     theme_row = tk.Frame(basic, bg=CARD)
     theme_row.pack(fill="x", padx=14, pady=4)
-    tk.Label(theme_row, text="5. Тема интерфейса:", bg=CARD, fg=FG_SOFT, font=FONT_SMALL_B).pack(side="left")
+    tk.Label(theme_row, text="6. Тема интерфейса:", bg=CARD, fg=FG_SOFT, font=FONT_SMALL_B).pack(side="left")
     app.theme_mode_var = tk.StringVar(value="Тёмная")
     app.theme_cb = ttk.Combobox(
         theme_row,
@@ -268,7 +287,6 @@ def build_settings_tab(app: Any) -> None:
         "layers": app.on_check_layers,
         "reload": app.on_reload,
         "reload_sb": app.on_reload_singbox,
-        "reval": app.on_revalidate,
         "gen": app.on_generate,
         "flush_dns": app.on_flush_dns,
         "cleanup_db": app.on_cleanup_stale_db,

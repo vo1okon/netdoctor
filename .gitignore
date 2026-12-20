@@ -31,6 +31,8 @@ configs/dpi_routes.tsv
 configs/dpi_routes.ver
 configs/netdoctor_router.lua
 configs/netdoctor_probe_dispatch.lua
+configs/rules/*
+!configs/rules/geosite-ru.srs
 
 # Generated dynamic hostlists (keep static lists and zapret2 lists)
 lists/exclude_unlocker_domains.txt

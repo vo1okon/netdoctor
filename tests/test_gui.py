@@ -223,6 +223,25 @@ def test_gui_backend_pin_domain_strategy_and_regenerate_configs(tmp_path: Path) 
     assert "discord.com\t" in routes_tsv.read_text(encoding="utf-8")
     assert "netdoctor_router" in tcp_preset.read_text(encoding="utf-8")
 
+    # Ensure a usable VPN node exists so VPN-first mode emits rs-vpn routing for the pinned VPN domain
+    st_vpn = Storage(db_path)
+    try:
+        st_vpn.save_subscription(
+            "sub1",
+            "https://example.com/sub",
+            [
+                {
+                    "tag": "FI-VLESS",
+                    "protocol": "vless",
+                    "server": "198.51.100.11",
+                    "server_port": 443,
+                    "raw_outbound": {"type": "vless", "tag": "FI-VLESS", "server": "198.51.100.11", "server_port": 443},
+                }
+            ],
+        )
+    finally:
+        st_vpn.close()
+
     # Pin a new domain directly to VPN and confirm sing-box routing updates
     vpn_pinned = backend.pin_domain_strategy(
         domain="youtube.com",
@@ -234,10 +253,9 @@ def test_gui_backend_pin_domain_strategy_and_regenerate_configs(tmp_path: Path) 
     assert vpn_pinned["strategy_id"] is None
     sb_cfg = json.loads(singbox_file.read_text(encoding="utf-8"))
     rules = sb_cfg["route"]["rules"]
-    assert any(
-        "youtube.com" in rule.get("domain_suffix", []) and rule.get("outbound") == "vpn-select"
-        for rule in rules
-    )
+    rs_vpn = json.loads((configs_dir / "rules" / "rs-vpn.json").read_text(encoding="utf-8"))
+    assert any("youtube.com" in r.get("domain_suffix", []) for r in rs_vpn["rules"])
+    assert any(r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select" for r in rules)
 
 
 def test_gui_backend_read_config_preview_and_read_logs_tail(tmp_path: Path) -> None:
@@ -401,9 +419,6 @@ def test_controller_backward_compatibility_and_headless_check(
 
     stopped = ctrl.trigger_stop()
     assert stopped == []
-
-    reval = ctrl.trigger_revalidate()
-    assert "network_key" in reval and "rotations" in reval
 
 
 def test_gui_pure_helpers() -> None:
