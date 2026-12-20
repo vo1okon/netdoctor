@@ -389,7 +389,7 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     assert idx_dir_route < idx_vpn_route
 
     d_rules = sb_inline["dns"]["rules"]
-    idx_dir_dns = next(i for i, r in enumerate(d_rules) if r.get("server") == "dns-local" and "rs-apps-direct" in (r.get("rule_set") or []))
+    idx_dir_dns = next(i for i, r in enumerate(d_rules) if r.get("server") == "dns-local" and "rs-direct" in (r.get("rule_set") or []))
     idx_vpn_dns = next(i for i, r in enumerate(d_rules) if str(r.get("server") or "").startswith("dns-vpn"))
     assert idx_dir_dns < idx_vpn_dns
     if has_sb_exe:
@@ -421,7 +421,7 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     rem_d_rules = sb_remote["dns"]["rules"]
     idx_rs_dir_dns = next(
         i for i, r in enumerate(rem_d_rules)
-        if "rs-apps-direct" in (r.get("rule_set") or []) and r.get("server") == "dns-local"
+        if "rs-direct" in (r.get("rule_set") or []) and r.get("server") == "dns-local"
     )
     idx_rs_vpn_dns = next(
         i for i, r in enumerate(rem_d_rules)

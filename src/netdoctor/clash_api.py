@@ -250,7 +250,7 @@ class ClashApiClient:
                     json={"name": target_tag},
                 )
                 ok = 200 <= resp.status_code < 300
-                if ok and selector_tag == "vpn-select" and self.flush_dns_on_switch:
+                if ok and selector_tag in ("vpn-select", "vpn-ai") and self.flush_dns_on_switch:
                     await asyncio.to_thread(_flush_windows_dns_cache_quiet)
                 return ok
         except Exception:
@@ -341,7 +341,7 @@ class ClashApiClient:
                     json={"name": target_tag},
                 )
             ok = 200 <= resp.status_code < 300
-            if ok and selector_tag == "vpn-select" and self.flush_dns_on_switch:
+            if ok and selector_tag in ("vpn-select", "vpn-ai") and self.flush_dns_on_switch:
                 _flush_windows_dns_cache_quiet()
             return ok
         except Exception:
@@ -467,6 +467,34 @@ class ClashApiClient:
         except Exception:
             return closed
         return closed
+
+    def close_connections_for_ai_sync(
+        self,
+        ai_domains: Iterable[str],
+        chain_tags: Iterable[str] = ("vpn-ai",),
+    ) -> int:
+        """Close active connections routed via `chain_tags` or matching `ai_domains`."""
+        dom_list = [str(d or "").strip().lower().rstrip(".") for d in ai_domains if str(d or "").strip()]
+        chain_set = {str(t or "").strip() for t in chain_tags if str(t or "").strip()}
+        if not dom_list and not chain_set:
+            return 0
+        try:
+            with self._sync_lock:
+                resp = self._get_sync_client_unlocked().get("/connections")
+            data = self._parse_json_dict(resp)
+            conn_ids: list[str] = []
+            for conn in data.get("connections") or []:
+                if not isinstance(conn, dict) or not conn.get("id"):
+                    continue
+                chains = {str(ch).strip() for ch in (conn.get("chains") or [])}
+                meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().rstrip(".")
+                dom_match = bool(host and any(host == d or host.endswith("." + d) for d in dom_list))
+                if (chains & chain_set) or dom_match:
+                    conn_ids.append(str(conn["id"]))
+            return self.close_connections_by_ids_sync(conn_ids)
+        except Exception:
+            return 0
 
     def close_all_connections_sync(self) -> bool:
         """Synchronous counterpart of `close_all_connections()`."""

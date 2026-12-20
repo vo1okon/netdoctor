@@ -60,6 +60,12 @@ def main_callback(
     if version:
         typer.echo(f"netdoctor {__version__}")
         raise typer.Exit(code=0)
+    try:
+        from netdoctor.diagnostics_bundle import setup_netdoctor_logging
+
+        setup_netdoctor_logging(resolve_app_paths().logs_dir)
+    except Exception:  # noqa: BLE001
+        pass
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
         raise typer.Exit(code=0)

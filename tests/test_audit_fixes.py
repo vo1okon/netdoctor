@@ -370,7 +370,7 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
     assert sb_cfg["dns"]["final"] == "dns-vpn"
     assert any(s["tag"] == "dns-vpn" and s.get("detour") == "vpn-select" for s in sb_cfg["dns"]["servers"])
     assert any("rs-vpn" in (r.get("rule_set") or []) for r in sb_cfg["dns"]["rules"])
-    assert {"protocol": ["tls", "http", "quic"], "outbound": "vpn-select"} in sb_cfg["route"]["rules"]
+    assert {"protocol": ["tls", "http"], "outbound": "vpn-select"} in sb_cfg["route"]["rules"]
     tun_ib = next(ib for ib in sb_cfg["inbounds"] if ib.get("tag") == "tun-in")
     assert tun_ib["interface_name"] == "netdoctor-tun2"
     sb_exe = Path("bin/sing-box.exe")

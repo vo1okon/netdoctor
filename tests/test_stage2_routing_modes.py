@@ -107,7 +107,7 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     dns_rules = cfg["dns"]["rules"]
     assert any(
         r.get("server") == "dns-local"
-        and set(r.get("rule_set") or ()) == {"geosite-ru", "rs-direct", "rs-apps-direct"}
+        and set(r.get("rule_set") or ()) == {"geosite-ru", "rs-direct"}
         for r in dns_rules
     )
     assert not any(
@@ -128,19 +128,21 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     i_apps_dir = _idx(lambda r: r.get("rule_set") == ["rs-apps-direct"] and r.get("outbound") == "direct")
     i_apps_vpn = _idx(lambda r: r.get("rule_set") == ["rs-apps-vpn"] and r.get("outbound") == "vpn-select")
     i_ru_dir = _idx(lambda r: r.get("rule_set") == ["geosite-ru", "rs-direct"] and r.get("outbound") == "direct")
-    i_rs_vpn = _idx(lambda r: r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select")
     i_quic_rej = _idx(lambda r: r.get("protocol") == "quic" and r.get("action") == "reject")
-    i_catchall = _idx(lambda r: r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select")
+    i_ai = _idx(lambda r: r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-ai")
+    i_rs_vpn = _idx(lambda r: r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select")
+    i_catchall = _idx(lambda r: r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select")
 
-    assert i_probe < i_sniff < i_hijack < i_priv < i_apps_dir < i_apps_vpn < i_ru_dir < i_rs_vpn < i_quic_rej < i_catchall
+    assert i_probe < i_sniff < i_hijack < i_priv < i_apps_dir < i_apps_vpn < i_ru_dir < i_quic_rej < i_ai < i_rs_vpn < i_catchall
     assert route_rules[i_sniff]["timeout"] == "100ms"
     assert route_rules[i_sniff]["port"] == [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443]
     assert cfg["route"]["final"] == "direct"
 
-    # Explicit DPI/direct_dpi domains sit in rs-direct so they bypass VPN catch-all into winws2.
+    # Only pinned DPI/direct_dpi decisions (and bundle direct_domains) sit in rs-direct in vpn_first.
     rs_direct = json.loads((rs_dir / "rs-direct.json").read_text(encoding="utf-8"))
     rs_direct_doms = set(rs_direct["rules"][0]["domain_suffix"])
-    assert {"youtube.com", "discord.com", "steamcontent.com", "mycdn.example"}.issubset(rs_direct_doms)
+    assert {"discord.com", "mycdn.example"}.issubset(rs_direct_doms)
+    assert "steamcontent.com" not in rs_direct_doms
 
 
 def test_geosite_ru_offline_fallback_and_singbox_check_both_modes(tmp_path: Path) -> None:
@@ -298,10 +300,10 @@ def test_unified_cdn_registry_and_no_split_removed(tmp_path: Path) -> None:
     assert not hasattr(services_mod, "is_no_split_cluster_domain")
     assert "no_split:" not in Path("configs/services.yaml").read_text(encoding="utf-8")
 
-    # discord.com DPI decision is no longer stripped by sibling discord.gg VPN decision.
+    # Unpinned dpi decision does NOT enter rs-direct in vpn_first; pinned dpi does.
     decs = [
         Decision(network_key="AS1:home:", domain="discord.gg", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
-        Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
+        Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2", pinned=True),
     ]
     payload = build_singbox_rulesets_payload(decs, routing_mode="vpn_first")
     assert "rs-apps-direct" in DEFAULT_RULESET_TAGS

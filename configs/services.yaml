@@ -118,6 +118,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: true
+    atomic_cluster: true
     domains:
       - youtube.com
     companion_domains:
@@ -141,6 +142,13 @@ clusters:
     default_probe_hosts:
       ytimg.com: i.ytimg.com
       ggpht.com: yt3.ggpht.com
+    stream_probe:
+      domains:
+        - googlevideo.com
+      discovery_url: "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+      shard_regex: 'https://(rr\d+---sn-[a-z0-9-]+\.googlevideo\.com)'
+      probe_path: "/generate_204"
+      require_throughput: true
 
   - id: telegram
     title: "✈ Telegram"
@@ -259,6 +267,19 @@ clusters:
       - notebook.google
       - notebook.google.com
       - notebooklm.google.com
+      - bard.google.com
+      - gemini.app.google
+      - proactivebackend-pa.googleapis.com
+      - content-push.googleapis.com
+      - geller-pa.googleapis.com
+      - makersuite.google.com
+      - jules.google.com
+      - opal.withgoogle.com
+      - signaler-pa.googleapis.com
+      - accounts.google.com
+      - ogs.google.com
+      - apis.google.com
+      - play.googleapis.com
 
   - id: ai_xai
     title: "🤖 ChatGPT / Claude / ИИ"

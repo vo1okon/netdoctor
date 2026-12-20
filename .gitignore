@@ -17,6 +17,7 @@ netdoctor.db-*
 *.db-shm
 NETDOC~1.DB*
 logs/
+reports/
 *.log
 
 # Generated runtime configs & personal VPN credentials

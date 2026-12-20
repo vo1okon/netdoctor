@@ -341,9 +341,10 @@ def test_gui_backend_catalog_diag_sync_and_uac_guards(tmp_path: Path, monkeypatc
     assert cmd[0] == "powershell.exe"
     assert "-Verb RunAs" in cmd[-1]
 
-    # Conflict guard when admin + bypass active
+    # Conflict guard when admin + bypass active (never download binaries during test)
     monkeypatch.setattr(backend_mod, "_is_admin", lambda: True)
     monkeypatch.setattr(backend_mod, "detect_bypass_active", lambda: True)
+    monkeypatch.setattr(backend, "ensure_deps", lambda force=False: {"ok": True})
     conflict_res = backend.start_services(force=False)
     assert conflict_res["ok"] is False
     assert conflict_res["conflict"] is True

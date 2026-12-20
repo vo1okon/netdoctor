@@ -525,7 +525,7 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_pat
         for r in cfg_dead["dns"]["rules"]
     )
     assert cfg_dead["dns"]["final"] == "dns-vpn"
-    assert {"protocol": ["tls", "http", "quic"], "outbound": "vpn-select"} in cfg_dead["route"]["rules"]
+    assert {"protocol": ["tls", "http"], "outbound": "vpn-select"} in cfg_dead["route"]["rules"]
 
 
 def test_discord_probe_clean_eof_short_200_and_404_pass_while_403_and_truncated_fail(

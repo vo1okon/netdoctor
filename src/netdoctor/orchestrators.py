@@ -94,15 +94,100 @@ _ORIG_EVAL_PARALLEL_WAVES = evaluate_domain_parallel_waves
 from netdoctor.storage import Storage, normalize_domain_etld1, resolve_probe_host
 from netdoctor.supervisor import _is_admin
 from netdoctor.vpn import (
+    CLEAN_EGRESS_PROBE_VERSION,
     infer_node_region,
     is_auto_select_node,
     is_geo_ru_tainted,
     is_placeholder_node,
+    probe_clean_egress_detailed_via_proxy,
     probe_clean_egress_via_proxy,
     probe_e2e_http_via_proxy,
     probe_egress_country_via_proxy,
     probe_google_geo_via_proxy,
 )
+
+_ORIG_PROBE_CLEAN_EGRESS = probe_clean_egress_via_proxy
+
+
+def is_clean_egress_verified(rec: dict[str, Any] | None) -> bool:
+    """Return True iff `rec` has a non-RU-tainted, confirmed `clean_egress=True` from a v2 probe or explicit `gemini_ok(XX)`."""
+    if not isinstance(rec, dict) or is_geo_ru_tainted(rec):
+        return False
+    tcaps = rec.get("target_caps") if isinstance(rec.get("target_caps"), dict) else {}
+    if tcaps.get("clean_egress") is not True:
+        return False
+    try:
+        probe_v = int(tcaps.get("clean_egress_probe_v") or 0)
+    except (TypeError, ValueError):
+        probe_v = 0
+    reason = str(tcaps.get("clean_egress_reason") or "").strip()
+    return probe_v >= CLEAN_EGRESS_PROBE_VERSION or reason.startswith("gemini_ok(")
+
+
+def select_best_ai_node(
+    nodes: list[dict[str, Any]],
+    health_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    preferred_ai_node: str | None = None,
+    quarantined: set[str] | None = None,
+    fallback_tag: str | None = None,
+) -> tuple[str | None, str]:
+    """Return `(node_tag, mode)` for `vpn-ai` preferring live foreign nodes with confirmed `clean_egress=True`."""
+    hmap = health_map or {}
+    quar_set = {str(t).strip() for t in (quarantined or ()) if str(t).strip()}
+    active: list[tuple[int, dict[str, Any], str, dict[str, Any]]] = []
+    for idx, n in enumerate(nodes):
+        if not isinstance(n, dict) or not n.get("enabled", True) or is_placeholder_node(n):
+            continue
+        tag = str(n.get("tag") or "").strip()
+        if not tag or tag in quar_set:
+            continue
+        rec = hmap.get(tag) or {}
+        if str(rec.get("cb_state") or "closed") == "open":
+            continue
+        active.append((idx, n, tag, rec))
+
+    pref = str(preferred_ai_node or "").strip()
+    if pref and any(tag == pref for _, _, tag, _ in active):
+        return pref, "manual"
+
+    foreign: list[tuple[int, dict[str, Any], str, dict[str, Any]]] = []
+    for entry in active:
+        _, n, tag, rec = entry
+        reg = str(n.get("region") or infer_node_region(tag)).strip().lower()
+        eff_geo = str(rec.get("effective_geo") or rec.get("egress_country") or "").strip().upper()
+        if reg == "ru" or eff_geo == "RU" or is_geo_ru_tainted(rec):
+            continue
+        foreign.append(entry)
+
+    def _sort_key(entry: tuple[int, dict[str, Any], str, dict[str, Any]]) -> tuple[float, int, int]:
+        idx, n, _tag, rec = entry
+        rtt = rec.get("ewma_rtt_ms") if rec.get("ewma_rtt_ms") is not None else n.get("ping_ms")
+        rtt_val = float(rtt) if isinstance(rtt, (int, float)) else 99999.0
+        try:
+            prio = int(n.get("priority") if n.get("priority") is not None else 100)
+        except (TypeError, ValueError):
+            prio = 100
+        return (rtt_val, prio, idx)
+
+    tier1 = [
+        e for e in foreign
+        if str(e[3].get("cb_state") or "closed") == "closed"
+        and is_clean_egress_verified(e[3])
+    ]
+    if tier1:
+        tier1.sort(key=_sort_key)
+        return tier1[0][2], "auto"
+
+    tier2 = [
+        e for e in foreign
+        if (e[3].get("target_caps") if isinstance(e[3].get("target_caps"), dict) else {}).get("clean_egress") is not False
+    ]
+    if tier2:
+        tier2.sort(key=lambda e: (0 if ("ai" in e[2].lower() or "🤖" in e[2]) else 1, *_sort_key(e)))
+        return tier2[0][2], "auto"
+
+    return (fallback_tag or (foreign[0][2] if foreign else (active[0][2] if active else None))), "auto"
 
 _log = logging.getLogger(__name__)
 
@@ -2426,7 +2511,12 @@ class VpnLayerOrchestrator:
             return True
         eff_geo = str(health_rec.get("effective_geo") or health_rec.get("egress_country") or "").strip().upper()
         checked_at = str(health_rec.get("geo_checked_at") or "").strip()
-        if not eff_geo or not checked_at:
+        tcaps = health_rec.get("target_caps") if isinstance(health_rec.get("target_caps"), dict) else {}
+        try:
+            probe_v = int(tcaps.get("clean_egress_probe_v") or 0)
+        except (TypeError, ValueError):
+            probe_v = 0
+        if not eff_geo or not checked_at or "clean_egress" not in tcaps or probe_v < CLEAN_EGRESS_PROBE_VERSION:
             return True
         dt = parse_iso_utc(checked_at)
         if dt is None:
@@ -2825,7 +2915,7 @@ class VpnLayerOrchestrator:
         vpn_probe_proxy_url: str | None = None,
         geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
         force_geo: bool = False,
-        e2e_top_n: int = 12,
+        e2e_top_n: int = 24,
         phase1_concurrency: int = 8,
         tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
         e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
@@ -2876,11 +2966,18 @@ class VpnLayerOrchestrator:
             raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
             tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
             reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
+            sec = str(node.get("security") or raw_ob.get("security") or "").strip().lower()
+            tr = raw_ob.get("transport") if isinstance(raw_ob.get("transport"), dict) else {}
+            tr_type = str(tr.get("type") or node.get("transport") or "").strip().lower()
+            is_reality = sec == "reality" or bool(reality_cfg.get("enabled")) or bool(reality_cfg.get("public_key"))
+            tls_enabled = bool(tls_cfg.get("enabled")) and node.get("tls_enabled") is not False and sec not in ("none", "reality")
+            # Reality, non-TLS, and WS nodes fail raw Python OpenSSL handshakes; verify them via Clash/Xray in Phase 2.
             use_strict_tls = (
                 not is_udp_proto
-                and bool(tls_cfg.get("enabled"))
+                and tls_enabled
                 and not bool(tls_cfg.get("insecure"))
-                and not bool(reality_cfg.get("enabled"))
+                and not is_reality
+                and tr_type != "ws"
             )
             if use_strict_tls:
                 sni = str(tls_cfg.get("server_name") or server).strip() or server
@@ -3043,6 +3140,12 @@ class VpnLayerOrchestrator:
 
         geo_results: dict[str, str] = {}
         pref_node_early = str(policy.get("priority_node") or "").strip()
+        ai_pref_early = str(policy.get("ai_node") or "").strip()
+
+        def _is_ai_tag(tag: str) -> bool:
+            low = tag.lower()
+            return "ai" in low or "🤖" in tag
+
         if two_phase and (e2e_probe_fn is not None or clash_available):
             p1_alive = [
                 e for e in probed
@@ -3051,9 +3154,14 @@ class VpnLayerOrchestrator:
             p1_alive.sort(
                 key=lambda e: (
                     0 if self._node_region(e) != "ru" else 1,
-                    0 if (pref_node_early and str(e.get("tag") or "").strip() == pref_node_early) else 1,
+                    0 if (str(e.get("tag") or "").strip() in {pref_node_early, ai_pref_early} - {""}) else 1,
+                    0 if _is_ai_tag(str(e.get("tag") or "")) else 1,
                     int(e.get("priority") if e.get("priority") is not None else 100),
-                    float(e.get("tcp_ping_ms") if e.get("tcp_ping_ms") is not None else 99999.0),
+                    float(
+                        e.get("tcp_ping_ms")
+                        if e.get("tcp_ping_ms") is not None
+                        else (e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0)
+                    ),
                 )
             )
             e2e_candidates = p1_alive[:top_n]
@@ -3069,7 +3177,9 @@ class VpnLayerOrchestrator:
                 t = str(e.get("tag") or "").strip()
                 e["tunnel_verified"] = True
                 if ok:
-                    eff_lat = round(float(lat_ms), 1) if lat_ms is not None else e.get("tcp_ping_ms")
+                    eff_lat = round(float(lat_ms), 1) if lat_ms is not None else (
+                        e.get("tcp_ping_ms") if e.get("tcp_ping_ms") is not None else e.get("ping_ms")
+                    )
                     e["alive"] = True
                     e["e2e_ping_ms"] = eff_lat
                     e["ping_ms"] = eff_lat
@@ -3148,11 +3258,29 @@ class VpnLayerOrchestrator:
             ctrl_ok = await ctrl_fn(timeout=min(timeout, 1.5))
             if not ctrl_ok:
                 channel_outage = True
+            elif len(quorum_pool) >= 4:
+                prev_healthy_cnt = sum(
+                    1
+                    for n in quorum_pool
+                    if isinstance(n.get("_prev_health"), dict)
+                    and str(n["_prev_health"].get("cb_state") or "") == "closed"
+                    and int(n["_prev_health"].get("consecutive_fails") or 0) == 0
+                    and n["_prev_health"].get("ewma_rtt_ms") is not None
+                )
+                uniform_local_errors = all(
+                    str(n.get("probe_result") or "").strip().lower()
+                    in ("reset", "timeout", "soft_fail", "protocol_block", "an error occurred in the delay test")
+                    for n in quorum_pool
+                )
+                if prev_healthy_cnt >= 2 or uniform_local_errors:
+                    channel_outage = True
 
         live_peers_exist = alive_count > 0 and not channel_outage
 
         # Empirical CF/Google GeoIP check for active & top live non-RU-by-tag nodes (NEVER mutates vpn-select).
         _, active_leaf_geo, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-select") if clash_available else (None, None, None)
+        _, active_ai_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-ai") if clash_available else (None, None, None)
+        priority_geo_tags = {t for t in (active_leaf_geo, active_ai_leaf, ai_pref_early) if t}
         geo_targets_all = [
             e
             for e in probed
@@ -3164,13 +3292,16 @@ class VpnLayerOrchestrator:
         ]
         geo_targets_all.sort(
             key=lambda e: (
-                0 if (active_leaf_geo and str(e.get("tag") or "").strip() == active_leaf_geo) else 1,
+                0 if str(e.get("tag") or "").strip() in priority_geo_tags else 1,
+                0 if _is_ai_tag(str(e.get("tag") or "")) else 1,
                 0 if e.get("tunnel_verified") else 1,
                 float(e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0),
             )
         )
         geo_targets = geo_targets_all[:top_n]
-        clean_egress_results: dict[str, bool] = {}
+        clean_egress_results: dict[str, bool | None] = {}
+        clean_reason_results: dict[str, str] = {}
+        clean_probed_tags: set[str] = set()
         if geo_targets and (geo_probe_fn is not None or (clash_available and vpn_probe_proxy_url)):
             if geo_probe_fn is not None:
                 async def _run_custom_geo(e: dict[str, Any]) -> tuple[str, str | None]:
@@ -3194,6 +3325,7 @@ class VpnLayerOrchestrator:
                     else None
                 )
                 switched_probe = False
+                use_legacy_clean_fn = probe_clean_egress_via_proxy is not _ORIG_PROBE_CLEAN_EGRESS
                 try:
                     for e in geo_targets:
                         t = str(e.get("tag") or "").strip()
@@ -3202,22 +3334,39 @@ class VpnLayerOrchestrator:
                         if not c_tag:
                             continue
                         clean_flag: bool | None = None
+                        clean_reason = ""
+                        did_detailed_probe = False
                         if has_probe_selector:
                             ok_sw = await clash_client.select_outbound("vpn-probe", c_tag)
                             if not ok_sw:
                                 continue
                             switched_probe = True
-                            code, clean_flag = await probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                            if use_legacy_clean_fn:
+                                code, clean_flag = await probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                                clean_reason = "gemini_ok" if clean_flag is True else ("gemini_blocked" if clean_flag is False else "")
+                            else:
+                                code, clean_flag, clean_reason = await probe_clean_egress_detailed_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                                did_detailed_probe = True
                         elif c_tag == active_leaf_geo:
                             # Without an isolated vpn-probe selector, only inspect active_leaf without switching vpn-select.
-                            code, clean_flag = await probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                            if use_legacy_clean_fn:
+                                code, clean_flag = await probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                                clean_reason = "gemini_ok" if clean_flag is True else ("gemini_blocked" if clean_flag is False else "")
+                            else:
+                                code, clean_flag, clean_reason = await probe_clean_egress_detailed_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                                did_detailed_probe = True
                         else:
                             code = None
                         clean_code = str(code or "").strip().upper()
                         if len(clean_code) == 2 and clean_code.isalpha():
                             geo_results[t] = clean_code
-                        if clean_flag is not None:
+                        if did_detailed_probe:
+                            clean_probed_tags.add(t)
+                            clean_egress_results[t] = clean_flag
+                        elif clean_flag is not None:
                             clean_egress_results[t] = bool(clean_flag)
+                        if clean_reason:
+                            clean_reason_results[t] = clean_reason
                 finally:
                     if switched_probe and orig_probe_sel:
                         try:
@@ -3239,17 +3388,43 @@ class VpnLayerOrchestrator:
                 enriched["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
 
             new_geo = geo_results.get(db_tag)
+            did_clean_probe = db_tag in clean_probed_tags
             new_clean = clean_egress_results.get(db_tag)
+            new_reason = clean_reason_results.get(db_tag, "")
             prev_tcaps = prev_health.get("target_caps") if isinstance(prev_health.get("target_caps"), dict) else {}
-            if new_clean is not None:
+            merged_tcaps_out = dict(prev_tcaps)
+            if did_clean_probe:
                 enriched["clean_egress"] = new_clean
+                merged_tcaps_out["clean_egress"] = new_clean
+                merged_tcaps_out["clean_egress_probe_v"] = CLEAN_EGRESS_PROBE_VERSION
+            elif new_clean is not None:
+                enriched["clean_egress"] = new_clean
+                merged_tcaps_out["clean_egress"] = new_clean
             elif "clean_egress" in prev_tcaps:
-                enriched["clean_egress"] = prev_tcaps.get("clean_egress")
+                prev_ce = prev_tcaps.get("clean_egress")
+                if prev_ce is True and not is_clean_egress_verified(prev_health):
+                    enriched["clean_egress"] = None
+                else:
+                    enriched["clean_egress"] = prev_ce
+            if new_reason:
+                enriched["clean_egress_reason"] = new_reason
+                merged_tcaps_out["clean_egress_reason"] = new_reason
+            elif prev_tcaps.get("clean_egress_reason"):
+                enriched["clean_egress_reason"] = str(prev_tcaps.get("clean_egress_reason") or "")
+            enriched["target_caps"] = merged_tcaps_out
             if storage is not None and db_tag and not skip_cb_record:
                 if prev_cb == "half_open" and not is_transient_fail:
                     storage.set_vpn_node_cb_state(db_tag, "half_open")
                 node_for_db = dict(enriched)
                 node_for_db["tag"] = db_tag
+                tcap_update: dict[str, Any] = {}
+                if did_clean_probe:
+                    tcap_update["clean_egress"] = new_clean
+                    tcap_update["clean_egress_probe_v"] = CLEAN_EGRESS_PROBE_VERSION
+                elif new_clean is not None:
+                    tcap_update["clean_egress"] = new_clean
+                if new_reason:
+                    tcap_update["clean_egress_reason"] = new_reason
                 rec = self.record_node_result(
                     storage,
                     node_for_db,
@@ -3261,7 +3436,7 @@ class VpnLayerOrchestrator:
                     live_peers_exist=live_peers_exist,
                     effective_geo=new_geo,
                     geo_checked_at=geo_now_iso if new_geo else None,
-                    target_caps=({"clean_egress": new_clean} if new_clean is not None else None),
+                    target_caps=(tcap_update or None),
                 )
                 enriched["cb_state"] = rec["cb_state"]
                 enriched["consecutive_fails"] = rec["consecutive_fails"]
@@ -4397,7 +4572,7 @@ class VpnLayerOrchestrator:
         vpn_probe_proxy_url: str | None = None,
         geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
         force_geo: bool = False,
-        e2e_top_n: int = 12,
+        e2e_top_n: int = 24,
         phase1_concurrency: int = 8,
         tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
         e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
@@ -4454,13 +4629,18 @@ class VpnLayerOrchestrator:
         tg_running = bool(((processes or {}).get("tg-ws-proxy") or {}).get("running"))
         real_nodes = [n for n in nodes if not is_placeholder_node(n)]
         placeholder_count = len(nodes) - len(real_nodes)
-        policy = storage.get_vpn_selection_policy() if storage is not None else {"mode": "auto", "priority_node": ""}
+        policy = storage.get_vpn_selection_policy() if storage is not None else {"mode": "auto", "priority_node": "", "ai_node": ""}
+        health_map = storage.get_vpn_node_health_map() if storage is not None else {}
+        ai_pref = str(policy.get("ai_node") or "").strip()
         selector_now: str | None = None
         best_ping_ms: float | None = None
         best_node = (
             self._active_node_tag
             or (str(real_nodes[0].get("tag")) if real_nodes else (str(nodes[0].get("tag")) if nodes else None))
         )
+        ai_selector_now: str | None = None
+        ai_node: str | None = ai_pref or None
+        ai_ping_ms: float | None = None
         if sb_running and clash_client is not None:
             proxies = clash_client.get_proxies_sync()
             sel_now, leaf_now, hist_delay = ClashApiClient.resolve_active_proxy(proxies, "vpn-select")
@@ -4471,6 +4651,15 @@ class VpnLayerOrchestrator:
                 self._active_node_tag = leaf_now
             if hist_delay is not None:
                 best_ping_ms = hist_delay
+            ai_sel_now, ai_leaf_now, ai_hist_delay = ClashApiClient.resolve_active_proxy(proxies, "vpn-ai")
+            if ai_sel_now:
+                ai_selector_now = ai_sel_now
+            if ai_leaf_now:
+                ai_node = ai_leaf_now
+            if ai_hist_delay is not None:
+                ai_ping_ms = ai_hist_delay
+        if not ai_node:
+            ai_node, _ = select_best_ai_node(nodes, health_map, preferred_ai_node=ai_pref or None, fallback_tag=best_node)
         return {
             "layer": "vpn",
             "status": "running" if sb_running else ("ready" if nodes else "empty"),
@@ -4483,10 +4672,51 @@ class VpnLayerOrchestrator:
             "best_node": best_node,
             "best_ping_ms": best_ping_ms,
             "selector_now": selector_now,
+            "ai_node": ai_node,
+            "ai_selector_now": ai_selector_now,
+            "ai_ping_ms": ai_ping_ms,
+            "ai_mode": "manual" if ai_pref else "auto",
             "selection_mode": policy["mode"],
             "priority_node": policy["priority_node"],
             "vpn_domains_count": len(vpn_domains),
         }
+
+
+def format_clash_chain_and_rule(clash_conn: dict[str, Any]) -> tuple[str, str, str]:
+    """Format `(route_display, rule_display, net_ip_display)` from a Clash API `/connections` object."""
+    raw_chains = clash_conn.get("chains") or []
+    chains = [str(ch).strip() for ch in raw_chains if str(ch).strip()]
+    if len(chains) >= 2:
+        route_display = f"{chains[0]} ({chains[-1]})"
+    elif len(chains) == 1:
+        route_display = chains[0]
+    else:
+        route_display = "direct"
+
+    raw_rule = str(clash_conn.get("rule") or "").strip()
+    raw_payload = str(clash_conn.get("rulePayload") or "").strip()
+    if raw_rule and raw_payload and raw_payload not in raw_rule:
+        rule_display = f"{raw_rule}={raw_payload}"
+    else:
+        rule_display = raw_rule or raw_payload or "—"
+    if "process_name=[" in rule_display:
+        rule_display = re.sub(
+            r"process_name=\[([^\]]+)\]",
+            lambda m: f"process_name=[{len(m.group(1).split())} procs]",
+            rule_display,
+        )
+
+    meta = clash_conn.get("metadata") or {}
+    network = str(meta.get("network") or "tcp").strip().upper()
+    dest_ip = str(meta.get("destinationIP") or "").strip()
+    dest_port = str(meta.get("destinationPort") or "").strip()
+    if dest_ip and dest_port:
+        net_ip_display = f"{network} {dest_ip}:{dest_port}"
+    elif dest_ip:
+        net_ip_display = f"{network} {dest_ip}"
+    else:
+        net_ip_display = network or "—"
+    return route_display, rule_display, net_ip_display
 
 
 class RealtimeConnectionMonitor:
@@ -4998,6 +5228,7 @@ class RealtimeConnectionMonitor:
 
         scan_now = float(self._clock_fn())
         new_byte_snapshots: dict[str, tuple[int, int, float]] = {}
+        clash_meta_by_ep: dict[tuple[str, int, str], dict[str, Any]] = {}
         with self._lock:
             prev_byte_snapshots = dict(self._conn_byte_snapshots)
 
@@ -5158,6 +5389,15 @@ class RealtimeConnectionMonitor:
                             elif upload_b > 0 and download_b > 0:
                                 rec["healthy"] += 1
 
+            route_display, rule_display, net_ip_display = format_clash_chain_and_rule(c)
+            clash_meta_by_ep[(rip, rport, t_proto)] = {
+                "clash_chains": list(c.get("chains") or []),
+                "clash_rule": str(c.get("rule") or ""),
+                "clash_rule_payload": str(c.get("rulePayload") or ""),
+                "route_display": route_display,
+                "rule_display": rule_display,
+                "net_ip_display": net_ip_display,
+            }
             clash_flows.append(
                 {
                     "process": proc_name,
@@ -5169,6 +5409,7 @@ class RealtimeConnectionMonitor:
                     "is_healthy": is_healthy,
                     "is_stalled": is_stalled,
                     "is_16kb_stall": is_16kb_stall,
+                    **clash_meta_by_ep[(rip, rport, t_proto)],
                 }
             )
 
@@ -5242,6 +5483,10 @@ class RealtimeConnectionMonitor:
             else:
                 health = "direct"
 
+            cmeta = clash_meta_by_ep.get((rip, rport, t_proto)) or {}
+            row_route_disp = str(cmeta.get("route_display") or layer)
+            row_rule_disp = str(cmeta.get("rule_display") or "—")
+            row_net_ip_disp = str(cmeta.get("net_ip_display") or f"{proto.upper()} {rip}:{rport}")
             return {
                 "process": proc_name,
                 "pid": pid,
@@ -5254,6 +5499,12 @@ class RealtimeConnectionMonitor:
                 "matched_domain": matched_domain or "",
                 "layer": layer,
                 "strategy_id": strategy_id,
+                "clash_chains": cmeta.get("clash_chains") or [],
+                "clash_rule": cmeta.get("clash_rule") or "",
+                "clash_rule_payload": cmeta.get("clash_rule_payload") or "",
+                "route_display": row_route_disp,
+                "rule_display": row_rule_disp,
+                "net_ip_display": row_net_ip_disp,
                 "health": health,
                 "active_healthy": is_healthy_conn,
                 "has_decision": dec is not None,
@@ -6062,91 +6313,106 @@ class RealtimeConnectionMonitor:
                                 )
                                 action = f"DNS fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
                             elif existing is not None and existing.layer == "dpi" and bypass and tls_broken and not (preserve_sub and "16KB" in reason):
-                                recovered_direct = False
-                                if winws_running_pre and _is_admin():
-                                    direct_dec = Decision(
+                                is_vpn_first_heal = bool(effective_vpn_avail and can_dns_bypass)
+                                if is_vpn_first_heal:
+                                    # In vpn_first mode never downgrade a failing domain to unpinned direct/dpi.
+                                    new_dec = Decision(
                                         network_key=net_key,
                                         domain=dom,
                                         protocol=Protocol.TLS,
-                                        layer="direct",
-                                        strategy_id=None,
+                                        layer="vpn",
+                                        strategy_id="vpn-select",
                                         status="active",
                                         consecutive_fails=0,
                                     )
-                                    async with direct_reload_lock:
-                                        if hasattr(backend, "apply_dpi_route_hot_reload"):
-                                            backend.apply_dpi_route_hot_reload(
-                                                dom,
-                                                None,
-                                                layer="direct",
-                                                storage=st_local,
-                                                net_key=net_key,
+                                    st_local.save_decision(new_dec)
+                                    action = f"VPN-first ({reason}) -> vpn/vpn-select"
+                                else:
+                                    recovered_direct = False
+                                    if winws_running_pre and _is_admin():
+                                        direct_dec = Decision(
+                                            network_key=net_key,
+                                            domain=dom,
+                                            protocol=Protocol.TLS,
+                                            layer="direct",
+                                            strategy_id=None,
+                                            status="active",
+                                            consecutive_fails=0,
+                                        )
+                                        async with direct_reload_lock:
+                                            if hasattr(backend, "apply_dpi_route_hot_reload"):
+                                                backend.apply_dpi_route_hot_reload(
+                                                    dom,
+                                                    None,
+                                                    layer="direct",
+                                                    storage=st_local,
+                                                    net_key=net_key,
+                                                )
+                                                pre_res = {"ok": True, "deferred": False}
+                                            else:
+                                                st_local.save_decision(direct_dec)
+                                                pre_res = _reload_winws2_now()
+                                        if not pre_res.get("deferred"):
+                                            await asyncio.sleep(0.25)
+                                            direct_probes = (
+                                                await run_domain_probes(dom, timeout=timeout)
+                                                if use_patched_probes
+                                                else await run_fast_triage_probes(dom, timeout=min(float(timeout), 1.5))
                                             )
-                                            pre_res = {"ok": True, "deferred": False}
-                                        else:
-                                            st_local.save_decision(direct_dec)
-                                            pre_res = _reload_winws2_now()
-                                    if not pre_res.get("deferred"):
-                                        await asyncio.sleep(0.25)
-                                        direct_probes = (
-                                            await run_domain_probes(dom, timeout=timeout)
-                                            if use_patched_probes
-                                            else await run_fast_triage_probes(dom, timeout=min(float(timeout), 1.5))
-                                        )
-                                        direct_report = classify_probes(
-                                            domain=dom, probes=direct_probes, network=net, bypass_active=False
-                                        )
-                                        direct_blocked = any(
-                                            v in direct_report.verdicts
-                                            for v in (
-                                                VerdictClass.SNI_DPI,
-                                                VerdictClass.THROTTLE,
-                                                VerdictClass.IP_BLOCK,
-                                                VerdictClass.PROTOCOL_BLOCK,
-                                                VerdictClass.DNS_POISON,
-                                                VerdictClass.UNKNOWN,
+                                            direct_report = classify_probes(
+                                                domain=dom, probes=direct_probes, network=net, bypass_active=False
                                             )
+                                            direct_blocked = any(
+                                                v in direct_report.verdicts
+                                                for v in (
+                                                    VerdictClass.SNI_DPI,
+                                                    VerdictClass.THROTTLE,
+                                                    VerdictClass.IP_BLOCK,
+                                                    VerdictClass.PROTOCOL_BLOCK,
+                                                    VerdictClass.DNS_POISON,
+                                                    VerdictClass.UNKNOWN,
+                                                )
+                                            )
+                                            if not direct_blocked:
+                                                new_dec = direct_dec
+                                                empirical_verdict = [VerdictClass.OK]
+                                                with self._lock:
+                                                    pre_excluded_for_direct.add(dom_low)
+                                                action = f"Direct работает ({reason}) -> direct/—"
+                                                recovered_direct = True
+                                    if not recovered_direct:
+                                        fb_source = existing.model_copy(deep=True)
+                                        is_throttle_case = (
+                                            VerdictClass.THROTTLE in report.verdicts
+                                            or "16KB" in reason
                                         )
-                                        if not direct_blocked:
-                                            new_dec = direct_dec
-                                            empirical_verdict = [VerdictClass.OK]
-                                            with self._lock:
-                                                pre_excluded_for_direct.add(dom_low)
-                                            action = f"Direct работает ({reason}) -> direct/—"
-                                            recovered_direct = True
-                                if not recovered_direct:
-                                    fb_source = existing.model_copy(deep=True)
-                                    is_throttle_case = (
-                                        VerdictClass.THROTTLE in report.verdicts
-                                        or "16KB" in reason
-                                    )
-                                    rec_strategy: str | None = None
-                                    if is_throttle_case:
-                                        try:
-                                            v_row = st_local.get_verdict(net_key, dom, Protocol.TLS)
-                                            if v_row is not None:
-                                                for act in v_row.recommended_actions:
-                                                    if act.layer == "dpi" and act.action and act.action != existing.strategy_id and act.action != "strategy_family":
-                                                        rec_strategy = act.action
-                                                        break
-                                        except Exception:
-                                            rec_strategy = None
-                                    if not fb_source.fallback_strategies and not has_real_vpn and ordered_tls_ids:
-                                        if fb_source.strategy_id in ordered_tls_ids:
-                                            idx = ordered_tls_ids.index(fb_source.strategy_id)
-                                            rotated = ordered_tls_ids[idx + 1 :] + ordered_tls_ids[:idx]
-                                        else:
-                                            rotated = [sid for sid in ordered_tls_ids if sid != fb_source.strategy_id]
-                                        if rotated:
-                                            fb_source.fallback_strategies = rotated[:3]
-                                    new_dec = promote_fallback_on_failure(
-                                        st_local,
-                                        fb_source,
-                                        vpn_available=effective_vpn_avail,
-                                        recommended_strategy=rec_strategy,
-                                        throttle_mode=is_throttle_case,
-                                    )
-                                    action = f"Fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
+                                        rec_strategy: str | None = None
+                                        if is_throttle_case:
+                                            try:
+                                                v_row = st_local.get_verdict(net_key, dom, Protocol.TLS)
+                                                if v_row is not None:
+                                                    for act in v_row.recommended_actions:
+                                                        if act.layer == "dpi" and act.action and act.action != existing.strategy_id and act.action != "strategy_family":
+                                                            rec_strategy = act.action
+                                                            break
+                                            except Exception:
+                                                rec_strategy = None
+                                        if not fb_source.fallback_strategies and not has_real_vpn and ordered_tls_ids:
+                                            if fb_source.strategy_id in ordered_tls_ids:
+                                                idx = ordered_tls_ids.index(fb_source.strategy_id)
+                                                rotated = ordered_tls_ids[idx + 1 :] + ordered_tls_ids[:idx]
+                                            else:
+                                                rotated = [sid for sid in ordered_tls_ids if sid != fb_source.strategy_id]
+                                            if rotated:
+                                                fb_source.fallback_strategies = rotated[:3]
+                                        new_dec = promote_fallback_on_failure(
+                                            st_local,
+                                            fb_source,
+                                            vpn_available=effective_vpn_avail,
+                                            recommended_strategy=rec_strategy,
+                                            throttle_mode=is_throttle_case,
+                                        )
+                                        action = f"Fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
                             elif (
                                 existing is not None
                                 and existing.layer == "dns"
@@ -6189,11 +6455,12 @@ class RealtimeConnectionMonitor:
                                         return False
                                     return True
 
+                                is_vpn_first_heal = bool(effective_vpn_avail and can_dns_bypass)
                                 dpi_ip = ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else "")
                                 blocked_dpi_verdicts = (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK, *(tuple() if is_transport_stall else (VerdictClass.DNS_POISON,)))
-                                can_try_dpi = bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))
+                                can_try_dpi = (not is_vpn_first_heal) and bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))
                                 custom_eval = live_winws2_strategy_evaluator if (can_try_dpi and winws_running_pre and _is_admin() and live_winws2_strategy_evaluator is not _ORIG_LIVE_WINWS2_EVAL) else None
-                                pipe_layers = ("dns", "vpn") if (allow_dns_step and not is_transport_stall) else ((("dns", "dpi", "vpn") if allow_dns_step else ("dpi", "vpn")) if can_try_dpi else (("dns", "vpn") if allow_dns_step else ("vpn",)))
+                                pipe_layers = ("vpn",) if is_vpn_first_heal else (("dns", "vpn") if (allow_dns_step and not is_transport_stall) else ((("dns", "dpi", "vpn") if allow_dns_step else ("dpi", "vpn")) if can_try_dpi else (("dns", "vpn") if allow_dns_step else ("vpn",))))
 
                                 pipe_res = await run_strategy_pipeline(
                                     network_key=net_key, domain=dom, ip=dpi_ip, verdicts=report.verdicts, candidates=strategy_pool,

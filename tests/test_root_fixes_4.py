@@ -617,7 +617,7 @@ def test_discord_cluster_no_split_and_game_launcher_dpi_without_vpn(tmp_path: Pa
 
     decs = [
         Decision(network_key="AS1:home:", domain="discord.gg", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
-        Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2"),
+        Decision(network_key="AS1:home:", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_multisplit_pos2", pinned=True),
     ]
     payload = build_singbox_rulesets_payload(decisions=decs, has_usable_vpn=True, routing_mode="vpn_first")
     rs_vpn_doms = set(payload["rs-vpn"][0]["domain_suffix"])
@@ -740,7 +740,7 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
     cfg = generate_singbox_config(decisions=stale_decs, vpn_nodes=vpn_nodes, output_path=tmp_path / "sb.json", smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"])
     assert not any(s.get("tag") == "dns-stormycloud" for s in cfg["dns"]["servers"])
     out_tags = {o["tag"] for o in cfg["outbounds"]}
-    assert "vpn-ai" not in out_tags
+    assert "vpn-ai" in out_tags
     assert "vpn-ai-auto" not in out_tags
     vpn_sel_ob = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
     assert vpn_sel_ob["type"] == "selector"

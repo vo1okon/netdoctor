@@ -160,7 +160,7 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
     sb0 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     assert sb0["dns"]["final"] == "dns-vpn"
     assert not any(s["tag"].startswith("dns-smartdns") for s in sb0["dns"]["servers"])
-    assert any(r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select" for r in sb0["route"]["rules"])
+    assert any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in sb0["route"]["rules"])
 
     # Phase 1 (dpi_only / no_vpn mode): comss_dns fails Proxy Validation, malw_link passes -> dns-smartdns selects malw_link
     st_mode = Storage(db_path)
@@ -213,7 +213,7 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
     sb_vpn = json.loads(sb2_path.read_text(encoding="utf-8"))
     assert sb_vpn["dns"]["final"] == "dns-vpn"
     assert not any(s["tag"].startswith("dns-smartdns") for s in sb_vpn["dns"]["servers"])
-    assert any(r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
+    assert any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
 
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():

@@ -263,6 +263,26 @@ def build_vpn_tab(app: Any) -> None:
         padx=8,
         pady=3,
     ).pack(side="right", padx=(4, 0))
+    app.vpn_ai_auto_btn = app.make_button(
+        row3,
+        "AI: Авто",
+        app.on_reset_ai_vpn_node,
+        "neutral",
+        font=FONT_SMALL_B,
+        padx=9,
+        pady=3,
+        tooltip="Сбросить ручной AI-сервер и вернуть автовыбор лучшей ноды для Gemini / Claude / ChatGPT.",
+    )
+    app.vpn_ai_auto_btn.pack(side="right", padx=(4, 0))
+    app.make_button(
+        row3,
+        "Назначить для AI",
+        app.on_set_ai_vpn_node,
+        "neutral",
+        font=FONT_SMALL_B,
+        padx=9,
+        pady=3,
+    ).pack(side="right", padx=(6, 0))
     app.make_button(
         row3,
         "★ Сделать основным",
@@ -280,7 +300,7 @@ def build_vpn_tab(app: Any) -> None:
         vpn_wrap, ("priority", "tag", "source", "region", "protocol", "transport", "server", "health"), height=12
     )
     for cid, title, width in (
-        ("priority", "Приоритет", 82),
+        ("priority", "Роль / Приоритет", 120),
         ("tag", "Сервер", 170),
         ("source", "Источник", 115),
         ("region", "Регион", 66),
@@ -295,6 +315,7 @@ def build_vpn_tab(app: Any) -> None:
     app.vpn_tree.tag_configure("warn", foreground=WARN_TEXT)
     app.vpn_tree.tag_configure("bad", foreground=ERR_TEXT)
     app.vpn_tree.tag_configure("muted", foreground=MUTED)
+    app.vpn_tree.bind("<Button-3>", app.on_vpn_tree_context_menu)
     app._scrolled(vpn_wrap, app.vpn_tree, horizontal=True)
 
 

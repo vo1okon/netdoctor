@@ -733,6 +733,7 @@ async def run_strategy_pipeline(
     skip_dpi: bool = False,
     fallback_to_degraded: bool = True,
     min_https_bytes: int = 0,
+    require_throughput: bool = False,
 ) -> dict[str, Any]:
     """Unified strategy selection ladder (`direct -> dns -> dpi -> vpn`) parameterized by `budget`."""
     raw_b = str(budget or "interactive").strip().lower()
@@ -836,7 +837,7 @@ async def run_strategy_pipeline(
     async def _try_dpi() -> tuple[Decision | None, bool]:
         if "dpi" not in allowed or is_geo_or_ai:
             return None, False
-        is_throttle = bool(eff_verdicts is not None and VerdictClass.THROTTLE in eff_verdicts)
+        is_throttle = bool(require_throughput or (eff_verdicts is not None and VerdictClass.THROTTLE in eff_verdicts))
         pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
         if is_throttle:
             _throttle_strong = (

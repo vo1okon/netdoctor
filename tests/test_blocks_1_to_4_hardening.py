@@ -266,7 +266,7 @@ def test_block2_multi_sub_gui_statuses_and_decoded_errors(tmp_path: Path, monkey
         by_name = {str(r[1]).lstrip("▶ ").strip(): r for r in rows}
         assert by_name["DE-Live"][2] == "Alpha"
         assert by_name["FI-Unprobed"][2] == "Alpha"
-        assert "Не проверен" in by_name["FI-Unprobed"][7]
+        assert "AI не проверен" in by_name["FI-Unprobed"][7]
         assert by_name["PL-RU"][2] == "Beta"
         assert "RU" in by_name["PL-RU"][3]
         assert "RU-выход" in by_name["PL-RU"][7]

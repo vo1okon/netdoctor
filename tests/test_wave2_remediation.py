@@ -93,7 +93,8 @@ def test_part_a1_x509_hard_rejected_from_singbox_and_sub_auto_update(
             hard_blocked_tags=hard_blocked,
         )
         sel = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
-        assert not any(o["tag"] in ("vpn-ai", "vpn-ai-auto") for o in cfg["outbounds"])
+        assert any(o["tag"] == "vpn-ai" for o in cfg["outbounds"])
+        assert not any(o["tag"] == "vpn-ai-auto" for o in cfg["outbounds"])
         assert "api-mcp-pol.kaneki.cfd" not in sel["outbounds"]
         assert "good-nl" in sel["outbounds"]
 

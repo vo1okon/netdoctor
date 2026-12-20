@@ -106,10 +106,9 @@ def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(t
     rules = cfg["route"]["rules"]
     out_tags = {o["tag"] for o in cfg["outbounds"]}
     assert "tg-ws-out" not in out_tags
-    assert "vpn-ai" not in out_tags
+    assert "vpn-ai" in out_tags
     assert "vpn-ai-auto" not in out_tags
     assert "ut-default-ru" not in out_tags
-    assert not any(r.get("outbound") == "vpn-ai" for r in rules)
     proc_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "direct" and "process_name" in r)
     vpn_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select" and "domain_suffix" in r)
     byedpi_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "byedpi-out")
@@ -762,7 +761,7 @@ def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -
     st2 = Storage(db_file)
     try:
         assert st2.get_schema_version() == CURRENT_DB_VERSION == 14
-        assert st2.get_setting("preferred_ai_node", "") == ""
+        assert st2.get_setting("preferred_ai_node", "") == "CH-1"
         decs = st2.get_decisions(nk)
         assert len(decs) == 1 and decs[0].strategy_id == "vpn-select"
         # Direct legacy row inserted post-open still normalizes on read
@@ -817,7 +816,7 @@ def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -
         ruleset_dir=tmp_path / "rules",
     )
     raw_json = sb_path.read_text(encoding="utf-8")
-    for banned in ("vpn-ai", "vpn-ai-auto", "rs-vpn-ai", "vpn-ai-probe-in", "2082", "ut-default-ru"):
+    for banned in ("vpn-ai-auto", "rs-vpn-ai", "vpn-ai-probe-in", "2082", "ut-default-ru"):
         assert banned not in raw_json
 
     out_by_tag = {o["tag"]: o for o in cfg["outbounds"]}

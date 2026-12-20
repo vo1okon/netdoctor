@@ -70,12 +70,17 @@ from netdoctor.core.bundles import (
 )
 from netdoctor.core.calibration import calibrate_network
 from netdoctor.core.services import (
+    get_ai_cluster_domains,
+    get_atomic_cluster_domains,
     get_auto_tune_seed_domains,
+    get_cdn_domain_expansions,
     get_companion_domains,
     get_geo_seed_domains,
     get_geo_sensitive_domains,
     get_quic_reject_domains,
     get_service_presets,
+    get_stream_probe_spec,
+    is_stream_domain,
 )
 from netdoctor.self_exclusion import (
     extract_vpn_node_targets,
@@ -101,6 +106,7 @@ from netdoctor.orchestrators import (
     _node_has_healthy_connections,
     _parse_clash_conn_age_sec,
     build_unlocker_protection_context,
+    is_clean_egress_verified,
     is_dns_infra_domain,
     is_filtered_dns_server,
     is_geoblock_or_ai_domain,
@@ -108,6 +114,7 @@ from netdoctor.orchestrators import (
     parse_windows_hosts_file,
     scan_singbox_log_for_bridge_timeouts,
     scan_singbox_log_for_x509,
+    select_best_ai_node,
 )
 from netdoctor.presets import (
     DEFAULT_EXTERNAL_ZAPRET_DIRS,
@@ -126,8 +133,10 @@ from netdoctor.probes import (
     detect_bypass_active,
     detect_external_bypass_active,
     detect_network_fingerprint,
+    discover_stream_shard,
     infer_service_group,
     probe_domain_connectivity,
+    probe_stream_shard,
     run_domain_probes,
     run_fast_triage_probes,
 )
@@ -711,6 +720,47 @@ def merge_domain_and_live_rows(
     return merged
 
 
+def _recover_xray_bridge_ports_from_disk(configs_dir: Path) -> dict[str, int]:
+    """Recover live `{node_tag: local_socks_port}` map from sing-box.json intersected with xray.json."""
+    sb_path = configs_dir / "sing-box.json"
+    xr_path = configs_dir / "xray.json"
+    if not sb_path.is_file():
+        return {}
+    try:
+        sb = json.loads(sb_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    xray_ports: set[int] | None = None
+    if xr_path.is_file():
+        try:
+            xr = json.loads(xr_path.read_text(encoding="utf-8-sig"))
+            xray_ports = {
+                int(ib["port"])
+                for ib in (xr.get("inbounds") or [])
+                if isinstance(ib, dict)
+                and str(ib.get("protocol") or "").lower() == "socks"
+                and isinstance(ib.get("port"), int)
+            }
+        except (OSError, ValueError, TypeError):
+            xray_ports = None
+    recovered: dict[str, int] = {}
+    for ob in sb.get("outbounds") or []:
+        if not isinstance(ob, dict):
+            continue
+        if str(ob.get("type") or "").lower() != "socks":
+            continue
+        if str(ob.get("server") or "").strip() != "127.0.0.1":
+            continue
+        port = ob.get("server_port")
+        tag = str(ob.get("tag") or "").strip()
+        if not tag or not isinstance(port, int):
+            continue
+        if xray_ports is not None and port not in xray_ports:
+            continue
+        recovered[tag] = port
+    return recovered
+
+
 class NetdoctorEngine:
     """Thread-safe core engine bridging netdoctor diagnostics, storage, configs, VPNs, and supervised processes."""
 
@@ -764,6 +814,11 @@ class NetdoctorEngine:
             if isinstance(raw_xray_map, dict)
             else {}
         )
+        if not self._running_xray_bridge_ports and (
+            (persisted_procs.get("xray") or {}).get("running")
+            or (persisted_procs.get("sing-box") or {}).get("running")
+        ):
+            self._running_xray_bridge_ports = _recover_xray_bridge_ports_from_disk(self.configs_dir)
         self._xray_bridge_ports: dict[str, int] = dict(self._running_xray_bridge_ports)
         self._tg_port_warning: str = ""
         self._shutting_down: bool = False
@@ -978,13 +1033,24 @@ class NetdoctorEngine:
                 layers[dom] = layer
         return layers
 
-    def _query_domain_rows(self, storage: Storage, net_key: str) -> list[dict[str, Any]]:
+    def _query_domain_rows(
+        self,
+        storage: Storage,
+        net_key: str,
+        *,
+        routing_mode: str | None = None,
+        bundle_dpi_domains: set[str] | None = None,
+        bundle_direct_domains: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         self._seed_default_strategies(storage)
         rows = storage.query_domain_decision_rows(net_key)
 
         dns_map = {s["id"]: s for s in self.orchestrator.dns.get_all_dns_servers(storage)}
         domain_layers = self._build_domain_layers_map(rows)
         test_stats = storage.get_domain_test_stats(net_key, window=10, domain_layers=domain_layers)
+        is_vpn_first = routing_mode == "vpn_first"
+        b_dpi = bundle_dpi_domains or set()
+        b_dir = bundle_direct_domains or set()
 
         result: list[dict[str, Any]] = []
         for r in rows:
@@ -1014,6 +1080,18 @@ class NetdoctorEngine:
                     )
                     tier = 1
             dom_low = str(r["domain"]).lower()
+            row_layer = str(r["layer"])
+            row_pinned = bool(r["pinned"])
+            eff_layer = row_layer
+            if (
+                is_vpn_first
+                and str(r["protocol"]).lower() != "quic"
+                and row_layer in ("dpi", "direct")
+                and not row_pinned
+                and dom_low not in b_dpi
+                and dom_low not in b_dir
+            ):
+                eff_layer = "vpn"
             ts = test_stats.get(dom_low)
             result.append(
                 {
@@ -1021,7 +1099,8 @@ class NetdoctorEngine:
                     "domain": str(r["domain"]),
                     "probe_host": str(r["probe_host"] or ""),
                     "protocol": str(r["protocol"]),
-                    "layer": str(r["layer"]),
+                    "layer": row_layer,
+                    "effective_layer": eff_layer,
                     "strategy_id": sid,
                     "fallback_strategies": list(_safe_json_loads(r["fallback_json"], list)),
                     "ttfb_ms": r["ttfb_ms"],
@@ -1030,7 +1109,7 @@ class NetdoctorEngine:
                     "status": str(r["status"]),
                     "updated_at": str(r["updated_at"]),
                     "ttl_sec": int(r["ttl_sec"]),
-                    "pinned": bool(r["pinned"]),
+                    "pinned": row_pinned,
                     "verdicts": list(_safe_json_loads(r["verdicts_json"], list)),
                     "confidence": float(r["confidence"]) if r["confidence"] is not None else 0.0,
                     "probes": dict(_safe_json_loads(r["probes_json"], dict)),
@@ -1072,10 +1151,30 @@ class NetdoctorEngine:
                 self._seed_default_strategies(storage)
             net_key, net_asn, net_kind, net_isp = self._resolve_network_info(storage)
             decisions = storage.get_decisions(net_key, active_only=True)
-            domain_rows = self._query_domain_rows(storage, net_key)
             vpn_nodes = storage.get_all_subscription_nodes()
             vpn_health_map = storage.get_vpn_node_health_map()
             vpn_policy = storage.get_vpn_selection_policy()
+            stack_mode = storage.get_setting("stack_mode", "hybrid").strip() or "hybrid"
+            if stack_mode not in ("hybrid", "dpi_only"):
+                stack_mode = "hybrid"
+            has_real_vpn_snap = stack_mode != "dpi_only" and has_usable_vpn_nodes(vpn_nodes)
+            routing_mode_snap = "vpn_first" if has_real_vpn_snap else "no_vpn"
+            compiled_snap_bundles = self._compile_dynamic_routing_rules(storage, net_key)
+            domain_rows = self._query_domain_rows(
+                storage,
+                net_key,
+                routing_mode=routing_mode_snap,
+                bundle_dpi_domains={
+                    str(d).strip().lower()
+                    for d in (compiled_snap_bundles.get("dpi_auth_domains") or ())
+                    if str(d).strip()
+                },
+                bundle_direct_domains={
+                    str(d).strip().lower()
+                    for d in (compiled_snap_bundles.get("direct_domains") or ())
+                    if str(d).strip()
+                },
+            )
             vpn_sub_auto_update = storage.get_vpn_sub_auto_update_settings()
             subs_meta = [
                 {
@@ -1153,6 +1252,7 @@ class NetdoctorEngine:
             health_map=vpn_health_map,
             policy=vpn_policy,
             active_node_tag=(orchestrators.get("vpn") or {}).get("best_node"),
+            active_ai_node_tag=(orchestrators.get("vpn") or {}).get("ai_node"),
         )
         dns_alert: str | None = None
         sb_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=60)
@@ -1375,12 +1475,15 @@ class NetdoctorEngine:
         health_map: dict[str, dict[str, Any]] | None = None,
         policy: dict[str, Any] | None = None,
         active_node_tag: str | None = None,
+        active_ai_node_tag: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
             cache = dict(self._cached_vpn_nodes)
         hmap = health_map or {}
         pref_node = str((policy or {}).get("priority_node") or "").strip()
+        ai_pref = str((policy or {}).get("ai_node") or "").strip()
         active_clean = str(active_node_tag or "").strip()
+        ai_clean = str(active_ai_node_tag or "").strip()
         merged: list[dict[str, Any]] = []
         for n in nodes:
             tag = str(n.get("tag") or "").strip()
@@ -1395,6 +1498,8 @@ class NetdoctorEngine:
             item["enabled"] = bool(item.get("enabled", True))
             item["is_priority"] = bool((pref_node and tag == pref_node) or prio < 100)
             item["is_active"] = bool(active_clean and tag == active_clean)
+            item["is_ai_active"] = bool(ai_clean and tag == ai_clean)
+            item["is_ai_manual"] = bool(ai_pref and tag == ai_pref)
             h = hmap.get(tag)
             if h:
                 item["cb_state"] = h.get("cb_state", "closed")
@@ -1405,6 +1510,12 @@ class NetdoctorEngine:
                 item["effective_geo"] = str(h.get("effective_geo") or h.get("egress_country") or "")
                 item["geo_ru_tainted"] = is_geo_ru_tainted(h)
                 item["geo_checked_at"] = str(h.get("geo_checked_at") or "")
+                tcaps = dict(h.get("target_caps") or {}) if isinstance(h.get("target_caps"), dict) else {}
+                item["target_caps"] = tcaps
+                if "clean_egress" in tcaps:
+                    item["clean_egress"] = tcaps.get("clean_egress")
+                if tcaps.get("clean_egress_reason"):
+                    item["clean_egress_reason"] = str(tcaps.get("clean_egress_reason") or "")
                 if h.get("ewma_rtt_ms") is not None and "ping_ms" not in item:
                     item["ping_ms"] = h.get("ewma_rtt_ms")
             cached = cache.get(tag)
@@ -1428,6 +1539,14 @@ class NetdoctorEngine:
                     item["geo_ru_tainted"] = bool(cached["geo_ru_tainted"])
                 if "geo_checked_at" in cached:
                     item["geo_checked_at"] = str(cached.get("geo_checked_at") or "")
+                if isinstance(cached.get("target_caps"), dict):
+                    merged_tcaps = dict(item.get("target_caps") or {})
+                    merged_tcaps.update(cached["target_caps"])
+                    item["target_caps"] = merged_tcaps
+                if "clean_egress" in cached:
+                    item["clean_egress"] = cached["clean_egress"]
+                if cached.get("clean_egress_reason"):
+                    item["clean_egress_reason"] = str(cached.get("clean_egress_reason") or "")
             merged.append(item)
         return merged
 
@@ -1591,6 +1710,15 @@ class NetdoctorEngine:
             storage = Storage(self.db_path)
             try:
                 nodes = storage.get_all_subscription_nodes()
+                recheck_tags = [
+                    str(n.get("tag") or "").strip()
+                    for n in nodes
+                    if n.get("enabled", True)
+                    and not is_placeholder_node(n)
+                    and str(n.get("tag") or "").strip()
+                ]
+                if recheck_tags:
+                    storage.reset_protocol_block_health_to_half_open(recheck_tags)
                 prev_geo_tainted = {
                     tag: is_geo_ru_tainted(rec)
                     for tag, rec in storage.get_vpn_node_health_map().items()
@@ -1620,6 +1748,9 @@ class NetdoctorEngine:
                     "tg_proxy_alive": health.get("tg_proxy_alive"),
                 }
             self._maybe_trigger_sub_refresh_from_probes(nodes, probed)
+            if sb_running:
+                # Never mutate live `vpn-select` from probe_all_vpn_nodes (only refresh auto `vpn-ai`).
+                self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
             if geo_changed:
                 if sb_running and self._active_working_connections(service="sing-box"):
                     with self._lock:
@@ -2262,16 +2393,19 @@ class NetdoctorEngine:
         running_exes: set[str] = set()
         running_names: set[str] = set()
         try:
-            for proc in psutil.process_iter(["name", "exe"]):
+            for proc in psutil.process_iter(["pid", "name"]):
                 try:
                     info = proc.info or {}
                     p_name = str(info.get("name") or "").strip()
-                    p_exe = str(info.get("exe") or "").strip()
+                    try:
+                        p_exe = str(proc.exe() or "").strip()
+                    except (psutil.Error, OSError):
+                        p_exe = ""
                     if p_exe:
                         running_exes.add(normalize_exe_path(p_exe))
                     if p_name:
                         running_names.add(p_name.lower())
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                except (psutil.Error, OSError):
                     continue
         except Exception:
             pass
@@ -3292,6 +3426,66 @@ class NetdoctorEngine:
             storage.close()
         return [s.model_dump(mode="json") for s in strategies]
 
+    def _sync_atomic_cluster_decisions(
+        self,
+        storage: Storage,
+        net_key: str,
+        dom: str,
+        layer: str,
+        strategy_id: str | None,
+        pinned: bool,
+        *,
+        fallback_strategies: list[str] | None = None,
+        stream_probe_host: str | None = None,
+    ) -> list[str]:
+        """Keep all active/primary/stream members of an `atomic_cluster` on the same layer & strategy."""
+        cluster_doms = get_atomic_cluster_domains(dom)
+        if not cluster_doms:
+            return []
+        dom_low = (dom or "").strip().lower()
+        cluster_set = {d.strip().lower() for d in cluster_doms if d.strip()}
+        existing_tls = {
+            (d.domain or "").strip().lower(): d
+            for d in storage.get_decisions(net_key, active_only=True)
+            if d.protocol == Protocol.TLS and d.domain
+        }
+        sp = get_stream_probe_spec(dom_low)
+        must_include: set[str] = set()
+        if sp:
+            must_include.update(d.strip().lower() for d in sp.get("primary_domains") or ())
+            must_include.update(d.strip().lower() for d in sp.get("domains") or ())
+        targets = sorted(
+            d for d in (set(existing_tls) & cluster_set) | must_include
+            if d and d != dom_low
+        )
+        fb_list = list(fallback_strategies or []) if layer == "dpi" else []
+        synced: list[str] = []
+        for peer_dom in targets:
+            prev_peer = existing_tls.get(peer_dom)
+            eff_ph = prev_peer.probe_host if prev_peer is not None else None
+            if stream_probe_host and is_stream_domain(peer_dom):
+                eff_ph = stream_probe_host
+            storage.save_decision(
+                Decision(
+                    network_key=net_key,
+                    domain=peer_dom,
+                    probe_host=eff_ph,
+                    protocol=Protocol.TLS,
+                    layer=layer,
+                    strategy_id=strategy_id,
+                    fallback_strategies=fb_list if fb_list else (list(prev_peer.fallback_strategies) if (prev_peer and layer == "dpi") else []),
+                    ttfb_ms=(prev_peer.ttfb_ms if prev_peer and prev_peer.layer == layer else None),
+                    throughput_kbps=(prev_peer.throughput_kbps if prev_peer and prev_peer.layer == layer else None),
+                    consecutive_fails=0,
+                    status="active",
+                    updated_at=_now_iso(),
+                    ttl_sec=int(prev_peer.ttl_sec) if prev_peer else 21600,
+                    pinned=bool(pinned),
+                )
+            )
+            synced.append(peer_dom)
+        return synced
+
     def pin_domain_strategy(
         self,
         domain: str,
@@ -3329,6 +3523,16 @@ class NetdoctorEngine:
                 pinned=bool(pinned),
             )
             storage.save_decision(decision)
+            if proto == Protocol.TLS:
+                self._sync_atomic_cluster_decisions(
+                    storage,
+                    net_key,
+                    clean_domain,
+                    clean_layer,
+                    clean_strategy_id,
+                    bool(pinned),
+                    fallback_strategies=decision.fallback_strategies,
+                )
         finally:
             storage.close()
 
@@ -4027,12 +4231,46 @@ class NetdoctorEngine:
             storage.close()
 
         eff_probe_host: str | None = probe_host if probe_host != dom else None
+        stream_spec = get_stream_probe_spec(dom)
+        dom_is_stream = bool(stream_spec and is_stream_domain(dom))
+        if dom_is_stream and probe_fn is None and probe_host == dom:
+            discovered_direct = _run_coro_sync(
+                discover_stream_shard(
+                    str(stream_spec["discovery_url"]),
+                    str(stream_spec["shard_regex"]),
+                    proxy_url=None,
+                    timeout=min(timeout, 4.0),
+                )
+            )
+            if discovered_direct and discovered_direct != dom:
+                probe_host = discovered_direct
+                eff_probe_host = discovered_direct
 
         def _test(proxy_url: str | None = None) -> dict[str, Any]:
             target_dom = dom if probe_fn is not None else probe_host
             if probe_fn is not None:
                 res = probe_fn(dom, proxy_url=proxy_url, timeout=timeout)
                 return dict(_run_coro_sync(res)) if inspect.isawaitable(res) else dict(res)
+            if dom_is_stream:
+                if target_dom == dom:
+                    return {
+                        "ok": False,
+                        "status_code": None,
+                        "latency_ms": None,
+                        "stage": "stream_shard_required",
+                        "error": "stream_shard_required",
+                    }
+                return dict(
+                    _run_coro_sync(
+                        probe_stream_shard(
+                            target_dom,
+                            stream_domain=dom,
+                            probe_path=str(stream_spec["probe_path"]),
+                            proxy_url=proxy_url,
+                            timeout=timeout,
+                        )
+                    )
+                )
             return dict(_run_coro_sync(probe_domain_connectivity(target_dom, proxy_url=proxy_url, timeout=timeout)))
 
         temp_dirty = False
@@ -4072,6 +4310,8 @@ class NetdoctorEngine:
                     "error": res_d.get("error", ""),
                     "geo_block": res_d.get("stage") == "geo_block" or res_d.get("http_status") in (403, 451),
                 }
+            if dom_is_stream and probe_host == dom:
+                return {"ok": False, "latency_ms": None, "error": "stream_shard_required", "geo_block": False}
             probes = _run_coro_sync(run_fast_triage_probes(dom, timeout=timeout, **({"probe_host": probe_host} if probe_host != dom else {})))
             if probes.dns.system != "ok" and probes.dns.doh != "ok" and probe_host == dom:
                 return {"ok": False, "skipped": "unresolvable_dns", "error": "unresolvable_dns"}
@@ -4114,7 +4354,30 @@ class NetdoctorEngine:
                 Decision(network_key=net_key, domain=dom, probe_host=eff_probe_host, protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select"),
                 reload_winws=False, reload_sb=True,
             )
-            return _test(proxy_url=f"http://127.0.0.1:{self._mixed_port}" if (sb_running or probe_fn is not None) else None)
+            p_url = f"http://127.0.0.1:{self._mixed_port}" if (sb_running or probe_fn is not None) else None
+            if dom_is_stream and probe_fn is None:
+                # Discover a fresh shard via the VPN proxy so a cached RU GGC shard does not cause false timeout.
+                vpn_shard = _run_coro_sync(
+                    discover_stream_shard(
+                        str(stream_spec["discovery_url"]),
+                        str(stream_spec["shard_regex"]),
+                        proxy_url=p_url,
+                        timeout=min(timeout, 4.5),
+                    )
+                )
+                if vpn_shard and vpn_shard != dom:
+                    return dict(
+                        _run_coro_sync(
+                            probe_stream_shard(
+                                vpn_shard,
+                                stream_domain=dom,
+                                probe_path=str(stream_spec["probe_path"]),
+                                proxy_url=p_url,
+                                timeout=timeout,
+                            )
+                        )
+                    )
+            return _test(proxy_url=p_url)
 
         eff_vpn_avail = foreign_vpn_ok if is_geoblock_or_ai_domain(dom) else has_real_vpn
         winner: Decision | None = None
@@ -4143,6 +4406,7 @@ class NetdoctorEngine:
                     dpi_probe_fn=(lambda _strat: _test(proxy_url=None)) if probe_fn is not None else None,
                     vpn_probe_fn=_vpn_verify if eff_vpn_avail else None,
                     fallback_to_degraded=False,
+                    require_throughput=bool(dom_is_stream and stream_spec and stream_spec.get("require_throughput", True)),
                 )
             )
             winner = pipe_res.get("decision")
@@ -4158,6 +4422,73 @@ class NetdoctorEngine:
                     pass
 
         tried = list(pipe_res.get("tried") or [])
+        stream_verified_shard: str | None = eff_probe_host if dom_is_stream else None
+        if winner is not None and winner.layer == "dpi" and stream_spec and probe_fn is None:
+            stream_dom_list = tuple(stream_spec.get("domains") or ())
+            dpi_strat_id = winner.strategy_id
+            for s_dom in (dom, *stream_dom_list):
+                if s_dom:
+                    self.apply_dpi_route_hot_reload(s_dom, dpi_strat_id, layer="dpi", save=False)
+            cand_shard = (
+                probe_host
+                if (dom_is_stream and probe_host != dom)
+                else _run_coro_sync(
+                    discover_stream_shard(
+                        str(stream_spec["discovery_url"]),
+                        str(stream_spec["shard_regex"]),
+                        proxy_url=None,
+                        timeout=min(timeout, 4.0),
+                    )
+                )
+            )
+            s_root = stream_dom_list[0] if stream_dom_list else dom
+            s_check = _run_coro_sync(
+                probe_stream_shard(
+                    cand_shard or "",
+                    stream_domain=s_root,
+                    probe_path=str(stream_spec["probe_path"]),
+                    proxy_url=None,
+                    timeout=min(timeout, 4.5),
+                )
+            )
+            if s_check.get("ok"):
+                stream_verified_shard = str(s_check.get("host") or cand_shard or "").strip().lower() or None
+            else:
+                tried.append(
+                    {
+                        "layer": "dpi",
+                        "strategy_id": dpi_strat_id,
+                        "ok": False,
+                        "latency_ms": s_check.get("latency_ms"),
+                        "error": f"stream_shard_dpi_failed:{s_check.get('error') or s_check.get('stage') or 'failed'}",
+                    }
+                )
+                winner = None
+                allow_vpn = layers is None or "vpn" in {str(l).strip().lower() for l in layers}
+                if eff_vpn_avail and allow_vpn:
+                    v_res = _vpn_verify()
+                    v_ok = bool(v_res.get("ok"))
+                    tried.append(
+                        {
+                            "layer": "vpn",
+                            "strategy_id": "vpn-select",
+                            "ok": v_ok,
+                            "latency_ms": v_res.get("latency_ms"),
+                            "error": str(v_res.get("error") or ""),
+                        }
+                    )
+                    if v_ok:
+                        stream_verified_shard = str(v_res.get("host") or "").strip().lower() or stream_verified_shard
+                        winner = Decision(
+                            network_key=net_key,
+                            domain=dom,
+                            probe_host=eff_probe_host,
+                            protocol=Protocol.TLS,
+                            layer="vpn",
+                            strategy_id="vpn-select",
+                            ttfb_ms=v_res.get("latency_ms"),
+                        )
+
         if pipe_res.get("skipped") == "unresolvable_dns":
             return {
                 "ok": False,
@@ -4172,6 +4503,11 @@ class NetdoctorEngine:
         winner_ms = winner.ttfb_ms if winner is not None else None
         hot_reloaded = False
         if winner is not None and pipe_res.get("skipped") != "pinned":
+            pin_winner = bool(
+                (existing is not None and getattr(existing, "pinned", False))
+                or (budget == "interactive" and winner.layer in ("dpi", "direct"))
+            )
+            winner = winner.model_copy(update={"pinned": pin_winner})
             quic_set = set(get_quic_reject_domains()) | set(QUIC_HOSTLIST_DOMAINS)
             quic_seeded = False
             if winner.layer == "dpi" and (dom in quic_set or norm_dom in quic_set):
@@ -4194,6 +4530,22 @@ class NetdoctorEngine:
                 finally:
                     st_q.close()
 
+            st_cl = Storage(self.db_path)
+            try:
+                st_cl.save_decision(winner)
+                self._sync_atomic_cluster_decisions(
+                    st_cl,
+                    net_key,
+                    dom,
+                    winner.layer,
+                    winner.strategy_id,
+                    pin_winner,
+                    fallback_strategies=winner.fallback_strategies,
+                    stream_probe_host=stream_verified_shard,
+                )
+            finally:
+                st_cl.close()
+
             if winner.layer == "dpi":
                 hr = self.apply_dpi_route_hot_reload(
                     dom,
@@ -4201,19 +4553,18 @@ class NetdoctorEngine:
                     layer="dpi",
                     fallback_strategies=winner.fallback_strategies,
                     probe_host=winner.probe_host,
+                    pinned=pin_winner,
                 )
                 hot_reloaded = bool(hr.get("hot_reloaded"))
-                if quic_seeded:
-                    self.trigger_apply_configs()
-                    _sync_sb()
+                self.trigger_apply_configs()
+                _sync_sb()
             elif winner.layer == "direct":
-                self.apply_dpi_route_hot_reload(dom, None, layer="direct", probe_host=winner.probe_host)
-                if existing is not None and existing.layer in ("dns", "vpn"):
-                    self.trigger_apply_configs()
-                    _sync_sb()
+                self.apply_dpi_route_hot_reload(dom, None, layer="direct", probe_host=winner.probe_host, pinned=pin_winner)
+                self.trigger_apply_configs()
+                _sync_sb()
             else:
-                if winner.layer == "dns":
-                    self.apply_dpi_route_hot_reload(dom, None, layer="dns", probe_host=winner.probe_host)
+                if winner.layer in ("dns", "vpn"):
+                    self.apply_dpi_route_hot_reload(dom, None, layer=winner.layer, probe_host=winner.probe_host, pinned=pin_winner)
                 _save_and_apply(winner, reload_winws=False, reload_sb=True)
 
         failure_reason = ""
@@ -4272,6 +4623,7 @@ class NetdoctorEngine:
         fallback_strategies: list[str] | None = None,
         probe_host: str | None = None,
         save: bool = True,
+        pinned: bool | None = None,
     ) -> dict[str, Any]:
         """Persist DPI/direct/dns/vpn domain route and atomically hot-reload dpi_routes.tsv/.ver with ZERO winws2 restart."""
         dom_clean = (domain or "").strip().lower()
@@ -4287,6 +4639,8 @@ class NetdoctorEngine:
             self._seed_default_strategies(st)
             strategies = {s.id: s for s in st.get_strategies()}
             if save:
+                prev_row = st.get_decision_row(eff_nk, dom_clean, Protocol.TLS.value)
+                eff_pinned = bool(pinned) if pinned is not None else bool(prev_row.get("pinned", False) if prev_row else False)
                 dec = Decision(
                     network_key=eff_nk,
                     domain=dom_clean,
@@ -4297,6 +4651,7 @@ class NetdoctorEngine:
                     fallback_strategies=list(fallback_strategies or []),
                     status="active",
                     consecutive_fails=0,
+                    pinned=eff_pinned,
                 )
                 st.save_decision(dec)
 
@@ -4313,15 +4668,27 @@ class NetdoctorEngine:
             self._dpi_palette_index = palette
 
             active_decs = st.get_decisions(eff_nk, active_only=True)
+            cdn_expansions = get_cdn_domain_expansions()
+            dpi_explicit_low = {
+                (d.domain or "").strip().lower()
+                for d in active_decs
+                if d.layer == "dpi" and d.protocol != Protocol.QUIC and d.domain
+            }
+            if layer == "dpi":
+                dpi_explicit_low.add(dom_clean)
+                dpi_explicit_low.update(get_companion_domains(dom_clean))
             vpn_cluster_doms: set[str] = set()
             for d in active_decs:
                 d_dom = (d.domain or "").strip().lower()
                 if d.layer == "vpn" and d.protocol != Protocol.QUIC and d_dom:
                     vpn_cluster_doms.add(d_dom)
-                    vpn_cluster_doms.update(get_companion_domains(d_dom))
+                    # Only expand forward from primary cluster domains; never backwards from companions (e.g. lh3.googleusercontent.com -> youtube.com).
+                    vpn_cluster_doms.update(cdn_expansions.get(d_dom, ()))
             if layer == "vpn":
-                vpn_cluster_doms.add(dom_clean)
-                vpn_cluster_doms.update(get_companion_domains(dom_clean))
+                atomic_vpn = {dom_clean, *get_atomic_cluster_domains(dom_clean)}
+                vpn_cluster_doms.update(atomic_vpn)
+                vpn_cluster_doms.update(cdn_expansions.get(dom_clean, ()))
+                dpi_explicit_low -= atomic_vpn
 
             def _is_vpn_or_incompat(dom_chk: str) -> bool:
                 return dom_chk in vpn_cluster_doms
@@ -4332,7 +4699,7 @@ class NetdoctorEngine:
                 for b_dom in (compiled_dyn.get("dpi_auth_domains") or ())
                 if str(b_dom or "").strip()
             }
-            vpn_cluster_doms -= bundle_dpi_low
+            vpn_cluster_doms -= (bundle_dpi_low | dpi_explicit_low)
             with self._lock:
                 prev_routes = dict(self._dpi_routes_cache)
                 routes: dict[str, int] = {
@@ -5311,12 +5678,13 @@ class NetdoctorEngine:
                 xray_alloc = self._xray_port_allocator(
                     exclude={self._mixed_port, self._vpn_probe_port, self._byedpi_port}
                 )
-                xray_tmp = self.configs_dir / f".xray.{os.getpid()}.json.tmp"
+                xray_tmp = self.configs_dir / f".xray.{os.getpid()}.tmp.json"
+                xray_dns = str(active_dns.get("ip") or "1.1.1.1")
                 _xcfg, candidate_ports = generate_xray_bridge_config(
                     vpn_nodes,
                     output_path=xray_tmp,
                     base_port=self._xray_base_port,
-                    dns_server=str(active_dns.get("ip") or "1.1.1.1"),
+                    dns_server=xray_dns,
                     enable_byedpi=byedpi_fallback,
                     port_allocator=xray_alloc,
                 )
@@ -5342,6 +5710,59 @@ class NetdoctorEngine:
                             xray_valid, xray_err = True, ""
                         else:
                             xray_valid, xray_err = validate_xray_config(self.bin_dir, xray_tmp)
+                            if not xray_valid:
+                                bridge_idxs = [i for i, n in enumerate(vpn_nodes) if needs_xray_bridge(n)]
+                                if len(bridge_idxs) > 1:
+                                    logger.warning("Xray config validation failed, isolating invalid node(s): %s", xray_err)
+                                    bad_idxs: set[int] = set()
+
+                                    def _test_bridge_subset(idxs: list[int]) -> tuple[bool, str, dict[str, int]]:
+                                        keep = set(idxs)
+                                        subset = [
+                                            n
+                                            for i, n in enumerate(vpn_nodes)
+                                            if i in keep or not needs_xray_bridge(n)
+                                        ]
+                                        _, sub_ports = generate_xray_bridge_config(
+                                            subset,
+                                            output_path=xray_tmp,
+                                            base_port=self._xray_base_port,
+                                            dns_server=xray_dns,
+                                            enable_byedpi=byedpi_fallback,
+                                            port_allocator=xray_alloc,
+                                        )
+                                        if not sub_ports:
+                                            return True, "", {}
+                                        ok_s, err_s = validate_xray_config(self.bin_dir, xray_tmp)
+                                        return ok_s, err_s, sub_ports
+
+                                    def _isolate_bad(idxs: list[int]) -> None:
+                                        if not idxs:
+                                            return
+                                        ok_s, err_s, _ = _test_bridge_subset(idxs)
+                                        if ok_s:
+                                            return
+                                        if len(idxs) == 1:
+                                            bad_i = idxs[0]
+                                            bad_idxs.add(bad_i)
+                                            bad_tag = str(vpn_nodes[bad_i].tag or vpn_nodes[bad_i].server or bad_i)
+                                            logger.warning("Excluding invalid Xray bridge node %r: %s", bad_tag, err_s)
+                                            return
+                                        mid = len(idxs) // 2
+                                        _isolate_bad(idxs[:mid])
+                                        _isolate_bad(idxs[mid:])
+
+                                    _isolate_bad(bridge_idxs)
+                                    good_idxs = [i for i in bridge_idxs if i not in bad_idxs]
+                                    if good_idxs:
+                                        ok_g, err_g, good_ports = _test_bridge_subset(good_idxs)
+                                        if ok_g and good_ports:
+                                            xray_valid, xray_err = True, ""
+                                            candidate_ports = good_ports
+                                            xray_hash = hashlib.sha256(xray_tmp.read_bytes()).hexdigest()
+                                            xray_sig = (xray_hash, xray_mtime)
+                                        else:
+                                            xray_err = err_g or xray_err
                             self._last_xray_check = xray_sig if xray_valid else None
                         if xray_valid:
                             os.replace(xray_tmp, xray_file)
@@ -5354,6 +5775,7 @@ class NetdoctorEngine:
                                     st_xray_heal.close()
                                 self._last_xray_config_hash = xray_hash
                         else:
+                            logger.warning("Xray config validation failed: %s", xray_err)
                             xray_tmp.unlink(missing_ok=True)
                             if not sb_running_now:
                                 xray_file.unlink(missing_ok=True)
@@ -5628,6 +6050,20 @@ class NetdoctorEngine:
                 tun_stack=tun_stack,
                 vpn_selection_mode=vpn_policy["mode"],
                 preferred_vpn_node=vpn_policy["priority_node"] or None,
+                preferred_ai_node=str(vpn_policy.get("ai_node") or "").strip() or None,
+                clean_egress_tags={
+                    tag
+                    for tag, rec in health_map.items()
+                    if str(rec.get("effective_geo") or rec.get("egress_country") or "").upper() not in ("", "RU")
+                    and str(rec.get("cb_state") or "") == "closed"
+                    and is_clean_egress_verified(rec)
+                },
+                dirty_egress_tags={
+                    tag
+                    for tag, rec in health_map.items()
+                    if is_geo_ru_tainted(rec)
+                    or (rec.get("target_caps") if isinstance(rec.get("target_caps"), dict) else {}).get("clean_egress") is False
+                },
                 xray_bridge_ports=xray_bridge_ports or None,
                 vpn_processes=effective_vpn_procs,
                 bypass_ips=exclude_ips,
@@ -5737,12 +6173,28 @@ class NetdoctorEngine:
     def _xray_port_allocator(self, exclude: set[int] | None = None):
         xray_running = bool((self._collect_processes_state().get("xray") or {}).get("running"))
         used = set(exclude or ())
-        running_ports = set(self._running_xray_bridge_ports.values())
+        running_map = dict(self._running_xray_bridge_ports)
+        running_ports = set(running_map.values())
         if xray_running and running_ports:
-            def _reuse_or_pick(pref: int, extra_used: set[int]) -> int:
-                if pref in running_ports and pref not in extra_used:
-                    return pref
-                return pick_free_local_port(pref, exclude=used | extra_used)
+            def _reuse_or_pick(tag_or_pref, pref_or_used, extra_used: set[int] | None = None) -> int:
+                if extra_used is None:
+                    # Legacy 2-arg call: (pref, extra_used)
+                    pref = int(tag_or_pref)
+                    eff_used = set(pref_or_used)
+                    if pref in running_ports and pref not in eff_used:
+                        return pref
+                    return pick_free_local_port(pref, exclude=used | eff_used)
+                tag = str(tag_or_pref)
+                pref = int(pref_or_used)
+                eff_used = set(extra_used)
+                owned = running_map.get(tag)
+                if owned is not None and owned not in eff_used:
+                    return owned
+                if pref in running_ports and running_map.get(tag) != pref:
+                    # Never steal a running port owned by another node.
+                    return pick_free_local_port(pref, exclude=used | eff_used | running_ports)
+                return pick_free_local_port(pref, exclude=used | eff_used | (running_ports - {pref}))
+            _reuse_or_pick._accepts_tag = True  # type: ignore[attr-defined]
             return _reuse_or_pick
         def _pick(pref: int, extra_used: set[int]) -> int:
             return pick_free_local_port(pref, exclude=used | extra_used)
@@ -6308,7 +6760,7 @@ class NetdoctorEngine:
                 for c in proc.net_connections(kind="tcp")
                 if c.status == psutil.CONN_LISTEN and c.laddr
             }
-            return bool(listen_ports & expected_ports)
+            return expected_ports.issubset(listen_ports)
         except (psutil.Error, OSError, ValueError, TypeError):
             return True
 
@@ -6490,6 +6942,17 @@ class NetdoctorEngine:
             }
 
         stack_mode = self.get_stack_mode()
+        clear_bypass_active_cache()
+        if not force and detect_bypass_active():
+            return {
+                "ok": False,
+                "started": False,
+                "requires_admin": False,
+                "conflict": True,
+                "error": "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True.",
+                "processes": self._collect_processes_state(),
+            }
+
         deps_report: dict[str, Any] | None = None
         if not self.has_core_binaries(stack_mode):
             deps_report = self.ensure_deps(force=False)
@@ -7367,6 +7830,34 @@ class NetdoctorEngine:
             if _try_recover_aux("xray", self._restart_xray):
                 restarted.append("xray")
                 xray_running = True
+                if sb_running:
+                    disk_xray_ports = _recover_xray_bridge_ports_from_disk(self.configs_dir)
+                    xray_only_ports: set[int] = set()
+                    try:
+                        xr_data = json.loads(xray_cfg.read_text(encoding="utf-8-sig"))
+                        xray_only_ports = {
+                            int(ib["port"])
+                            for ib in (xr_data.get("inbounds") or [])
+                            if isinstance(ib, dict)
+                            and str(ib.get("protocol") or "").lower() == "socks"
+                            and isinstance(ib.get("port"), int)
+                        }
+                    except (OSError, ValueError, TypeError):
+                        pass
+                    running_set = set(self._running_xray_bridge_ports.values())
+                    if xray_only_ports and (not running_set or xray_only_ports != running_set or not disk_xray_ports):
+                        if self._xray_bridge_ports:
+                            self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
+                        try:
+                            sb_sync = self.reload_singbox_if_changed(
+                                min_interval_sec=0.0,
+                                defer_if_active=False,
+                                reason="Синхронизация портов Xray",
+                            )
+                            if sb_sync.get("reloaded") and "sing-box" not in restarted:
+                                restarted.append("sing-box")
+                        except Exception:  # noqa: BLE001
+                            pass
             if sb_running:
                 try:
                     self.notify_active_vpn_stalls(tunnel_down=True)
@@ -7799,6 +8290,14 @@ class NetdoctorEngine:
                 and new_hash == self._last_singbox_hash
                 and new_xray_hash == self._last_xray_hash
             ):
+                if self._pending_singbox_reload:
+                    return {
+                        "ok": True,
+                        "reloaded": False,
+                        "skipped": "deferred_xray_ports",
+                        "applied": applied,
+                        "processes": procs,
+                    }
                 self._pending_singbox_reload = False
                 self._pending_reasons["singbox"].clear()
                 return {
@@ -7899,8 +8398,14 @@ class NetdoctorEngine:
             out["error"] = "Настройки сохранены, но для перезапуска служб требуются права администратора."
         return out
 
-    def _sync_singbox_vpn_selector(self, *, retries: int = 2) -> None:
-        """Align live `vpn-select` outbound with stored VPN selection policy (overcoming singbox-cache.db)."""
+    def _sync_singbox_vpn_selector(
+        self,
+        *,
+        retries: int = 2,
+        sync_main: bool = True,
+        sync_ai: bool = True,
+    ) -> None:
+        """Align live `vpn-select` and `vpn-ai` outbounds with stored VPN selection policy (overcoming singbox-cache.db)."""
         try:
             storage = Storage(self.db_path)
             try:
@@ -7938,10 +8443,26 @@ class NetdoctorEngine:
                 if attempt + 1 < retries:
                     time.sleep(0.25)
 
-            sel_info = proxies.get("vpn-select") if isinstance(proxies, dict) else None
-            if isinstance(sel_info, dict) and str(sel_info.get("now") or "") != desired_target:
-                if desired_target in proxies or desired_target == "vpn-auto":
-                    self.clash_api.select_outbound_sync("vpn-select", desired_target)
+            if sync_main:
+                sel_info = proxies.get("vpn-select") if isinstance(proxies, dict) else None
+                if isinstance(sel_info, dict) and str(sel_info.get("now") or "") != desired_target:
+                    if desired_target in proxies or desired_target == "vpn-auto":
+                        self.clash_api.select_outbound_sync("vpn-select", desired_target)
+            if sync_ai:
+                ai_pref = str(vpn_policy.get("ai_node") or "").strip()
+                ai_info = proxies.get("vpn-ai") if isinstance(proxies, dict) else None
+                desired_ai, _ai_mode = select_best_ai_node(
+                    nodes,
+                    health_map,
+                    preferred_ai_node=ai_pref or None,
+                    fallback_tag=desired_target,
+                )
+                if desired_ai and isinstance(ai_info, dict) and str(ai_info.get("now") or "") != desired_ai:
+                    if desired_ai in proxies:
+                        if self.clash_api.select_outbound_sync("vpn-ai", desired_ai):
+                            self.clash_api.close_connections_for_ai_sync(
+                                get_ai_cluster_domains(), chain_tags=("vpn-ai",)
+                            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -7962,7 +8483,7 @@ class NetdoctorEngine:
         finally:
             storage.close()
 
-        applied = self.trigger_apply_configs()
+        applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
         reconcile_res: dict[str, Any] | None = None
         sb_running = bool((self._collect_processes_state().get("sing-box") or {}).get("running"))
         if sb_running:
@@ -8009,7 +8530,7 @@ class NetdoctorEngine:
         finally:
             storage.close()
 
-        applied = self.trigger_apply_configs()
+        applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
         reconcile_res: dict[str, Any] | None = None
         if bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
             self.clash_api.select_outbound_sync("vpn-select", clean_tag)
@@ -8021,6 +8542,39 @@ class NetdoctorEngine:
             "priority_node": clean_tag,
             "applied": applied,
             "reconcile": reconcile_res,
+        }
+
+    def set_vpn_ai_node(self, tag: str | None) -> dict[str, Any]:
+        """Pin a real VPN node for the `vpn-ai` selector (used by `ai_*` clusters and `dns-ai`)."""
+        clean_tag = str(tag or "").strip()
+        storage = Storage(self.db_path)
+        try:
+            if clean_tag:
+                nodes = storage.get_all_subscription_nodes()
+                match = next((n for n in nodes if str(n.get("tag") or "").strip() == clean_tag), None)
+                if match is None:
+                    raise ValueError(f"VPN-узел не найден: {clean_tag}")
+                if is_placeholder_node(match):
+                    raise ValueError(f"Узел «{clean_tag}» — служебная запись подписки, её нельзя назначить для AI")
+            new_policy = storage.set_vpn_selection_policy(ai_node=clean_tag)
+        finally:
+            storage.close()
+        applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
+        closed_ai_conns = 0
+        if bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
+            if clean_tag:
+                self.clash_api.select_outbound_sync("vpn-ai", clean_tag)
+            else:
+                self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
+            closed_ai_conns = self.clash_api.close_connections_for_ai_sync(
+                get_ai_cluster_domains(), chain_tags=("vpn-ai",)
+            )
+        return {
+            "ok": True,
+            "policy": new_policy,
+            "ai_node": clean_tag,
+            "applied": applied,
+            "closed_ai_connections": closed_ai_conns,
         }
 
     def move_vpn_node_priority(self, tag: str, delta: int) -> dict[str, Any]:
@@ -8062,7 +8616,7 @@ class NetdoctorEngine:
         finally:
             storage.close()
 
-        applied = self.trigger_apply_configs()
+        applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
         reconcile_res: dict[str, Any] | None = None
         if bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
             self.clash_api.select_outbound_sync("vpn-select", top_tag)
@@ -8242,6 +8796,18 @@ class NetdoctorEngine:
                                     "quarantined_until": str(p.get("quarantined_until") or ""),
                                 }
                             )
+                            if "effective_geo" in p:
+                                cached_item["effective_geo"] = str(p.get("effective_geo") or "")
+                            if "geo_ru_tainted" in p:
+                                cached_item["geo_ru_tainted"] = bool(p["geo_ru_tainted"])
+                            if "clean_egress" in p:
+                                cached_item["clean_egress"] = p["clean_egress"]
+                            if p.get("clean_egress_reason"):
+                                cached_item["clean_egress_reason"] = str(p.get("clean_egress_reason") or "")
+                            if isinstance(p.get("target_caps"), dict):
+                                merged_tc = dict(cached_item.get("target_caps") or {})
+                                merged_tc.update(p["target_caps"])
+                                cached_item["target_caps"] = merged_tc
                             self._cached_vpn_nodes[tag] = cached_item
                     if res.get("selected"):
                         self._cached_vpn_health["best_node"] = res["selected"]

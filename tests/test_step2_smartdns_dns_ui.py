@@ -113,7 +113,7 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     sb_vpn = json.loads(sb_path.read_text(encoding="utf-8"))
     assert sb_vpn["dns"]["final"] == "dns-vpn"
     assert not any(s["tag"].startswith("dns-smartdns") for s in sb_vpn["dns"]["servers"])
-    assert any(r.get("protocol") == ["tls", "http", "quic"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
+    assert any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
 
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():

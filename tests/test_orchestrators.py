@@ -809,8 +809,8 @@ def test_vpn_rotation_clash_api_circuit_breaker_and_wireguard_endpoints(tmp_path
         assert "endpoints" in sb_cfg
         assert any(ep["tag"] == "AWG-NL" for ep in sb_cfg["endpoints"])
         out_tags = {o["tag"] for o in sb_cfg["outbounds"]}
-        assert "vpn-auto" in out_tags and "vpn-select" in out_tags
-        assert "vpn-ai" not in out_tags and "vpn-ai-auto" not in out_tags
+        assert "vpn-auto" in out_tags and "vpn-select" in out_tags and "vpn-ai" in out_tags
+        assert "vpn-ai-auto" not in out_tags
         assert any(t.startswith("ut-sub1-") for t in out_tags)
         assert "experimental" in sb_cfg and "clash_api" in sb_cfg["experimental"]
         if (Path("bin") / "sing-box.exe").is_file():
@@ -1571,12 +1571,12 @@ def test_auto_heal_self_probe_guard_and_singbox_log_edge_cases(
     mon.cooldown_until.clear()
     res_fb = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert len(res_fb["healed"]) == 1
-    assert res_fb["healed"][0]["strategy_id"] == "tls_multisplit_pos2"
+    assert res_fb["healed"][0]["strategy_id"] == "vpn-select"
     st = Storage(db_path)
     try:
         dec = next(d for d in st.get_decisions(net_key) if d.domain == "discord.com")
-        assert dec.layer == "dpi"
-        assert dec.strategy_id == "tls_multisplit_pos2"
+        assert dec.layer == "vpn"
+        assert dec.strategy_id == "vpn-select"
     finally:
         st.close()
 

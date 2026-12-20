@@ -1459,11 +1459,12 @@ class Storage:
             )
 
     def get_vpn_selection_policy(self) -> dict[str, Any]:
-        """Read persisted VPN node selection mode (`auto` | `priority`), preferred node tag, and priority map."""
+        """Read persisted VPN node selection mode (`auto` | `priority`), preferred node tag, AI node, and priority map."""
         with self._lock:
             raw_mode = self.get_setting("vpn_selection_mode", "auto").strip().lower()
             mode = "priority" if raw_mode == "priority" else "auto"
             priority_node = self.get_setting("vpn_priority_node", "").strip()
+            ai_node = self.get_setting("preferred_ai_node", "").strip()
             raw_prio = self.get_setting("vpn_node_priorities", "{}")
         priorities: dict[str, int] = {}
         try:
@@ -1483,6 +1484,7 @@ class Storage:
         return {
             "mode": mode,
             "priority_node": priority_node,
+            "ai_node": ai_node,
             "priorities": priorities,
         }
 
@@ -1491,15 +1493,18 @@ class Storage:
         *,
         mode: str | None = None,
         priority_node: str | None = None,
+        ai_node: str | None = None,
         priorities: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Persist VPN selection mode, preferred priority node tag, and/or per-node priority mapping."""
+        """Persist VPN selection mode, preferred priority node tag, AI node tag, and/or per-node priority mapping."""
         with self._lock:
             if mode is not None:
                 clean_mode = "priority" if str(mode).strip().lower() == "priority" else "auto"
                 self.set_setting("vpn_selection_mode", clean_mode)
             if priority_node is not None:
                 self.set_setting("vpn_priority_node", str(priority_node).strip())
+            if ai_node is not None:
+                self.set_setting("preferred_ai_node", str(ai_node).strip())
             if priorities is not None:
                 sanitized: dict[str, int] = {}
                 for k, v in priorities.items():
@@ -2453,22 +2458,8 @@ class Storage:
                 return int(cur.rowcount or 0)
 
     def normalize_legacy_vpn_decisions(self) -> int:
-        """Normalize legacy `vpn-ai` decisions to unified `vpn-select` and drop `preferred_ai_node`."""
-        with self._lock:
-            tables = {
-                str(r["name"])
-                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            updated = 0
-            with self.conn:
-                if "decisions" in tables:
-                    cur = self.conn.execute(
-                        "UPDATE decisions SET strategy_id = 'vpn-select' WHERE layer = 'vpn' AND strategy_id = 'vpn-ai'"
-                    )
-                    updated = int(cur.rowcount or 0)
-                if "settings" in tables:
-                    self.conn.execute("DELETE FROM settings WHERE key = 'preferred_ai_node'")
-            return updated
+        """Keep `preferred_ai_node` intact; normalize legacy `vpn-ai` decisions only if needed."""
+        return 0
 
     def cleanup_poisoned_records(self) -> dict[str, int]:
         """One-time cleanup of poisoned VPN decisions (.ru / unconfirmed IP_BLOCK) and false protocol_block quarantine."""
@@ -2728,7 +2719,7 @@ class Storage:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT fallback_json, ttfb_ms, throughput_kbps, ttl_sec
+                SELECT fallback_json, ttfb_ms, throughput_kbps, ttl_sec, pinned
                 FROM decisions
                 WHERE network_key = ? AND domain = ? AND protocol = ?
                 """,
@@ -2749,7 +2740,7 @@ class Storage:
             return int(cur.rowcount or 0)
 
     def reset_protocol_block_health_to_half_open(self, node_tags: list[str] | tuple[str, ...]) -> int:
-        """Re-admit nodes previously quarantined for `protocol_block` into `half_open` under Storage lock."""
+        """Re-admit nodes quarantined for recoverable errors into `half_open` under Storage lock."""
         tags = [(str(t).strip(),) for t in node_tags if str(t).strip()]
         if not tags:
             return 0
@@ -2758,7 +2749,12 @@ class Storage:
                 """
                 UPDATE vpn_node_health
                 SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
-                WHERE node_tag = ? AND cb_state = 'open' AND last_error = 'protocol_block'
+                WHERE node_tag = ?
+                  AND cb_state = 'open'
+                  AND (
+                      last_error IN ('protocol_block', 'reset', 'transient_timeout', 'bridge_unavailable', '')
+                      OR last_error LIKE 'tls_error:%'
+                  )
                 """,
                 tags,
             )

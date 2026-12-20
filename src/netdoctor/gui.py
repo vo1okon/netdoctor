@@ -25,6 +25,7 @@ from typing import Any, Callable
 from netdoctor import __version__
 from netdoctor.config_gen import parse_process_list
 from netdoctor.core.engine import NetdoctorEngine, elevate_gui, merge_domain_and_live_rows
+from netdoctor.hang_watchdog import UiHangWatchdog
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.paths import resolve_workspace_root
 from netdoctor.supervisor import _is_admin
@@ -139,7 +140,7 @@ from netdoctor.ui.widgets import (
     RoundedCard,
     draw_rounded_rect,
 )
-from netdoctor.vpn import is_auto_select_node, is_placeholder_node
+from netdoctor.vpn import CLEAN_EGRESS_PROBE_VERSION, is_auto_select_node, is_placeholder_node
 
 GuiBackend = NetdoctorEngine
 
@@ -179,6 +180,98 @@ class NetdoctorController:
 
     def trigger_stop(self) -> list[str]:
         return self.backend.stop_services()
+
+
+def _safe_stop_tray(tray_obj: Any) -> None:
+    try:
+        tray_obj.stop()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def format_clean_egress_status(node: dict[str, Any] | None) -> tuple[str, str]:
+    """Return `(short_status, detail_reason)` describing a VPN node's Gemini / clean_egress result."""
+    if not isinstance(node, dict):
+        return "AI не проверен", ""
+    tcaps = node.get("target_caps") if isinstance(node.get("target_caps"), dict) else {}
+    clean_val = node.get("clean_egress")
+    if clean_val is None:
+        clean_val = tcaps.get("clean_egress")
+    raw_reason = str(node.get("clean_egress_reason") or tcaps.get("clean_egress_reason") or "").strip()
+    try:
+        probe_v = int(tcaps.get("clean_egress_probe_v") or 0)
+    except (TypeError, ValueError):
+        probe_v = 0
+    if raw_reason.startswith("gemini_google_geo="):
+        cc = raw_reason.split("=", 1)[1].strip().upper()
+        reason_lbl = f"Google GeoIP={cc}"
+    elif raw_reason.startswith("gemini_http_"):
+        reason_lbl = f"HTTP {raw_reason.removeprefix('gemini_http_')}"
+    elif raw_reason == "gemini_sorry_captcha":
+        reason_lbl = "капча /sorry"
+    elif raw_reason == "gemini_unavailable_redirect":
+        reason_lbl = "геоблок редирект"
+    elif raw_reason == "gemini_region_blocked":
+        reason_lbl = "регион недоступен"
+    elif raw_reason == "gemini_unverified":
+        reason_lbl = "vXmutd не найден"
+    elif raw_reason == "egress_geo=RU":
+        reason_lbl = "RU-выход"
+    elif raw_reason.startswith("gemini_ok(") and raw_reason.endswith(")"):
+        cc = raw_reason[len("gemini_ok("):-1].strip().upper()
+        reason_lbl = f"vXmutd={cc}" if cc else ""
+    elif raw_reason.startswith("gemini_ok"):
+        reason_lbl = ""
+    elif raw_reason.startswith("gemini_err:"):
+        reason_lbl = raw_reason.removeprefix("gemini_err:")
+    else:
+        reason_lbl = raw_reason
+
+    if clean_val is False or bool(node.get("geo_ru_tainted")):
+        return "AI блок", reason_lbl or ("RU-выход" if node.get("geo_ru_tainted") else "капча/геоблок")
+    if clean_val is True:
+        if probe_v >= CLEAN_EGRESS_PROBE_VERSION or raw_reason.startswith("gemini_ok("):
+            return "Gemini OK", reason_lbl
+        return "AI не проверен", "требуется перепроверка"
+    return "AI не проверен", reason_lbl
+
+
+def format_active_route_header(snap: dict[str, Any]) -> str:
+    """Format compact 2-line header displaying both MAIN (`vpn-select`) and AI (`vpn-ai`) roles."""
+    vpn_orch = (snap.get("orchestrators") or {}).get("vpn") or {}
+    vpn_policy = snap.get("vpn_policy") or {}
+    nodes_list = snap.get("vpn_nodes") or []
+
+    def _find_node(tag: str, flag_key: str) -> dict[str, Any] | None:
+        return next(
+            (n for n in nodes_list if isinstance(n, dict) and (n.get(flag_key) or (tag and n.get("tag") == tag))),
+            None,
+        )
+
+    main_tag = str(vpn_orch.get("best_node") or "").strip()
+    main_node = _find_node(main_tag, "is_active")
+    if not main_tag and isinstance(main_node, dict):
+        main_tag = str(main_node.get("tag") or "").strip()
+    main_mode = "вручную" if str(vpn_policy.get("mode") or vpn_orch.get("selection_mode") or "auto") == "priority" else "авто"
+    main_geo = str((main_node or {}).get("effective_geo") or (main_node or {}).get("egress_country") or "—")
+    main_ping = (main_node or {}).get("ping_ms") if (isinstance(main_node, dict) and main_node.get("ping_ms") is not None) else vpn_orch.get("best_ping_ms")
+    main_ping_txt = f"{int(round(float(main_ping)))} ms" if isinstance(main_ping, (int, float)) else "—"
+
+    ai_pref = str(vpn_policy.get("ai_node") or "").strip()
+    ai_tag = str(vpn_orch.get("ai_node") or ai_pref or "").strip()
+    ai_node = _find_node(ai_tag, "is_ai_active")
+    if not ai_tag and isinstance(ai_node, dict):
+        ai_tag = str(ai_node.get("tag") or "").strip()
+    ai_mode = "вручную" if (ai_pref or str(vpn_orch.get("ai_mode") or "") == "manual") else "авто"
+    ai_geo = str((ai_node or {}).get("effective_geo") or (ai_node or {}).get("egress_country") or "—")
+    ai_status, ai_reason = format_clean_egress_status(ai_node)
+    ai_clean_txt = f"{ai_status} ({ai_reason})" if ai_reason else ai_status
+    if ai_mode == "авто" and ai_status != "Gemini OK":
+        ai_mode = "авто • фолбэк"
+
+    main_line = f"Main: {main_tag or '—'} [{main_mode}] | {main_geo} | {main_ping_txt}"
+    ai_line = f"AI: {ai_tag or '—'} [{ai_mode}] | {ai_geo} | {ai_clean_txt}"
+    return f"{main_line}\n{ai_line}"
 
 
 def _ensure_windows_tcl_env() -> None:
@@ -281,6 +374,8 @@ class NetdoctorGuiApp(tk.Tk):
         self.last_snapshot: dict[str, Any] = {}
         self.config_previews: dict[str, str] = {}
         self._vpn_signature = ""
+        self._vpn_subs_signature: str | None = None
+        self._vpn_subs_syncing: bool = False
         self._vpn_nodes_by_iid: dict[str, dict[str, Any]] = {}
         self._vpn_policy: dict[str, Any] = {"mode": "auto", "priority_node": "", "priorities": {}}
         self._vpn_mode_syncing: bool = False
@@ -381,9 +476,13 @@ class NetdoctorGuiApp(tk.Tk):
         self.bind("<Control-f>", self._on_shortcut_search)
         self.bind("<Control-F>", self._on_shortcut_search)
         self.bind_all("<Control-KeyPress>", self._on_ctrl_keypress_non_ascii, add="+")
+        self._bug_report_running: bool = False
+        self._hang_watchdog = UiHangWatchdog(self.backend.logs_dir / "netdoctor_hang.log", threshold_sec=5.0)
         if auto_start or use_tray:
             self.after(40, self._drain_post_queue)
         if auto_start:
+            self._hang_watchdog.start()
+            self._hang_hb_job = self.after(1000, self._hang_heartbeat_tick)
             if minimized:
                 self.withdraw()
             else:
@@ -745,12 +844,20 @@ class NetdoctorGuiApp(tk.Tk):
             HoverTooltip._pending._cancel_timers()
         if HoverTooltip._active is not None:
             HoverTooltip._active.hide()
-        if self._tray is not None:
+        wd = getattr(self, "_hang_watchdog", None)
+        if wd is not None:
+            wd.stop()
+        hb_job = getattr(self, "_hang_hb_job", None)
+        if hb_job is not None:
             try:
-                self._tray.stop()
-            except Exception:  # noqa: BLE001
+                self.after_cancel(hb_job)
+            except tk.TclError:
                 pass
+            self._hang_hb_job = None
+        if self._tray is not None:
+            tray_obj = self._tray
             self._tray = None
+            threading.Thread(target=lambda: _safe_stop_tray(tray_obj), name="tray-stop", daemon=True).start()
         try:
             self.dns_canvas.unbind_all("<MouseWheel>")
             self.unbind_all("<Control-KeyPress>")
@@ -771,6 +878,14 @@ class NetdoctorGuiApp(tk.Tk):
         except tk.TclError:
             pass
         gc.collect()
+
+    def _hang_heartbeat_tick(self) -> None:
+        if self._closed or self._exiting:
+            return
+        wd = getattr(self, "_hang_watchdog", None)
+        if wd is not None:
+            wd.beat()
+        self._hang_hb_job = self.after(1000, self._hang_heartbeat_tick)
 
     def _drain_post_queue(self) -> None:
         if self._closed:
@@ -1358,6 +1473,18 @@ class NetdoctorGuiApp(tk.Tk):
         )
         refresh_btn.pack(side="right", padx=(8, 0))
 
+        bug_btn = self.make_button(
+            ctrl,
+            "Баг-репорт",
+            self.on_create_bug_report,
+            kind="neutral",
+            font=FONT_SMALL_B,
+            padx=10,
+            pady=5,
+            tooltip="Собрать санитайзнутый .zip-отчёт и скопировать файл в буфер обмена (Ctrl+V в чат)",
+        )
+        bug_btn.pack(side="right", padx=(8, 0))
+
         meta_box = tk.Frame(ctrl, bg=HEADER_BG)
         meta_box.pack(side="right", padx=(8, 4))
 
@@ -1466,6 +1593,21 @@ class NetdoctorGuiApp(tk.Tk):
             pady=2,
         )
         self._bind_responsive_wrap(self.bypass_label, min_wrap=220, pad=16)
+
+        route_strip = tk.Frame(banner, bg=SIDEBAR_BG, highlightthickness=1, highlightbackground=BORDER_LIGHT)
+        route_strip.pack(fill="x", padx=16, pady=(0, 6))
+        self.active_route_lbl = tk.Label(
+            route_strip,
+            text="Main: — [авто] | — | —\nAI: — [авто] | — | не проверен",
+            bg=SIDEBAR_BG,
+            fg=FG_SOFT,
+            font=FONT_MICRO,
+            anchor="w",
+            justify="left",
+            padx=8,
+            pady=3,
+        )
+        self.active_route_lbl.pack(fill="x", anchor="w")
 
     def _build_notebook(self, parent: tk.Misc) -> None:
         wrap = tk.Frame(parent, bg=BG)
@@ -2360,10 +2502,17 @@ class NetdoctorGuiApp(tk.Tk):
             snap, wd, vpn_rec = payload
             self.apply_snapshot(snap)
             if isinstance(wd, dict) and wd.get("restarted"):
-                cnt = wd.get("restarts_count", 1)
-                reason = wd.get("crash_reason") or "внезапное завершение"
-                self.log_console(f"[WATCHDOG] winws2.exe автоматически перезапущен (#{cnt}): {reason}")
-                self.set_status(f"Watchdog восстановил winws2.exe после сбоя (#{cnt})", WARN_TEXT)
+                restarted_list = [str(s) for s in (wd.get("restarted") or []) if str(s)]
+                winws_restarted = any(s.startswith("winws2") for s in restarted_list)
+                crash_reason = str(wd.get("crash_reason") or "").strip()
+                if winws_restarted and crash_reason:
+                    cnt = wd.get("restarts_count", 1)
+                    self.log_console(f"[WATCHDOG] winws2.exe автоматически перезапущен (#{cnt}): {crash_reason}")
+                    self.set_status(f"Watchdog восстановил winws2.exe после сбоя (#{cnt})", WARN_TEXT)
+                else:
+                    svc_txt = ", ".join(restarted_list)
+                    self.log_console(f"[WATCHDOG] Перезапущен сервис: {svc_txt}")
+                    self.set_status(f"Watchdog восстановил {svc_txt}", WARN_TEXT)
             elif isinstance(wd, dict) and wd.get("fallback_switched_to"):
                 fb_id = wd.get("fallback_switched_to")
                 self.log_console(f"[WATCHDOG] Автооткат пресета после повторных сбоев -> {fb_id}")
@@ -2684,6 +2833,8 @@ class NetdoctorGuiApp(tk.Tk):
                 self._stack_mode_syncing = False
         if "tun_stack" in snap and str(snap["tun_stack"]) in ("gvisor", "mixed", "system"):
             self.tun_stack_var.set(str(snap["tun_stack"]))
+        if hasattr(self, "active_route_lbl"):
+            self.active_route_lbl.configure(text=format_active_route_header(snap))
         if "expert_mode" in snap and bool(snap["expert_mode"]) != self._expert_mode:
             self.set_expert_mode(bool(snap["expert_mode"]), persist=False)
         tg_mode = str(snap.get("telegram_mode") or "mtproto")
@@ -3332,6 +3483,8 @@ class NetdoctorGuiApp(tk.Tk):
         self,
         connections: list[dict[str, Any]],
         events: list[dict[str, Any]] | None = None,
+        *,
+        refresh_domains: bool = True,
     ) -> None:
         """Differentially update Live Connections table without jumping scroll position."""
         self.live_connections = list(connections)
@@ -3380,13 +3533,21 @@ class NetdoctorGuiApp(tk.Tk):
                 badge_text = "🛡 Анлокер / hosts"
             else:
                 badge_text = health_labels.get(health, health)
+            route_disp = str(c.get("route_display") or c.get("layer") or "direct")
+            rule_disp = str(c.get("rule_display") or "—")
+            net_ip_disp = str(
+                c.get("net_ip_display")
+                or f"{str(c.get('protocol', '')).upper()} {c.get('remote', '')}".strip()
+            )
             values_by_iid[iid] = (
                 c.get("process", ""),
                 c.get("domain", "—"),
                 c.get("remote", ""),
                 str(c.get("protocol", "")).upper(),
                 c.get("socket_status", ""),
-                c.get("layer", "direct"),
+                route_disp,
+                rule_disp,
+                net_ip_disp,
                 c.get("strategy_id") or "—",
                 badge_text,
             )
@@ -3423,7 +3584,7 @@ class NetdoctorGuiApp(tk.Tk):
                 new_sock_counts[cdom] = new_sock_counts.get(cdom, 0) + 1
             if mdom and mdom != "—" and mdom != cdom:
                 new_sock_counts[mdom] = new_sock_counts.get(mdom, 0) + 1
-        if self.all_rows and new_sock_counts != self._sock_counts:
+        if refresh_domains and self.all_rows and new_sock_counts != self._sock_counts:
             self.populate_domain_table()
         if isinstance(self.last_snapshot.get("test_summary"), dict):
             self._update_test_summary_ui(self.last_snapshot["test_summary"])
@@ -3470,7 +3631,7 @@ class NetdoctorGuiApp(tk.Tk):
             self._rt_busy = False
             conns = res.get("connections") or []
             events = res.get("events") or []
-            self.populate_connections_table(conns, events)
+            self.populate_connections_table(conns, events, refresh_domains=False)
             all_conns = res.get("all_connections")
             if isinstance(all_conns, list):
                 self.populate_domain_table(all_conns)
@@ -3556,10 +3717,7 @@ class NetdoctorGuiApp(tk.Tk):
                         matched_b_id = str(b.get("id") or "").strip() or None
                         break
                 if matched_b_id is None and not cached_bundles:
-                    from netdoctor.core.bundles import load_bundles, match_process_to_bundle
-
-                    matched_obj = match_process_to_bundle(proc_name, load_bundles())
-                    matched_b_id = matched_obj.id if matched_obj is not None else None
+                    pass
             except Exception:  # noqa: BLE001
                 matched_b_id = None
             if matched_b_id is not None:
@@ -3650,6 +3808,22 @@ class NetdoctorGuiApp(tk.Tk):
         try:
             mode = str(self._vpn_policy.get("mode") or "auto")
             self.vpn_mode_var.set(VPN_MODE_PRIORITY_LABEL if mode == "priority" else VPN_MODE_AUTO_LABEL)
+            if hasattr(self, "vpn_ai_auto_btn"):
+                ai_pref = str(self._vpn_policy.get("ai_node") or "").strip()
+                if ai_pref:
+                    self.vpn_ai_auto_btn.configure(
+                        text="AI: Сбросить → Авто",
+                        bg=PILL_ACTIVE_BG,
+                        fg=ACCENT,
+                        highlightbackground=PILL_ACTIVE_BORDER,
+                    )
+                else:
+                    self.vpn_ai_auto_btn.configure(
+                        text="AI: Авто ✓",
+                        bg=INPUT,
+                        fg=MUTED,
+                        highlightbackground=BORDER,
+                    )
         finally:
             self._vpn_mode_syncing = False
 
@@ -3674,9 +3848,11 @@ class NetdoctorGuiApp(tk.Tk):
 
     def populate_vpn_table(self, nodes: list[dict[str, Any]]) -> None:
         active_vpn_node = self._active_vpn_node_from_snap()
+        vpn_orch = ((self.last_snapshot or {}).get("orchestrators") or {}).get("vpn") or {}
+        active_ai_node = str(vpn_orch.get("ai_node") or self._vpn_policy.get("ai_node") or "").strip()
         subs_meta = (self.last_snapshot or {}).get("subscriptions_meta") or []
         filter_sub_id = getattr(self, "_vpn_filter_sub_id", None)
-        signature = repr((nodes, self._vpn_policy, active_vpn_node, subs_meta, filter_sub_id))
+        signature = repr((nodes, self._vpn_policy, active_vpn_node, active_ai_node, subs_meta, filter_sub_id))
         if signature == self._vpn_signature:
             return
         self._vpn_signature = signature
@@ -3730,6 +3906,14 @@ class NetdoctorGuiApp(tk.Tk):
                     prio_txt = "Авто"
 
             is_active = bool(node.get("is_active") or (active_vpn_node and tag_str == active_vpn_node))
+            is_ai_active = bool(node.get("is_ai_active") or (active_ai_node and tag_str == active_ai_node))
+            if not is_ph:
+                if is_active and is_ai_active:
+                    prio_txt = f"MAIN+AI • {prio_txt}"
+                elif is_active:
+                    prio_txt = f"MAIN • {prio_txt}"
+                elif is_ai_active:
+                    prio_txt = f"AI • {prio_txt}"
             shown = str(node.get("display_name") or tag_str).strip()
             if is_active:
                 shown = f"▶ {shown}"
@@ -3780,29 +3964,37 @@ class NetdoctorGuiApp(tk.Tk):
                 short_err = last_err[:28] if last_err and last_err != "ok" else "таймаут"
                 health_txt = f"🔴 Недоступен ({short_err})"
                 row_tag = "bad"
-            elif is_ru_exit:
-                health_txt = "⚠ Активен (RU-выход)" if is_active else "⚠ RU-выход"
+            elif is_ru_exit or (node.get("clean_egress") is False) or (isinstance(node.get("target_caps"), dict) and node["target_caps"].get("clean_egress") is False):
+                ai_st, ai_rsn = format_clean_egress_status(node)
+                reason_txt = ai_rsn or ("RU-выход" if is_ru_exit else "капча/геоблок")
+                health_txt = (
+                    f"⚠ Активен • {ai_st} ({reason_txt})"
+                    if is_active
+                    else f"⚠ {ai_st} ({reason_txt})"
+                )
                 row_tag = "warn"
                 if node.get("alive"):
                     alive_cnt += 1
             elif node.get("alive"):
-                tcaps = node.get("target_caps") if isinstance(node.get("target_caps"), dict) else {}
-                clean_eg = node.get("clean_egress")
-                if clean_eg is None:
-                    clean_eg = tcaps.get("clean_egress")
-                if clean_eg is False:
-                    health_txt = "⚠ Активен (капча/гео)" if is_active else "⚠ Капча/геоблок"
-                    row_tag = "warn"
-                elif clean_eg is True:
-                    health_txt = "🟢 Активен (чистый)" if is_active else "🟢 Чистый"
-                    row_tag = "ok"
+                ai_st, ai_rsn = format_clean_egress_status(node)
+                if ai_st == "Gemini OK":
+                    ok_lbl = f"Gemini OK ({ai_rsn})" if ai_rsn else "Gemini OK"
+                    health_txt = f"🟢 Активен ({ok_lbl})" if is_active else f"🟢 {ok_lbl}"
+                elif ai_rsn:
+                    health_txt = f"🟢 Активен ({ai_st}: {ai_rsn})" if is_active else f"🟢 Доступен ({ai_st}: {ai_rsn})"
                 else:
                     health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
-                    row_tag = "ok"
+                row_tag = "ok"
                 alive_cnt += 1
             else:
-                health_txt = "🟢 Активен" if is_active else "⚪ Не проверен"
-                row_tag = "ok" if is_active else "muted"
+                ai_st, ai_rsn = format_clean_egress_status(node)
+                if ai_st == "Gemini OK":
+                    ok_lbl = f"Gemini OK ({ai_rsn})" if ai_rsn else "Gemini OK"
+                    health_txt = f"🟢 Активен ({ok_lbl})" if is_active else f"🟢 {ok_lbl}"
+                    row_tag = "ok"
+                else:
+                    health_txt = "🟢 Активен" if is_active else f"⚪ {ai_st}"
+                    row_tag = "ok" if is_active else "muted"
 
             source_lbl = str(node.get("sub_name") or node.get("subscription_id") or "—").strip()
             self.vpn_tree.insert(
@@ -3830,7 +4022,8 @@ class NetdoctorGuiApp(tk.Tk):
             if (mode == "priority" and pref_tag)
             else ("Приоритетный" if mode == "priority" else "Автовыбор (внутри VPN)")
         )
-        active_lbl = f" • Активен: {active_vpn_node}" if active_vpn_node else ""
+        active_lbl = f" • Main: {active_vpn_node}" if active_vpn_node else ""
+        ai_lbl = f" • AI: {active_ai_node}" if active_ai_node else ""
         alive_lbl = f", доступных: {alive_cnt}" if alive_cnt else ""
         ph_lbl = f", служебных: {ph_cnt}" if ph_cnt else ""
         sub_lbl = ""
@@ -3848,7 +4041,7 @@ class NetdoctorGuiApp(tk.Tk):
                 sub_lbl = f" • Подписок: {len(subs_meta)}" + (f" (ошибок: {err_cnt})" if err_cnt else "")
         self._sync_vpn_subs_combo(subs_meta)
         self._vpn_summary_lbl.configure(
-            text=f"Режим: {mode_lbl}{active_lbl} • Серверов: {real_cnt}{alive_lbl}{ph_lbl}{sub_lbl}"
+            text=f"Режим: {mode_lbl}{active_lbl}{ai_lbl} • Серверов: {real_cnt}{alive_lbl}{ph_lbl}{sub_lbl}"
         )
         self._sync_vpn_mode_combo()
         self._update_nav_badge(self.tab_vpn, str(len(nodes)))
@@ -4415,31 +4608,39 @@ class NetdoctorGuiApp(tk.Tk):
     def _populate_vpn_subs_tree(self, subs_meta: list[dict[str, Any]]) -> None:
         if not hasattr(self, "vpn_subs_tree"):
             return
-        prev_sel = self.vpn_subs_tree.selection()
-        prev_id = str(prev_sel[0]) if prev_sel else ""
-        self.vpn_subs_tree.delete(*self.vpn_subs_tree.get_children())
+        subs_sig = repr(subs_meta)
+        if subs_sig == getattr(self, "_vpn_subs_signature", None):
+            return
+        self._vpn_subs_signature = subs_sig
         err_msgs: list[str] = []
-        for s in subs_meta:
-            sid = str(s.get("id") or "").strip()
-            if not sid:
-                continue
-            name = str(s.get("name") or sid).strip()
-            cnt = int(s.get("nodes_count") or 0)
-            upd = format_updated(str(s.get("updated_at") or ""))
-            raw_st = str(s.get("last_status") or "ok").strip()
-            if raw_st.startswith("error:"):
-                st_txt = raw_st[6:].strip() or "ошибка обновления"
-                tag = "bad"
-                err_msgs.append(f"{name}: {st_txt}")
-            elif cnt == 0:
-                st_txt = "⚠ нет серверов"
-                tag = "warn"
-            else:
-                st_txt = "✔ ОК"
-                tag = "ok"
-            self.vpn_subs_tree.insert("", "end", iid=sid, values=(name, cnt, upd, st_txt), tags=(tag,))
-        if prev_id and self.vpn_subs_tree.exists(prev_id):
-            self.vpn_subs_tree.selection_set(prev_id)
+        self._vpn_subs_syncing = True
+        try:
+            prev_sel = self.vpn_subs_tree.selection()
+            prev_id = str(prev_sel[0]) if prev_sel else ""
+            self.vpn_subs_tree.delete(*self.vpn_subs_tree.get_children())
+            for s in subs_meta:
+                sid = str(s.get("id") or "").strip()
+                if not sid:
+                    continue
+                name = str(s.get("name") or sid).strip()
+                cnt = int(s.get("nodes_count") or 0)
+                upd = format_updated(str(s.get("updated_at") or ""))
+                raw_st = str(s.get("last_status") or "ok").strip()
+                if raw_st.startswith("error:"):
+                    st_txt = raw_st[6:].strip() or "ошибка обновления"
+                    tag = "bad"
+                    err_msgs.append(f"{name}: {st_txt}")
+                elif cnt == 0:
+                    st_txt = "⚠ нет серверов"
+                    tag = "warn"
+                else:
+                    st_txt = "✔ ОК"
+                    tag = "ok"
+                self.vpn_subs_tree.insert("", "end", iid=sid, values=(name, cnt, upd, st_txt), tags=(tag,))
+            if prev_id and self.vpn_subs_tree.exists(prev_id):
+                self.vpn_subs_tree.selection_set(prev_id)
+        finally:
+            self._vpn_subs_syncing = False
         if err_msgs:
             self._show_vpn_sub_alert("; ".join(err_msgs[:2]), ERR_TEXT)
 
@@ -4481,10 +4682,12 @@ class NetdoctorGuiApp(tk.Tk):
         return getattr(self, "_vpn_subs_by_label", {}).get(val)
 
     def on_vpn_sub_tree_select(self) -> None:
-        if not hasattr(self, "vpn_subs_tree"):
+        if not hasattr(self, "vpn_subs_tree") or getattr(self, "_vpn_subs_syncing", False):
             return
         sel = self.vpn_subs_tree.selection()
         sid = str(sel[0]) if sel else None
+        if sid == getattr(self, "_vpn_filter_sub_id", None):
+            return
         self._vpn_filter_sub_id = sid
         if hasattr(self, "vpn_sub_sel_var"):
             for lbl, mapped_id in getattr(self, "_vpn_subs_by_label", {}).items():
@@ -4499,10 +4702,14 @@ class NetdoctorGuiApp(tk.Tk):
         sid = getattr(self, "_vpn_subs_by_label", {}).get(val)
         self._vpn_filter_sub_id = sid
         if hasattr(self, "vpn_subs_tree"):
-            if sid and self.vpn_subs_tree.exists(sid):
-                self.vpn_subs_tree.selection_set(sid)
-            else:
-                self.vpn_subs_tree.selection_remove(self.vpn_subs_tree.selection())
+            self._vpn_subs_syncing = True
+            try:
+                if sid and self.vpn_subs_tree.exists(sid):
+                    self.vpn_subs_tree.selection_set(sid)
+                else:
+                    self.vpn_subs_tree.selection_remove(self.vpn_subs_tree.selection())
+            finally:
+                self._vpn_subs_syncing = False
         self._vpn_signature = ""
         self.populate_vpn_table((self.last_snapshot or {}).get("vpn_nodes") or [])
 
@@ -4965,6 +5172,167 @@ class NetdoctorGuiApp(tk.Tk):
             self._after_change()
 
         self.run_bg("Изменение приоритета VPN", lambda: self.backend.move_vpn_node_priority(tag, delta), done)
+
+    def on_set_ai_vpn_node(self) -> None:
+        node = self._selected_vpn_node()
+        if not node or not node.get("tag"):
+            self.set_status("Сначала выберите сервер в таблице VPN", WARN_TEXT)
+            return
+        is_ph = bool(node["is_placeholder"]) if "is_placeholder" in node else is_placeholder_node(node)
+        if is_ph:
+            self.set_status("Служебную запись нельзя назначить для AI", WARN_TEXT)
+            return
+        tag = str(node["tag"]).strip()
+
+        def done(res: dict[str, Any]) -> None:
+            pol = res.get("policy") or {}
+            self._vpn_policy = dict(pol) if isinstance(pol, dict) else self._vpn_policy
+            self.log_console(f"AI VPN-узел (vpn-ai): {tag}")
+            self.set_status(f"Для AI назначен сервер: {tag}", OK_TEXT)
+            self._sync_vpn_mode_combo()
+            self._after_change()
+
+        self.run_bg(f"AI VPN ({tag})", lambda: self.backend.set_vpn_ai_node(tag), done)
+
+    def on_reset_ai_vpn_node(self) -> None:
+        def done(res: dict[str, Any]) -> None:
+            pol = res.get("policy") or {}
+            self._vpn_policy = dict(pol) if isinstance(pol, dict) else self._vpn_policy
+            self.log_console("AI VPN-узел (vpn-ai): сброшен на Авто")
+            self.set_status("AI-маршрут переключён в режим Авто", OK_TEXT)
+            self._sync_vpn_mode_combo()
+            self._after_change()
+
+        self.run_bg("AI VPN (Авто)", lambda: self.backend.set_vpn_ai_node(""), done)
+
+    def on_vpn_tree_context_menu(self, event: Any) -> None:
+        iid = self.vpn_tree.identify_row(event.y)
+        if iid:
+            self.vpn_tree.selection_set(iid)
+            self.vpn_tree.focus(iid)
+        menu = tk.Menu(self, tearoff=0, bg=CARD, fg=FG, activebackground=PILL_ACTIVE_BG, activeforeground=ACCENT)
+        if iid:
+            menu.add_command(label="★ Сделать основным", command=self.on_set_priority_vpn_node)
+            menu.add_command(label="Назначить для AI", command=self.on_set_ai_vpn_node)
+            menu.add_separator()
+        has_manual_ai = bool(str(self._vpn_policy.get("ai_node") or "").strip())
+        menu.add_command(
+            label="Сбросить AI на Авто",
+            command=self.on_reset_ai_vpn_node,
+            state="normal" if has_manual_ai else "disabled",
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def on_create_bug_report(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Баг-репорт netdoctor")
+        dlg.configure(bg=CARD)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        body = tk.Frame(dlg, bg=CARD, padx=16, pady=14)
+        body.pack(fill="both", expand=True)
+        tk.Label(
+            body,
+            text="Что сломалось? (сайт / игра, опционально)",
+            bg=CARD,
+            fg=FG,
+            font=FONT_SMALL_B,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+        comment_var = tk.StringVar()
+        entry = tk.Entry(body, textvariable=comment_var, bg=INPUT, fg=FG, insertbackground=FG, width=48, relief="flat")
+        entry.pack(fill="x", ipady=5, pady=(0, 12))
+        entry.focus_set()
+
+        btn_row = tk.Frame(body, bg=CARD)
+        btn_row.pack(fill="x")
+
+        def _open_folder(folder: Path) -> None:
+            try:
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001
+                self.set_status(f"Не удалось открыть папку: {exc}", WARN_TEXT)
+
+        def _start_build() -> None:
+            if self._bug_report_running:
+                self.set_status("Баг-репорт уже собирается…", WARN_TEXT)
+                return
+            self._bug_report_running = True
+            comment = comment_var.get().strip()
+            dlg.destroy()
+            self.set_status("Сборка баг-репорта…", ACCENT)
+
+            def _show_err(err_obj: Exception) -> None:
+                self._bug_report_running = False
+                if self._closed:
+                    return
+                self.set_status(f"Ошибка сборки баг-репорта: {err_obj}", ERR_TEXT)
+                messagebox.showerror("Баг-репорт", f"Не удалось собрать архив:\n{err_obj}", parent=self)
+
+            def _worker() -> None:
+                try:
+                    from netdoctor.diagnostics_bundle import (
+                        build_diagnostics_bundle,
+                        copy_file_to_clipboard_windows,
+                    )
+
+                    base = resolve_workspace_root(self.backend.db_path)
+                    snap = self.last_snapshot if isinstance(self.last_snapshot, dict) else {}
+                    eng_state = {
+                        "processes": snap.get("processes") or {},
+                    }
+                    zip_path = build_diagnostics_bundle(
+                        base,
+                        user_comment=comment,
+                        db_path=self.backend.db_path,
+                        configs_dir=self.backend.configs_dir,
+                        logs_dir=self.backend.logs_dir,
+                        engine_state=eng_state,
+                    )
+                    copied, copy_err = copy_file_to_clipboard_windows(zip_path)
+                except Exception as exc:  # noqa: BLE001
+                    self._post(_show_err, exc)
+                    return
+
+                def _show_done() -> None:
+                    self._bug_report_running = False
+                    if self._closed:
+                        return
+                    msg = (
+                        "Архив скопирован — нажми Ctrl+V в чат"
+                        if copied
+                        else f"Не удалось скопировать в буфер ({copy_err}).\nАрхив сохранён:\n{zip_path}"
+                    )
+                    self.log_console(f"Баг-репорт создан: {zip_path} (clipboard={copied})")
+                    self.set_status(msg.splitlines()[0], OK_TEXT if copied else WARN_TEXT)
+
+                    res_dlg = tk.Toplevel(self)
+                    res_dlg.title("Баг-репорт готов")
+                    res_dlg.configure(bg=CARD)
+                    res_dlg.resizable(False, False)
+                    res_dlg.transient(self)
+                    rb = tk.Frame(res_dlg, bg=CARD, padx=16, pady=14)
+                    rb.pack(fill="both", expand=True)
+                    tk.Label(rb, text=msg, bg=CARD, fg=FG, font=FONT_SMALL_B, justify="left", anchor="w").pack(fill="x", pady=(0, 6))
+                    tk.Label(rb, text=str(zip_path), bg=CARD, fg=MUTED, font=FONT_MICRO, justify="left", anchor="w").pack(fill="x", pady=(0, 12))
+                    rr = tk.Frame(rb, bg=CARD)
+                    rr.pack(fill="x")
+                    self.make_button(rr, "Открыть папку", lambda: _open_folder(zip_path.parent), "primary", padx=10, pady=4).pack(side="left")
+                    self.make_button(rr, "Закрыть", res_dlg.destroy, "neutral", padx=10, pady=4).pack(side="right")
+
+                self._post(_show_done)
+
+            threading.Thread(target=_worker, name="gui-bug-report", daemon=True).start()
+
+        entry.bind("<Return>", lambda _e: _start_build())
+        self.make_button(btn_row, "Собрать", _start_build, "primary", padx=12, pady=4).pack(side="right", padx=(6, 0))
+        self.make_button(btn_row, "Отмена", dlg.destroy, "neutral", padx=10, pady=4).pack(side="right")
 
     def on_blockcheck2_selected(self) -> None:
         if not self.selected_row:
@@ -5561,8 +5929,6 @@ class NetdoctorGuiApp(tk.Tk):
             try:
                 last_snap = getattr(self, "last_snapshot", None)
                 cur_bundles = (last_snap.get("bundles") if isinstance(last_snap, dict) else None) or []
-                if not cur_bundles:
-                    cur_bundles = (self.backend.get_bundles_status() or {}).get("bundles") or []
                 t_low = target.lower()
                 matched_b = next(
                     (
@@ -5619,22 +5985,10 @@ class NetdoctorGuiApp(tk.Tk):
 
         raw_target = str(bundle_id_or_exe or "").strip()
         low_target = raw_target.lower()
-        is_explicit_bundle = False
-        if raw_target and not low_target.endswith(".exe") and "\\" not in raw_target and "/" not in raw_target:
-            try:
-                last_snap = getattr(self, "last_snapshot", None)
-                cur_bundles = (last_snap.get("bundles") if isinstance(last_snap, dict) else None) or []
-                if not cur_bundles:
-                    if hasattr(self.backend, "get_bundles_status"):
-                        raw_status = self.backend.get_bundles_status()
-                        cur_bundles = (raw_status.get("bundles") if isinstance(raw_status, dict) else raw_status) or []
-                    elif hasattr(self.backend, "list_bundles"):
-                        cur_bundles = self.backend.list_bundles() or []
-                is_explicit_bundle = any(
-                    str(b.get("id") or "").strip().lower() == low_target for b in cur_bundles
-                )
-            except Exception:
-                is_explicit_bundle = False
+        cached_bundles: list[dict[str, Any]] = []
+        last_snap = getattr(self, "last_snapshot", None)
+        if isinstance(last_snap, dict) and isinstance(last_snap.get("bundles"), list):
+            cached_bundles = last_snap["bundles"]
 
         def done(res: dict[str, Any]) -> None:
             bname = str(res.get("bundle_name") or res.get("bundle_id") or res.get("exe_path") or bundle_id_or_exe)
@@ -5664,6 +6018,21 @@ class NetdoctorGuiApp(tk.Tk):
             self._after_change()
 
         def _run_fix() -> dict[str, Any]:
+            is_explicit_bundle = False
+            if raw_target and not low_target.endswith(".exe") and "\\" not in raw_target and "/" not in raw_target:
+                cur_bundles = cached_bundles
+                if not cur_bundles:
+                    try:
+                        if hasattr(self.backend, "get_bundles_status"):
+                            raw_status = self.backend.get_bundles_status()
+                            cur_bundles = (raw_status.get("bundles") if isinstance(raw_status, dict) else raw_status) or []
+                        elif hasattr(self.backend, "list_bundles"):
+                            cur_bundles = self.backend.list_bundles() or []
+                    except Exception:  # noqa: BLE001
+                        cur_bundles = []
+                is_explicit_bundle = any(
+                    str(b.get("id") or "").strip().lower() == low_target for b in cur_bundles
+                )
             if is_explicit_bundle and hasattr(self.backend, "find_best_bypass_for_bundle"):
                 return self.backend.find_best_bypass_for_bundle(bundle_id_or_exe, allow_downshift=allow_downshift, budget="interactive")
             if hasattr(self.backend, "find_best_bypass_for_app"):
@@ -6125,6 +6494,12 @@ def launch_gui(
     workspace_root = _resolve_workspace_root(db_path)
     if workspace_root != Path.cwd().resolve():
         os.chdir(workspace_root)
+    try:
+        from netdoctor.diagnostics_bundle import setup_netdoctor_logging
+
+        setup_netdoctor_logging(_resolve_arg_path(logs_dir, workspace_root))
+    except Exception:  # noqa: BLE001
+        pass
 
     ctrl = NetdoctorController(
         db_path=db_path,
@@ -6231,6 +6606,12 @@ def main(argv: list[str] | None = None) -> int:
     lists_resolved = _resolve_arg_path(args.lists_dir, workspace_root)
     logs_resolved = _resolve_arg_path(args.logs_dir, workspace_root)
     bin_resolved = _resolve_arg_path(args.bin_dir, workspace_root)
+    try:
+        from netdoctor.diagnostics_bundle import setup_netdoctor_logging
+
+        setup_netdoctor_logging(logs_resolved)
+    except Exception:  # noqa: BLE001
+        pass
 
     if sys.platform == "win32" and not args.no_elevate and not _is_admin():
         res = elevate_gui(

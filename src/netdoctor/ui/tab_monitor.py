@@ -373,7 +373,7 @@ def build_conns_subview(app: Any, parent: tk.Frame) -> None:
     app.conn_tree = app.make_tree(conn_wrap, cols, height=8)
     for cid, title, width, anchor in CONN_COLUMNS:
         app.conn_tree.heading(cid, text=title)
-        app.conn_tree.column(cid, width=width, anchor=anchor, stretch=cid in ("domain", "strategy"))  # type: ignore[arg-type]
+        app.conn_tree.column(cid, width=width, anchor=anchor, stretch=cid in ("domain", "rule", "strategy"))  # type: ignore[arg-type]
     app.conn_tree.tag_configure("protected", foreground=ACCENT)
     app.conn_tree.tag_configure("needs_fix", foreground=ERR_TEXT)
     app.conn_tree.tag_configure("direct", foreground=MUTED)
@@ -1246,8 +1246,6 @@ def _on_select_bundle_mode(app: Any, bundle_id: str, bundle_name: str, mode: str
                 chk = {"ok": True}
             if hasattr(app, "_post"):
                 app._post(_apply_checked, chk)
-            else:
-                app.after(0, lambda c=chk: _apply_checked(c))
 
         threading.Thread(target=_worker, name="gui-vpn-udp-chk", daemon=True).start()
         return

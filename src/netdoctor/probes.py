@@ -1747,3 +1747,190 @@ async def probe_domain_connectivity(
             "stage": "error",
             "error": str(exc)[:120],
         }
+
+
+async def discover_stream_shard(
+    discovery_url: str,
+    shard_regex: str,
+    *,
+    proxy_url: str | None = None,
+    timeout: float = 4.0,
+) -> str | None:
+    """Discover a real CDN stream shard hostname from `discovery_url` using `shard_regex`."""
+    silence_proactor_connection_reset()
+    rx = re.compile(shard_regex, re.IGNORECASE)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        if proxy_url:
+            async with httpx.AsyncClient(
+                proxy=proxy_url,
+                timeout=timeout,
+                follow_redirects=True,
+                trust_env=False,
+            ) as client:
+                async with client.stream("GET", discovery_url, headers=headers) as resp:
+                    buf = ""
+                    async for chunk in resp.aiter_text():
+                        buf += chunk
+                        m = rx.search(buf)
+                        if m:
+                            return str(m.group(1)).strip().lower().strip(".")
+                        if len(buf) >= 524288:
+                            break
+                        if len(buf) > 1024:
+                            buf = buf[-1024:]
+            return None
+
+        parsed = urllib.parse.urlsplit(discovery_url)
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return None
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        ips = await _resolve_host_ips_for_stream(host, timeout=min(timeout, 2.5))
+        if not ips:
+            return None
+        ctx = ssl.create_default_context()
+        reader, writer = await _open_physical_connection(
+            ips[0], 443, timeout=timeout, ssl_ctx=ctx, server_hostname=host
+        )
+        try:
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"User-Agent: {headers['User-Agent']}\r\n"
+                "Accept-Language: en-US,en;q=0.9\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii", errors="ignore")
+            writer.write(req)
+            await writer.drain()
+            buf_bytes = bytearray()
+            while len(buf_bytes) < 524288:
+                chunk_b = await asyncio.wait_for(reader.read(16384), timeout=timeout)
+                if not chunk_b:
+                    break
+                buf_bytes.extend(chunk_b)
+                m = rx.search(buf_bytes.decode("latin1", errors="ignore"))
+                if m:
+                    return str(m.group(1)).strip().lower().strip(".")
+        finally:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+async def _resolve_host_ips_for_stream(host: str, *, timeout: float = 2.5) -> list[str]:
+    ips: list[str] = []
+    try:
+        dns_res = await probe_dns_doh(host, timeout=timeout)
+        ips = [ip for ip in (dns_res.doh_ips or []) if ip]
+    except Exception:  # noqa: BLE001
+        ips = []
+    if not ips:
+        try:
+            info = await asyncio.get_running_loop().getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+            ips = list(dict.fromkeys(str(item[4][0]) for item in info if item and item[4]))
+        except Exception:  # noqa: BLE001
+            ips = []
+    return ips
+
+
+async def probe_stream_shard(
+    shard_host: str,
+    *,
+    stream_domain: str = "",
+    probe_path: str = "/generate_204",
+    proxy_url: str | None = None,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Probe a real CDN stream shard over proxy (VPN) or physical NIC (direct/DPI). Rejects bare root domains."""
+    clean_shard = (shard_host or "").strip().lower().strip(".")
+    clean_root = (stream_domain or "").strip().lower().strip(".")
+    if not clean_shard or (clean_root and clean_shard == clean_root):
+        return {
+            "ok": False,
+            "host": clean_shard,
+            "status_code": None,
+            "latency_ms": None,
+            "stage": "stream_shard_required",
+            "error": "stream_shard_required",
+        }
+    clean_path = probe_path if probe_path.startswith("/") else f"/{probe_path}"
+    if proxy_url:
+        res = await probe_domain_connectivity(
+            clean_shard,
+            url=f"https://{clean_shard}{clean_path}",
+            proxy_url=proxy_url,
+            timeout=timeout,
+            verify_tls=True,
+        )
+        res["host"] = clean_shard
+        return res
+
+    t0 = time.perf_counter()
+    ips = await _resolve_host_ips_for_stream(clean_shard, timeout=min(timeout, 2.5))
+    if not ips:
+        return {
+            "ok": False,
+            "host": clean_shard,
+            "status_code": None,
+            "latency_ms": None,
+            "stage": "dns",
+            "error": "stream_shard_dns_failed",
+        }
+    try:
+        ctx = ssl.create_default_context()
+        reader, writer = await _open_physical_connection(
+            ips[0], 443, timeout=timeout, ssl_ctx=ctx, server_hostname=clean_shard
+        )
+        try:
+            req = (
+                f"GET {clean_path} HTTP/1.1\r\n"
+                f"Host: {clean_shard}\r\n"
+                "User-Agent: Mozilla/5.0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii", errors="ignore")
+            writer.write(req)
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+        finally:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        head = data.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        m_code = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", head)
+        code = int(m_code.group(1)) if m_code else None
+        ok = code is not None and 100 <= code < 400
+        return {
+            "ok": ok,
+            "host": clean_shard,
+            "ip": ips[0],
+            "status_code": code,
+            "latency_ms": elapsed_ms,
+            "stage": "https" if ok else f"http_{code or 'invalid'}",
+            "error": "" if ok else (head or "empty_response"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "host": clean_shard,
+            "ip": ips[0],
+            "status_code": None,
+            "latency_ms": elapsed_ms,
+            "stage": "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "tls",
+            "error": f"{type(exc).__name__}: {exc}"[:120],
+        }

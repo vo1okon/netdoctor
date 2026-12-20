@@ -1653,15 +1653,27 @@ def cleanup_orphaned_service_processes(
     skip_pids = set(exclude_pids or ())
     matches: list[tuple[str, int]] = []
 
-    for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
             info = proc.info if isinstance(proc.info, dict) else {}
             pid = int(info.get("pid") or 0)
             if pid <= 0 or pid == self_pid or pid in skip_pids:
                 continue
-            exe_raw = str(info.get("exe") or "").strip()
+            if "exe" in info and info.get("exe") is not None:
+                exe_raw = str(info.get("exe") or "").strip()
+            else:
+                try:
+                    exe_raw = str(proc.exe() or "").strip() if hasattr(proc, "exe") else ""
+                except (psutil.Error, OSError):
+                    exe_raw = ""
             exe_norm = _norm(exe_raw) if exe_raw else ""
-            cmdline = [str(a) for a in (info.get("cmdline") or []) if a]
+            if "cmdline" in info and info.get("cmdline") is not None:
+                cmdline = [str(a) for a in (info.get("cmdline") or []) if a]
+            else:
+                try:
+                    cmdline = [str(a) for a in (proc.cmdline() or []) if a] if hasattr(proc, "cmdline") else []
+                except (psutil.Error, OSError):
+                    cmdline = []
             cmd_norms = [_norm(a) for a in cmdline]
 
             svc_match: str | None = None
@@ -1911,9 +1923,19 @@ def validate_xray_config(bin_dir: str | Path, config_path: str | Path) -> tuple[
     ok_bin, bin_err = verify_binary_before_launch(bin_dir, exe)
     if not ok_bin:
         return False, f"Binary integrity check failed: {bin_err}"
+    src_path = Path(config_path)
+    tmp_json_path: Path | None = None
+    check_path = src_path
     try:
+        # Xray determines config format strictly by file extension (.json).
+        if src_path.suffix.lower() != ".json":
+            fd, tmp_name = tempfile.mkstemp(prefix=".xray_check.", suffix=".json", dir=str(src_path.parent))
+            os.close(fd)
+            tmp_json_path = Path(tmp_name)
+            shutil.copyfile(src_path, tmp_json_path)
+            check_path = tmp_json_path
         proc = subprocess.run(
-            [str(exe), "run", "-test", "-c", str(config_path)],
+            [str(exe), "run", "-test", "-c", str(check_path)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1925,6 +1947,9 @@ def validate_xray_config(bin_dir: str | Path, config_path: str | Path) -> tuple[
         return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()
     except (subprocess.SubprocessError, OSError) as exc:
         return False, str(exc)
+    finally:
+        if tmp_json_path is not None:
+            tmp_json_path.unlink(missing_ok=True)
 
 
 class RestartStormError(RuntimeError):

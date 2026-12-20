@@ -93,6 +93,20 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                 for k, v in (item.get("default_probe_hosts") or {}).items()
                 if _clean_dom(k) and _clean_dom(v)
             }
+            raw_sp = item.get("stream_probe")
+            stream_probe: dict[str, Any] | None = None
+            if isinstance(raw_sp, dict):
+                sp_doms = tuple(_clean_dom(d) for d in (raw_sp.get("domains") or ()) if _clean_dom(d))
+                sp_url = str(raw_sp.get("discovery_url") or "").strip()
+                sp_rx = str(raw_sp.get("shard_regex") or "").strip()
+                if sp_doms and sp_url and sp_rx:
+                    stream_probe = {
+                        "domains": sp_doms,
+                        "discovery_url": sp_url,
+                        "shard_regex": sp_rx,
+                        "probe_path": str(raw_sp.get("probe_path") or "/generate_204").strip() or "/generate_204",
+                        "require_throughput": bool(raw_sp.get("require_throughput", True)),
+                    }
             clusters.append(
                 {
                     "id": cid,
@@ -102,9 +116,11 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "recommended_dns": (str(item.get("recommended_dns")).strip() if item.get("recommended_dns") else None),
                     "geo_sensitive": bool(item.get("geo_sensitive", False)),
                     "quic_reject": bool(item.get("quic_reject", False)),
+                    "atomic_cluster": bool(item.get("atomic_cluster", False)),
                     "domains": domains,
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
+                    "stream_probe": stream_probe,
                 }
             )
         data = {
@@ -140,6 +156,22 @@ def is_multi_tenant_cdn_host(domain: str, path: str | Path | None = None) -> boo
 def get_ru_direct_domains(path: str | Path | None = None) -> tuple[str, ...]:
     """Return compact RU/direct domain suffixes from configs/services.yaml."""
     return tuple(load_service_catalog(path).get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS)
+
+
+def get_ai_cluster_domains(path: str | Path | None = None) -> tuple[str, ...]:
+    """Return domains and companion domains for all `ai_*` clusters from configs/services.yaml."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for cl in load_service_catalog(path).get("clusters") or ():
+        cid = str(cl.get("id") or "").lower()
+        if not cid.startswith("ai_"):
+            continue
+        for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
+            clean = _clean_dom(dom)
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+    return tuple(out)
 
 
 get_shared_cloud_hosts = get_multi_tenant_cdn_suffixes
@@ -293,6 +325,54 @@ def get_default_probe_host(domain: str, path: str | Path | None = None) -> str |
         if hit:
             return hit
     return None
+
+
+def get_atomic_cluster_domains(domain: str, path: str | Path | None = None) -> tuple[str, ...]:
+    """Return all domains of an atomic cluster matching `domain`, or `()` if not atomic."""
+    low = _clean_dom(domain)
+    if not low:
+        return ()
+    shared_set = get_shared_cloud_hosts(path)
+    if low in shared_set:
+        return ()
+    for cl in load_service_catalog(path).get("clusters") or ():
+        if not cl.get("atomic_cluster"):
+            continue
+        members = [d for d in (*cl["domains"], *cl["companion_domains"]) if d and d not in shared_set]
+        if any(low == d or low.endswith("." + d) for d in members):
+            return tuple(dict.fromkeys((*cl["domains"], *cl["companion_domains"])))
+    return ()
+
+
+def get_stream_probe_spec(domain: str, path: str | Path | None = None) -> dict[str, Any] | None:
+    """Return stream-shard probe spec for any domain belonging to a cluster with `stream_probe`."""
+    low = _clean_dom(domain)
+    if not low:
+        return None
+    shared_set = get_shared_cloud_hosts(path)
+    if low in shared_set:
+        return None
+    for cl in load_service_catalog(path).get("clusters") or ():
+        sp = cl.get("stream_probe")
+        if not isinstance(sp, dict):
+            continue
+        members = [d for d in (*cl["domains"], *cl["companion_domains"]) if d and d not in shared_set]
+        if any(low == d or low.endswith("." + d) for d in members):
+            return {
+                "cluster_id": cl["id"],
+                "primary_domains": tuple(cl["domains"]),
+                **sp,
+            }
+    return None
+
+
+def is_stream_domain(domain: str, path: str | Path | None = None) -> bool:
+    """Return True when `domain` equals or is a subdomain of a cluster's stream_probe domain."""
+    low = _clean_dom(domain)
+    sp = get_stream_probe_spec(low, path)
+    if not sp:
+        return False
+    return any(low == sd or low.endswith("." + sd) for sd in sp["domains"])
 
 
 def get_auto_tune_seed_domains(path: str | Path | None = None) -> list[str]:

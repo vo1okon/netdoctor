@@ -25,6 +25,7 @@ import dns.resolver
 import psutil
 
 from netdoctor.core.services import (
+    get_ai_cluster_domains,
     get_cdn_domain_expansions,
     get_companion_domains,
     get_quic_reject_domains,
@@ -1791,7 +1792,7 @@ def is_game_process(proc_name: str, extra_processes: Iterable[str] = ()) -> bool
 
 
 def needs_xray_bridge(node: VpnNode | dict[str, Any]) -> bool:
-    """Return True if a VLESS node requires Xray-core sidecar bridging (Reality or xhttp/splithttp)."""
+    """Return True if a VLESS/Trojan node requires Xray-core sidecar bridging (Reality or xhttp/splithttp)."""
     if isinstance(node, VpnNode):
         enabled = bool(getattr(node, "enabled", True))
         proto = str(node.protocol or "").strip().lower()
@@ -1803,7 +1804,7 @@ def needs_xray_bridge(node: VpnNode | dict[str, Any]) -> bool:
     else:
         return False
 
-    if not enabled or proto != "vless" or is_placeholder_node(node):
+    if not enabled or proto not in ("vless", "trojan") or is_placeholder_node(node):
         return False
 
     tls = ob.get("tls")
@@ -1867,8 +1868,9 @@ def generate_xray_bridge_config(
             port = int(ob.get("server_port") or node.server_port or 443)
         except (TypeError, ValueError):
             port = 443
-        uuid = str(ob.get("uuid") or "").strip()
-        if not server or not uuid:
+        proto = str(node.protocol or ob.get("type") or "vless").strip().lower()
+        secret_cred = str(ob.get("password") or "").strip() if proto == "trojan" else str(ob.get("uuid") or "").strip()
+        if not server or not secret_cred:
             continue
 
         sub_id = str(getattr(node, "subscription_id", "") or "default").strip() or "default"
@@ -1883,7 +1885,13 @@ def generate_xray_bridge_config(
         while preferred_port in used_ports and step <= port_span:
             preferred_port = int(base_port) + ((det_port - int(base_port) + step) % port_span)
             step += 1
-        socks_port = int(port_allocator(preferred_port, used_ports)) if port_allocator is not None else preferred_port
+        if port_allocator is not None:
+            if getattr(port_allocator, "_accepts_tag", False):
+                socks_port = int(port_allocator(unique_tag, preferred_port, used_ports))
+            else:
+                socks_port = int(port_allocator(preferred_port, used_ports))
+        else:
+            socks_port = preferred_port
         used_ports.add(socks_port)
         bridge_ports[unique_tag] = socks_port
         xray_id = short_hex
@@ -1905,9 +1913,9 @@ def generate_xray_bridge_config(
             }
         )
 
-        user_entry: dict[str, Any] = {"id": uuid, "encryption": "none"}
+        user_entry: dict[str, Any] = {"id": secret_cred, "encryption": "none"}
         flow = str(ob.get("flow") or "").strip()
-        if flow:
+        if flow and proto == "vless":
             user_entry["flow"] = flow
 
         tr = ob.get("transport") if isinstance(ob.get("transport"), dict) else {}
@@ -1954,21 +1962,24 @@ def generate_xray_bridge_config(
 
         tls = ob.get("tls") if isinstance(ob.get("tls"), dict) else {}
         reality = tls.get("reality") if isinstance(tls.get("reality"), dict) else {}
-        fp = str((tls.get("utls") or {}).get("fingerprint") or "chrome").strip() or "chrome"
+        raw_fp = str((tls.get("utls") or {}).get("fingerprint") or "").strip()
+        fp = raw_fp or ("chrome" if (reality.get("enabled") or xray_net in ("xhttp", "splithttp")) else "")
         sni = str(tls.get("server_name") or server).strip() or server
 
         if reality.get("enabled"):
             stream_settings["security"] = "reality"
             stream_settings["realitySettings"] = {
                 "serverName": sni,
-                "fingerprint": fp,
+                "fingerprint": fp or "chrome",
                 "publicKey": str(reality.get("public_key") or ""),
                 "shortId": str(reality.get("short_id") or ""),
                 "spiderX": "",
             }
         elif tls.get("enabled"):
             stream_settings["security"] = "tls"
-            tls_settings: dict[str, Any] = {"serverName": sni, "fingerprint": fp}
+            tls_settings: dict[str, Any] = {"serverName": sni}
+            if fp:
+                tls_settings["fingerprint"] = fp
             alpn = tls.get("alpn")
             if isinstance(alpn, list) and alpn:
                 tls_settings["alpn"] = [str(a) for a in alpn]
@@ -1978,19 +1989,19 @@ def generate_xray_bridge_config(
         else:
             stream_settings["security"] = "none"
 
+        if proto == "trojan":
+            ob_settings: dict[str, Any] = {
+                "servers": [{"address": server, "port": port, "password": secret_cred}]
+            }
+        else:
+            ob_settings = {
+                "vnext": [{"address": server, "port": port, "users": [user_entry]}]
+            }
         xray_outbounds.append(
             {
                 "tag": out_tag,
-                "protocol": "vless",
-                "settings": {
-                    "vnext": [
-                        {
-                            "address": server,
-                            "port": port,
-                            "users": [user_entry],
-                        }
-                    ]
-                },
+                "protocol": proto,
+                "settings": ob_settings,
                 "streamSettings": stream_settings,
             }
         )
@@ -2032,6 +2043,13 @@ def _norm_domain(raw: str) -> str:
     return str(raw or "").strip().lower().lstrip(".")
 
 
+def _conflicts_with_ai_domains(domain: str, ai_domains: set[str]) -> bool:
+    d = _norm_domain(domain)
+    if not d or not ai_domains:
+        return False
+    return any(a == d or a.endswith("." + d) or d.endswith("." + a) for a in ai_domains)
+
+
 def _collect_singbox_domain_buckets(
     decisions: list[Decision],
     *,
@@ -2041,6 +2059,7 @@ def _collect_singbox_domain_buckets(
     quic_blocked_domains: list[str] | None = None,
     catalog_map: dict[str, dict[str, Any]] | None = None,
     bundle_rules: dict[str, Any] | None = None,
+    is_vpn_first: bool = False,
 ) -> dict[str, Any]:
     """Compute consistent domain buckets for both ruleset payloads and sing-box config."""
     def _is_bypassed(dom: str) -> bool:
@@ -2156,7 +2175,10 @@ def _collect_singbox_domain_buckets(
     direct_domains_set = {
         _norm_domain(d.domain)
         for d in decisions
-        if d.layer == "direct" and d.status == "active" and _norm_domain(d.domain)
+        if d.layer == "direct"
+        and d.status == "active"
+        and _norm_domain(d.domain)
+        and (not is_vpn_first or bool(getattr(d, "pinned", False)))
     }
     all_vpn_route_domains = vpn_select_set | byedpi_set
     if per_dns_domains and all_vpn_route_domains:
@@ -2257,7 +2279,14 @@ def _collect_singbox_domain_buckets(
     dpi_domains_set: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
-        if d.layer == "dpi" and d.protocol != Protocol.QUIC and d.status == "active" and norm_dom and not _is_bypassed(norm_dom):
+        if (
+            d.layer == "dpi"
+            and d.protocol != Protocol.QUIC
+            and d.status == "active"
+            and norm_dom
+            and not _is_bypassed(norm_dom)
+            and (not is_vpn_first or bool(getattr(d, "pinned", False)))
+        ):
             for cand in (norm_dom, *get_companion_domains(norm_dom)):
                 clean_c = _norm_domain(cand)
                 if clean_c and not _is_bypassed(clean_c) and clean_c not in all_vpn_route_domains:
@@ -2403,6 +2432,7 @@ def build_singbox_rulesets_payload(
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=dns_catalog,
         bundle_rules=bundle_rules,
+        is_vpn_first=is_vpn_first,
     )
     vpn_select_set: set[str] = buckets["vpn_select_set"]
     byedpi_set: set[str] = buckets["byedpi_set"]
@@ -2473,9 +2503,19 @@ def build_singbox_rulesets_payload(
     if vpn_regexes:
         apps_vpn_rules.append({"process_path_regex": vpn_regexes})
 
+    ai_doms = sorted(
+        d for d in (_norm_domain(x) for x in get_ai_cluster_domains())
+        if d and not any(d == b or d.endswith("." + b) for b in bypass_list)
+    )
+    ai_doms_set = set(ai_doms)
+
     tcp_vpn_procs = _filter_bundle_procs(br.get("tcp_vpn_processes") or [])
     tcp_vpn_regexes = list(br.get("tcp_vpn_path_regexes") or [])
-    tcp_vpn_doms = _filter_bundle_domains(br.get("tcp_vpn_domains") or [])
+    # Never let bundle-learned parent/shared domains (e.g. google.com) hijack rs-ai in route.rules.
+    tcp_vpn_doms = [
+        d for d in _filter_bundle_domains(br.get("tcp_vpn_domains") or [])
+        if not _conflicts_with_ai_domains(d, ai_doms_set)
+    ]
 
     bundles_tcp_vpn_rules: list[dict[str, Any]] = []
     if tcp_vpn_procs:
@@ -2489,6 +2529,7 @@ def build_singbox_rulesets_payload(
     if is_vpn_first:
         # Explicit DPI/direct_dpi domains bypass the VPN catch-all so winws2 handles them.
         rs_direct_doms |= (dpi_domains_set - vpn_select_set)
+    rs_direct_doms = {d for d in rs_direct_doms if not _conflicts_with_ai_domains(d, ai_doms_set)}
     rs_direct_rules: list[dict[str, Any]] = (
         [{"domain_suffix": sorted(rs_direct_doms)}] if rs_direct_doms else []
     )
@@ -2502,12 +2543,13 @@ def build_singbox_rulesets_payload(
     ):
         rs_vpn_rules.append({"ip_cidr": list(TELEGRAM_CIDRS)})
 
-    # In VPN-first mode, rs-doh covers only explicit DPI domains (RU/direct -> dns-local, foreign -> dns-vpn).
+    # In VPN-first mode, rs-doh covers only explicit (pinned) DPI domains (RU/direct -> dns-local, foreign -> dns-vpn).
     rs_doh_doms = sorted(dpi_domains_set - eff_vpn_doms) if is_vpn_first else doh_domains
 
     payload: dict[str, list[dict[str, Any]]] = {
         "rs-doh": [{"domain_suffix": rs_doh_doms}] if rs_doh_doms else [],
         "rs-smartdns": [{"domain_suffix": smart_doms}] if smart_doms else [],
+        "rs-ai": [{"domain_suffix": ai_doms}] if ai_doms else [],
         "rs-vpn": rs_vpn_rules,
         "rs-direct": rs_direct_rules,
         "rs-apps-direct": apps_direct_rules,
@@ -2543,6 +2585,9 @@ def generate_singbox_config(
     tun_stack: str = "mixed",
     vpn_selection_mode: str = "auto",
     preferred_vpn_node: str | None = None,
+    preferred_ai_node: str | None = None,
+    clean_egress_tags: set[str] | tuple[str, ...] | list[str] | None = None,
+    dirty_egress_tags: set[str] | tuple[str, ...] | list[str] | None = None,
     xray_bridge_ports: dict[str, int] | None = None,
     vpn_processes: list[str] | None = None,
     bypass_ips: list[str] | None = None,
@@ -2617,6 +2662,7 @@ def generate_singbox_config(
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=catalog_map,
         bundle_rules=bundle_rules,
+        is_vpn_first=is_vpn_first,
     )
     per_dns_domains: dict[str, list[str]] = buckets["per_dns_domains"]
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]
@@ -2834,6 +2880,10 @@ def generate_singbox_config(
                 "detour": "vpn-select",
             }
         dns_servers.append(dns_vpn_entry)
+        dns_ai_entry = dict(dns_vpn_entry)
+        dns_ai_entry["tag"] = "dns-ai"
+        dns_ai_entry["detour"] = "vpn-ai"
+        dns_servers.append(dns_ai_entry)
         vpn_dns_tag = "dns-vpn"
     elif base_entry is not None and not base_matches_primary:
         vpn_dns_tag = "dns-base"
@@ -2920,12 +2970,15 @@ def generate_singbox_config(
         )
     )
     ru_direct_list = list(get_ru_direct_domains())
+    ai_doms_inline = sorted(d for d in (_norm_domain(x) for x in get_ai_cluster_domains()) if d and not _is_bypassed(d))
     if is_vpn_first:
-        # Mode «С VPN»: SmartDNS off; RU/direct/apps-direct -> dns-local; explicit DPI -> dns-doh; final -> dns-vpn.
+        # Mode «С VPN»: SmartDNS off; RU/direct -> dns-local (no rs-apps-direct in dns.rules); AI -> dns-ai; explicit pinned DPI -> dns-doh; final -> dns-vpn.
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
             dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
-            dns_rules.append({"rule_set": ["geosite-ru", "rs-direct", "rs-apps-direct"], "server": "dns-local"})
+            dns_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"})
+            if has_usable_vpn:
+                dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-ai"], "server": "dns-ai"}))
             dns_rules.append(
                 _with_vpn_dns_strategy({"rule_set": ["rs-vpn", "rs-apps-vpn"], "server": vpn_dns_tag})
             )
@@ -2935,10 +2988,8 @@ def generate_singbox_config(
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
             if ru_and_direct:
                 dns_rules.append({"domain_suffix": ru_and_direct, "server": "dns-local"})
-            if br_direct_dns_procs:
-                dns_rules.append({"process_name": br_direct_dns_procs, "server": "dns-local"})
-            if br_direct_dns_regexes:
-                dns_rules.append({"process_path_regex": br_direct_dns_regexes, "server": "dns-local"})
+            if has_usable_vpn and ai_doms_inline:
+                dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": ai_doms_inline, "server": "dns-ai"}))
             if br_vpn_dns_procs:
                 dns_rules.append(_with_vpn_dns_strategy({"process_name": br_vpn_dns_procs, "server": vpn_dns_tag}))
             if br_vpn_dns_regexes:
@@ -2949,7 +3000,7 @@ def generate_singbox_config(
     else:
         # Mode «Без VPN»: dns.final == dns-local; optional SmartDNS + DoH for DPI/blocked domains.
         if use_local_rulesets:
-            dns_rules.append({"rule_set": ["geosite-ru", "rs-direct", "rs-apps-direct"], "server": "dns-local"})
+            dns_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"})
         else:
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
             if ru_and_direct:
@@ -3351,6 +3402,33 @@ def generate_singbox_config(
                 "default": default_outbound,
             }
         )
+        clean_set = {str(t).strip() for t in (clean_egress_tags or ()) if str(t).strip()}
+        dirty_set = {str(t).strip() for t in (dirty_egress_tags or ()) if str(t).strip()}
+        tainted_set = {str(t).strip() for t in (geo_ru_tainted_tags or ()) if str(t).strip()}
+        non_quar_non_ru = [
+            e for e in active_entries
+            if e.tag not in quarantined and e.region != "ru" and e.tag not in tainted_set
+        ]
+        non_quar_non_ru_clean = [e for e in non_quar_non_ru if e.tag not in dirty_set]
+        ai_pool = non_quar_non_ru_clean or non_quar_non_ru
+        pref_ai = (preferred_ai_node or "").strip()
+        if pref_ai and pref_ai in {e.tag for e in active_entries if e.tag not in quarantined}:
+            ai_default = pref_ai
+        else:
+            ai_pick = (
+                next((e.tag for e in ai_pool if e.tag in clean_set), None)
+                or next((e.tag for e in ai_pool if "ai" in e.tag.lower() or "🤖" in e.tag), None)
+                or (ai_pool[0].tag if ai_pool else None)
+            )
+            ai_default = ai_pick or default_outbound
+        outbounds.append(
+            {
+                "type": "selector",
+                "tag": "vpn-ai",
+                "outbounds": list(select_outbounds),
+                "default": ai_default,
+            }
+        )
         probe_outbounds = [*((["vpn-auto"]) if non_ru_node_tags else []), *active_tags, "direct"]
         outbounds.append(
             {
@@ -3365,6 +3443,14 @@ def generate_singbox_config(
             {
                 "type": "selector",
                 "tag": "vpn-select",
+                "outbounds": ["direct"],
+                "default": "direct",
+            }
+        )
+        outbounds.append(
+            {
+                "type": "selector",
+                "tag": "vpn-ai",
                 "outbounds": ["direct"],
                 "default": "direct",
             }
@@ -3521,6 +3607,7 @@ def generate_singbox_config(
                 "rs-direct",
                 "rs-apps-direct",
                 "rs-apps-vpn",
+                "rs-ai",
                 "rs-vpn",
                 "rs-quic-reject",
                 "rs-bundles-tcp-vpn",
@@ -3580,10 +3667,11 @@ def generate_singbox_config(
             route_rules.append(rs_apps_vpn_rule)
             _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
             route_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "outbound": "direct"})
-            route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
             route_rules.append({"protocol": "quic", "action": "reject"})
             route_rules.append({"network": "udp", "port": 443, "action": "reject"})
-            route_rules.append({"protocol": ["tls", "http", "quic"], "outbound": "vpn-select"})
+            route_rules.append({"rule_set": ["rs-ai"], "outbound": "vpn-ai"})
+            route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
+            route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
         else:
             route_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "outbound": "direct"})
 
@@ -3620,22 +3708,36 @@ def generate_singbox_config(
             _append_tcp_vpn_udp_direct_rules(
                 "process_path_regex", list((bundle_rules or {}).get("tcp_vpn_path_regexes") or []), allow_udp_direct=True
             )
-            filtered_tbd = [d for d in ((bundle_rules or {}).get("tcp_vpn_domains") or []) if not _is_bypassed(str(d or ""))]
+            ai_doms_inline_set = set(ai_doms_inline)
+            filtered_tbd = [
+                d for d in ((bundle_rules or {}).get("tcp_vpn_domains") or [])
+                if not _is_bypassed(str(d or "")) and not _conflicts_with_ai_domains(str(d or ""), ai_doms_inline_set)
+            ]
             _append_tcp_vpn_udp_direct_rules("domain_suffix", filtered_tbd, allow_udp_direct=False)
 
             dpi_direct_inline = sorted(dpi_domains_set - set(br_vpn_dns_doms))
-            ru_direct_inline = sorted({*ru_direct_list, *br_direct_doms, *dpi_direct_inline})
+            ru_direct_inline = sorted(
+                {
+                    *ru_direct_list,
+                    *(
+                        d for d in (*br_direct_doms, *dpi_direct_inline)
+                        if not _conflicts_with_ai_domains(d, ai_doms_inline_set)
+                    ),
+                }
+            )
             if ru_direct_inline:
                 route_rules.append({"domain_suffix": ru_direct_inline, "outbound": "direct"})
+            route_rules.append({"protocol": "quic", "action": "reject"})
+            route_rules.append({"network": "udp", "port": 443, "action": "reject"})
+            if ai_doms_inline:
+                route_rules.append({"domain_suffix": ai_doms_inline, "outbound": "vpn-ai"})
             if br_vpn_dns_doms:
                 route_rules.append({"domain_suffix": br_vpn_dns_doms, "outbound": "vpn-select"})
             if str(telegram_mode or "mtproto").strip().lower() == "transparent" and (
                 "telegram.org" in br_vpn_dns_doms or "t.me" in br_vpn_dns_doms
             ):
                 route_rules.append({"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"})
-            route_rules.append({"protocol": "quic", "action": "reject"})
-            route_rules.append({"network": "udp", "port": 443, "action": "reject"})
-            route_rules.append({"protocol": ["tls", "http", "quic"], "outbound": "vpn-select"})
+            route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
         else:
             ru_direct_inline = sorted({*ru_direct_list, *br_direct_doms})
             if ru_direct_inline:

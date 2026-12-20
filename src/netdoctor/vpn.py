@@ -151,31 +151,84 @@ async def probe_egress_country_via_proxy(proxy_url: str, *, timeout: float = 3.5
     return await probe_google_geo_via_proxy(proxy_url, timeout=timeout)
 
 
+CLEAN_EGRESS_PROBE_VERSION: int = 2
+_GEMINI_WIZ_COUNTRY_RE = re.compile(r'"vXmutd"\s*:\s*"%.@\.\\?"([A-Z]{2})\\?"')
+_GEMINI_BLOCKED_COUNTRIES: frozenset[str] = frozenset({"RU", "BY", "CN", "IR", "KP", "SY", "CU", "ZZ"})
+_GEMINI_BLOCKED_BODY_PHRASES: tuple[str, ...] = (
+    "isn't supported in your country",
+    "not supported in your country",
+    "not available in your country",
+    "gemini isn't available",
+)
+
+
+async def probe_clean_egress_detailed_via_proxy(
+    proxy_url: str,
+    *,
+    timeout: float = 4.0,
+) -> tuple[str | None, bool | None, str]:
+    """Return `(effective_geo, clean_egress, reason)` checking Cloudflare geo and Gemini Google GeoIP (`vXmutd`) fail-closed."""
+    geo = await probe_egress_country_via_proxy(proxy_url, timeout=timeout)
+    if not geo:
+        return None, None, "egress_geo_unknown"
+    if geo.upper() == "RU":
+        return "RU", False, "egress_geo=RU"
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            timeout=timeout,
+            follow_redirects=True,
+            max_redirects=5,
+            trust_env=False,
+        ) as client:
+            resp = await client.get(
+                "https://gemini.google.com/app",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+        urls_to_check: list[str] = [str(getattr(resp, "url", "") or "").lower()]
+        for hist in getattr(resp, "history", ()) or ():
+            urls_to_check.append(str(getattr(hist, "url", "") or "").lower())
+            h_loc = str((getattr(hist, "headers", None) or {}).get("location") or "").lower()
+            if h_loc:
+                urls_to_check.append(h_loc)
+        loc = str((getattr(resp, "headers", None) or {}).get("location") or "").lower()
+        if loc:
+            urls_to_check.append(loc)
+        if any("/sorry" in u for u in urls_to_check):
+            return geo, False, "gemini_sorry_captcha"
+        if any("unavailable" in u or "unsupported" in u for u in urls_to_check):
+            return geo, False, "gemini_unavailable_redirect"
+        if resp.status_code >= 400:
+            return geo, False, f"gemini_http_{resp.status_code}"
+        body = resp.text or ""
+        low_body = body.lower()
+        if any(phrase in low_body for phrase in _GEMINI_BLOCKED_BODY_PHRASES):
+            return geo, False, "gemini_region_blocked"
+        m_cc = _GEMINI_WIZ_COUNTRY_RE.search(body)
+        if m_cc:
+            cc = m_cc.group(1).upper()
+            if cc in _GEMINI_BLOCKED_COUNTRIES:
+                return ("RU" if cc == "RU" else geo), False, f"gemini_google_geo={cc}"
+            return geo, True, f"gemini_ok({cc})"
+        return geo, None, "gemini_unverified"
+    except Exception as exc:  # noqa: BLE001
+        return geo, None, f"gemini_err:{type(exc).__name__}"
+
+
 async def probe_clean_egress_via_proxy(
     proxy_url: str,
     *,
     timeout: float = 3.5,
 ) -> tuple[str | None, bool | None]:
     """Return `(effective_geo, clean_egress)` where `clean_egress` checks a strict geo-sensitive target."""
-    geo = await probe_egress_country_via_proxy(proxy_url, timeout=timeout)
-    if not geo or geo.upper() == "RU":
-        return geo, False if (geo and geo.upper() == "RU") else None
-    try:
-        async with httpx.AsyncClient(
-            proxy=proxy_url,
-            timeout=timeout,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            resp = await client.get(
-                "https://gemini.google.com/",
-                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"},
-            )
-        loc = str(resp.headers.get("location") or "").lower()
-        blocked = resp.status_code >= 400 or "/sorry" in loc or "unavailable" in loc
-        return geo, not blocked
-    except Exception:
-        return geo, None
+    geo, clean, _reason = await probe_clean_egress_detailed_via_proxy(proxy_url, timeout=timeout)
+    return geo, clean
 
 
 async def probe_google_geo_via_proxy(proxy_url: str, timeout: float = 4.0) -> str | None:

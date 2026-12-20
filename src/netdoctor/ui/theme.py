@@ -262,14 +262,16 @@ PRESET_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
 )
 
 CONN_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
-    ("process", "Приложение", 145, "w"),
-    ("domain", "Сайт / Домен", 205, "w"),
-    ("remote", "Удалённый адрес", 150, "w"),
-    ("protocol", "Протокол", 74, "center"),
-    ("socket", "Состояние сети", 105, "center"),
-    ("layer", "Маршрут", 76, "center"),
-    ("strategy", "Правило обхода", 185, "w"),
-    ("health", "Статус защиты", 145, "center"),
+    ("process", "Приложение", 130, "w"),
+    ("domain", "Сайт / Домен", 180, "w"),
+    ("remote", "Удалённый адрес", 135, "w"),
+    ("protocol", "Протокол", 68, "center"),
+    ("socket", "Состояние сети", 98, "center"),
+    ("layer", "Маршрут", 165, "w"),
+    ("rule", "Правило", 195, "w"),
+    ("net_ip", "Сеть / IP", 145, "w"),
+    ("strategy", "Правило обхода", 145, "w"),
+    ("health", "Статус защиты", 130, "center"),
 )
 
 SERVICE_ACTIONS: tuple[tuple[str, str, str], ...] = (
