@@ -2915,7 +2915,7 @@ class VpnLayerOrchestrator:
         vpn_probe_proxy_url: str | None = None,
         geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
         force_geo: bool = False,
-        e2e_top_n: int = 24,
+        e2e_top_n: int = 64,
         phase1_concurrency: int = 8,
         tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
         e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
@@ -3220,7 +3220,7 @@ class VpnLayerOrchestrator:
                 await asyncio.gather(*(_run_custom_e2e(c) for c in e2e_candidates))
             elif clash_available and e2e_candidates:
                 # Always probe through isolated Clash /delay endpoint; NEVER switch live vpn-select.
-                clash_sem = asyncio.Semaphore(6)
+                clash_sem = asyncio.Semaphore(8)
 
                 async def _run_clash_e2e(e: dict[str, Any]) -> None:
                     c_tag = e.get("_clash_tag")
@@ -3298,7 +3298,7 @@ class VpnLayerOrchestrator:
                 float(e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0),
             )
         )
-        geo_targets = geo_targets_all[:top_n]
+        geo_targets = geo_targets_all[:min(top_n, 24)]
         clean_egress_results: dict[str, bool | None] = {}
         clean_reason_results: dict[str, str] = {}
         clean_probed_tags: set[str] = set()
@@ -3449,11 +3449,17 @@ class VpnLayerOrchestrator:
                 enriched["geo_checked_at"] = str(rec.get("geo_checked_at") or "")
             else:
                 eff_geo = new_geo or str(prev_health.get("effective_geo") or prev_health.get("egress_country") or "").strip().upper()
-                enriched["cb_state"] = prev_cb
-                enriched["consecutive_fails"] = int(prev_health.get("consecutive_fails") or 0)
+                if enriched.get("alive"):
+                    enriched["cb_state"] = "closed"
+                    enriched["consecutive_fails"] = 0
+                    enriched["last_error"] = ""
+                    enriched["quarantined_until"] = ""
+                else:
+                    enriched["cb_state"] = prev_cb
+                    enriched["consecutive_fails"] = int(prev_health.get("consecutive_fails") or 0)
+                    enriched["last_error"] = str(prev_health.get("last_error") or "")
+                    enriched["quarantined_until"] = str(prev_health.get("quarantined_until") or "")
                 enriched["ewma_rtt_ms"] = prev_health.get("ewma_rtt_ms")
-                enriched["last_error"] = str(prev_health.get("last_error") or "")
-                enriched["quarantined_until"] = str(prev_health.get("quarantined_until") or "")
                 enriched["effective_geo"] = eff_geo
                 enriched["geo_ru_tainted"] = (eff_geo == "RU") if new_geo else is_geo_ru_tainted(prev_health)
                 enriched["geo_checked_at"] = geo_now_iso if new_geo else str(prev_health.get("geo_checked_at") or "")
@@ -4572,7 +4578,7 @@ class VpnLayerOrchestrator:
         vpn_probe_proxy_url: str | None = None,
         geo_probe_fn: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
         force_geo: bool = False,
-        e2e_top_n: int = 24,
+        e2e_top_n: int = 64,
         phase1_concurrency: int = 8,
         tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
         e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,

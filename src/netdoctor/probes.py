@@ -729,8 +729,22 @@ async def _open_physical_connection(
             timeout=timeout,
         )
 
-    family = socket.AF_INET6 if ":" in str(ip) else socket.AF_INET
     loop = asyncio.get_running_loop()
+    connect_host = str(ip).strip()
+    try:
+        addr_obj = ipaddress.ip_address(connect_host)
+        family = socket.AF_INET6 if addr_obj.version == 6 else socket.AF_INET
+    except ValueError:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(connect_host, port, type=socket.SOCK_STREAM),
+            timeout=timeout,
+        )
+        if not infos:
+            raise OSError(f"Could not resolve {connect_host}")
+        # Prefer IPv4 so Windows IP_UNICAST_IF (IPPROTO_IP) applies cleanly.
+        chosen = next((i for i in infos if i[0] == socket.AF_INET), infos[0])
+        family = chosen[0]
+        connect_host = str(chosen[4][0])
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.setblocking(False)
@@ -740,7 +754,7 @@ async def _open_physical_connection(
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             bind_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
             sock.bind((bind_host, int(local_port)))
-        await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), timeout=timeout)
+        await asyncio.wait_for(loop.sock_connect(sock, (connect_host, port)), timeout=timeout)
         return await asyncio.wait_for(
             asyncio.open_connection(
                 sock=sock,

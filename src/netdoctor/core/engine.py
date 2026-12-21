@@ -1518,6 +1518,14 @@ class NetdoctorEngine:
                     item["clean_egress_reason"] = str(tcaps.get("clean_egress_reason") or "")
                 if h.get("ewma_rtt_ms") is not None and "ping_ms" not in item:
                     item["ping_ms"] = h.get("ewma_rtt_ms")
+                if (
+                    tag not in cache
+                    and str(h.get("cb_state") or "closed") == "closed"
+                    and int(h.get("consecutive_fails") or 0) == 0
+                    and h.get("ewma_rtt_ms") is not None
+                    and not str(h.get("last_error") or "").strip()
+                ):
+                    item["alive"] = True
             cached = cache.get(tag)
             if cached:
                 item["ping_ms"] = cached.get("ping_ms")
@@ -1527,12 +1535,19 @@ class NetdoctorEngine:
                     item["tunnel_verified"] = cached["tunnel_verified"]
                 if "cb_state" in cached:
                     item["cb_state"] = cached["cb_state"]
+                if "consecutive_fails" in cached:
+                    item["consecutive_fails"] = int(cached.get("consecutive_fails") or 0)
                 if "protocol_ok" in cached:
                     item["protocol_ok"] = cached["protocol_ok"]
                 if "last_error" in cached:
                     item["last_error"] = str(cached.get("last_error") or "")
                 if "quarantined_until" in cached:
                     item["quarantined_until"] = str(cached.get("quarantined_until") or "")
+                if cached.get("alive") is True:
+                    item["cb_state"] = "closed"
+                    item["consecutive_fails"] = 0
+                    item["last_error"] = ""
+                    item["quarantined_until"] = ""
                 if "effective_geo" in cached:
                     item["effective_geo"] = str(cached.get("effective_geo") or "")
                 if "geo_ru_tainted" in cached:
@@ -1547,6 +1562,16 @@ class NetdoctorEngine:
                     item["clean_egress"] = cached["clean_egress"]
                 if cached.get("clean_egress_reason"):
                     item["clean_egress_reason"] = str(cached.get("clean_egress_reason") or "")
+            if (
+                (item["is_active"] or item["is_ai_active"])
+                and item.get("alive") is not False
+                and item.get("ping_ms") is not None
+            ):
+                item["alive"] = True
+                item["cb_state"] = "closed"
+                item["consecutive_fails"] = 0
+                item["last_error"] = ""
+                item["quarantined_until"] = ""
             merged.append(item)
         return merged
 
@@ -8790,12 +8815,18 @@ class NetdoctorEngine:
                                     "ping_ms": p.get("ping_ms"),
                                     "probe_result": p.get("probe_result"),
                                     "cb_state": p.get("cb_state"),
+                                    "consecutive_fails": int(p.get("consecutive_fails") or 0),
                                     "protocol_ok": p.get("protocol_ok"),
                                     "tunnel_verified": p.get("tunnel_verified"),
                                     "last_error": str(p.get("last_error") or ""),
                                     "quarantined_until": str(p.get("quarantined_until") or ""),
                                 }
                             )
+                            if p.get("alive") is True:
+                                cached_item["cb_state"] = "closed"
+                                cached_item["consecutive_fails"] = 0
+                                cached_item["last_error"] = ""
+                                cached_item["quarantined_until"] = ""
                             if "effective_geo" in p:
                                 cached_item["effective_geo"] = str(p.get("effective_geo") or "")
                             if "geo_ru_tainted" in p:

@@ -28,7 +28,7 @@ from netdoctor.ui.theme import (
     VPN_MODE_PRIORITY_LABEL,
     WARN_TEXT,
 )
-from netdoctor.ui.widgets import RoundedCard
+from netdoctor.ui.widgets import AnimatedToggle, RoundedCard
 
 
 def build_vpn_tab(app: Any) -> None:
@@ -183,6 +183,7 @@ def build_vpn_tab(app: Any) -> None:
     )
     app.vpn_sub_sel_cb.pack(side="left", fill="x", expand=True)
     app.vpn_sub_sel_cb.bind("<<ComboboxSelected>>", lambda _e: app.on_vpn_sub_filter_change())
+    app.vpn_hide_dead_var = tk.BooleanVar(value=False)
     app.make_button(
         row_subs,
         "Удалить подписку",
@@ -193,6 +194,16 @@ def build_vpn_tab(app: Any) -> None:
         pady=3,
         tooltip="Удалить выбранную подписку и только её узлы (остальные подписки сохранятся).",
     ).pack(side="right", padx=(8, 0))
+    app.vpn_hide_dead_toggle = AnimatedToggle(
+        row_subs,
+        variable=app.vpn_hide_dead_var,
+        command=app.on_vpn_hide_dead_toggle,
+        bg=CARD,
+        width=36,
+        height=18,
+    )
+    app.vpn_hide_dead_toggle.pack(side="right", padx=(4, 4))
+    tk.Label(row_subs, text="Скрыть мёртвые", bg=CARD, fg=FG_SOFT, font=FONT_SMALL).pack(side="right", padx=(10, 0))
 
     tk.Frame(vpn_card, bg=BORDER_LIGHT, height=1).pack(fill="x", padx=12)
 

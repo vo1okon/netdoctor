@@ -274,6 +274,88 @@ def format_active_route_header(snap: dict[str, Any]) -> str:
     return f"{main_line}\n{ai_line}"
 
 
+def classify_vpn_node_display(
+    node: dict[str, Any],
+    *,
+    is_active: bool = False,
+    is_ai_active: bool = False,
+) -> tuple[str, str, int]:
+    """Return `(health_txt, row_tag, sort_tier)` separating VPN liveness from AI eligibility."""
+    is_ph = bool(node["is_placeholder"]) if "is_placeholder" in node else is_placeholder_node(node)
+    enabled = bool(node.get("enabled", True))
+    cb_state = str(node.get("cb_state") or "closed")
+    proto_ok = node.get("protocol_ok", True)
+    consec_fails = int(node.get("consecutive_fails") or 0)
+    last_err = str(node.get("last_error") or node.get("probe_result") or "").strip()
+    eff_geo = str(node.get("effective_geo") or "").strip().upper()
+    orig_reg = str(node.get("region") or "other").strip().upper()
+    geo_ru_tainted = bool(node.get("geo_ru_tainted"))
+    is_ru_exit = geo_ru_tainted or eff_geo == "RU" or orig_reg == "RU"
+    active_tier = 0 if (is_active and is_ai_active) else (1 if is_active else (2 if is_ai_active else 3))
+
+    if is_ph:
+        return "ℹ Служебный (не сервер)", "muted", 5
+    if not enabled:
+        return "⏸ Отключён", "muted", 5
+    if "bridge_unavailable" in last_err.lower():
+        return "🟠 Мост Xray перезапускается", "warn", 4
+
+    effective_alive = bool(node.get("alive") is True) or (
+        (is_active or is_ai_active) and node.get("alive") is not False and node.get("ping_ms") is not None
+    )
+    if effective_alive:
+        ai_st, ai_rsn = format_clean_egress_status(node)
+        tcaps = node.get("target_caps") if isinstance(node.get("target_caps"), dict) else {}
+        ai_blocked = is_ru_exit or node.get("clean_egress") is False or tcaps.get("clean_egress") is False
+        if ai_st == "Gemini OK":
+            ok_lbl = f"Gemini OK ({ai_rsn})" if ai_rsn else "Gemini OK"
+            health_txt = f"🟢 Активен ({ok_lbl})" if is_active else f"🟢 {ok_lbl}"
+        elif ai_blocked:
+            reason_txt = ai_rsn or ("RU-выход" if is_ru_exit else "капча/геоблок")
+            health_txt = (
+                f"🟢 Активен • {ai_st} ({reason_txt})"
+                if is_active
+                else f"🟢 Доступен • {ai_st} ({reason_txt})"
+            )
+        elif ai_rsn:
+            health_txt = f"🟢 Активен ({ai_st}: {ai_rsn})" if is_active else f"🟢 Доступен ({ai_st}: {ai_rsn})"
+        else:
+            health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
+        return health_txt, "ok", active_tier
+
+    if cb_state == "open":
+        if "x509" in last_err.lower() or "cert" in last_err.lower():
+            short_err = last_err[:42] + ("…" if len(last_err) > 42 else "")
+            return f"🔴 Мёртв ({short_err})", "bad", 6
+        if not proto_ok:
+            return "🔴 Мёртв / Карантин (block)", "bad", 6
+        if "timeout" in last_err.lower():
+            return "🔴 Мёртв / Карантин (таймаут)", "bad", 6
+        return "🔴 Мёртв / Карантин", "bad", 6
+    if cb_state == "half_open":
+        return "🟡 Проверка восстановления", "warn", 4
+    if "transient_timeout" in last_err.lower():
+        return "🟡 Временный таймаут", "warn", 4
+    if node.get("alive") is False or (consec_fails > 0 and node.get("alive") is not True):
+        short_err = last_err[:28] if last_err and last_err != "ok" else "таймаут"
+        return f"🔴 Недоступен ({short_err})", "bad", 6
+
+    ai_st, ai_rsn = format_clean_egress_status(node)
+    if ai_st == "Gemini OK":
+        ok_lbl = f"Gemini OK ({ai_rsn})" if ai_rsn else "Gemini OK"
+        return (f"🟢 Активен ({ok_lbl})" if is_active else f"🟢 {ok_lbl}"), "ok", active_tier
+    if is_active or is_ai_active:
+        return "🟢 Активен", "ok", active_tier
+    tcaps = node.get("target_caps") if isinstance(node.get("target_caps"), dict) else {}
+    ai_blocked = is_ru_exit or node.get("clean_egress") is False or tcaps.get("clean_egress") is False
+    if ai_blocked:
+        reason_txt = ai_rsn or ("RU-выход" if is_ru_exit else "капча/геоблок")
+        return f"⚪ {ai_st} ({reason_txt})", "muted", 4
+    if ai_rsn:
+        return f"⚪ {ai_st} ({ai_rsn})", "muted", 4
+    return f"⚪ {ai_st}", "muted", 4
+
+
 def _ensure_windows_tcl_env() -> None:
     """Resolve non-ASCII Windows TCL_LIBRARY / TK_LIBRARY paths to 8.3 short paths.
 
@@ -3846,13 +3928,41 @@ class NetdoctorGuiApp(tk.Tk):
                     return n
         return None
 
+    def on_vpn_hide_dead_toggle(self) -> None:
+        self._vpn_signature = ""
+        self.populate_vpn_table((self.last_snapshot or {}).get("vpn_nodes") or [])
+
     def populate_vpn_table(self, nodes: list[dict[str, Any]]) -> None:
         active_vpn_node = self._active_vpn_node_from_snap()
         vpn_orch = ((self.last_snapshot or {}).get("orchestrators") or {}).get("vpn") or {}
         active_ai_node = str(vpn_orch.get("ai_node") or self._vpn_policy.get("ai_node") or "").strip()
         subs_meta = (self.last_snapshot or {}).get("subscriptions_meta") or []
         filter_sub_id = getattr(self, "_vpn_filter_sub_id", None)
-        signature = repr((nodes, self._vpn_policy, active_vpn_node, active_ai_node, subs_meta, filter_sub_id))
+        hide_dead = bool(self.vpn_hide_dead_var.get()) if hasattr(self, "vpn_hide_dead_var") else False
+        node_sig = tuple(
+            (
+                str(n.get("tag") or "").strip(),
+                str(n.get("cb_state") or "closed"),
+                str(n.get("last_error") or ""),
+                n.get("ping_ms"),
+                n.get("ewma_rtt_ms"),
+                n.get("alive"),
+                int(n.get("consecutive_fails") or 0),
+                n.get("clean_egress"),
+                str(n.get("clean_egress_reason") or ""),
+                bool(n.get("geo_ru_tainted")),
+                str(n.get("effective_geo") or ""),
+                bool(n.get("is_active") or (active_vpn_node and str(n.get("tag") or "").strip() == active_vpn_node)),
+                bool(n.get("is_ai_active") or (active_ai_node and str(n.get("tag") or "").strip() == active_ai_node)),
+                n.get("priority"),
+                bool(n.get("enabled", True)),
+                bool(n.get("tunnel_verified")),
+                str(n.get("probe_result") or ""),
+            )
+            for n in nodes
+            if isinstance(n, dict)
+        )
+        signature = repr((node_sig, self._vpn_policy, active_vpn_node, active_ai_node, subs_meta, filter_sub_id, hide_dead))
         if signature == self._vpn_signature:
             return
         self._vpn_signature = signature
@@ -3866,6 +3976,7 @@ class NetdoctorGuiApp(tk.Tk):
         mode = str(self._vpn_policy.get("mode") or "auto")
         pref_tag = str(self._vpn_policy.get("priority_node") or "").strip()
         alive_cnt = 0
+        gemini_ok_cnt = 0
         real_cnt = 0
         ph_cnt = 0
         restore_iid: str | None = None
@@ -3876,13 +3987,9 @@ class NetdoctorGuiApp(tk.Tk):
             else nodes
         )
 
-        for i, node in enumerate(filtered_nodes):
-            iid = f"n{i}"
-            self._vpn_nodes_by_iid[iid] = node
+        prepared: list[tuple[tuple[int, float, int, str], dict[str, Any], tuple[str, ...], str, str]] = []
+        for node in filtered_nodes:
             tag_str = str(node.get("tag") or "").strip()
-            if prev_sel_tag and tag_str == prev_sel_tag:
-                restore_iid = iid
-
             is_ph = bool(node["is_placeholder"]) if "is_placeholder" in node else is_placeholder_node(node)
             is_builtin_auto = bool(node["is_builtin_auto"]) if "is_builtin_auto" in node else is_auto_select_node(node)
             enabled = bool(node.get("enabled", True))
@@ -3927,92 +4034,50 @@ class NetdoctorGuiApp(tk.Tk):
             elif node.get("alive") is False and not is_ph:
                 endpoint += f"  •  {node.get('probe_result') or 'таймаут'} ✖"
 
-            cb_state = str(node.get("cb_state") or "closed")
-            proto_ok = node.get("protocol_ok", True)
-            consec_fails = int(node.get("consecutive_fails") or 0)
-            last_err = str(node.get("last_error") or node.get("probe_result") or "").strip()
             eff_geo = str(node.get("effective_geo") or "").strip().upper()
             orig_reg = str(node.get("region") or "other").strip().upper()
             geo_ru_tainted = bool(node.get("geo_ru_tainted"))
-            is_ru_exit = geo_ru_tainted or eff_geo == "RU" or orig_reg == "RU"
             region_txt = f"{orig_reg}→RU" if ((geo_ru_tainted or eff_geo == "RU") and orig_reg != "RU") else (eff_geo or orig_reg)
 
-            if is_ph:
-                health_txt = "ℹ Служебный (не сервер)"
-                row_tag = "muted"
-            elif not enabled:
-                health_txt = "⏸ Отключён"
-                row_tag = "muted"
-            elif "bridge_unavailable" in last_err.lower():
-                health_txt = "🟠 Мост Xray перезапускается"
-                row_tag = "warn"
-            elif cb_state == "open":
-                if "x509" in last_err.lower() or "cert" in last_err.lower():
-                    short_err = last_err[:42] + ("…" if len(last_err) > 42 else "")
-                    health_txt = f"🔴 Мёртв ({short_err})"
-                elif not proto_ok:
-                    health_txt = "🔴 Мёртв / Карантин (block)"
-                elif "timeout" in last_err.lower():
-                    health_txt = "🔴 Мёртв / Карантин (таймаут)"
-                else:
-                    health_txt = "🔴 Мёртв / Карантин"
-                row_tag = "bad"
-            elif cb_state == "half_open":
-                health_txt = "🟡 Проверка восстановления"
-                row_tag = "warn"
-            elif node.get("alive") is False or (consec_fails > 0 and node.get("alive") is not True):
-                short_err = last_err[:28] if last_err and last_err != "ok" else "таймаут"
-                health_txt = f"🔴 Недоступен ({short_err})"
-                row_tag = "bad"
-            elif is_ru_exit or (node.get("clean_egress") is False) or (isinstance(node.get("target_caps"), dict) and node["target_caps"].get("clean_egress") is False):
-                ai_st, ai_rsn = format_clean_egress_status(node)
-                reason_txt = ai_rsn or ("RU-выход" if is_ru_exit else "капча/геоблок")
-                health_txt = (
-                    f"⚠ Активен • {ai_st} ({reason_txt})"
-                    if is_active
-                    else f"⚠ {ai_st} ({reason_txt})"
-                )
-                row_tag = "warn"
-                if node.get("alive"):
-                    alive_cnt += 1
-            elif node.get("alive"):
-                ai_st, ai_rsn = format_clean_egress_status(node)
-                if ai_st == "Gemini OK":
-                    ok_lbl = f"Gemini OK ({ai_rsn})" if ai_rsn else "Gemini OK"
-                    health_txt = f"🟢 Активен ({ok_lbl})" if is_active else f"🟢 {ok_lbl}"
-                elif ai_rsn:
-                    health_txt = f"🟢 Активен ({ai_st}: {ai_rsn})" if is_active else f"🟢 Доступен ({ai_st}: {ai_rsn})"
-                else:
-                    health_txt = "🟢 Активен" if is_active else "🟢 Доступен"
-                row_tag = "ok"
+            health_txt, row_tag, tier = classify_vpn_node_display(
+                node,
+                is_active=is_active,
+                is_ai_active=is_ai_active,
+            )
+            if not is_ph and enabled and row_tag == "ok":
                 alive_cnt += 1
-            else:
-                ai_st, ai_rsn = format_clean_egress_status(node)
-                if ai_st == "Gemini OK":
-                    ok_lbl = f"Gemini OK ({ai_rsn})" if ai_rsn else "Gemini OK"
-                    health_txt = f"🟢 Активен ({ok_lbl})" if is_active else f"🟢 {ok_lbl}"
-                    row_tag = "ok"
-                else:
-                    health_txt = "🟢 Активен" if is_active else f"⚪ {ai_st}"
-                    row_tag = "ok" if is_active else "muted"
+                if format_clean_egress_status(node)[0] == "Gemini OK":
+                    gemini_ok_cnt += 1
+
+            if hide_dead and row_tag == "bad" and not (is_active or is_ai_active):
+                continue
+
+            raw_ping = node.get("ping_ms") if node.get("ping_ms") is not None else node.get("ewma_rtt_ms")
+            try:
+                ping_sort = float(raw_ping) if raw_ping is not None else 99999.0
+            except (TypeError, ValueError):
+                ping_sort = 99999.0
 
             source_lbl = str(node.get("sub_name") or node.get("subscription_id") or "—").strip()
-            self.vpn_tree.insert(
-                "",
-                "end",
-                iid=iid,
-                values=(
-                    prio_txt,
-                    shown,
-                    source_lbl,
-                    region_txt,
-                    node.get("protocol", ""),
-                    node.get("transport", "tcp"),
-                    endpoint,
-                    health_txt,
-                ),
-                tags=(row_tag,),
+            values = (
+                prio_txt,
+                shown,
+                source_lbl,
+                region_txt,
+                node.get("protocol", ""),
+                node.get("transport", "tcp"),
+                endpoint,
+                health_txt,
             )
+            prepared.append(((tier, ping_sort, prio, tag_str), node, values, row_tag, tag_str))
+
+        prepared.sort(key=lambda item: item[0])
+        for i, (_key, node, values, row_tag, tag_str) in enumerate(prepared):
+            iid = f"n{i}"
+            self._vpn_nodes_by_iid[iid] = node
+            if prev_sel_tag and tag_str == prev_sel_tag:
+                restore_iid = iid
+            self.vpn_tree.insert("", "end", iid=iid, values=values, tags=(row_tag,))
 
         if restore_iid:
             self.vpn_tree.selection_set(restore_iid)
@@ -4024,8 +4089,7 @@ class NetdoctorGuiApp(tk.Tk):
         )
         active_lbl = f" • Main: {active_vpn_node}" if active_vpn_node else ""
         ai_lbl = f" • AI: {active_ai_node}" if active_ai_node else ""
-        alive_lbl = f", доступных: {alive_cnt}" if alive_cnt else ""
-        ph_lbl = f", служебных: {ph_cnt}" if ph_cnt else ""
+        ph_lbl = f" • служебных: {ph_cnt}" if ph_cnt else ""
         sub_lbl = ""
         if subs_meta:
             if len(subs_meta) == 1:
@@ -4041,7 +4105,7 @@ class NetdoctorGuiApp(tk.Tk):
                 sub_lbl = f" • Подписок: {len(subs_meta)}" + (f" (ошибок: {err_cnt})" if err_cnt else "")
         self._sync_vpn_subs_combo(subs_meta)
         self._vpn_summary_lbl.configure(
-            text=f"Режим: {mode_lbl}{active_lbl}{ai_lbl} • Серверов: {real_cnt}{alive_lbl}{ph_lbl}{sub_lbl}"
+            text=f"Живых: {alive_cnt} / {real_cnt} • Gemini OK: {gemini_ok_cnt} • Режим: {mode_lbl}{active_lbl}{ai_lbl}{ph_lbl}{sub_lbl}"
         )
         self._sync_vpn_mode_combo()
         self._update_nav_badge(self.tab_vpn, str(len(nodes)))
@@ -4202,7 +4266,12 @@ class NetdoctorGuiApp(tk.Tk):
 
     def on_ping_vpn_nodes(self) -> None:
         def done(nodes: list[dict[str, Any]]) -> None:
+            if isinstance(self.last_snapshot, dict):
+                self.last_snapshot["vpn_nodes"] = nodes
+            self._vpn_signature = ""
             self.populate_vpn_table(nodes)
+            if hasattr(self, "active_route_lbl") and isinstance(self.last_snapshot, dict):
+                self.active_route_lbl.configure(text=format_active_route_header(self.last_snapshot))
             alive = sum(1 for n in nodes if n.get("alive"))
             self.log_console(f"Пинг VPN узлов: {alive}/{len(nodes)} доступны")
             self.refresh_async()
@@ -5109,6 +5178,7 @@ class NetdoctorGuiApp(tk.Tk):
                 self.set_status(f"Активный VPN-узел: {res.get('selected')}", OK_TEXT)
             else:
                 self.set_status(f"Ротация VPN: {res.get('error', 'не выполнена')}", WARN_TEXT)
+            self._vpn_signature = ""
             self._after_change()
 
         self.run_bg("Ротация VPN-узла", lambda: self.backend.rotate_vpn_node(target_tag=target_tag), done)
@@ -5201,6 +5271,7 @@ class NetdoctorGuiApp(tk.Tk):
             self.log_console("AI VPN-узел (vpn-ai): сброшен на Авто")
             self.set_status("AI-маршрут переключён в режим Авто", OK_TEXT)
             self._sync_vpn_mode_combo()
+            self._vpn_signature = ""
             self._after_change()
 
         self.run_bg("AI VPN (Авто)", lambda: self.backend.set_vpn_ai_node(""), done)
