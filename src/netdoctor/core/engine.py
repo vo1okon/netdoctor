@@ -1783,10 +1783,22 @@ class NetdoctorEngine:
                     )
                 )
                 probed = list(health.get("nodes") or [])
+                newly_tainted: set[str] = set()
+                tainted_now: set[str] = set()
                 for p_node in probed:
                     ptag = str(p_node.get("tag") or "").strip()
-                    if ptag and bool(p_node.get("geo_ru_tainted")) != bool(prev_geo_tainted.get(ptag, False)):
+                    if not ptag:
+                        continue
+                    is_now = bool(p_node.get("geo_ru_tainted"))
+                    if is_now:
+                        tainted_now.add(ptag)
+                    was = bool(prev_geo_tainted.get(ptag, False))
+                    if is_now != was:
                         geo_changed = True
+                        if is_now:
+                            newly_tainted.add(ptag)
+                latest_health_map = storage.get_vpn_node_health_map()
+                vpn_policy_snap = storage.get_vpn_selection_policy()
             finally:
                 storage.close()
             with self._lock:
@@ -1799,8 +1811,9 @@ class NetdoctorEngine:
                 }
             self._maybe_trigger_sub_refresh_from_probes(nodes, probed)
             if sb_running:
-                # Never mutate live `vpn-select` from probe_all_vpn_nodes (only refresh auto `vpn-ai`).
+                # Never mutate healthy live `vpn-select` from probe_all_vpn_nodes; unconditionally evacuate RU-tainted leaves.
                 self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
+                self._evacuate_ru_tainted_selectors(nodes, latest_health_map, vpn_policy_snap)
             if geo_changed:
                 if sb_running and self._active_working_connections(service="sing-box"):
                     with self._lock:
@@ -1962,6 +1975,23 @@ class NetdoctorEngine:
             if own_st:
                 st.close()
 
+    def _should_run_tg_ws_proxy(self, storage: Storage | None = None) -> bool:
+        """Run local tg-ws-proxy only in `mtproto` mode when no real VPN (`vpn_first`) is active."""
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            if self.get_telegram_mode(st) != "mtproto":
+                return False
+            stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            if stack_mode == "dpi_only":
+                return True
+            nodes = st.get_all_subscription_nodes()
+            has_real_vpn = any(n.get("enabled", True) and not is_placeholder_node(n) for n in nodes)
+            return not has_real_vpn
+        finally:
+            if own_st:
+                st.close()
+
     def set_telegram_mode(self, mode: str) -> dict[str, Any]:
         """Switch Telegram bypass mode between 'mtproto' and 'transparent' cleanly."""
         clean = (mode or "").strip().lower()
@@ -1970,14 +2000,17 @@ class NetdoctorEngine:
         st = Storage(self.db_path)
         try:
             st.set_setting("telegram_mode", clean)
+            should_run_tg = self._should_run_tg_ws_proxy(st)
         finally:
             st.close()
         applied = self.trigger_apply_configs()
         if _is_admin():
             procs = self._collect_processes_state()
-            if clean == "mtproto":
+            if should_run_tg:
                 if _is_winws_running(procs) and not bool((procs.get("tg-ws-proxy") or {}).get("running")):
                     self._restart_tg_ws_proxy()
+            elif bool((procs.get("tg-ws-proxy") or {}).get("running")) and self._supervisor is not None:
+                self._supervisor.stop_process("tg-ws-proxy")
             else:
                 if self._supervisor is not None:
                     self._supervisor.stop_process("tg-ws-proxy")
@@ -5694,10 +5727,7 @@ class NetdoctorEngine:
                     tag
                     for tag, rec in health_map.items()
                     if tag in hard_blocked_tags
-                    or (
-                        str(rec.get("cb_state") or "") == "open"
-                        and not self.orchestrator.vpn._is_quarantine_expired(str(rec.get("quarantined_until") or ""))
-                    )
+                    or str(rec.get("cb_state") or "").strip().lower() == "open"
                 }
                 geo_ru_tainted_tags = {
                     tag for tag, rec in health_map.items() if is_geo_ru_tainted(rec)
@@ -6473,12 +6503,14 @@ class NetdoctorEngine:
                 telegram_mode = self.get_telegram_mode(st)
                 tg_secret = self.get_tg_ws_secret(st)
                 tg_port = self.get_tg_ws_port(st)
+                run_tg_ws = self._should_run_tg_ws_proxy(st)
             finally:
                 st.close()
         except Exception:  # noqa: BLE001
             byedpi_enabled = False
+            run_tg_ws = telegram_mode == "mtproto"
 
-        if telegram_mode == "mtproto":
+        if run_tg_ws:
             tg_script = bin_path / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
             tg_exe = bin_path / "tg-ws-proxy" / "TgWsProxy_windows.exe"
             if tg_script.is_file():
@@ -6854,7 +6886,9 @@ class NetdoctorEngine:
                 return {"ok": False, "reloaded": False, "error": str(exc)}
 
     def _restart_tg_ws_proxy(self) -> dict[str, Any]:
-        """Restart tg-ws-proxy via ProcessSupervisor if crashed."""
+        """Restart tg-ws-proxy via ProcessSupervisor if crashed (skipped in vpn_first mode with active VPN)."""
+        if not self._should_run_tg_ws_proxy():
+            return {"ok": True, "reloaded": False, "skipped": "vpn_first"}
         with self._lock:
             bin_path = self.bin_dir.resolve()
             tg_script = bin_path / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
@@ -7936,11 +7970,16 @@ class NetdoctorEngine:
 
         tg_script = self.bin_dir.resolve() / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
         tg_exe = self.bin_dir.resolve() / "tg-ws-proxy" / "TgWsProxy_windows.exe"
-        if tg_running:
+        should_run_tg_ws = self._should_run_tg_ws_proxy()
+        if tg_running and not should_run_tg_ws:
+            if self._supervisor is not None:
+                self._supervisor.stop_process("tg-ws-proxy")
+            tg_running = False
+        elif tg_running:
             with self._lock:
                 self._service_fail_counts.pop("tg-ws-proxy", None)
                 self._service_retry_ts.pop("tg-ws-proxy", None)
-        elif desired_stack_active and telegram_mode == "mtproto" and (tg_script.is_file() or tg_exe.is_file()):
+        elif desired_stack_active and should_run_tg_ws and (tg_script.is_file() or tg_exe.is_file()):
             if _try_recover_aux("tg-ws-proxy", self._restart_tg_ws_proxy):
                 restarted.append("tg-ws-proxy")
                 tg_running = True
@@ -8460,6 +8499,63 @@ class NetdoctorEngine:
             out["error"] = "Настройки сохранены, но для перезапуска служб требуются права администратора."
         return out
 
+    def _evacuate_ru_tainted_selectors(
+        self,
+        nodes: list[dict[str, Any]],
+        health_map: dict[str, dict[str, Any]],
+        vpn_policy: dict[str, Any],
+        proxies: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        """Unconditionally evacuate `vpn-select` and `vpn-ai` off RU-egress/tainted leaves unless manually pinned."""
+        switched: dict[str, str] = {}
+        try:
+            px = proxies if isinstance(proxies, dict) and proxies else self.clash_api.get_proxies_sync()
+            if not isinstance(px, dict) or not px:
+                return switched
+            node_by_tag = {str(n.get("tag") or "").strip(): n for n in nodes if str(n.get("tag") or "").strip()}
+            tainted_tags = {
+                tag for tag, rec in (health_map or {}).items()
+                if is_geo_ru_tainted(rec)
+            }
+            for tag, n_obj in node_by_tag.items():
+                if self.orchestrator.vpn._node_region(n_obj) == "ru" or is_geo_ru_tainted(n_obj):
+                    tainted_tags.add(tag)
+
+            if not tainted_tags:
+                return switched
+
+            pinned_main = (
+                str(vpn_policy.get("priority_node") or "").strip()
+                if str(vpn_policy.get("mode") or "auto").strip().lower() == "priority"
+                else ""
+            )
+            pinned_ai = str(vpn_policy.get("ai_node") or "").strip()
+
+            _main_sel, main_leaf, _ = ClashApiClient.resolve_active_proxy(px, "vpn-select")
+            if main_leaf and main_leaf in tainted_tags and main_leaf != pinned_main:
+                safe_main, _ = select_best_ai_node(nodes, health_map)
+                if safe_main and safe_main != main_leaf and safe_main not in tainted_tags and safe_main in px:
+                    if self.clash_api.select_outbound_sync("vpn-select", safe_main):
+                        switched["vpn-select"] = safe_main
+                        self.clash_api.close_connections_by_node_sync(main_leaf)
+                        self.clash_api.close_connections_for_ai_sync(
+                            get_ai_cluster_domains(), chain_tags=("vpn-select", "vpn-ai")
+                        )
+
+            _ai_sel, ai_leaf, _ = ClashApiClient.resolve_active_proxy(px, "vpn-ai")
+            if ai_leaf and ai_leaf in tainted_tags and ai_leaf != pinned_ai:
+                safe_ai, _ = select_best_ai_node(nodes, health_map, preferred_ai_node=pinned_ai or None)
+                if safe_ai and safe_ai != ai_leaf and safe_ai not in tainted_tags and safe_ai in px:
+                    if self.clash_api.select_outbound_sync("vpn-ai", safe_ai):
+                        switched["vpn-ai"] = safe_ai
+                        self.clash_api.close_connections_by_node_sync(ai_leaf)
+                        self.clash_api.close_connections_for_ai_sync(
+                            get_ai_cluster_domains(), chain_tags=("vpn-select", "vpn-ai")
+                        )
+        except Exception:  # noqa: BLE001
+            pass
+        return switched
+
     def _sync_singbox_vpn_selector(
         self,
         *,
@@ -8525,6 +8621,7 @@ class NetdoctorEngine:
                             self.clash_api.close_connections_for_ai_sync(
                                 get_ai_cluster_domains(), chain_tags=("vpn-ai",)
                             )
+            self._evacuate_ru_tainted_selectors(nodes, health_map, vpn_policy, proxies)
         except Exception:  # noqa: BLE001
             pass
 
@@ -8824,8 +8921,11 @@ class NetdoctorEngine:
                             failover_cooldown_sec=0.0 if force else 35.0,
                         )
                     )
+                    hmap_post = storage.get_vpn_node_health_map()
+                    pol_post = storage.get_vpn_selection_policy()
                 finally:
                     storage.close()
+                self._evacuate_ru_tainted_selectors(nodes, hmap_post, pol_post)
 
                 probed_list = res.get("probed") or []
                 if any(_is_tls_cert_error(str(p.get("probe_result") or p.get("last_error") or "")) for p in probed_list):

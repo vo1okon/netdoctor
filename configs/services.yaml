@@ -277,9 +277,16 @@ clusters:
       - opal.withgoogle.com
       - signaler-pa.googleapis.com
       - accounts.google.com
+      - myaccount.google.com
+      - consent.google.com
       - ogs.google.com
       - apis.google.com
+      - play.google.com
       - play.googleapis.com
+      - www.googleapis.com
+      - lh3.googleusercontent.com
+      - www.gstatic.com
+      - fonts.gstatic.com
 
   - id: ai_xai
     title: "🤖 ChatGPT / Claude / ИИ"

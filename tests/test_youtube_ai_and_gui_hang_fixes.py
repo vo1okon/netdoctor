@@ -243,9 +243,21 @@ def test_find_best_bypass_escalates_youtube_cluster_when_stream_shard_fails_dpi(
             return {"ok": True, "host": shard_host, "status_code": 204, "latency_ms": 210.0}
         return {"ok": False, "host": shard_host, "stage": "timeout", "error": "tls_timeout"}
 
+    async def fake_probe_domain(
+        dom: str, *, proxy_url: str | None = None, timeout: float = 3.0
+    ) -> dict[str, Any]:
+        return {
+            "ok": bool(proxy_url),
+            "status_code": 200 if proxy_url else None,
+            "latency_ms": 180.0 if proxy_url else None,
+            "error": "" if proxy_url else "no_proxy",
+        }
+
     monkeypatch.setattr(eng_mod, "run_strategy_pipeline", fake_pipeline)
     monkeypatch.setattr(eng_mod, "discover_stream_shard", fake_discover)
     monkeypatch.setattr(eng_mod, "probe_stream_shard", fake_probe_shard)
+    monkeypatch.setattr(eng_mod, "probe_domain_connectivity", fake_probe_domain)
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
     monkeypatch.setattr(eng, "trigger_apply_configs", lambda **_kw: {"ok": True})
     monkeypatch.setattr(eng, "sync_rulesets_live", lambda: {"ok": True})
 

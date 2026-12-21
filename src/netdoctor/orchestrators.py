@@ -4178,7 +4178,7 @@ class VpnLayerOrchestrator:
                     }
                 closed = 0
                 if (
-                    (force or not active_rx_growing)
+                    (force or active_is_ru_tainted or not active_rx_growing)
                     and active_leaf
                     and active_leaf != winner_tag
                     and active_leaf not in ("vpn-auto", "direct")
@@ -4296,7 +4296,7 @@ class VpnLayerOrchestrator:
                     }
                 closed = 0
                 if (
-                    (force or not active_rx_growing)
+                    (force or active_is_ru or not active_rx_growing)
                     and not active_alive
                     and active_leaf
                     and active_leaf != auto_leaf
@@ -4340,7 +4340,7 @@ class VpnLayerOrchestrator:
                     "probed": list(probed_results.values()),
                 }
 
-        if _failover_cooldown_active():
+        if not active_is_ru and _failover_cooldown_active():
             return {
                 "ok": True,
                 "action": "failover_cooldown",
@@ -4396,7 +4396,7 @@ class VpnLayerOrchestrator:
                 if switched:
                     closed = 0
                     if (
-                        (force or not active_rx_growing)
+                        (force or active_is_ru or not active_rx_growing)
                         and active_leaf
                         and active_leaf != winner_tag
                         and active_leaf not in ("vpn-auto", "direct")
@@ -4458,7 +4458,7 @@ class VpnLayerOrchestrator:
             ):
                 closed = 0
                 if (
-                    (force or not active_rx_growing)
+                    (force or active_is_ru or not active_rx_growing)
                     and active_leaf
                     and active_leaf not in ("vpn-auto", "direct")
                 ):
@@ -4513,7 +4513,7 @@ class VpnLayerOrchestrator:
                 }
             closed = 0
             if (
-                (force or not active_rx_growing)
+                (force or active_is_ru or not active_rx_growing)
                 and active_leaf
                 and active_leaf != winner_tag
                 and active_leaf not in ("vpn-auto", "direct")

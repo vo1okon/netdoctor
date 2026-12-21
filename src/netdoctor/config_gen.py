@@ -2356,6 +2356,26 @@ def ensure_geosite_ru_ruleset(rules_dir: str | Path) -> tuple[str, Path]:
     return "source", json_path.resolve()
 
 
+def ensure_geosite_games_ruleset(rules_dir: str | Path) -> tuple[str, Path]:
+    """Return `(format, path)` for local `geosite-category-games`: prefer `.srs` binary, else empty `.json` v3 fallback."""
+    rdir = Path(rules_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    srs_path = rdir / "geosite-category-games.srs"
+    if srs_path.is_file():
+        try:
+            if srs_path.stat().st_size > 0:
+                return "binary", srs_path.resolve()
+        except OSError:
+            pass
+    json_path = rdir / "geosite-category-games.json"
+    body = b'{"version":3,"rules":[]}'
+    if not json_path.is_file() or json_path.read_bytes() != body:
+        tmp = rdir / f".geosite-category-games.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_bytes(body)
+        os.replace(tmp, json_path)
+    return "source", json_path.resolve()
+
+
 def write_singbox_rulesets_atomic(
     rules_dir: str | Path,
     payload: dict[str, list[dict[str, Any]]],
@@ -2982,6 +3002,8 @@ def generate_singbox_config(
             dns_rules.append(
                 _with_vpn_dns_strategy({"rule_set": ["rs-vpn", "rs-apps-vpn"], "server": vpn_dns_tag})
             )
+            # Standard SagerNet game category list -> local ISP GeoDNS (zero game-specific hardcode).
+            dns_rules.append({"rule_set": ["geosite-category-games"], "server": "dns-local"})
         else:
             if dpi_doh_only:
                 dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh"})
@@ -3005,10 +3027,6 @@ def generate_singbox_config(
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
             if ru_and_direct:
                 dns_rules.append({"domain_suffix": ru_and_direct, "server": "dns-local"})
-            if br_direct_dns_procs:
-                dns_rules.append({"process_name": br_direct_dns_procs, "server": "dns-local"})
-            if br_direct_dns_regexes:
-                dns_rules.append({"process_path_regex": br_direct_dns_regexes, "server": "dns-local"})
 
         if effective_smartdns_available and (effective_smartdns_hosts or smartdns_provider_domains or use_local_rulesets):
             cat_map = catalog_map or {}
@@ -3150,6 +3168,9 @@ def generate_singbox_config(
         "rules": dns_rules,
         "final": dns_final,
     }
+    if not enable_ipv6_tun:
+        # Prevent AAAA answers leaking over host IPv6/Teredo when tun-in captures IPv4 only.
+        dns_config["strategy"] = "ipv4_only"
 
     # 2. Inbounds (safe mixed TUN + MTU 1380 by default, IPv6 enabled only when host has global IPv6)
     resolved_stack = tun_stack if tun_stack in ("mixed", "gvisor", "system") else "mixed"
@@ -3320,17 +3341,23 @@ def generate_singbox_config(
     hard_blocked = set(hard_blocked_tags or ())
     geo_ru_tainted = set(geo_ru_tainted_tags or ())
     eligible_entries = [e for e in node_entries if e.enabled and not e.is_placeholder]
-    active_entries = [
-        e for e in eligible_entries if e.tag not in quarantined and e.tag not in hard_blocked
-    ]
+    non_hard_blocked_entries = sorted(
+        (e for e in eligible_entries if e.tag not in hard_blocked),
+        key=lambda e: (e.priority, e.orig_idx),
+    )
+    active_entries = [e for e in non_hard_blocked_entries if e.tag not in quarantined]
     if not active_entries:
         # When all eligible nodes are soft-quarantined, allow fallback to non-hard-blocked nodes;
         # hard x509-broken nodes are never re-admitted into active selector groups.
-        active_entries = [e for e in eligible_entries if e.tag not in hard_blocked]
-    active_entries.sort(key=lambda e: (e.priority, e.orig_idx))
+        active_entries = list(non_hard_blocked_entries)
     active_tags = [e.tag for e in active_entries]
 
     if active_entries:
+        all_grouped_ut: dict[tuple[str, str], list[str]] = {}
+        for e in non_hard_blocked_entries:
+            if e.region != "ru":
+                all_grouped_ut.setdefault((e.sub_id, e.region), []).append(e.tag)
+
         grouped_ut: dict[tuple[str, str], list[str]] = {}
         for e in active_entries:
             if e.region != "ru":
@@ -3338,7 +3365,13 @@ def generate_singbox_config(
 
         ut_group_tags: list[str] = []
         for (sub_id, region), g_tags in grouped_ut.items():
-            clean_g_tags = [t for t in g_tags if t not in geo_ru_tainted] or g_tags
+            clean_g_tags = [t for t in g_tags if t not in geo_ru_tainted and t not in quarantined]
+            if not clean_g_tags:
+                clean_g_tags = [
+                    t for t in all_grouped_ut.get((sub_id, region), g_tags) if t not in geo_ru_tainted
+                ]
+            if not clean_g_tags:
+                clean_g_tags = g_tags
             ut_tag = _unique_tag(f"ut-{sub_id}-{region}", used_tags)
             outbounds.append(
                 {
@@ -3354,19 +3387,27 @@ def generate_singbox_config(
             )
             ut_group_tags.append(ut_tag)
 
-        non_ru_by_tag_active = [e.tag for e in active_entries if e.region != "ru"]
+        non_ru_by_tag_active = [
+            e.tag for e in active_entries if e.region != "ru" and e.tag not in quarantined
+        ]
+        eligible_non_ru = [e.tag for e in non_hard_blocked_entries if e.region != "ru"]
         non_ru_node_tags = [t for t in non_ru_by_tag_active if t not in geo_ru_tainted]
-        if not non_ru_node_tags and non_ru_by_tag_active:
-            _log.warning("All active non-RU-by-tag VPN nodes are Google-GeoIP tainted as RU; falling back to all active non-RU-by-tag nodes for vpn-auto.")
-            non_ru_node_tags = non_ru_by_tag_active
         if not non_ru_node_tags:
-            eligible_non_ru = [
-                e.tag for e in eligible_entries if e.region != "ru" and e.tag not in hard_blocked
-            ]
-            non_ru_node_tags = [t for t in eligible_non_ru if t not in geo_ru_tainted]
-            if not non_ru_node_tags and eligible_non_ru:
-                _log.warning("All eligible non-RU-by-tag VPN nodes are Google-GeoIP tainted as RU; falling back to eligible non-RU-by-tag nodes for vpn-auto.")
-                non_ru_node_tags = eligible_non_ru
+            fallback_non_ru = [t for t in eligible_non_ru if t not in geo_ru_tainted]
+            if fallback_non_ru:
+                _log.warning(
+                    "All non-quarantined non-RU VPN nodes are unavailable or Google-GeoIP tainted as RU; "
+                    "falling back to non-RU nodes ignoring quarantine/cb_state for vpn-auto."
+                )
+                non_ru_node_tags = fallback_non_ru
+        if not non_ru_node_tags:
+            base_non_ru = non_ru_by_tag_active or eligible_non_ru
+            if base_non_ru:
+                _log.warning(
+                    "All eligible non-RU-by-tag VPN nodes are Google-GeoIP tainted as RU; "
+                    "falling back to base non-RU-by-tag nodes for vpn-auto."
+                )
+                non_ru_node_tags = base_non_ru
         if non_ru_node_tags:
             outbounds.append(
                 {
@@ -3383,13 +3424,17 @@ def generate_singbox_config(
 
         default_outbound = "vpn-auto" if non_ru_node_tags else "direct"
         if (vpn_selection_mode or "auto").strip().lower() == "priority":
-            non_quarantined_active = [e for e in active_entries if e.tag not in quarantined]
-            non_quarantined_tags = {e.tag for e in non_quarantined_active}
+            safe_priority_entries = [
+                e
+                for e in active_entries
+                if e.tag not in quarantined and e.region != "ru" and e.tag not in geo_ru_tainted
+            ]
+            safe_priority_tags = {e.tag for e in safe_priority_entries}
             pref = (preferred_vpn_node or "").strip()
-            if pref and pref in non_quarantined_tags:
+            if pref and pref in safe_priority_tags:
                 default_outbound = pref
             else:
-                prio_match = next((e.tag for e in non_quarantined_active if e.priority < 100), None)
+                prio_match = next((e.tag for e in safe_priority_entries if e.priority < 100), None)
                 if prio_match is not None:
                     default_outbound = prio_match
 
@@ -3429,7 +3474,8 @@ def generate_singbox_config(
                 "default": ai_default,
             }
         )
-        probe_outbounds = [*((["vpn-auto"]) if non_ru_node_tags else []), *active_tags, "direct"]
+        probe_node_tags = [e.tag for e in non_hard_blocked_entries]
+        probe_outbounds = [*((["vpn-auto"]) if non_ru_node_tags else []), *probe_node_tags, "direct"]
         outbounds.append(
             {
                 "type": "selector",
@@ -3602,6 +3648,16 @@ def generate_singbox_config(
             }
         )
         if is_vpn_first:
+            games_fmt, games_path = ensure_geosite_games_ruleset(rs_dir)
+            route_rule_sets.append(
+                {
+                    "tag": "geosite-category-games",
+                    "type": "local",
+                    "format": games_fmt,
+                    "path": str(games_path),
+                }
+            )
+        if is_vpn_first:
             rs_tags = [
                 "rs-doh",
                 "rs-direct",
@@ -3672,6 +3728,11 @@ def generate_singbox_config(
             route_rules.append({"rule_set": ["rs-ai"], "outbound": "vpn-ai"})
             route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
             route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
+            if has_usable_vpn:
+                tg_dc_fallback: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
+                if enable_tun:
+                    tg_dc_fallback["inbound"] = ["tun-in"]
+                route_rules.append(tg_dc_fallback)
         else:
             route_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "outbound": "direct"})
 
@@ -3733,11 +3794,16 @@ def generate_singbox_config(
                 route_rules.append({"domain_suffix": ai_doms_inline, "outbound": "vpn-ai"})
             if br_vpn_dns_doms:
                 route_rules.append({"domain_suffix": br_vpn_dns_doms, "outbound": "vpn-select"})
-            if str(telegram_mode or "mtproto").strip().lower() == "transparent" and (
+            if not has_usable_vpn and str(telegram_mode or "mtproto").strip().lower() == "transparent" and (
                 "telegram.org" in br_vpn_dns_doms or "t.me" in br_vpn_dns_doms
             ):
                 route_rules.append({"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"})
             route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
+            if has_usable_vpn:
+                tg_dc_fallback_inline: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
+                if enable_tun:
+                    tg_dc_fallback_inline["inbound"] = ["tun-in"]
+                route_rules.append(tg_dc_fallback_inline)
         else:
             ru_direct_inline = sorted({*ru_direct_list, *br_direct_doms})
             if ru_direct_inline:

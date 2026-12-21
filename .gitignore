@@ -34,6 +34,7 @@ configs/netdoctor_router.lua
 configs/netdoctor_probe_dispatch.lua
 configs/rules/*
 !configs/rules/geosite-ru.srs
+!configs/rules/geosite-category-games.srs
 
 # Generated dynamic hostlists (keep static lists and zapret2 lists)
 lists/exclude_unlocker_domains.txt

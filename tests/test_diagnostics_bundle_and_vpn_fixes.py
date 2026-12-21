@@ -14,6 +14,8 @@ import psutil
 import pytest
 
 from netdoctor.config_gen import (
+    TELEGRAM_CIDRS,
+    TG_WS_CLOUDFLARE_CIDRS,
     build_singbox_rulesets_payload,
     generate_singbox_config,
     generate_xray_bridge_config,
@@ -633,3 +635,325 @@ def test_subscription_url_host_added_to_dns_local(tmp_path: Path) -> None:
         for d in (r.get("domain_suffix") or [])
     ]
     assert "sub-provider.example.org" in local_suffixes
+
+
+def test_no_direct_proc_in_dns_games_ruleset_ipv4_strategy_and_ai_domains(tmp_path: Path) -> None:
+    vpn_nodes = [
+        VpnNode(
+            tag="DE-1",
+            protocol="vless",
+            server="198.51.100.10",
+            server_port=443,
+            enabled=True,
+            raw_outbound={"type": "vless", "tag": "DE-1", "server": "198.51.100.10", "server_port": 443, "uuid": "11111111-1111-1111-1111-111111111111"},
+        )
+    ]
+    cfg = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=vpn_nodes,
+        output_path=tmp_path / "sb.json",
+        ruleset_dir=tmp_path / "rules",
+        routing_mode="vpn_first",
+        telegram_mode="mtproto",
+        enable_ipv6_tun=False,
+        bundle_rules={
+            "direct_processes": ["anygame.exe"],
+            "direct_path_regexes": [r"(?i)^e:\\games\\anygame.*"],
+        },
+    )
+
+    # No direct-app process_name / process_path_regex placebo rules in dns.rules
+    dns_rules = cfg["dns"]["rules"]
+    for dr in dns_rules:
+        assert "rs-apps-direct" not in (dr.get("rule_set") or [])
+        assert "anygame.exe" not in (dr.get("process_name") or [])
+        assert r"(?i)^e:\\games\\anygame.*" not in (dr.get("process_path_regex") or [])
+
+    # geosite-category-games registered and routed to dns-local strictly after rs-ai and rs-vpn
+    rs_tags = {rs["tag"] for rs in cfg["route"]["rule_set"]}
+    assert "geosite-category-games" in rs_tags
+    idx_ai_dns = next(i for i, dr in enumerate(dns_rules) if dr.get("rule_set") == ["rs-ai"])
+    idx_vpn_dns = next(i for i, dr in enumerate(dns_rules) if "rs-vpn" in (dr.get("rule_set") or []))
+    idx_games_dns = next(
+        i for i, dr in enumerate(dns_rules) if dr.get("rule_set") == ["geosite-category-games"] and dr.get("server") == "dns-local"
+    )
+    assert idx_ai_dns < idx_vpn_dns < idx_games_dns
+
+    # IPv4-only strategy when tun-in captures IPv4 only (prevents Teredo IPv6 leaks)
+    assert cfg["dns"]["strategy"] == "ipv4_only"
+
+    # Gemini session companion domains are isolated in ai_google / rs-ai
+    ai_doms = set(get_ai_cluster_domains())
+    for dom in ("play.google.com", "www.googleapis.com", "lh3.googleusercontent.com", "www.gstatic.com"):
+        assert dom in ai_doms
+
+    rules = cfg["route"]["rules"]
+    all_rule_procs = {p.lower() for r in rules for p in (r.get("process_name") or ())}
+    assert "python.exe" not in all_rule_procs
+    assert "pythonw.exe" not in all_rule_procs
+
+    tg_dc_rule = next(
+        r
+        for r in rules
+        if not r.get("process_name")
+        and not r.get("process_path_regex")
+        and r.get("outbound") == "vpn-select"
+        and set(TELEGRAM_CIDRS) <= set(r.get("ip_cidr") or [])
+    )
+    assert tg_dc_rule["inbound"] == ["tun-in"]
+    for cf_cidr in TG_WS_CLOUDFLARE_CIDRS:
+        assert cf_cidr not in tg_dc_rule["ip_cidr"]
+
+
+def test_tg_ws_proxy_skipped_in_vpn_first_with_active_vpn(tmp_path: Path) -> None:
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "netdoctor.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    tg_script = eng.bin_dir / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
+    tg_script.parent.mkdir(parents=True, exist_ok=True)
+    tg_script.write_text("pass\n", encoding="utf-8")
+
+    # Without VPN -> tg-ws-proxy runs
+    assert eng._should_run_tg_ws_proxy() is True
+    specs_no_vpn = eng._build_stack_specs([], tmp_path / "sb.json")
+    assert any(name == "tg-ws-proxy" for name, _, _ in specs_no_vpn)
+
+    # With active VPN (vpn_first) -> tg-ws-proxy is NOT started
+    st = Storage(eng.db_path)
+    try:
+        st.save_subscription(
+            "sub1",
+            "https://sub.example.invalid/s",
+            [{"tag": "DE-1", "protocol": "vless", "server": "198.51.100.1", "server_port": 443, "enabled": True, "raw_outbound": {"type": "vless", "tag": "DE-1", "server": "198.51.100.1", "server_port": 443, "uuid": "1"}}],
+        )
+    finally:
+        st.close()
+    assert eng._should_run_tg_ws_proxy() is False
+    specs_vpn = eng._build_stack_specs([], tmp_path / "sb.json")
+    assert not any(name == "tg-ws-proxy" for name, _, _ in specs_vpn)
+
+
+def test_unconditional_evacuation_of_already_ru_tainted_select_and_ai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "netdoctor.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    st = Storage(eng.db_path)
+    try:
+        st.save_subscription(
+            "sub1",
+            "https://sub.example.invalid/s",
+            [
+                {"tag": "FI-Tainted", "protocol": "vless", "server": "198.51.100.1", "server_port": 443, "enabled": True, "raw_outbound": {"type": "vless", "tag": "FI-Tainted", "server": "198.51.100.1", "server_port": 443, "uuid": "1"}},
+                {"tag": "DE-Clean", "protocol": "vless", "server": "198.51.100.2", "server_port": 443, "enabled": True, "raw_outbound": {"type": "vless", "tag": "DE-Clean", "server": "198.51.100.2", "server_port": 443, "uuid": "2"}},
+            ],
+        )
+        # Flag ALREADY True in DB before probe (geo_changed will be False)
+        st.upsert_vpn_node_health(
+            {
+                "node_tag": "FI-Tainted",
+                "cb_state": "closed",
+                "ewma_rtt_ms": 50.0,
+                "protocol_ok": 1,
+                "egress_country": "RU",
+                "effective_geo": "RU",
+                "geo_ru_tainted": 1,
+            }
+        )
+        st.upsert_vpn_node_health(
+            {
+                "node_tag": "DE-Clean",
+                "cb_state": "closed",
+                "ewma_rtt_ms": 120.0,
+                "protocol_ok": 1,
+                "egress_country": "DE",
+                "effective_geo": "DE",
+                "geo_ru_tainted": 0,
+            }
+        )
+    finally:
+        st.close()
+
+    selected: list[tuple[str, str]] = []
+    closed_nodes: list[str] = []
+    monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": True}})
+    monkeypatch.setattr(eng, "_sync_singbox_vpn_selector", lambda **kw: None)
+    monkeypatch.setattr(
+        eng.clash_api,
+        "get_proxies_sync",
+        lambda: {
+            "vpn-select": {"type": "Selector", "now": "vpn-auto", "all": ["vpn-auto", "FI-Tainted", "DE-Clean"]},
+            "vpn-auto": {"type": "URLTest", "now": "FI-Tainted", "all": ["FI-Tainted", "DE-Clean"]},
+            "vpn-ai": {"type": "Selector", "now": "FI-Tainted", "all": ["FI-Tainted", "DE-Clean"]},
+            "FI-Tainted": {"type": "VLESS"},
+            "DE-Clean": {"type": "VLESS"},
+        },
+    )
+    monkeypatch.setattr(eng.clash_api, "select_outbound_sync", lambda sel, tgt: (selected.append((sel, tgt)) or True))
+    monkeypatch.setattr(eng.clash_api, "close_connections_by_node_sync", lambda tag: (closed_nodes.append(tag) or 1))
+    monkeypatch.setattr(eng.clash_api, "close_connections_for_ai_sync", lambda *a, **kw: 1)
+
+    async def _fake_check_health(nodes, **_kw):
+        return {
+            "nodes": [
+                {"tag": "FI-Tainted", "alive": True, "geo_ru_tainted": True, "egress_country": "RU", "effective_geo": "RU"},
+                {"tag": "DE-Clean", "alive": True, "geo_ru_tainted": False, "egress_country": "DE", "effective_geo": "DE"},
+            ],
+            "alive_count": 2,
+            "best_node": "DE-Clean",
+            "best_ping_ms": 120.0,
+            "tg_proxy_alive": True,
+        }
+
+    monkeypatch.setattr(eng.orchestrator.vpn, "check_health", _fake_check_health)
+    eng.probe_all_vpn_nodes()
+    assert ("vpn-select", "DE-Clean") in selected
+    assert ("vpn-ai", "DE-Clean") in selected
+    assert "FI-Tainted" in closed_nodes
+
+
+def test_vpn_auto_and_ut_exclude_ru_tainted_and_quarantined_with_safe_fallback(tmp_path: Path) -> None:
+    import subprocess
+
+    def _mk(tag: str, server: str, region: str = "eu", prio: int = 100) -> VpnNode:
+        return VpnNode(
+            tag=tag,
+            protocol="vless",
+            server=server,
+            server_port=443,
+            subscription_id="sub1",
+            region=region,
+            priority=prio,
+            enabled=True,
+            raw_outbound={
+                "type": "vless",
+                "tag": tag,
+                "server": server,
+                "server_port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+            },
+        )
+
+    nodes = [
+        _mk("DE-Clean", "198.51.100.1", region="eu", prio=100),
+        _mk("FI-Tainted", "198.51.100.2", region="eu", prio=10),
+        _mk("NL-Open", "198.51.100.3", region="eu", prio=20),
+        _mk("RU-Moscow", "198.51.100.4", region="ru", prio=5),
+    ]
+
+    # Mixed nodes: vpn-auto and ut-* exclude geo_ru_tainted, quarantined, and RU;
+    # vpn-select keeps FI-Tainted for manual choice but never defaults to it in priority mode.
+    cfg_mixed = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=nodes,
+        ruleset_dir=None,
+        geo_ru_tainted_tags={"FI-Tainted"},
+        quarantined_tags={"NL-Open"},
+        vpn_selection_mode="priority",
+        preferred_vpn_node="FI-Tainted",
+    )
+    obs_mixed = {o["tag"]: o for o in cfg_mixed["outbounds"]}
+    assert obs_mixed["vpn-auto"]["outbounds"] == ["DE-Clean"]
+    assert obs_mixed["ut-sub1-eu"]["outbounds"] == ["DE-Clean"]
+    assert "FI-Tainted" in obs_mixed["vpn-select"]["outbounds"]
+    assert obs_mixed["vpn-select"]["default"] not in ("FI-Tainted", "NL-Open", "RU-Moscow")
+    assert obs_mixed["vpn-select"]["default"] == "vpn-auto"
+
+    # Fallback tier 1: only RU-tainted active node + quarantined non-RU node -> fall back to non-RU ignoring cb_state.
+    cfg_fb1 = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=[nodes[1], nodes[2], nodes[3]],
+        ruleset_dir=None,
+        geo_ru_tainted_tags={"FI-Tainted"},
+        quarantined_tags={"NL-Open"},
+    )
+    obs_fb1 = {o["tag"]: o for o in cfg_fb1["outbounds"]}
+    assert obs_fb1["vpn-auto"]["outbounds"] == ["NL-Open"]
+    assert obs_fb1["ut-sub1-eu"]["outbounds"] == ["NL-Open"]
+
+    # Fallback tier 2: all non-RU nodes are geo_ru_tainted -> never emit empty outbounds: [].
+    cfg_fb2 = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=[nodes[0], nodes[1]],
+        ruleset_dir=None,
+        geo_ru_tainted_tags={"DE-Clean", "FI-Tainted"},
+    )
+    obs_fb2 = {o["tag"]: o for o in cfg_fb2["outbounds"]}
+    assert obs_fb2["vpn-auto"]["outbounds"]
+    assert obs_fb2["ut-sub1-eu"]["outbounds"]
+    for grp in cfg_fb2["outbounds"]:
+        if grp.get("type") == "urltest":
+            assert len(grp.get("outbounds") or []) >= 1
+
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        for name, cfg in (("mixed.json", cfg_mixed), ("fb1.json", cfg_fb1), ("fb2.json", cfg_fb2)):
+            p = tmp_path / name
+            p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            proc = subprocess.run([str(sb_exe), "check", "-c", str(p)], capture_output=True, text=True, timeout=15)
+            assert proc.returncode == 0, f"{name}: {proc.stderr}"
+
+
+def test_vpn_first_config_has_zero_smartdns_tails(tmp_path: Path) -> None:
+    vpn_nodes = [
+        VpnNode(
+            tag="DE-1",
+            protocol="vless",
+            server="198.51.100.10",
+            server_port=443,
+            enabled=True,
+            raw_outbound={
+                "type": "vless",
+                "tag": "DE-1",
+                "server": "198.51.100.10",
+                "server_port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+            },
+        )
+    ]
+    fake_catalog = {
+        "xbox": {
+            "id": "xbox",
+            "name": "Xbox DNS",
+            "ip": "176.99.11.77",
+            "doh_url": "https://xbox-dns.ru/dns-query",
+            "category": "ai_bypass",
+            "badges": ["DoH"],
+            "alive": True,
+            "proxy_valid": True,
+        }
+    }
+    cfg = generate_singbox_config(
+        decisions=[
+            Decision(
+                network_key="AS1:home:d",
+                domain="gemini.google.com",
+                protocol=Protocol.TLS,
+                layer="dns",
+                strategy_id="smartdns:xbox",
+                status="active",
+            )
+        ],
+        vpn_nodes=vpn_nodes,
+        output_path=tmp_path / "sb_vpn_first.json",
+        ruleset_dir=tmp_path / "rules",
+        routing_mode="vpn_first",
+        smartdns_domains=["gemini.google.com"],
+        smartdns_available=True,
+        primary_is_smartdns=True,
+        dns_catalog=fake_catalog,
+    )
+    server_tags = [str(s.get("tag") or "") for s in cfg["dns"]["servers"]]
+    assert not any(t.startswith("dns-smartdns") for t in server_tags)
+    for dr in cfg["dns"]["rules"]:
+        serialized = json.dumps(dr, ensure_ascii=False).lower()
+        assert "smartdns" not in serialized
+    rs_tags = [str(rs.get("tag") or "") for rs in cfg["route"]["rule_set"]]
+    assert not any(t.startswith("rs-smartdns") for t in rs_tags)
