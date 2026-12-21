@@ -315,7 +315,7 @@ def test_probe_clean_egress_detects_gemini_wiz_ru_geoip(monkeypatch: pytest.Monk
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
     geo_ru, clean_ru, reason_ru = asyncio.run(probe_clean_egress_detailed_via_proxy("socks5://127.0.0.1:18174"))
-    assert geo_ru == "RU"
+    assert geo_ru == "US"
     assert clean_ru is False
     assert reason_ru == "gemini_google_geo=RU"
 

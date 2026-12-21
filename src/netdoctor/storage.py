@@ -1293,7 +1293,7 @@ class Storage:
                 return False, "dpi_only"
             nodes = self.get_all_subscription_nodes()
             health_map = self.get_vpn_node_health_map()
-        from netdoctor.vpn import infer_node_region, is_geo_ru_tainted, is_placeholder_node
+        from netdoctor.vpn import infer_node_region, is_egress_ru_tainted, is_placeholder_node
 
         real_nodes = [n for n in nodes if n.get("enabled", True) and not is_placeholder_node(n)]
         if not real_nodes:
@@ -1307,7 +1307,7 @@ class Storage:
                 str(n.get("display_name") or tag),
                 str(n.get("server") or ""),
             )
-            if reg == "ru" or is_geo_ru_tainted(hrec):
+            if reg == "ru" or is_egress_ru_tainted(hrec):
                 continue
             foreign_nodes.append(n)
         if not foreign_nodes:

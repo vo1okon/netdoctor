@@ -75,19 +75,55 @@ _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _YOUTUBE_GL_RE = re.compile(r'"INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})"')
 
 
-def is_geo_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
-    """Return True if cached Google GeoIP or egress probe marks a node as RU."""
+def _extract_clean_egress_reason(health_rec: dict[str, Any]) -> str:
+    tcaps = health_rec.get("target_caps") if isinstance(health_rec.get("target_caps"), dict) else {}
+    return str(health_rec.get("clean_egress_reason") or tcaps.get("clean_egress_reason") or "").strip()
+
+
+def is_egress_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
+    """Return True iff the node's real exit IP is Russian (ignores Google-only GeoIP=RU blocks)."""
     if not isinstance(health_rec, dict):
         return False
-    if health_rec.get("geo_ru_tainted"):
+    reason = _extract_clean_egress_reason(health_rec)
+    if reason == "egress_geo=RU":
         return True
+    # Legacy DB rows overwrote egress_country to "RU" when only Gemini vXmutd returned RU.
+    if reason.startswith("gemini_google_geo="):
+        return False
     eff = str(
-        health_rec.get("effective_geo")
-        or health_rec.get("egress_country")
+        health_rec.get("egress_country")
+        or health_rec.get("effective_geo")
         or health_rec.get("country")
         or ""
     ).strip().upper()
-    return eff == "RU"
+    if eff == "RU":
+        return True
+    if eff:
+        return False
+    return bool(health_rec.get("geo_ru_tainted"))
+
+
+def is_ai_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
+    """Return True if the node is unsuitable for AI/Gemini (real RU egress or Google GeoIP=RU/blocked)."""
+    if not isinstance(health_rec, dict):
+        return False
+    if is_egress_ru_tainted(health_rec):
+        return True
+    reason = _extract_clean_egress_reason(health_rec)
+    if reason == "gemini_google_geo=RU":
+        return True
+    tcaps = health_rec.get("target_caps") if isinstance(health_rec.get("target_caps"), dict) else {}
+    clean_val = health_rec.get("clean_egress")
+    if clean_val is None:
+        clean_val = tcaps.get("clean_egress")
+    if clean_val is False:
+        return True
+    return bool(health_rec.get("geo_ru_tainted"))
+
+
+def is_geo_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
+    """Backward-compatible alias checking AI/GeoIP RU taint."""
+    return is_ai_ru_tainted(health_rec)
 
 
 async def probe_e2e_http_via_proxy(
@@ -214,7 +250,7 @@ async def probe_clean_egress_detailed_via_proxy(
         if m_cc:
             cc = m_cc.group(1).upper()
             if cc in _GEMINI_BLOCKED_COUNTRIES:
-                return ("RU" if cc == "RU" else geo), False, f"gemini_google_geo={cc}"
+                return geo, False, f"gemini_google_geo={cc}"
             return geo, True, f"gemini_ok({cc})"
         return geo, None, "gemini_unverified"
     except Exception as exc:  # noqa: BLE001

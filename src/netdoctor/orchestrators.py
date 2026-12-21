@@ -96,7 +96,9 @@ from netdoctor.supervisor import _is_admin
 from netdoctor.vpn import (
     CLEAN_EGRESS_PROBE_VERSION,
     infer_node_region,
+    is_ai_ru_tainted,
     is_auto_select_node,
+    is_egress_ru_tainted,
     is_geo_ru_tainted,
     is_placeholder_node,
     probe_clean_egress_detailed_via_proxy,
@@ -111,7 +113,7 @@ _ORIG_PROBE_CLEAN_EGRESS = probe_clean_egress_via_proxy
 
 def is_clean_egress_verified(rec: dict[str, Any] | None) -> bool:
     """Return True iff `rec` has a non-RU-tainted, confirmed `clean_egress=True` from a v2 probe or explicit `gemini_ok(XX)`."""
-    if not isinstance(rec, dict) or is_geo_ru_tainted(rec):
+    if not isinstance(rec, dict) or is_ai_ru_tainted(rec):
         return False
     tcaps = rec.get("target_caps") if isinstance(rec.get("target_caps"), dict) else {}
     if tcaps.get("clean_egress") is not True:
@@ -156,7 +158,7 @@ def select_best_ai_node(
         _, n, tag, rec = entry
         reg = str(n.get("region") or infer_node_region(tag)).strip().lower()
         eff_geo = str(rec.get("effective_geo") or rec.get("egress_country") or "").strip().upper()
-        if reg == "ru" or eff_geo == "RU" or is_geo_ru_tainted(rec):
+        if reg == "ru" or eff_geo == "RU" or is_ai_ru_tainted(rec):
             continue
         foreign.append(entry)
 
@@ -2625,7 +2627,7 @@ class VpnLayerOrchestrator:
         elif new_geo:
             persisted_tainted = new_geo == "RU"
         else:
-            persisted_tainted = is_geo_ru_tainted(existing)
+            persisted_tainted = is_egress_ru_tainted(existing)
         persisted_geo_at = (
             str(geo_checked_at or now_iso)
             if (new_geo or geo_ru_tainted is not None)
@@ -2758,7 +2760,7 @@ class VpnLayerOrchestrator:
             explicit_ru_allowed = clean_mode == "priority" and ((bool(pref) and tag == pref) or priority < 100)
             if region == "ru" and not explicit_ru_allowed:
                 continue
-            geo_tainted = is_geo_ru_tainted(p) or is_geo_ru_tainted(h) or is_geo_ru_tainted(n)
+            geo_tainted = is_egress_ru_tainted(p) or is_egress_ru_tainted(h) or is_egress_ru_tainted(n)
             tcaps = p.get("target_caps") if isinstance(p.get("target_caps"), dict) else (
                 h.get("target_caps") if isinstance(h.get("target_caps"), dict) else {}
             )
@@ -3461,7 +3463,7 @@ class VpnLayerOrchestrator:
                     enriched["quarantined_until"] = str(prev_health.get("quarantined_until") or "")
                 enriched["ewma_rtt_ms"] = prev_health.get("ewma_rtt_ms")
                 enriched["effective_geo"] = eff_geo
-                enriched["geo_ru_tainted"] = (eff_geo == "RU") if new_geo else is_geo_ru_tainted(prev_health)
+                enriched["geo_ru_tainted"] = (eff_geo == "RU") if new_geo else is_egress_ru_tainted(prev_health)
                 enriched["geo_checked_at"] = geo_now_iso if new_geo else str(prev_health.get("geo_checked_at") or "")
 
         sel_mode = str(policy.get("mode") or "auto")
@@ -3480,7 +3482,7 @@ class VpnLayerOrchestrator:
                 and self._node_region(n) != "ru"
                 and not n.get("is_placeholder")
                 and n.get("enabled", True)
-                and not is_geo_ru_tainted(n)
+                and not is_egress_ru_tainted(n)
                 for n in probed
             )
         )
@@ -3491,7 +3493,7 @@ class VpnLayerOrchestrator:
             prio = int(n.get("priority") if n.get("priority") is not None else 100)
             fails = int(n.get("consecutive_fails") or 0)
             is_ru = 1 if self._node_region(n) == "ru" else 0
-            is_geo_tainted = 1 if (not all_non_ru_tainted and is_geo_ru_tainted(n)) else 0
+            is_geo_tainted = 1 if (not all_non_ru_tainted and is_egress_ru_tainted(n)) else 0
             clean_eg = n.get("clean_egress")
             clean_rank = 0 if clean_eg is True else (1 if clean_eg is None else 2)
             e2e_rank = 0 if n.get("tunnel_verified") else 1
@@ -3697,13 +3699,25 @@ class VpnLayerOrchestrator:
         policy = storage.get_vpn_selection_policy()
         health_map = storage.get_vpn_node_health_map()
         sel_now, active_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, selector_tag)
+        pinned_ai = str(policy.get("ai_node") or "").strip()
+        if selector_tag == "vpn-ai" and pinned_ai:
+            return {
+                "ok": True,
+                "action": "keep_manual_ai",
+                "selector": sel_now,
+                "selected": active_leaf or pinned_ai,
+                "previous": active_leaf or sel_now,
+                "pending_node": None,
+                "probed": [],
+            }
         node_by_tag_all = {str(n.get("tag") or "").strip(): n for n in real_nodes if str(n.get("tag") or "").strip()}
+        taint_fn = is_ai_ru_tainted if selector_tag == "vpn-ai" else is_egress_ru_tainted
 
         def _is_ru_or_tainted(node_tag: str, hmap: dict[str, dict[str, Any]]) -> bool:
             n_obj = node_by_tag_all.get(node_tag)
-            if n_obj is not None and (self._node_region(n_obj) == "ru" or is_geo_ru_tainted(n_obj)):
+            if n_obj is not None and (self._node_region(n_obj) == "ru" or taint_fn(n_obj)):
                 return True
-            return is_geo_ru_tainted(hmap.get(node_tag))
+            return taint_fn(hmap.get(node_tag))
 
         def _failover_cooldown_active() -> bool:
             with self._lock:
@@ -3976,11 +3990,11 @@ class VpnLayerOrchestrator:
             eligible_prio = [
                 n
                 for n in real_nodes
-                if (self._node_region(n) != "ru" and not is_geo_ru_tainted(health_map.get(str(n.get("tag") or "").strip())))
+                if (self._node_region(n) != "ru" and not taint_fn(health_map.get(str(n.get("tag") or "").strip())))
                 or _prio_meta(n)[2]
             ]
             has_non_ru_prio = any(
-                self._node_region(n) != "ru" and not is_geo_ru_tainted(health_map.get(str(n.get("tag") or "").strip()))
+                self._node_region(n) != "ru" and not taint_fn(health_map.get(str(n.get("tag") or "").strip()))
                 for n in real_nodes
             )
             ordered = [n for _idx, n in sorted(enumerate(eligible_prio), key=_prio_sort_key)]

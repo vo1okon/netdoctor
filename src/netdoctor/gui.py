@@ -140,7 +140,13 @@ from netdoctor.ui.widgets import (
     RoundedCard,
     draw_rounded_rect,
 )
-from netdoctor.vpn import CLEAN_EGRESS_PROBE_VERSION, is_auto_select_node, is_placeholder_node
+from netdoctor.vpn import (
+    CLEAN_EGRESS_PROBE_VERSION,
+    is_ai_ru_tainted,
+    is_auto_select_node,
+    is_egress_ru_tainted,
+    is_placeholder_node,
+)
 
 GuiBackend = NetdoctorEngine
 
@@ -227,8 +233,8 @@ def format_clean_egress_status(node: dict[str, Any] | None) -> tuple[str, str]:
     else:
         reason_lbl = raw_reason
 
-    if clean_val is False or bool(node.get("geo_ru_tainted")):
-        return "AI блок", reason_lbl or ("RU-выход" if node.get("geo_ru_tainted") else "капча/геоблок")
+    if clean_val is False or is_ai_ru_tainted(node):
+        return "AI блок", reason_lbl or ("RU-выход" if is_egress_ru_tainted(node) else "капча/геоблок")
     if clean_val is True:
         if probe_v >= CLEAN_EGRESS_PROBE_VERSION or raw_reason.startswith("gemini_ok("):
             return "Gemini OK", reason_lbl
@@ -289,8 +295,7 @@ def classify_vpn_node_display(
     last_err = str(node.get("last_error") or node.get("probe_result") or "").strip()
     eff_geo = str(node.get("effective_geo") or "").strip().upper()
     orig_reg = str(node.get("region") or "other").strip().upper()
-    geo_ru_tainted = bool(node.get("geo_ru_tainted"))
-    is_ru_exit = geo_ru_tainted or eff_geo == "RU" or orig_reg == "RU"
+    is_ru_exit = is_egress_ru_tainted(node) or orig_reg == "RU"
     active_tier = 0 if (is_active and is_ai_active) else (1 if is_active else (2 if is_ai_active else 3))
 
     if is_ph:
@@ -4036,8 +4041,13 @@ class NetdoctorGuiApp(tk.Tk):
 
             eff_geo = str(node.get("effective_geo") or "").strip().upper()
             orig_reg = str(node.get("region") or "other").strip().upper()
-            geo_ru_tainted = bool(node.get("geo_ru_tainted"))
-            region_txt = f"{orig_reg}→RU" if ((geo_ru_tainted or eff_geo == "RU") and orig_reg != "RU") else (eff_geo or orig_reg)
+            is_real_ru = is_egress_ru_tainted(node)
+            if is_real_ru and orig_reg != "RU":
+                region_txt = f"{orig_reg}→RU"
+            elif eff_geo == "RU" and not is_real_ru:
+                region_txt = orig_reg
+            else:
+                region_txt = eff_geo or orig_reg
 
             health_txt, row_tag, tier = classify_vpn_node_display(
                 node,

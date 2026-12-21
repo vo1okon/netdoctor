@@ -957,3 +957,261 @@ def test_vpn_first_config_has_zero_smartdns_tails(tmp_path: Path) -> None:
         assert "smartdns" not in serialized
     rs_tags = [str(rs.get("tag") or "") for rs in cfg["route"]["rule_set"]]
     assert not any(t.startswith("rs-smartdns") for t in rs_tags)
+
+
+def test_split_real_ru_egress_vs_google_only_geoip_ru(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from netdoctor.gui import classify_vpn_node_display
+    from netdoctor.orchestrators import select_best_ai_node
+    from netdoctor.vpn import is_ai_ru_tainted, is_egress_ru_tainted
+
+    de_google_ru = {
+        "node_tag": "DE-GoogleRU",
+        "cb_state": "closed",
+        "ewma_rtt_ms": 130.0,
+        "protocol_ok": 1,
+        "egress_country": "DE",
+        "effective_geo": "DE",
+        "geo_ru_tainted": 0,
+        "target_caps": {"clean_egress": False, "clean_egress_reason": "gemini_google_geo=RU"},
+    }
+    legacy_auto2 = {
+        "node_tag": "Auto-2",
+        "cb_state": "closed",
+        "ewma_rtt_ms": 150.0,
+        "protocol_ok": 1,
+        "egress_country": "RU",
+        "effective_geo": "RU",
+        "geo_ru_tainted": 1,
+        "target_caps": {"clean_egress": False, "clean_egress_reason": "gemini_google_geo=RU"},
+    }
+    fi_real_ru = {
+        "node_tag": "FI-RealRU",
+        "cb_state": "closed",
+        "ewma_rtt_ms": 95.0,
+        "protocol_ok": 1,
+        "egress_country": "RU",
+        "effective_geo": "RU",
+        "geo_ru_tainted": 1,
+        "target_caps": {"clean_egress": False, "clean_egress_reason": "egress_geo=RU"},
+    }
+    nl_ai_ok = {
+        "node_tag": "NL-Clean",
+        "cb_state": "closed",
+        "ewma_rtt_ms": 210.0,
+        "protocol_ok": 1,
+        "egress_country": "NL",
+        "effective_geo": "NL",
+        "geo_ru_tainted": 0,
+        "target_caps": {"clean_egress": True, "clean_egress_reason": "gemini_ok(AU)"},
+    }
+
+    assert is_egress_ru_tainted(de_google_ru) is False
+    assert is_ai_ru_tainted(de_google_ru) is True
+    assert is_egress_ru_tainted(legacy_auto2) is False
+    assert is_ai_ru_tainted(legacy_auto2) is True
+    assert is_egress_ru_tainted(fi_real_ru) is True
+    assert is_ai_ru_tainted(fi_real_ru) is True
+    assert is_egress_ru_tainted(nl_ai_ok) is False
+    assert is_ai_ru_tainted(nl_ai_ok) is False
+
+    # GUI shows live foreign Google-GeoIP=RU node as green with neat AI label, not RU-exit.
+    lbl, row_tag, _tier = classify_vpn_node_display(
+        {
+            "tag": "DE-GoogleRU",
+            "protocol": "vless",
+            "server": "198.51.100.1",
+            "server_port": 443,
+            "region": "eu",
+            "alive": True,
+            "ping_ms": 130.0,
+            "egress_country": "DE",
+            "effective_geo": "DE",
+            "geo_ru_tainted": 0,
+            "clean_egress": False,
+            "clean_egress_reason": "gemini_google_geo=RU",
+        }
+    )
+    assert row_tag == "ok"
+    assert "AI блок" in lbl
+    assert "Google GeoIP=RU" in lbl
+    assert "RU-выход" not in lbl
+
+    raw_nodes = [
+        {"tag": "DE-GoogleRU", "protocol": "vless", "server": "198.51.100.1", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "DE-GoogleRU", "server": "198.51.100.1", "server_port": 443, "uuid": "1"}},
+        {"tag": "Auto-2", "protocol": "vless", "server": "198.51.100.2", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "Auto-2", "server": "198.51.100.2", "server_port": 443, "uuid": "2"}},
+        {"tag": "FI-RealRU", "protocol": "vless", "server": "198.51.100.3", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "FI-RealRU", "server": "198.51.100.3", "server_port": 443, "uuid": "3"}},
+        {"tag": "NL-Clean", "protocol": "vless", "server": "198.51.100.4", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "NL-Clean", "server": "198.51.100.4", "server_port": 443, "uuid": "4"}},
+    ]
+    hmap = {r["node_tag"]: r for r in (de_google_ru, legacy_auto2, fi_real_ru, nl_ai_ok)}
+
+    # apply_configs includes DE-GoogleRU & Auto-2 in vpn-auto, excludes FI-RealRU, and keeps vpn-ai on NL-Clean.
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "netdoctor.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    st = Storage(eng.db_path)
+    try:
+        st.save_subscription("sub1", "https://sub.example.invalid/s", raw_nodes)
+        for rec in hmap.values():
+            st.upsert_vpn_node_health(rec)
+    finally:
+        st.close()
+
+    eng.trigger_apply_configs()
+    cfg = json.loads((eng.configs_dir / "sing-box.json").read_text(encoding="utf-8"))
+    obs = {o["tag"]: o for o in cfg["outbounds"]}
+    assert "DE-GoogleRU" in obs["vpn-auto"]["outbounds"]
+    assert "Auto-2" in obs["vpn-auto"]["outbounds"]
+    assert "NL-Clean" in obs["vpn-auto"]["outbounds"]
+    assert "FI-RealRU" not in obs["vpn-auto"]["outbounds"]
+    assert obs["vpn-ai"]["default"] == "NL-Clean"
+
+    picked_ai, _ = select_best_ai_node(raw_nodes, hmap)
+    assert picked_ai == "NL-Clean"
+
+    # Evacuation: DE-GoogleRU does NOT evacuate vpn-select, DOES evacuate vpn-ai when unpinned.
+    selected: list[tuple[str, str]] = []
+    px_google_ru = {
+        "vpn-select": {"type": "Selector", "now": "DE-GoogleRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
+        "vpn-ai": {"type": "Selector", "now": "DE-GoogleRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
+        "DE-GoogleRU": {"type": "VLESS"},
+        "Auto-2": {"type": "VLESS"},
+        "FI-RealRU": {"type": "VLESS"},
+        "NL-Clean": {"type": "VLESS"},
+    }
+    monkeypatch.setattr(eng.clash_api, "get_proxies_sync", lambda: px_google_ru)
+    monkeypatch.setattr(eng.clash_api, "select_outbound_sync", lambda sel, tgt: (selected.append((sel, tgt)) or True))
+    monkeypatch.setattr(eng.clash_api, "close_connections_by_node_sync", lambda _t: 1)
+    monkeypatch.setattr(eng.clash_api, "close_connections_for_ai_sync", lambda *a, **kw: 1)
+
+    sw = eng._evacuate_ru_tainted_selectors(raw_nodes, hmap, {"mode": "auto", "priority_node": "", "ai_node": ""}, px_google_ru)
+    assert "vpn-select" not in sw
+    assert sw.get("vpn-ai") == "NL-Clean"
+
+    # Evacuation: FI-RealRU evacuates BOTH vpn-select and vpn-ai when unpinned.
+    selected.clear()
+    px_real_ru = {
+        "vpn-select": {"type": "Selector", "now": "FI-RealRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
+        "vpn-ai": {"type": "Selector", "now": "FI-RealRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
+        "DE-GoogleRU": {"type": "VLESS"},
+        "Auto-2": {"type": "VLESS"},
+        "FI-RealRU": {"type": "VLESS"},
+        "NL-Clean": {"type": "VLESS"},
+    }
+    sw2 = eng._evacuate_ru_tainted_selectors(raw_nodes, hmap, {"mode": "auto", "priority_node": "", "ai_node": ""}, px_real_ru)
+    assert sw2.get("vpn-select") == "NL-Clean"
+    assert sw2.get("vpn-ai") == "NL-Clean"
+
+
+def test_manual_preferred_ai_node_never_evacuated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "netdoctor.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    raw_nodes = [
+        {"tag": "AI-Pinned", "protocol": "vless", "server": "198.51.100.1", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "AI-Pinned", "server": "198.51.100.1", "server_port": 443, "uuid": "1"}},
+        {"tag": "NL-Other", "protocol": "vless", "server": "198.51.100.2", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "NL-Other", "server": "198.51.100.2", "server_port": 443, "uuid": "2"}},
+    ]
+    hmap = {
+        "AI-Pinned": {
+            "node_tag": "AI-Pinned",
+            "cb_state": "closed",
+            "egress_country": "FI",
+            "effective_geo": "FI",
+            "geo_ru_tainted": 0,
+            "target_caps": {"clean_egress": False, "clean_egress_reason": "gemini_google_geo=RU"},
+        },
+        "NL-Other": {
+            "node_tag": "NL-Other",
+            "cb_state": "closed",
+            "egress_country": "NL",
+            "effective_geo": "NL",
+            "geo_ru_tainted": 0,
+            "target_caps": {"clean_egress": True, "clean_egress_reason": "gemini_ok(AU)"},
+        },
+    }
+    st = Storage(eng.db_path)
+    try:
+        st.save_subscription("sub1", "https://sub.example.invalid/s", raw_nodes)
+        for rec in hmap.values():
+            st.upsert_vpn_node_health(rec)
+        st.set_setting("preferred_ai_node", "AI-Pinned")
+    finally:
+        st.close()
+
+    selected: list[tuple[str, str]] = []
+    px = {
+        "vpn-select": {"type": "Selector", "now": "NL-Other", "all": ["AI-Pinned", "NL-Other"]},
+        "vpn-ai": {"type": "Selector", "now": "AI-Pinned", "all": ["AI-Pinned", "NL-Other"]},
+        "AI-Pinned": {"type": "VLESS"},
+        "NL-Other": {"type": "VLESS"},
+    }
+    monkeypatch.setattr(eng.clash_api, "select_outbound_sync", lambda sel, tgt: (selected.append((sel, tgt)) or True))
+    monkeypatch.setattr(eng.clash_api, "close_connections_by_node_sync", lambda _t: 1)
+    monkeypatch.setattr(eng.clash_api, "close_connections_for_ai_sync", lambda *a, **kw: 1)
+
+    sw = eng._evacuate_ru_tainted_selectors(raw_nodes, hmap, {"mode": "auto", "priority_node": "", "ai_node": "AI-Pinned"}, px)
+    assert "vpn-ai" not in sw
+    assert selected == []
+
+    # Even if a probe would timeout or report gemini_google_geo=RU, reconcile_active_node("vpn-ai") leaves manual AI pinned.
+    class _FakeClash:
+        async def get_proxies(self):
+            return px
+
+        async def select_outbound(self, sel: str, tgt: str) -> bool:
+            selected.append((sel, tgt))
+            return True
+
+        async def measure_node_delay(self, *a, **kw):
+            return {"ok": False, "error": "ConnectTimeout"}
+
+        async def close_connections_by_node(self, _t: str) -> int:
+            return 0
+
+    st2 = Storage(eng.db_path)
+    try:
+        res_ai = asyncio.run(
+            eng.orchestrator.vpn.reconcile_active_node(
+                st2, raw_nodes, clash_client=_FakeClash(), selector_tag="vpn-ai", force=True  # type: ignore[arg-type]
+            )
+        )
+    finally:
+        st2.close()
+    assert res_ai["action"] == "keep_manual_ai"
+    assert res_ai["selected"] == "AI-Pinned"
+    assert selected == []
+
+    # Also verify reconcile_active_node("vpn-select") does NOT evacuate AI-Pinned (gemini_google_geo=RU).
+    px_main = {
+        "vpn-select": {"type": "Selector", "now": "vpn-auto", "all": ["vpn-auto", "AI-Pinned", "NL-Other"]},
+        "vpn-auto": {"type": "URLTest", "now": "AI-Pinned", "all": ["AI-Pinned", "NL-Other"]},
+        "AI-Pinned": {"type": "VLESS"},
+        "NL-Other": {"type": "VLESS"},
+    }
+
+    class _FakeClashMain(_FakeClash):
+        async def get_proxies(self):
+            return px_main
+
+        async def measure_node_delay(self, *a, **kw):
+            return {"ok": True, "delay_ms": 120.0}
+
+    st3 = Storage(eng.db_path)
+    try:
+        res_main = asyncio.run(
+            eng.orchestrator.vpn.reconcile_active_node(
+                st3, raw_nodes, clash_client=_FakeClashMain(), selector_tag="vpn-select", force=True  # type: ignore[arg-type]
+            )
+        )
+    finally:
+        st3.close()
+    assert res_main["action"] == "keep_auto"
+    assert res_main["selected"] == "AI-Pinned"
+    assert selected == []

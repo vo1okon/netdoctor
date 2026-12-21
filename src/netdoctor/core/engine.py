@@ -190,8 +190,9 @@ from netdoctor.vpn import (
     fetch_subscription,
     has_usable_vpn_nodes,
     infer_node_region,
+    is_ai_ru_tainted,
     is_auto_select_node,
-    is_geo_ru_tainted,
+    is_egress_ru_tainted,
     is_placeholder_node,
     refresh_all_subscriptions,
 )
@@ -1532,8 +1533,9 @@ class NetdoctorEngine:
                 item["protocol_ok"] = bool(h.get("protocol_ok", 1))
                 item["last_error"] = str(h.get("last_error") or "")
                 item["quarantined_until"] = str(h.get("quarantined_until") or "")
+                item["egress_country"] = str(h.get("egress_country") or h.get("effective_geo") or "")
                 item["effective_geo"] = str(h.get("effective_geo") or h.get("egress_country") or "")
-                item["geo_ru_tainted"] = is_geo_ru_tainted(h)
+                item["geo_ru_tainted"] = is_egress_ru_tainted(h)
                 item["geo_checked_at"] = str(h.get("geo_checked_at") or "")
                 tcaps = dict(h.get("target_caps") or {}) if isinstance(h.get("target_caps"), dict) else {}
                 item["target_caps"] = tcaps
@@ -1770,7 +1772,7 @@ class NetdoctorEngine:
                 if recheck_tags:
                     storage.reset_protocol_block_health_to_half_open(recheck_tags)
                 prev_geo_tainted = {
-                    tag: is_geo_ru_tainted(rec)
+                    tag: (is_egress_ru_tainted(rec), is_ai_ru_tainted(rec))
                     for tag, rec in storage.get_vpn_node_health_map().items()
                 }
                 health = _run_coro_sync(
@@ -1789,13 +1791,15 @@ class NetdoctorEngine:
                     ptag = str(p_node.get("tag") or "").strip()
                     if not ptag:
                         continue
-                    is_now = bool(p_node.get("geo_ru_tainted"))
-                    if is_now:
+                    is_now_egress = is_egress_ru_tainted(p_node)
+                    is_now_ai = is_ai_ru_tainted(p_node)
+                    is_now_pair = (is_now_egress, is_now_ai)
+                    if is_now_egress:
                         tainted_now.add(ptag)
-                    was = bool(prev_geo_tainted.get(ptag, False))
-                    if is_now != was:
+                    was_pair = prev_geo_tainted.get(ptag, (False, False))
+                    if is_now_pair != was_pair:
                         geo_changed = True
-                        if is_now:
+                        if is_now_egress and not was_pair[0]:
                             newly_tainted.add(ptag)
                 latest_health_map = storage.get_vpn_node_health_map()
                 vpn_policy_snap = storage.get_vpn_selection_policy()
@@ -5730,7 +5734,7 @@ class NetdoctorEngine:
                     or str(rec.get("cb_state") or "").strip().lower() == "open"
                 }
                 geo_ru_tainted_tags = {
-                    tag for tag, rec in health_map.items() if is_geo_ru_tainted(rec)
+                    tag for tag, rec in health_map.items() if is_egress_ru_tainted(rec)
                 }
                 guard = build_unlocker_protection_context(storage=storage, hosts_path=self.hosts_path)
                 decisions, exclude_domains, exclude_ips, extra_procs = self._compute_guard_exclusions(
@@ -6144,8 +6148,7 @@ class NetdoctorEngine:
                 dirty_egress_tags={
                     tag
                     for tag, rec in health_map.items()
-                    if is_geo_ru_tainted(rec)
-                    or (rec.get("target_caps") if isinstance(rec.get("target_caps"), dict) else {}).get("clean_egress") is False
+                    if is_ai_ru_tainted(rec)
                 },
                 xray_bridge_ports=xray_bridge_ports or None,
                 vpn_processes=effective_vpn_procs,
@@ -8513,15 +8516,22 @@ class NetdoctorEngine:
             if not isinstance(px, dict) or not px:
                 return switched
             node_by_tag = {str(n.get("tag") or "").strip(): n for n in nodes if str(n.get("tag") or "").strip()}
-            tainted_tags = {
+            egress_tainted_tags = {
                 tag for tag, rec in (health_map or {}).items()
-                if is_geo_ru_tainted(rec)
+                if is_egress_ru_tainted(rec)
+            }
+            ai_tainted_tags = {
+                tag for tag, rec in (health_map or {}).items()
+                if is_ai_ru_tainted(rec)
             }
             for tag, n_obj in node_by_tag.items():
-                if self.orchestrator.vpn._node_region(n_obj) == "ru" or is_geo_ru_tainted(n_obj):
-                    tainted_tags.add(tag)
+                if self.orchestrator.vpn._node_region(n_obj) == "ru" or is_egress_ru_tainted(n_obj):
+                    egress_tainted_tags.add(tag)
+                    ai_tainted_tags.add(tag)
+                elif is_ai_ru_tainted(n_obj):
+                    ai_tainted_tags.add(tag)
 
-            if not tainted_tags:
+            if not egress_tainted_tags and not ai_tainted_tags:
                 return switched
 
             pinned_main = (
@@ -8532,9 +8542,23 @@ class NetdoctorEngine:
             pinned_ai = str(vpn_policy.get("ai_node") or "").strip()
 
             _main_sel, main_leaf, _ = ClashApiClient.resolve_active_proxy(px, "vpn-select")
-            if main_leaf and main_leaf in tainted_tags and main_leaf != pinned_main:
+            if main_leaf and main_leaf in egress_tainted_tags and main_leaf != pinned_main:
                 safe_main, _ = select_best_ai_node(nodes, health_map)
-                if safe_main and safe_main != main_leaf and safe_main not in tainted_tags and safe_main in px:
+                if not safe_main or safe_main in egress_tainted_tags or safe_main not in px:
+                    safe_main = next(
+                        (
+                            t
+                            for t, n_obj in node_by_tag.items()
+                            if n_obj.get("enabled", True)
+                            and not is_placeholder_node(n_obj)
+                            and t != main_leaf
+                            and t not in egress_tainted_tags
+                            and str((health_map.get(t) or {}).get("cb_state") or "closed") != "open"
+                            and t in px
+                        ),
+                        None,
+                    )
+                if safe_main and safe_main != main_leaf and safe_main not in egress_tainted_tags and safe_main in px:
                     if self.clash_api.select_outbound_sync("vpn-select", safe_main):
                         switched["vpn-select"] = safe_main
                         self.clash_api.close_connections_by_node_sync(main_leaf)
@@ -8542,10 +8566,11 @@ class NetdoctorEngine:
                             get_ai_cluster_domains(), chain_tags=("vpn-select", "vpn-ai")
                         )
 
+            # Never automatically evacuate vpn-ai when the user manually pinned preferred_ai_node.
             _ai_sel, ai_leaf, _ = ClashApiClient.resolve_active_proxy(px, "vpn-ai")
-            if ai_leaf and ai_leaf in tainted_tags and ai_leaf != pinned_ai:
-                safe_ai, _ = select_best_ai_node(nodes, health_map, preferred_ai_node=pinned_ai or None)
-                if safe_ai and safe_ai != ai_leaf and safe_ai not in tainted_tags and safe_ai in px:
+            if not pinned_ai and ai_leaf and ai_leaf in ai_tainted_tags:
+                safe_ai, _ = select_best_ai_node(nodes, health_map)
+                if safe_ai and safe_ai != ai_leaf and safe_ai not in ai_tainted_tags and safe_ai in px:
                     if self.clash_api.select_outbound_sync("vpn-ai", safe_ai):
                         switched["vpn-ai"] = safe_ai
                         self.clash_api.close_connections_by_node_sync(ai_leaf)
