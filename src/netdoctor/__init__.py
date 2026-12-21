@@ -21,7 +21,7 @@ def _resolve_version() -> str:
     try:
         return version("netdoctor")
     except PackageNotFoundError:
-        return "0.5.1"
+        return "0.5.2"
 
 
 __version__ = _resolve_version()
