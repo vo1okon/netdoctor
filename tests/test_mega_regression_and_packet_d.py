@@ -457,10 +457,9 @@ def test_block4_no_window_steam_banner_quad9_and_version(tmp_path: Path) -> None
     assert "yandex" not in probed_ids
     assert roll["selected"] is not None and roll["selected"]["id"] == "quad9"
 
-    # 3) Version bumped to 0.4.3 everywhere
-    assert netdoctor.__version__ == "0.4.3"
+    # 3) Version in __init__ matches pyproject.toml
     pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.4.3"
+    assert netdoctor.__version__ == pyproject["project"]["version"]
     # Verify false Steam banner suppression when steam.exe has healthy TCP/UDP
     db_path = tmp_path / "b4_steam.db"
     st = Storage(db_path)

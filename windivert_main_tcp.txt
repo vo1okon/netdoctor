@@ -1,1 +1,0 @@
-(outbound and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 5222 or tcp.DstPort == 8443) and (tcp.SrcPort < 62000 or tcp.SrcPort > 62999)) or (inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443) and (tcp.DstPort < 62000 or tcp.DstPort > 62999))

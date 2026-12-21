@@ -415,3 +415,221 @@ def test_block3_phase2_top_n_uses_phase1_ping_ms(tmp_path: Path) -> None:
         assert set(e2e_seen) == {"N3", "N2"}
     finally:
         st.close()
+
+
+def test_diagnostics_bundle_v051_scrubs_xray_cyrillic_wg_hy_long_line_and_mac(tmp_path: Path) -> None:
+    cyr_user = "Максим"
+    cyr_escaped = json.dumps(cyr_user, ensure_ascii=True)[1:-1]
+    space_user = "John Doe"
+    fake_vless_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    fake_pub = "XRAY_REALITY_PUB_KEY_999"
+    fake_sid = "a1b2c3d4e5f60718"
+    fake_priv = "XRAY_PRIVATE_KEY_777"
+    fake_clash_secret = "CLASH_API_SECRET_55555"
+    fake_psk = "WG_PRE_SHARED_KEY_111"
+    fake_peer_pub = "WG_PEER_PUB_KEY_222"
+    fake_auth_str = "HY1_AUTH_STR_333"
+    fake_obfs = "HY1_OBFS_SECRET_444"
+    fake_auth_key = "TS_AUTH_KEY_555"
+    fake_passphrase = "SSH_PRIV_PASSPHRASE_666"
+    fake_sub_url = "https://panel.provider.invalid/sub/SUPER_SECRET_SUB_TOKEN_987654"
+    fake_long_secret = "LONG_LINE_SECRET_TOKEN_ZYXWVU_42"
+    fake_mac = "aa:bb:cc:dd:ee:ff"
+    fake_net_key = f"AS12345:home:{fake_mac}"
+
+    cfg_dir = tmp_path / "configs"
+    rules_dir = cfg_dir / "rules"
+    logs_dir = tmp_path / "logs"
+    rep_dir = tmp_path / "reports"
+    rules_dir.mkdir(parents=True)
+    logs_dir.mkdir(parents=True)
+
+    # Real generate_xray_bridge_config() output with id, publicKey, shortId.
+    node = VpnNode(
+        tag="Reality-Test",
+        protocol="vless",
+        server="198.51.100.10",
+        server_port=443,
+        raw_outbound={
+            "type": "vless",
+            "tag": "Reality-Test",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": fake_vless_id,
+            "flow": "xtls-rprx-vision",
+            "tls": {
+                "enabled": True,
+                "server_name": "example.com",
+                "reality": {"enabled": True, "public_key": fake_pub, "short_id": fake_sid},
+            },
+        },
+    )
+    xray_cfg, _ = generate_xray_bridge_config([node])
+    vless_ob = next(ob for ob in xray_cfg["outbounds"] if ob.get("protocol") == "vless")
+    vless_ob.setdefault("streamSettings", {}).setdefault("realitySettings", {})["privateKey"] = fake_priv
+    (cfg_dir / "xray.json").write_text(json.dumps(xray_cfg, indent=2), encoding="utf-8")
+
+    # sing-box.json with WG / Hy1 / Tailscale / SSH keys.
+    (cfg_dir / "sing-box.json").write_text(
+        json.dumps(
+            {
+                "outbounds": [
+                    {
+                        "type": "wireguard",
+                        "tag": "wg1",
+                        "private_key": fake_priv,
+                        "pre_shared_key": fake_psk,
+                        "peer_public_key": fake_peer_pub,
+                    },
+                    {
+                        "type": "hysteria",
+                        "tag": "hy1",
+                        "auth_str": fake_auth_str,
+                        "obfs": fake_obfs,
+                    },
+                    {
+                        "type": "ssh",
+                        "tag": "ssh1",
+                        "private_key_passphrase": fake_passphrase,
+                        "auth_key": fake_auth_key,
+                    },
+                ],
+                "route": {"rules": []},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Real supervisor_state.json written with ensure_ascii=True containing Cyrillic username & clash_api_secret.
+    sup_state = {
+        "processes": {
+            "sing-box": {
+                "running": True,
+                "pid": 4321,
+                "cmd": [f"C:\\Users\\{cyr_user}\\netdoctor\\bin\\sing-box.exe", "-c", f"C:\\Users\\{space_user}\\sb.json"],
+            }
+        },
+        "runtime_meta": {"clash_api_secret": fake_clash_secret},
+    }
+    (logs_dir / "supervisor_state.json").write_text(json.dumps(sup_state, ensure_ascii=True), encoding="utf-8")
+
+    # Log line >220 chars with secret at the tail, plus bare subscription URL and new URI schemes.
+    long_pad = "x" * 235
+    (logs_dir / "netdoctor.log").write_text(
+        "\n".join(
+            [
+                f"2026-12-21 12:00:00 ERROR [netdoctor.vpn] {long_pad} password={fake_long_secret}",
+                f"2026-12-21 12:00:01 WARNING [httpx] ConnectError fetching {fake_sub_url}",
+                "2026-12-21 12:00:02 WARNING [netdoctor.vpn] bad wg://secret1@1.2.3.4:51820 hysteria://auth@5.6.7.8:443 socks5://u:p@9.9.9.9:1080 hiddify://import/abc",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "netdoctor.db"
+    st = Storage(db_path)
+    try:
+        st.save_subscription("sub1", fake_sub_url, [])
+        st.set_setting(f"base_dns_id:{fake_net_key}", "quad9")
+        st.save_decision(
+            Decision(
+                network_key=fake_net_key,
+                domain="example.org",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="s1",
+                status="active",
+            )
+        )
+    finally:
+        st.close()
+
+    with patch("netdoctor.diagnostics_bundle._collect_local_usernames", return_value=[space_user, cyr_user]):
+        zip_path = build_diagnostics_bundle(
+            tmp_path,
+            db_path=db_path,
+            configs_dir=cfg_dir,
+            logs_dir=logs_dir,
+            reports_dir=rep_dir,
+        )
+
+    forbidden = [
+        cyr_user,
+        cyr_escaped,
+        space_user,
+        fake_vless_id,
+        fake_pub,
+        fake_sid,
+        fake_priv,
+        fake_clash_secret,
+        fake_psk,
+        fake_peer_pub,
+        fake_auth_str,
+        fake_obfs,
+        fake_auth_key,
+        fake_passphrase,
+        fake_sub_url,
+        fake_long_secret,
+        fake_mac,
+        "wg://",
+        "hysteria://",
+        "socks5://",
+        "hiddify://",
+    ]
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.namelist():
+            content = zf.read(member).decode("utf-8", errors="replace")
+            for secret in forbidden:
+                assert secret not in content, f"Secret {secret!r} leaked in {member}"
+        db_snap = json.loads(zf.read("db_snapshot.json").decode("utf-8"))
+        masked_keys = [d["network_key"] for d in db_snap["decisions"]]
+        assert masked_keys and masked_keys[0].startswith("AS12345:home:") and fake_mac not in masked_keys[0]
+        assert len(masked_keys[0].split(":")[-1]) == 8
+        assert any(k.startswith("base_dns_id:AS12345:home:") and fake_mac not in k for k in db_snap["settings"])
+
+
+def test_subscription_url_host_added_to_dns_local(tmp_path: Path) -> None:
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "netdoctor.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    st = Storage(eng.db_path)
+    try:
+        st.save_subscription(
+            "sub1",
+            "https://sub-provider.example.org/token/abc123",
+            [
+                {
+                    "tag": "Node-1",
+                    "protocol": "vless",
+                    "server": "198.51.100.5",
+                    "server_port": 443,
+                    "enabled": True,
+                    "raw_outbound": {
+                        "type": "vless",
+                        "tag": "Node-1",
+                        "server": "198.51.100.5",
+                        "server_port": 443,
+                        "uuid": "11111111-2222-3333-4444-555555555555",
+                    },
+                }
+            ],
+        )
+    finally:
+        st.close()
+
+    applied = eng.trigger_apply_configs()
+    sb_cfg = json.loads(Path(applied["singbox_config"]).read_text(encoding="utf-8"))
+    dns_rules = sb_cfg["dns"]["rules"]
+    local_suffixes = [
+        d
+        for r in dns_rules
+        if isinstance(r, dict) and r.get("server") == "dns-local"
+        for d in (r.get("domain_suffix") or [])
+    ]
+    assert "sub-provider.example.org" in local_suffixes

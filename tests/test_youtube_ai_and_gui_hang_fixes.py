@@ -246,7 +246,7 @@ def test_find_best_bypass_escalates_youtube_cluster_when_stream_shard_fails_dpi(
     monkeypatch.setattr(eng_mod, "run_strategy_pipeline", fake_pipeline)
     monkeypatch.setattr(eng_mod, "discover_stream_shard", fake_discover)
     monkeypatch.setattr(eng_mod, "probe_stream_shard", fake_probe_shard)
-    monkeypatch.setattr(eng, "trigger_apply_configs", lambda: {"ok": True})
+    monkeypatch.setattr(eng, "trigger_apply_configs", lambda **_kw: {"ok": True})
     monkeypatch.setattr(eng, "sync_rulesets_live", lambda: {"ok": True})
 
     res = eng.find_best_bypass_for_domain("youtube.com", budget="interactive")

@@ -1805,7 +1805,7 @@ def test_run_diag_sync_rotates_fallback_when_bypass_active_and_dpi_still_fails(
         return None
 
     monkeypatch.setattr(orch_mod.DnsLayerOrchestrator, "roll_dns_for_domain", _fake_roll_none)
-    monkeypatch.setattr(backend, "trigger_apply_configs", lambda iface=None: {})
+    monkeypatch.setattr(backend, "trigger_apply_configs", lambda iface=None, **_kw: {})
     monkeypatch.setattr(backend, "_reload_running_services", lambda **kw: None)
 
     rows = backend.run_diag_sync(["login.live.com"])

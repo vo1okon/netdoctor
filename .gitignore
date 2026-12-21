@@ -61,3 +61,11 @@ presets/zapret-discord-youtube/
 *.lnk
 .DS_Store
 Thumbs.db
+
+# Root-level generated runtime artifacts (must not be tracked)
+/dpi_routes.tsv
+/dpi_routes.ver
+/exclude_vpn_ips.txt
+/ipset-telegram.txt
+/netdoctor_router.lua
+/windivert_main_tcp.txt

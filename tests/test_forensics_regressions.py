@@ -502,3 +502,125 @@ def test_probe_vpn_nodes_prioritizes_ai_nodes_in_geo_and_e2e(tmp_path: Path) -> 
         assert geo_seen == ["🇪🇺 🤖 AI"]
     finally:
         st.close()
+
+
+def test_ensure_services_healthy_defers_xray_port_sync_during_active_game(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import netdoctor.core.engine as eng_mod
+
+    eng = _make_engine(tmp_path)
+    eng.bin_dir.mkdir(parents=True, exist_ok=True)
+    eng.configs_dir.mkdir(parents=True, exist_ok=True)
+    (eng.bin_dir / "xray.exe").write_bytes(b"MZ")
+    (eng.configs_dir / "xray.json").write_text(
+        json.dumps({"inbounds": [{"protocol": "socks", "port": 18200}]}),
+        encoding="utf-8",
+    )
+    (eng.configs_dir / "sing-box.json").write_text(
+        json.dumps({"outbounds": [{"tag": "N1", "type": "socks", "server": "127.0.0.1", "server_port": 18100}]}),
+        encoding="utf-8",
+    )
+    st = Storage(eng.db_path)
+    try:
+        st.set_setting("stack_desired_running", "1")
+        st.set_setting("stack_mode", "hybrid")
+    finally:
+        st.close()
+
+    eng._desired_running = True
+    eng._running_xray_bridge_ports = {"N1": 18100}
+    eng._xray_bridge_ports = {"N1": 18200}
+
+    reload_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(eng_mod, "_is_admin", lambda: True)
+    monkeypatch.setattr(
+        eng,
+        "_collect_processes_state",
+        lambda: {
+            "sing-box": {"running": True, "pid": 100},
+            "xray": {"running": False, "pid": None},
+            "winws2-tcp": {"running": True, "pid": 101},
+            "winws2-udp": {"running": True, "pid": 102},
+            "tg-ws-proxy": {"running": True, "pid": 103},
+        },
+    )
+    monkeypatch.setattr(eng, "_restart_xray", lambda: {"ok": True})
+    monkeypatch.setattr(eng, "_active_working_connections", lambda service="sing-box": [{"app": "PathOfExile.exe"}])
+    monkeypatch.setattr(eng, "_detect_local_gateway_ip", lambda: "")
+    monkeypatch.setattr(
+        eng,
+        "reload_singbox_if_changed",
+        lambda **kw: reload_calls.append(kw) or {"ok": True, "reloaded": True},
+    )
+
+    eng.ensure_services_healthy()
+    assert eng._pending_singbox_reload is True
+    assert reload_calls == []
+
+
+def test_pending_singbox_reload_flushes_when_idle_and_clears_livelock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import netdoctor.core.engine as eng_mod
+
+    eng = _make_engine(tmp_path)
+    st = Storage(eng.db_path)
+    try:
+        st.set_setting("stack_desired_running", "1")
+        st.set_setting("stack_mode", "hybrid")
+    finally:
+        st.close()
+
+    eng._desired_running = True
+    eng._pending_singbox_reload = True
+    active_state = {"conns": [{"app": "PathOfExile.exe"}]}
+    reload_calls: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(eng_mod, "_is_admin", lambda: True)
+    monkeypatch.setattr(
+        eng,
+        "_collect_processes_state",
+        lambda: {
+            "sing-box": {"running": True, "pid": 100},
+            "xray": {"running": True, "pid": 104},
+            "winws2-tcp": {"running": True, "pid": 101},
+            "winws2-udp": {"running": True, "pid": 102},
+            "tg-ws-proxy": {"running": True, "pid": 103},
+        },
+    )
+    monkeypatch.setattr(eng, "_active_working_connections", lambda service="sing-box": list(active_state["conns"]))
+    monkeypatch.setattr(eng, "_detect_local_gateway_ip", lambda: "")
+    monkeypatch.setattr(eng, "_schedule_smartdns_failover_check", lambda: None)
+    monkeypatch.setattr(eng, "_schedule_stale_subscription_refresh", lambda: None)
+    monkeypatch.setattr(
+        eng,
+        "reload_singbox_if_changed",
+        lambda **kw: reload_calls.append(kw) or {"ok": True, "reloaded": True},
+    )
+
+    # Active game: MUST NOT flush.
+    eng.ensure_services_healthy()
+    assert reload_calls == []
+    assert eng._pending_singbox_reload is True
+
+    # Game exited: MUST flush with defer_if_active=False.
+    active_state["conns"] = []
+    eng.ensure_services_healthy()
+    assert len(reload_calls) == 1
+    assert reload_calls[0].get("defer_if_active") is False
+
+    # Verify reload_singbox_if_changed clears _pending_singbox_reload when defer_if_active=False and hashes match.
+    sb_file = tmp_path / "configs" / "sing-box.json"
+    sb_file.parent.mkdir(parents=True, exist_ok=True)
+    sb_file.write_text("{}", encoding="utf-8")
+    import hashlib
+
+    eng._last_singbox_hash = hashlib.sha256(sb_file.read_bytes()).hexdigest()
+    eng._last_xray_hash = ""
+    eng._pending_singbox_reload = True
+    monkeypatch.setattr(eng, "trigger_apply_configs", lambda **kw: {"singbox_config": str(sb_file), "xray_config": ""})
+    monkeypatch.setattr(eng, "reload_singbox_if_changed", NetdoctorEngine.reload_singbox_if_changed.__get__(eng, NetdoctorEngine))
+    res = eng.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=False)
+    assert res["skipped"] == "unchanged"
+    assert eng._pending_singbox_reload is False

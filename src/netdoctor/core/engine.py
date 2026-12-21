@@ -720,6 +720,31 @@ def merge_domain_and_live_rows(
     return merged
 
 
+def _extract_subscription_hosts(storage: Storage) -> list[str]:
+    """Return sorted unique non-IP hostnames from active subscription URLs (for dns-local bypass)."""
+    hosts: set[str] = set()
+    try:
+        subs = storage.get_subscriptions()
+    except Exception:  # noqa: BLE001
+        return []
+    for sub in subs:
+        url = str(sub.get("url_or_uri") or "").strip()
+        if not url:
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            continue
+        host = parsed.hostname.strip().lower().rstrip(".")
+        if not host:
+            continue
+        try:
+            ipaddress.ip_address(host)
+            continue
+        except ValueError:
+            hosts.add(host)
+    return sorted(hosts)
+
+
 def _recover_xray_bridge_ports_from_disk(configs_dir: Path) -> dict[str, int]:
     """Recover live `{node_tag: local_socks_port}` map from sing-box.json intersected with xray.json."""
     sb_path = configs_dir / "sing-box.json"
@@ -2497,7 +2522,7 @@ class NetdoctorEngine:
                 guard,
                 purge_conflicts=False,
             )
-            bypass_domains = sorted({*guard_exclude_domains, *vpn_hosts})
+            bypass_domains = sorted({*guard_exclude_domains, *vpn_hosts, *_extract_subscription_hosts(st)})
             compiled = self._compile_dynamic_routing_rules(st, net_key)
             profile = st.get_network_profile(net_key)
             quic_blocked_doms = sorted(
@@ -4204,7 +4229,7 @@ class NetdoctorEngine:
                 storage.close()
 
         net_key = _run_coro_sync(_run())
-        self.trigger_apply_configs()
+        self.trigger_apply_configs(allow_live_xray_port_change=False)
         self._reload_running_services(winws2=False, singbox=True, domain_only=True)
         return self.get_domain_rows(net_key=net_key)
 
@@ -4312,7 +4337,7 @@ class NetdoctorEngine:
                 temp_dirty = True
             finally:
                 st.close()
-            self.trigger_apply_configs()
+            self.trigger_apply_configs(allow_live_xray_port_change=False)
             if is_adm and reload_winws and winws_running:
                 self.reload_winws2_if_changed(min_interval_sec=0.0)
             if reload_sb:
@@ -4324,7 +4349,7 @@ class NetdoctorEngine:
                 st.delete_decisions(net_key, [(dom_to_del, Protocol.TLS.value)])
             finally:
                 st.close()
-            self.trigger_apply_configs()
+            self.trigger_apply_configs(allow_live_xray_port_change=False)
             _sync_sb()
 
         def _direct_probe() -> dict[str, Any]:
@@ -5689,6 +5714,9 @@ class NetdoctorEngine:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
                 compiled_bundles = self._compile_dynamic_routing_rules(storage, net_key)
                 smartdns_state = self._compute_smartdns_state(storage, decisions, all_dns_servers)
+                sub_hosts = _extract_subscription_hosts(storage)
+                if sub_hosts:
+                    exclude_domains = sorted({*exclude_domains, *sub_hosts})
             finally:
                 storage.close()
 
@@ -7333,7 +7361,11 @@ class NetdoctorEngine:
             self.ensure_deps(force=False)
 
         with self._lock:
-            applied = applied if applied is not None else self.trigger_apply_configs(iface=iface)
+            applied = (
+                applied
+                if applied is not None
+                else self.trigger_apply_configs(iface=iface, allow_live_xray_port_change=False)
+            )
             if not _is_admin():
                 return {
                     "ok": False,
@@ -7686,7 +7718,7 @@ class NetdoctorEngine:
     ) -> dict[str, Any]:
         """Hot-reload winws2 ONLY if its generated args changed AND cooldown interval elapsed."""
         with self._lock:
-            applied = self.trigger_apply_configs(iface=iface)
+            applied = self.trigger_apply_configs(iface=iface, allow_live_xray_port_change=False)
             new_hash = self._winws2_split_hash(applied)
             procs = self._collect_processes_state()
             winws_running = _is_winws_running(procs)
@@ -7871,18 +7903,22 @@ class NetdoctorEngine:
                         pass
                     running_set = set(self._running_xray_bridge_ports.values())
                     if xray_only_ports and (not running_set or xray_only_ports != running_set or not disk_xray_ports):
-                        if self._xray_bridge_ports:
-                            self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
-                        try:
-                            sb_sync = self.reload_singbox_if_changed(
-                                min_interval_sec=0.0,
-                                defer_if_active=False,
-                                reason="Синхронизация портов Xray",
-                            )
-                            if sb_sync.get("reloaded") and "sing-box" not in restarted:
-                                restarted.append("sing-box")
-                        except Exception:  # noqa: BLE001
-                            pass
+                        if self._active_working_connections(service="sing-box"):
+                            self._pending_singbox_reload = True
+                            self._note_pending_reason("singbox", "Синхронизация портов Xray")
+                        else:
+                            if self._xray_bridge_ports:
+                                self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
+                            try:
+                                sb_sync = self.reload_singbox_if_changed(
+                                    min_interval_sec=0.0,
+                                    defer_if_active=False,
+                                    reason="Синхронизация портов Xray",
+                                )
+                                if sb_sync.get("reloaded") and "sing-box" not in restarted:
+                                    restarted.append("sing-box")
+                            except Exception:  # noqa: BLE001
+                                pass
             if sb_running:
                 try:
                     self.notify_active_vpn_stalls(tunnel_down=True)
@@ -7975,9 +8011,10 @@ class NetdoctorEngine:
                 pass
             if not network_changed:
                 if self._pending_singbox_reload and sb_running and stack_mode != "dpi_only":
-                    sb_pend = self.reload_singbox_if_changed(min_interval_sec=15.0, defer_if_active=True)
-                    if sb_pend.get("reloaded") and "sing-box" not in restarted:
-                        restarted.append("sing-box")
+                    if not self._active_working_connections(service="sing-box"):
+                        sb_pend = self.reload_singbox_if_changed(min_interval_sec=15.0, defer_if_active=False)
+                        if sb_pend.get("reloaded") and "sing-box" not in restarted:
+                            restarted.append("sing-box")
                 if self._pending_winws2_reload:
                     w_pend = self.reload_winws2_if_changed(min_interval_sec=20.0, defer_if_active=True)
                     if w_pend.get("reloaded"):
@@ -8315,7 +8352,7 @@ class NetdoctorEngine:
                 and new_hash == self._last_singbox_hash
                 and new_xray_hash == self._last_xray_hash
             ):
-                if self._pending_singbox_reload:
+                if self._pending_singbox_reload and defer_if_active:
                     return {
                         "ok": True,
                         "reloaded": False,

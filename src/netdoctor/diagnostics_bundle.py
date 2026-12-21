@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -31,25 +32,42 @@ _SECRET_KEYS = (
     "private_key",
     "public_key",
     "short_id",
+    "publicKey",
+    "shortId",
+    "privateKey",
     "secret",
+    "clash_api_secret",
     "token",
     "pbk",
     "sid",
     "sub_url",
     "url_or_uri",
+    "pre_shared_key",
+    "peer_public_key",
+    "auth_str",
+    "obfs",
+    "auth_key",
+    "control_url",
+    "username",
+    "user",
+    "private_key_passphrase",
 )
+_SECRET_KEYS_LOWER = frozenset(k.lower() for k in _SECRET_KEYS)
 
 _SENSITIVE_KEY_RE = re.compile(
-    r'("(?:%s)"\s*:\s*)"(?:\\.|[^"\\])*"' % "|".join(_SECRET_KEYS),
+    r'("(?:%s)"\s*:\s*)"(?:\\.|[^"\\])*"' % "|".join(re.escape(k) for k in _SECRET_KEYS),
     re.IGNORECASE,
 )
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(uuid|password|private_key|public_key|short_id|secret|token|pbk|sid|sub_url|url_or_uri)\s*([=:])\s*([^\s&,;\"'\]}]+)"
+    r"(?i)\b(%s)\s*([=:])\s*([^\s&,;\"'\]}]+)" % "|".join(re.escape(k) for k in _SECRET_KEYS)
 )
 _URI_RE = re.compile(
-    r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ)://[^\s\"'<>\]]+"
+    r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ|vpn|wg|awg|wireguard|hy|hysteria|anytls|shadowtls|naive\+https|socks|socks5|socks5h|ssh|v2raytun|hiddify)://[^\s\"'<>\]]+"
 )
 _WIN_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\"'\s<>]+)")
+_NETWORK_KEY_MAC_RE = re.compile(
+    r"\b(AS\d+:[^:\s\"']+:)([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}|(?!default\b)[^:\s\"']+(?::[^:\s\"']+)*)"
+)
 
 
 def setup_netdoctor_logging(logs_dir: str | Path | None = None, *, level: int = logging.INFO) -> logging.Logger:
@@ -101,15 +119,68 @@ def _collect_local_usernames(extra_usernames: Iterable[str] = ()) -> list[str]:
     return sorted(names, key=len, reverse=True)
 
 
-def scrub_secrets(text: str, *, extra_usernames: Iterable[str] = ()) -> str:
-    """Mask credentials, proxy/subscription URIs, and Windows user directory names."""
+def _mask_network_key(value: str) -> str:
+    """Hash gateway_mac inside AS<asn>:<kind>:<mac> keys to AS<asn>:<kind>:<mac_hash8>."""
+    if not value:
+        return value
+
+    def _repl(m: re.Match[str]) -> str:
+        prefix, tail = m.group(1), m.group(2)
+        if tail.lower() == "default" or (len(tail) == 8 and all(c in "0123456789abcdefABCDEF" for c in tail)):
+            return m.group(0)
+        digest = hashlib.sha256(tail.lower().encode("utf-8")).hexdigest()[:8]
+        return f"{prefix}{digest}"
+
+    return _NETWORK_KEY_MAC_RE.sub(_repl, value)
+
+
+def _redact_json_obj(obj: Any, *, parent_key: str = "") -> Any:
+    """Recursively redact sensitive keys in parsed JSON (including Xray camelCase user IDs and Reality keys)."""
+    if isinstance(obj, list):
+        return [_redact_json_obj(item, parent_key=parent_key) for item in obj]
+    if not isinstance(obj, dict):
+        return obj
+    out: dict[str, Any] = {}
+    is_xray_user_obj = parent_key == "users" or any(k in obj for k in ("encryption", "flow", "alterId", "level"))
+    for k, v in obj.items():
+        ks = str(k)
+        kl = ks.lower()
+        if kl in _SECRET_KEYS_LOWER:
+            if kl == "obfs" and isinstance(v, dict):
+                out[ks] = _redact_json_obj(v, parent_key=kl)
+            else:
+                out[ks] = "***REDACTED***" if v not in ("", None) else v
+        elif kl == "id" and isinstance(v, str) and is_xray_user_obj:
+            out[ks] = "***REDACTED***" if v else v
+        else:
+            out[ks] = _redact_json_obj(v, parent_key=kl)
+    return out
+
+
+def scrub_secrets(
+    text: str,
+    *,
+    extra_usernames: Iterable[str] = (),
+    extra_literals: Iterable[str] = (),
+) -> str:
+    """Mask known literals, credentials, proxy/subscription URIs, and Windows user directory names."""
     if not text:
         return text
-    out = _URI_RE.sub("***REDACTED***", text)
+    out = text
+    literals: set[str] = set()
+    for raw_lit in extra_literals:
+        lit = str(raw_lit or "").strip()
+        if len(lit) >= 8:
+            literals.add(lit)
+            stripped = lit.rstrip("/")
+            if len(stripped) >= 8:
+                literals.add(stripped)
+    for lit in sorted(literals, key=len, reverse=True):
+        out = out.replace(lit, "***REDACTED***")
+    out = _URI_RE.sub("***REDACTED***", out)
     out = _SENSITIVE_KEY_RE.sub(r'\1"***REDACTED***"', out)
     out = _SENSITIVE_KV_RE.sub(r"\1\2***REDACTED***", out)
-    # Match plain Windows user paths (handles single and JSON-escaped backslashes).
-    out = _WIN_USERS_RE.sub(r"\1<USER>", out)
+    # Match known local usernames (raw and JSON \uXXXX-escaped, incl. spaces/Cyrillic) strictly BEFORE _WIN_USERS_RE.
     for name in _collect_local_usernames(extra_usernames):
         escaped_name = json.dumps(name, ensure_ascii=True)[1:-1]
         for variant in {name, escaped_name}:
@@ -120,7 +191,24 @@ def scrub_secrets(text: str, *, extra_usernames: Iterable[str] = ()) -> str:
                 r"\1<USER>",
                 out,
             )
+    out = _WIN_USERS_RE.sub(r"\1<USER>", out)
     return out
+
+
+def _scrub_json_text(
+    raw: str,
+    *,
+    extra_usernames: Iterable[str] = (),
+    extra_literals: Iterable[str] = (),
+) -> str:
+    """Structurally redact JSON before applying text-level secret scrubbing."""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return scrub_secrets(raw, extra_usernames=extra_usernames, extra_literals=extra_literals)
+    redacted = _redact_json_obj(parsed)
+    dumped = json.dumps(redacted, ensure_ascii=False, indent=2)
+    return scrub_secrets(dumped, extra_usernames=extra_usernames, extra_literals=extra_literals)
 
 
 def _read_tail_text(path: Path, max_bytes: int = _TAIL_MAX_BYTES) -> str:
@@ -156,6 +244,33 @@ def _is_sensitive_setting_key(key: str) -> bool:
     return any(tok in low for tok in ("secret", "token", "pass", "url", "uri", "key"))
 
 
+def _collect_db_secret_literals(db_path: Path) -> list[str]:
+    """Read subscription URLs and sensitive URL settings from DB for literal log redaction (never included in snapshot)."""
+    if not db_path.is_file():
+        return []
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    literals: set[str] = set()
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "subscriptions" in tables:
+            for (val,) in conn.execute("SELECT url_or_uri FROM subscriptions").fetchall():
+                s = str(val or "").strip()
+                if len(s) >= 8:
+                    literals.add(s)
+        if "settings" in tables:
+            for k, v in conn.execute("SELECT key, value FROM settings").fetchall():
+                ks = str(k or "")
+                vs = str(v or "").strip()
+                if _is_sensitive_setting_key(ks) and vs.lower().startswith(("http://", "https://")) and len(vs) >= 8:
+                    literals.add(vs)
+        return sorted(literals, key=len, reverse=True)
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
 def _read_db_snapshot(db_path: Path) -> tuple[dict[str, Any], dict[str, int]]:
     empty_stats = {"total": 0, "alive": 0, "transient_timeout": 0, "ru_exit": 0}
     if not db_path.is_file():
@@ -172,17 +287,24 @@ def _read_db_snapshot(db_path: Path) -> tuple[dict[str, Any], dict[str, int]]:
             for r in conn.execute("SELECT key, value FROM settings").fetchall():
                 k = str(r["key"])
                 v = str(r["value"])
-                settings[k] = "***REDACTED***" if _is_sensitive_setting_key(k) else v
+                masked_k = _mask_network_key(k)
+                settings[masked_k] = "***REDACTED***" if _is_sensitive_setting_key(k) else v
 
         decisions: list[dict[str, Any]] = []
         if "decisions" in tables:
             for r in conn.execute("SELECT * FROM decisions ORDER BY updated_at DESC").fetchall():
-                decisions.append(dict(r))
+                d = dict(r)
+                if "network_key" in d and d["network_key"] is not None:
+                    d["network_key"] = _mask_network_key(str(d["network_key"]))
+                decisions.append(d)
 
         domain_tests: list[dict[str, Any]] = []
         if "domain_tests" in tables:
             for r in conn.execute("SELECT * FROM domain_tests ORDER BY id DESC LIMIT 80").fetchall():
-                domain_tests.append(dict(r))
+                d = dict(r)
+                if "network_key" in d and d["network_key"] is not None:
+                    d["network_key"] = _mask_network_key(str(d["network_key"]))
+                domain_tests.append(d)
 
         node_health: list[dict[str, Any]] = []
         stats = dict(empty_stats)
@@ -281,6 +403,7 @@ def _build_summary_md(
     netdoctor_log_text: str,
     singbox_log_text: str,
     engine_state: dict[str, Any] | None = None,
+    extra_literals: Iterable[str] = (),
 ) -> str:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = [
@@ -338,11 +461,15 @@ def _build_summary_md(
         ]
     )
     nd_errs = _tail_warn_error_lines(netdoctor_log_text, limit=50)
-    lines.extend(f"- {l[:220]}" for l in nd_errs) if nd_errs else lines.append("- (none)")
+    lines.extend(
+        f"- {scrub_secrets(l, extra_literals=extra_literals)[:220]}" for l in nd_errs
+    ) if nd_errs else lines.append("- (none)")
 
     lines.extend(["", "## Recent WARNING/ERROR (sing-box.log)"])
     sb_errs = _tail_warn_error_lines(singbox_log_text, limit=50)
-    lines.extend(f"- {l[:220]}" for l in sb_errs) if sb_errs else lines.append("- (none)")
+    lines.extend(
+        f"- {scrub_secrets(l, extra_literals=extra_literals)[:220]}" for l in sb_errs
+    ) if sb_errs else lines.append("- (none)")
 
     return "\n".join(lines) + "\n"
 
@@ -396,6 +523,7 @@ def build_diagnostics_bundle(
         routing_mode = "vpn_first" if has_catchall else "no_vpn"
 
     db_snapshot, db_stats = _read_db_snapshot(db_file)
+    secret_literals = _collect_db_secret_literals(db_file)
     nd_log_text = _read_tail_text(log_dir / "netdoctor.log")
     sb_log_text = _read_tail_text(log_dir / "sing-box.log")
 
@@ -409,16 +537,26 @@ def build_diagnostics_bundle(
         netdoctor_log_text=nd_log_text,
         singbox_log_text=sb_log_text,
         engine_state=engine_state,
+        extra_literals=secret_literals,
     )
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr("SUMMARY.md", scrub_secrets(summary_md))
-        zf.writestr("db_snapshot.json", scrub_secrets(json.dumps(db_snapshot, ensure_ascii=False, indent=2)))
+        zf.writestr("SUMMARY.md", scrub_secrets(summary_md, extra_literals=secret_literals))
+        zf.writestr(
+            "db_snapshot.json",
+            scrub_secrets(json.dumps(db_snapshot, ensure_ascii=False, indent=2), extra_literals=secret_literals),
+        )
 
         for rel in ("sing-box.json", "xray.json", "dpi_routes.tsv", "winws2_tcp_preset.txt"):
             fp = cfg_dir / rel
             if fp.is_file():
-                zf.writestr(f"configs/{rel}", scrub_secrets(fp.read_text(encoding="utf-8", errors="replace")))
+                raw = fp.read_text(encoding="utf-8", errors="replace")
+                cleaned = (
+                    _scrub_json_text(raw, extra_literals=secret_literals)
+                    if rel.endswith(".json")
+                    else scrub_secrets(raw, extra_literals=secret_literals)
+                )
+                zf.writestr(f"configs/{rel}", cleaned)
 
         rules_dir = cfg_dir / "rules"
         if rules_dir.is_dir():
@@ -426,7 +564,10 @@ def build_diagnostics_bundle(
                 if rp.is_file():
                     zf.writestr(
                         f"configs/rules/{rp.name}",
-                        scrub_secrets(rp.read_text(encoding="utf-8", errors="replace")),
+                        _scrub_json_text(
+                            rp.read_text(encoding="utf-8", errors="replace"),
+                            extra_literals=secret_literals,
+                        ),
                     )
 
         for log_name in (
@@ -439,7 +580,13 @@ def build_diagnostics_bundle(
         ):
             lp = log_dir / log_name
             if lp.is_file():
-                zf.writestr(f"logs/{log_name}", scrub_secrets(_read_tail_text(lp)))
+                raw = _read_tail_text(lp)
+                cleaned = (
+                    _scrub_json_text(raw, extra_literals=secret_literals)
+                    if log_name.endswith(".json")
+                    else scrub_secrets(raw, extra_literals=secret_literals)
+                )
+                zf.writestr(f"logs/{log_name}", cleaned)
 
     return zip_path
 
