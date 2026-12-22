@@ -701,7 +701,7 @@ def test_audit_fixes_telegram_link_stack_modes_and_multi_service_watchdog(
     cfg_gvisor = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     assert next(i for i in cfg_gvisor["inbounds"] if i["type"] == "tun")["stack"] == "gvisor"
 
-    # dpi_only mode omits sing-box from process launch specs
+    # dpi_only mode still runs sing-box (for DoH/SmartDNS/QUIC-reject) and winws2, without xray
     hybrid_names = [s[0] for s in backend._build_stack_specs(["--ctrack-disable=0"], tmp_path / "configs" / "sing-box.json")]
     assert "sing-box" in hybrid_names
     assert "winws2" in hybrid_names
@@ -710,7 +710,8 @@ def test_audit_fixes_telegram_link_stack_modes_and_multi_service_watchdog(
     dpi_only_names = [
         s[0] for s in backend._build_stack_specs(["--ctrack-disable=0"], tmp_path / "configs" / "sing-box.json")
     ]
-    assert "sing-box" not in dpi_only_names
+    assert "sing-box" in dpi_only_names
+    assert "xray" not in dpi_only_names
     assert "winws2" in dpi_only_names
 
     # Multi-service Watchdog: restarts dead sing-box & tg-ws-proxy, and rolls back broken preset on failure
@@ -1022,11 +1023,11 @@ def test_physical_egress_iface_auto_bound_in_hybrid_mode_and_skipped_in_dpi_only
     assert applied_preset["winws2_iface"] == 10
     assert "--wf-iface=10" in applied_preset["winws2_args"]
 
-    # dpi_only mode (no TUN) -> does NOT force --wf-iface unless explicit iface is passed
+    # dpi_only mode still runs sing-box TUN -> auto-binds physical --wf-iface=10
     backend.set_stack_mode("dpi_only")
     applied_dpi_only = backend.trigger_apply_configs()
-    assert applied_dpi_only["winws2_iface"] is None
-    assert not any(a.startswith("--wf-iface=") for a in applied_dpi_only["winws2_args"])
+    assert applied_dpi_only["winws2_iface"] == 10
+    assert "--wf-iface=10" in applied_dpi_only["winws2_args"]
 
     # Explicit iface always overrides in both modes
     applied_explicit = backend.trigger_apply_configs(iface=15)

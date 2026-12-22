@@ -317,7 +317,7 @@ def cmd_apply(
 
         winws2_exe = bin_path / "winws2.exe"
         singbox_exe = bin_path / "sing-box.exe"
-        missing_core = not winws2_exe.is_file() or (stack_mode != "dpi_only" and not singbox_exe.is_file())
+        missing_core = not winws2_exe.is_file() or not singbox_exe.is_file()
         if missing_core:
             console.print(f"[yellow]Missing binaries in {bin_path} — downloading dependencies automatically...[/yellow]")
             try:
@@ -325,11 +325,11 @@ def cmd_apply(
             except Exception as exc:  # noqa: BLE001
                 console.print(f"[red]Failed to auto-fetch required binaries: {exc}[/red]")
                 raise typer.Exit(code=1) from exc
-            if not winws2_exe.is_file() or (stack_mode != "dpi_only" and not singbox_exe.is_file()):
+            if not winws2_exe.is_file() or not singbox_exe.is_file():
                 console.print(f"[red]Missing required binaries in {bin_path} after auto-fetch.[/red]")
                 raise typer.Exit(code=1)
 
-        if stack_mode != "dpi_only" and not applied.get("singbox_valid", True):
+        if not applied.get("singbox_valid", True):
             console.print(f"[red]Invalid sing-box.json: {applied.get('singbox_check_error')}[/red]")
             raise typer.Exit(code=1)
 

@@ -357,8 +357,10 @@ def parse_windows_hosts_file(
             continue
         ip_tok = parts[0].strip()
         try:
-            ipaddress.ip_address(ip_tok)
+            ip_obj = ipaddress.ip_address(ip_tok)
         except ValueError:
+            continue
+        if ip_obj.is_unspecified or ip_obj.is_loopback:
             continue
 
         ext_ip = _is_external_ip(ip_tok) and not _is_telegram_ip(ip_tok)
@@ -5988,8 +5990,9 @@ class RealtimeConnectionMonitor:
                             vpn_procs.append(proc)
             except Exception:
                 pass
-            has_real_vpn = storage.has_usable_vpn()
-            can_dns_bypass = storage.get_setting("stack_mode", "hybrid").strip().lower() != "dpi_only"
+            is_dpi_only = storage.get_setting("stack_mode", "hybrid").strip().lower() == "dpi_only"
+            has_real_vpn = (not is_dpi_only) and storage.has_usable_vpn()
+            can_dns_bypass = True
             vpn_hosts_set, vpn_ips_set = extract_vpn_node_targets(storage.get_all_subscription_nodes())
             vpn_server_hosts = vpn_hosts_set | vpn_ips_set
             candidates = self._collect_fix_candidates(
@@ -6137,8 +6140,9 @@ class RealtimeConnectionMonitor:
                 net_key = storage.upsert_network(net)
                 backend._seed_default_strategies(storage)
                 strategy_pool = storage.get_strategies()
-                has_real_vpn = storage.has_usable_vpn()
-                can_dns_bypass = storage.get_setting("stack_mode", "hybrid").strip().lower() != "dpi_only"
+                is_dpi_only = storage.get_setting("stack_mode", "hybrid").strip().lower() == "dpi_only"
+                has_real_vpn = (not is_dpi_only) and storage.has_usable_vpn()
+                can_dns_bypass = True
                 active_decisions = {
                     (d.domain.lower(), d.protocol): d for d in storage.get_decisions(net_key, active_only=False)
                 }
@@ -6333,7 +6337,7 @@ class RealtimeConnectionMonitor:
                                 )
                                 action = f"DNS fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
                             elif existing is not None and existing.layer == "dpi" and bypass and tls_broken and not (preserve_sub and "16KB" in reason):
-                                is_vpn_first_heal = bool(effective_vpn_avail and can_dns_bypass)
+                                is_vpn_first_heal = bool(effective_vpn_avail and not is_dpi_only)
                                 if is_vpn_first_heal:
                                     # In vpn_first mode never downgrade a failing domain to unpinned direct/dpi.
                                     new_dec = Decision(
@@ -6475,7 +6479,7 @@ class RealtimeConnectionMonitor:
                                         return False
                                     return True
 
-                                is_vpn_first_heal = bool(effective_vpn_avail and can_dns_bypass)
+                                is_vpn_first_heal = bool(effective_vpn_avail and not is_dpi_only)
                                 dpi_ip = ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else "")
                                 blocked_dpi_verdicts = (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK, *(tuple() if is_transport_stall else (VerdictClass.DNS_POISON,)))
                                 can_try_dpi = (not is_vpn_first_heal) and bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))

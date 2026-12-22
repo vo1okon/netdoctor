@@ -89,7 +89,8 @@ from netdoctor.self_exclusion import (
     is_self_excluded_host,
     is_self_excluded_process,
 )
-from netdoctor.dynamics import promote_fallback_on_failure, resolve_winws2_log_path
+from netdoctor.diagnostics_bundle import setup_netdoctor_logging
+from netdoctor.dynamics import is_decision_expired, promote_fallback_on_failure, resolve_winws2_log_path
 from netdoctor.models import Decision, ProbesSummary, Protocol, Strategy, VerdictClass, VpnNode
 from netdoctor.paths import hidden_subprocess_kwargs, resolve_workspace_root
 
@@ -812,6 +813,7 @@ class NetdoctorEngine:
         self.presets_dir = Path(presets_dir) if presets_dir is not None else DEFAULT_ZAPRET2_PRESETS_DIR
         self.zdy_presets_dir = Path(zdy_presets_dir) if zdy_presets_dir is not None else DEFAULT_ZDY_PRESETS_DIR
         self.bundles_path = Path(bundles_path) if bundles_path is not None else (self.configs_dir / "bundles.yaml")
+        setup_netdoctor_logging(self.logs_dir)
         self._supervisor: ProcessSupervisor | None = None
         self._lock = threading.RLock()
         self._deps_lock = threading.Lock()
@@ -1427,9 +1429,8 @@ class NetdoctorEngine:
             "lua/zapret-lib.lua",
             "lua/zapret-antidpi.lua",
             "lua/zapret-auto.lua",
+            "sing-box.exe",
         ]
-        if mode != "dpi_only":
-            req_files.append("sing-box.exe")
         missing = [rel for rel in req_files if not (bin_path / rel).is_file()]
         if missing:
             issues.append(
@@ -4016,18 +4017,15 @@ class NetdoctorEngine:
             return list(await asyncio.gather(*(_one(t) for t in targets)))
 
         results = _run_coro_sync(_run_all()) if targets else []
-        passed = sum(1 for r in results if r.get("ok"))
-        total = len(results)
-        rate = round((passed / total) * 100.0, 1) if total else 0.0
+        winws_running_now = _is_winws_running(proc_state)
 
         storage = Storage(self.db_path)
         try:
             for r in results:
-                storage.record_domain_test(
-                    net_key,
-                    str(r["domain"]),
-                    ok=bool(r.get("ok")),
-                    service_group=str(r.get("service_group") or infer_service_group(str(r["domain"]))),
+                dom = str(r["domain"])
+                dec = _resolve_decision_for_domain(dom)
+                rec_kwargs = dict(
+                    service_group=str(r.get("service_group") or infer_service_group(dom)),
                     preset_id=active_preset_id,
                     layer=str(r.get("layer") or ""),
                     strategy_id=str(r.get("strategy_id") or ""),
@@ -4035,7 +4033,52 @@ class NetdoctorEngine:
                     latency_ms=r.get("latency_ms"),
                     stage=str(r.get("stage") or "https"),
                     error=str(r.get("error") or ""),
+                    decision_domain=(dec.domain if dec is not None else None),
                 )
+                if not r.get("ok") and dec is not None and dec.layer == "dpi" and not getattr(dec, "pinned", False):
+                    self.apply_dpi_route_hot_reload(dec.domain, None, layer="direct", save=False, storage=storage, net_key=net_key)
+                    if probe_fn is None and winws_running_now:
+                        time.sleep(0.15)
+                    t_meta = next((t for t in targets if str(t["domain"]) == dom), None)
+                    t_url = str(t_meta["url"]) if t_meta else f"https://{dom}/"
+                    t_grp = str(t_meta["service_group"]) if t_meta else infer_service_group(dom)
+                    t_min_bytes = int(t_meta.get("min_bytes") or 0) if t_meta else 0
+                    if probe_fn is not None:
+                        d_kw: dict[str, Any] = {"url": t_url, "service_group": t_grp, "proxy_url": None, "timeout": timeout}
+                        if probe_accepts_min_bytes:
+                            d_kw["min_bytes"] = t_min_bytes
+                        direct_res = dict(_run_coro_sync(probe_fn(dom, **d_kw)))
+                    else:
+                        direct_res = dict(
+                            _run_coro_sync(
+                                probe_domain_connectivity(
+                                    dom, url=t_url, service_group=t_grp, proxy_url=None, timeout=timeout, min_bytes=t_min_bytes
+                                )
+                            )
+                        )
+                    storage.record_domain_test(net_key, dom, ok=False, **rec_kwargs)
+                    if bool(direct_res.get("ok")):
+                        self.apply_dpi_route_hot_reload(
+                            dec.domain, None, layer="direct", save=True, storage=storage, net_key=net_key, pinned=False
+                        )
+                        r["recovered_to_direct"] = True
+                        r["layer"] = "direct"
+                        r["strategy_id"] = ""
+                        logger.info("DPI test failed for %s (%s) but direct OK -> switched to direct", dec.domain, r.get("error") or "")
+                    elif is_decision_expired(dec):
+                        self.apply_dpi_route_hot_reload(
+                            dec.domain, None, layer="direct", save=False, storage=storage, net_key=net_key
+                        )
+                        logger.info("Expired DPI decision invalidated for %s after test failure", dec.domain)
+                    else:
+                        self.apply_dpi_route_hot_reload(
+                            dec.domain, dec.strategy_id, layer="dpi", save=False, storage=storage, net_key=net_key
+                        )
+                else:
+                    storage.record_domain_test(net_key, dom, ok=bool(r.get("ok")), **rec_kwargs)
+            passed = sum(1 for r in results if r.get("ok"))
+            total = len(results)
+            rate = round((passed / total) * 100.0, 1) if total else 0.0
             if include_key_services and total > 0 and active_preset_id != "auto":
                 self._save_preset_test_rate(storage, active_preset_id, rate)
             active_decs = storage.get_decisions(net_key, active_only=True)
@@ -4047,6 +4090,7 @@ class NetdoctorEngine:
             summary = storage.get_overall_test_summary(net_key, window=10, domain_layers=dom_layers)
         finally:
             storage.close()
+        logger.info("Connectivity tests finished: %d/%d passed (%.1f%%)", passed, total, rate)
 
         return {
             "ok": True,
@@ -4235,8 +4279,58 @@ class NetdoctorEngine:
                             or (VerdictClass.SNI_DPI in verdicts and cand_dec.layer == "vpn")
                         )
                     ):
-                        # Current DPI strategy still fails while bypass is active: rotate to next fallback instead of re-saving pool[0]
-                        promote_fallback_on_failure(storage, prev_dec, vpn_available=vpn_available)
+                        # Check direct first before rotating a failing unpinned DPI strategy.
+                        if not getattr(prev_dec, "pinned", False):
+                            self.apply_dpi_route_hot_reload(prev_dec.domain, None, layer="direct", save=False, storage=storage, net_key=net_key)
+                            if _is_winws_running(self._collect_processes_state()):
+                                await asyncio.sleep(0.15)
+                            direct_probes = (
+                                await run_fast_triage_probes(dom, timeout=min(float(timeout), 1.5), **({"probe_host": probe_hosts[dom]} if probe_hosts[dom] != dom else {}))
+                                if use_fast_triage
+                                else await run_domain_probes(dom, timeout=timeout, **({"probe_host": probe_hosts[dom]} if probe_hosts[dom] != dom else {}))
+                            )
+                            direct_rep = classify_probes(domain=dom, probes=direct_probes, network=net, bypass_active=False)
+                            direct_blocked = any(
+                                v in direct_rep.verdicts
+                                for v in (
+                                    VerdictClass.SNI_DPI,
+                                    VerdictClass.THROTTLE,
+                                    VerdictClass.IP_BLOCK,
+                                    VerdictClass.PROTOCOL_BLOCK,
+                                    VerdictClass.DNS_POISON,
+                                    VerdictClass.GEO_BLOCK,
+                                    VerdictClass.UNKNOWN,
+                                )
+                            )
+                            if not direct_blocked:
+                                storage.save_decision(
+                                    Decision(
+                                        network_key=net_key,
+                                        domain=prev_dec.domain,
+                                        probe_host=prev_dec.probe_host,
+                                        protocol=Protocol.TLS,
+                                        layer="direct",
+                                        strategy_id=None,
+                                        status="active",
+                                        consecutive_fails=0,
+                                    )
+                                )
+                                logger.info("run_diag_sync: %s DPI failed but direct OK -> direct", prev_dec.domain)
+                            elif is_decision_expired(prev_dec):
+                                storage.save_decision(
+                                    prev_dec.model_copy(
+                                        update={
+                                            "status": "degraded",
+                                            "consecutive_fails": int(prev_dec.consecutive_fails or 0) + 1,
+                                            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                        }
+                                    )
+                                )
+                                logger.info("run_diag_sync: expired DPI %s invalidated", prev_dec.domain)
+                            else:
+                                promote_fallback_on_failure(storage, prev_dec, vpn_available=vpn_available)
+                        else:
+                            promote_fallback_on_failure(storage, prev_dec, vpn_available=vpn_available)
                     else:
                         storage.save_decision(cand_dec)
                     if VerdictClass.QUIC_BLOCK in verdicts:
@@ -4303,7 +4397,7 @@ class NetdoctorEngine:
                 else (has_real_vpn, "ok" if has_real_vpn else "no_vpn")
             )
             stack_mode = storage.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
-            can_dns = stack_mode != "dpi_only"
+            can_dns = True
             norm_dom = normalize_domain_etld1(dom)
             existing = next(
                 (
@@ -4390,6 +4484,12 @@ class NetdoctorEngine:
             _sync_sb()
 
         def _direct_probe() -> dict[str, Any]:
+            nonlocal temp_dirty
+            if existing is not None and existing.layer == "dpi" and not getattr(existing, "pinned", False):
+                self.apply_dpi_route_hot_reload(existing.domain, None, layer="direct", save=False)
+                temp_dirty = True
+                if probe_fn is None and winws_running:
+                    time.sleep(0.15)
             if probe_fn is not None:
                 res_d = _test(proxy_url=None)
                 return {
@@ -4633,6 +4733,12 @@ class NetdoctorEngine:
             finally:
                 st_cl.close()
 
+            logger.info(
+                "find_best_bypass_for_domain(%s): winner=%s/%s",
+                dom,
+                winner.layer,
+                winner.strategy_id or "direct",
+            )
             if winner.layer == "dpi":
                 hr = self.apply_dpi_route_hot_reload(
                     dom,
@@ -4755,11 +4861,20 @@ class NetdoctorEngine:
             self._dpi_palette_index = palette
 
             active_decs = st.get_decisions(eff_nk, active_only=True)
+
+            def _is_stale_failed_dpi(d: Decision) -> bool:
+                return (
+                    d.layer == "dpi"
+                    and not getattr(d, "pinned", False)
+                    and int(getattr(d, "consecutive_fails", 0) or 0) > 0
+                    and is_decision_expired(d)
+                )
+
             cdn_expansions = get_cdn_domain_expansions()
             dpi_explicit_low = {
                 (d.domain or "").strip().lower()
                 for d in active_decs
-                if d.layer == "dpi" and d.protocol != Protocol.QUIC and d.domain
+                if d.layer == "dpi" and d.protocol != Protocol.QUIC and d.domain and not _is_stale_failed_dpi(d)
             }
             if layer == "dpi":
                 dpi_explicit_low.add(dom_clean)
@@ -4790,7 +4905,7 @@ class NetdoctorEngine:
             with self._lock:
                 prev_routes = dict(self._dpi_routes_cache)
                 routes: dict[str, int] = {
-                    k: v for k, v in prev_routes.items() if not _is_vpn_or_incompat(k)
+                    k: v for k, v in prev_routes.items() if not _is_vpn_or_incompat(k) and v == 0
                 }
                 explicit_non_dpi = {
                     (d.domain or "").strip().lower()
@@ -4801,7 +4916,7 @@ class NetdoctorEngine:
                     d_dom = (d.domain or "").strip().lower()
                     if not d_dom or _is_vpn_or_incompat(d_dom):
                         continue
-                    if d.layer == "dpi" and d.strategy_id and d.strategy_id in palette:
+                    if d.layer == "dpi" and d.strategy_id and d.strategy_id in palette and not _is_stale_failed_dpi(d):
                         slot_v = palette[d.strategy_id]
                         routes[d_dom] = slot_v
                         for comp in get_companion_domains(d_dom):
@@ -5163,7 +5278,7 @@ class NetdoctorEngine:
                 for r in remaining_failing
                 if (VerdictClass.DNS_POISON in r["verdicts"] or VerdictClass.GEO_BLOCK in r["verdicts"])
             ]
-            if dns_candidates and stack_mode != "dpi_only":
+            if dns_candidates:
                 dns_resolved: list[Decision] = []
                 dns_healed_doms: set[str] = set()
                 st_dns = Storage(self.db_path)
@@ -5908,11 +6023,7 @@ class NetdoctorEngine:
             enable_game_udp_first_packet = bool(compiled_bundles["enable_game_udp_dpi"] or game_filter)
             self._last_pass_domains_sig = tuple(bundle_pass_domains)
             self._last_game_udp_dpi = enable_game_udp_first_packet
-            effective_iface = (
-                iface
-                if iface is not None
-                else (detect_physical_egress_iface() if stack_mode != "dpi_only" else None)
-            )
+            effective_iface = iface if iface is not None else detect_physical_egress_iface()
             hostlists: dict[str, list[str]] = {}
             winws_args: list[str] = []
             preset_error = ""
@@ -6120,7 +6231,7 @@ class NetdoctorEngine:
             singbox_file = self.configs_dir / "sing-box.json"
             generate_singbox_config(
                 decisions=singbox_decisions,
-                vpn_nodes=vpn_nodes,
+                vpn_nodes=(vpn_nodes if has_real_vpn else []),
                 output_path=singbox_file,
                 doh_server=str(active_dns.get("ip") or doh_tls_sni or "1.1.1.1"),
                 dns_type=dns_type,
@@ -6187,6 +6298,13 @@ class NetdoctorEngine:
             else:
                 sb_valid, sb_err = validate_singbox_config(self.bin_dir, singbox_file)
                 self._last_singbox_check = sb_sig if sb_valid else None
+            logger.info(
+                "Configs applied: mode=%s routing=%s singbox_valid=%s xray_bridges=%d",
+                stack_mode,
+                routing_mode,
+                sb_valid,
+                len(xray_bridge_ports),
+            )
             apply_res = {
                 "winws2_preset": str(winws_file),
                 "singbox_config": str(singbox_file),
@@ -6398,6 +6516,7 @@ class NetdoctorEngine:
             procs = self._collect_processes_state()
             winws_running = _is_winws_running(procs)
             sb_running = bool((procs.get("sing-box") or {}).get("running"))
+            logger.info("Stack mode switched to %s", clean)
             if clean == "dpi_only":
                 if self._supervisor is None:
                     self._supervisor = ProcessSupervisor(
@@ -6405,12 +6524,13 @@ class NetdoctorEngine:
                         logs_dir=self.logs_dir.resolve(),
                     )
                     self._supervisor.adopt_persisted_state()
-                self._supervisor.stop_process("sing-box")
                 self._supervisor.stop_process("xray")
                 self._running_xray_bridge_ports.clear()
                 self._last_xray_hash = ""
                 if _is_admin() and winws_running:
                     self.reload_winws2()
+                if _is_admin() and (winws_running or sb_running or self._desired_running):
+                    self.reload_singbox()
             else:
                 # Reload winws2 with physical --wf-iface BEFORE starting/reloading sing-box TUN
                 if _is_admin() and winws_running:
@@ -6558,8 +6678,8 @@ class NetdoctorEngine:
             xray_exe = bin_path / "xray.exe"
             if xray_bridge_count > 0 and xray_exe.is_file() and xray_file is not None and xray_file.is_file():
                 specs.append(("xray", [str(xray_exe), "run", "-c", str(xray_file.resolve())], bin_path))
-            singbox_exe = bin_path / "sing-box.exe"
-            specs.append(("sing-box", [str(singbox_exe), "run", "-c", str(singbox_file.resolve())], bin_path))
+        singbox_exe = bin_path / "sing-box.exe"
+        specs.append(("sing-box", [str(singbox_exe), "run", "-c", str(singbox_file.resolve())], bin_path))
         return specs
 
     @staticmethod
@@ -7144,9 +7264,8 @@ class NetdoctorEngine:
             except Exception:  # noqa: BLE001
                 pass
             self._allocate_internal_ports(stack_mode=stack_mode)
-            if stack_mode != "dpi_only":
-                if self._tun_interface_exists(self._tun_interface_name):
-                    self._rotate_tun_interface_name()
+            if self._tun_interface_exists(self._tun_interface_name):
+                self._rotate_tun_interface_name()
             try:
                 applied = self.trigger_apply_configs(iface=iface)
             except Exception:
@@ -7156,7 +7275,7 @@ class NetdoctorEngine:
             winws2_exe = bin_path / "winws2.exe"
             singbox_exe = bin_path / "sing-box.exe"
             stack_mode = self.get_stack_mode()
-            missing_core = not winws2_exe.is_file() or (stack_mode != "dpi_only" and not singbox_exe.is_file())
+            missing_core = not winws2_exe.is_file() or not singbox_exe.is_file()
             if missing_core:
                 _cleanup_failed_start()
                 fetch_err = deps_report.get("fetch_error") if isinstance(deps_report, dict) else None
@@ -7169,7 +7288,7 @@ class NetdoctorEngine:
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
-            if stack_mode != "dpi_only" and not applied.get("singbox_valid", True):
+            if not applied.get("singbox_valid", True):
                 _cleanup_failed_start()
                 return {
                     "ok": False,
@@ -7186,7 +7305,7 @@ class NetdoctorEngine:
                 try:
                     sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
                 except RuntimeError:
-                    if stack_mode != "dpi_only" and self._is_wintun_exists_error():
+                    if self._is_wintun_exists_error():
                         time.sleep(0.6)
                         self._rotate_tun_interface_name()
                         applied = self.trigger_apply_configs(iface=iface)
@@ -7215,36 +7334,35 @@ class NetdoctorEngine:
                     "processes": self._collect_processes_state(),
                 }
 
-            if stack_mode != "dpi_only":
-                sb_proc = getattr(sup, "processes", {}).get("sing-box")
-                if sb_proc is not None and sb_proc.poll() is not None and self._is_wintun_exists_error():
-                    try:
-                        sb_proc, applied = self._retry_singbox_after_wintun_collision(sup, iface)
-                    except OSError as exc:
-                        _cleanup_failed_start(sup)
-                        return {
-                            "ok": False,
-                            "started": False,
-                            "requires_admin": getattr(exc, "winerror", None) == 740,
-                            "error": _format_process_launch_error(exc, bin_path),
-                            "applied": applied,
-                            "processes": self._collect_processes_state(),
-                        }
-                if sb_proc is not None and sb_proc.poll() is not None:
-                    rc = sb_proc.poll()
-                    log_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=8).strip()
-                    reason = f"sing-box exited prematurely on start with code {rc}"
-                    if log_tail:
-                        reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
+            sb_proc = getattr(sup, "processes", {}).get("sing-box")
+            if sb_proc is not None and sb_proc.poll() is not None and self._is_wintun_exists_error():
+                try:
+                    sb_proc, applied = self._retry_singbox_after_wintun_collision(sup, iface)
+                except OSError as exc:
                     _cleanup_failed_start(sup)
                     return {
                         "ok": False,
                         "started": False,
-                        "requires_admin": False,
-                        "error": reason,
+                        "requires_admin": getattr(exc, "winerror", None) == 740,
+                        "error": _format_process_launch_error(exc, bin_path),
                         "applied": applied,
                         "processes": self._collect_processes_state(),
                     }
+            if sb_proc is not None and sb_proc.poll() is not None:
+                rc = sb_proc.poll()
+                log_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=8).strip()
+                reason = f"sing-box exited prematurely on start with code {rc}"
+                if log_tail:
+                    reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
+                _cleanup_failed_start(sup)
+                return {
+                    "ok": False,
+                    "started": False,
+                    "requires_admin": False,
+                    "error": reason,
+                    "applied": applied,
+                    "processes": self._collect_processes_state(),
+                }
 
             xray_cfg_str = str(applied.get("xray_config") or "").strip()
             if hasattr(sup, "set_runtime_meta"):
@@ -7305,6 +7423,7 @@ class NetdoctorEngine:
                     daemon=True,
                 ).start()
             self._schedule_stale_subscription_refresh()
+            logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
             start_res: dict[str, Any] = {
                 "ok": True,
                 "started": True,
@@ -7324,6 +7443,7 @@ class NetdoctorEngine:
         self._stopping = True
         self._shutting_down = True
         self._desired_running = False
+        logger.info("Stopping services")
         try:
             with self._lock:
                 self._desired_running = False
@@ -7966,7 +8086,7 @@ class NetdoctorEngine:
             with self._lock:
                 self._service_fail_counts.pop("sing-box", None)
                 self._service_retry_ts.pop("sing-box", None)
-        elif desired_stack_active and stack_mode != "dpi_only":
+        elif desired_stack_active:
             if _try_recover_aux("sing-box", self.reload_singbox):
                 restarted.append("sing-box")
                 sb_running = True
@@ -8015,7 +8135,7 @@ class NetdoctorEngine:
                         clear_vpn_dns_cache()
                         clear_network_fingerprint_cache()
                         self.flush_windows_dns_cache()
-                        if sb_running and stack_mode != "dpi_only":
+                        if sb_running:
                             if _aborted_by_stop():
                                 return {"checked": True, "healthy": True, "restarted": restarted, "skipped": "stopping"}
                             sb_net_res = self.reload_singbox_if_changed(
@@ -8052,7 +8172,7 @@ class NetdoctorEngine:
             except OSError:
                 pass
             if not network_changed:
-                if self._pending_singbox_reload and sb_running and stack_mode != "dpi_only":
+                if self._pending_singbox_reload and sb_running:
                     if not self._active_working_connections(service="sing-box"):
                         sb_pend = self.reload_singbox_if_changed(min_interval_sec=15.0, defer_if_active=False)
                         if sb_pend.get("reloaded") and "sing-box" not in restarted:
@@ -8066,7 +8186,7 @@ class NetdoctorEngine:
                 if sb_running and stack_mode != "dpi_only" and getattr(self.orchestrator.vpn, "_pending_optimal_node", None):
                     if not self._active_working_connections(service="sing-box"):
                         self.reconcile_vpn_health(min_interval_sec=0.0)
-                if sb_running and stack_mode != "dpi_only":
+                if sb_running:
                     has_vpn_now = False
                     try:
                         st_sm = Storage(self.db_path)
@@ -8076,7 +8196,7 @@ class NetdoctorEngine:
                             st_sm.close()
                     except Exception:  # noqa: BLE001
                         has_vpn_now = False
-                    if not has_vpn_now:
+                    if not has_vpn_now or stack_mode == "dpi_only":
                         self._schedule_smartdns_failover_check()
                 now_sub_chk = time.monotonic()
                 if (now_sub_chk - self._last_sub_auto_check_ts) >= 300.0:
@@ -9222,14 +9342,9 @@ class NetdoctorEngine:
         return res
 
     def has_core_binaries(self, stack_mode: str | None = None) -> bool:
-        """Return True when required core executables (`winws2.exe`, and `sing-box.exe` in hybrid mode) exist."""
+        """Return True when required core executables (`winws2.exe` and `sing-box.exe`) exist."""
         bin_path = self.bin_dir.resolve()
-        mode = (stack_mode or self.get_stack_mode()).strip().lower()
-        if not (bin_path / "winws2.exe").is_file():
-            return False
-        if mode != "dpi_only" and not (bin_path / "sing-box.exe").is_file():
-            return False
-        return True
+        return (bin_path / "winws2.exe").is_file() and (bin_path / "sing-box.exe").is_file()
 
     def ensure_deps(self, *, force: bool = False) -> dict[str, Any]:
         """Verify external binaries/lists/presets + Python packages and download missing or broken components."""

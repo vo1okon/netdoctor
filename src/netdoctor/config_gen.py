@@ -41,7 +41,8 @@ from netdoctor.self_exclusion import (
     extract_xray_server_targets,
     is_self_excluded_process,
 )
-from netdoctor.models import Decision, Protocol, Strategy, VpnNode
+from datetime import datetime, timezone
+from netdoctor.models import Decision, Protocol, Strategy, VpnNode, parse_iso_utc
 from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, infer_node_region, is_placeholder_node
 
 _log = logging.getLogger(__name__)
@@ -1033,10 +1034,20 @@ def generate_winws2_tcp_config(
         for dom in (bundle_dpi_domains or ())
         if dom and dom.strip()
     }
+    def _is_stale_failed_dpi(d: Decision) -> bool:
+        if d.layer != "dpi" or getattr(d, "pinned", False) or int(getattr(d, "consecutive_fails", 0) or 0) <= 0:
+            return False
+        updated_dt = parse_iso_utc(d.updated_at)
+        return updated_dt is None or (datetime.now(timezone.utc) - updated_dt).total_seconds() >= d.ttl_sec
+
     dpi_explicit_low = {
         (d.domain or "").strip().lower()
         for d in decisions
-        if d.layer == "dpi" and d.protocol != Protocol.QUIC and d.status == "active" and d.domain
+        if d.layer == "dpi"
+        and d.protocol != Protocol.QUIC
+        and d.status == "active"
+        and d.domain
+        and not _is_stale_failed_dpi(d)
     }
     vpn_cluster_doms: set[str] = set()
     for d in decisions:
@@ -1055,7 +1066,7 @@ def generate_winws2_tcp_config(
         dom = (d.domain or "").strip().lower()
         if not dom or _is_vpn_dom(dom):
             continue
-        if d.layer == "dpi" and d.status == "active" and d.strategy_id in palette_index:
+        if d.layer == "dpi" and d.status == "active" and d.strategy_id in palette_index and not _is_stale_failed_dpi(d):
             routes[dom] = palette_index[d.strategy_id]
         elif d.layer in ("direct", "dns") and d.status == "active":
             routes[dom] = 0
@@ -2050,6 +2061,29 @@ def _conflicts_with_ai_domains(domain: str, ai_domains: set[str]) -> bool:
     return any(a == d or a.endswith("." + d) or d.endswith("." + a) for a in ai_domains)
 
 
+_YOUTUBE_VPN_TRIGGERS: frozenset[str] = frozenset({
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+    "youtubei.googleapis.com",
+    "youtu.be",
+    "yt.be",
+    "youtube.googleapis.com",
+    "youtube-nocookie.com",
+    "yt3.ggpht.com",
+    "yt4.ggpht.com",
+    "i.ytimg.com",
+})
+_YOUTUBE_VPN_REQUIRED: tuple[str, ...] = (
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+    "youtubei.googleapis.com",
+)
+
+
 def _collect_singbox_domain_buckets(
     decisions: list[Decision],
     *,
@@ -2171,6 +2205,11 @@ def _collect_singbox_domain_buckets(
                 if idx > 0 and clean_cand in non_vpn_decided_domains:
                     continue
                 target_bucket.add(clean_cand)
+    # Escalate YouTube media/API cluster together so youtube.com and googlevideo.com share the same VPN path.
+    if vpn_select_set & _YOUTUBE_VPN_TRIGGERS:
+        for yt_dom in _YOUTUBE_VPN_REQUIRED:
+            if not _is_bypassed(yt_dom):
+                vpn_select_set.add(yt_dom)
 
     direct_domains_set = {
         _norm_domain(d.domain)
@@ -2555,6 +2594,10 @@ def build_singbox_rulesets_payload(
     )
 
     eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or []))
+    if eff_vpn_doms & _YOUTUBE_VPN_TRIGGERS:
+        for yt_dom in _YOUTUBE_VPN_REQUIRED:
+            if not any(yt_dom == b or yt_dom.endswith("." + b) for b in bypass_list):
+                eff_vpn_doms.add(yt_dom)
     rs_vpn_rules: list[dict[str, Any]] = []
     if eff_vpn_doms:
         rs_vpn_rules.append({"domain_suffix": sorted(eff_vpn_doms)})
@@ -3168,8 +3211,8 @@ def generate_singbox_config(
         "rules": dns_rules,
         "final": dns_final,
     }
-    if not enable_ipv6_tun:
-        # Prevent AAAA answers leaking over host IPv6/Teredo when tun-in captures IPv4 only.
+    if not enable_ipv6_tun or dns_final == "dns-vpn":
+        # Prevent AAAA answers leaking over host IPv6/Teredo or datacenter-banned IPv6 on VPN egress.
         dns_config["strategy"] = "ipv4_only"
 
     # 2. Inbounds (safe mixed TUN + MTU 1380 by default, IPv6 enabled only when host has global IPv6)
@@ -3587,8 +3630,8 @@ def generate_singbox_config(
 
     route_rules.extend(
         [
-            # 2. Sniff web, Discord WSS, & DNS ports (100ms timeout avoids stalling server-speaks-first TCP)
-            {"port": [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443], "action": "sniff", "timeout": "100ms"},
+            # 2. Sniff web, Discord WSS, & DNS ports (300ms lets slow preconnect TLS ClientHellos finish)
+            {"port": [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443], "action": "sniff", "timeout": "300ms"},
             # 3. Hijack DNS into Split-DNS engine BEFORE ip_is_private (router DNS 192.168.x.x:53)
             {"protocol": "dns", "action": "hijack-dns"},
             # 4. Private/LAN IPs go direct

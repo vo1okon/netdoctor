@@ -83,13 +83,19 @@ def setup_netdoctor_logging(logs_dir: str | Path | None = None, *, level: int = 
     target_dir.mkdir(parents=True, exist_ok=True)
     log_path = (target_dir / "netdoctor.log").resolve()
 
-    for h in root_log.handlers:
+    for h in list(root_log.handlers):
         if isinstance(h, RotatingFileHandler):
             try:
                 if Path(h.baseFilename).resolve() == log_path:
                     return root_log
             except OSError:
                 continue
+            if getattr(h, "_netdoctor_managed", False):
+                root_log.removeHandler(h)
+                try:
+                    h.close()
+                except OSError:
+                    pass
 
     handler = RotatingFileHandler(
         log_path,
@@ -98,9 +104,12 @@ def setup_netdoctor_logging(logs_dir: str | Path | None = None, *, level: int = 
         encoding="utf-8",
         delay=False,
     )
+    handler._netdoctor_managed = True  # type: ignore[attr-defined]
     handler.setLevel(level)
     handler.setFormatter(logging.Formatter(_LOG_FORMAT))
     root_log.addHandler(handler)
+    root_log.info("Netdoctor logging initialized (logs_dir=%s)", target_dir)
+    handler.flush()
     return root_log
 
 
@@ -524,6 +533,12 @@ def build_diagnostics_bundle(
 
     db_snapshot, db_stats = _read_db_snapshot(db_file)
     secret_literals = _collect_db_secret_literals(db_file)
+    logging.getLogger("netdoctor.diagnostics").info("Exporting diagnostics bundle to %s", zip_path.name)
+    for h in logging.getLogger("netdoctor").handlers:
+        try:
+            h.flush()
+        except OSError:
+            pass
     nd_log_text = _read_tail_text(log_dir / "netdoctor.log")
     sb_log_text = _read_tail_text(log_dir / "sing-box.log")
 

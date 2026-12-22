@@ -659,7 +659,7 @@ def test_xray_bridge_config_and_singbox_mtu_and_scoped_sniff(tmp_path: Path) -> 
     assert rules[sniff_idx] == {
         "port": [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443],
         "action": "sniff",
-        "timeout": "100ms",
+        "timeout": "300ms",
     }
 
     sb_exe = Path("bin") / "sing-box.exe"

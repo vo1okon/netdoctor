@@ -94,10 +94,8 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
     assert {"rule_set": ["rs-smartdns-malw_link"], "server": "dns-smartdns-malw_link", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
 
-    # Anti-flapping vpn-auto check
-    out_by_tag = {o["tag"]: o for o in sb_cfg["outbounds"]}
-    assert out_by_tag["vpn-auto"]["interval"] == "10m"
-    assert out_by_tag["vpn-auto"]["tolerance"] == 200
+    # In dpi_only mode, VPN outbounds are omitted even if subscription nodes exist
+    assert not any(o["tag"] == "vpn-auto" for o in sb_cfg["outbounds"])
 
     # Global SmartDNS disable -> no dns-smartdns-* servers; in VPN-first mode DNS goes via dns-vpn + catch-all vpn-select
     eng.set_smartdns_enabled(False)
@@ -114,6 +112,10 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     assert sb_vpn["dns"]["final"] == "dns-vpn"
     assert not any(s["tag"].startswith("dns-smartdns") for s in sb_vpn["dns"]["servers"])
     assert any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
+    # Anti-flapping vpn-auto check (hybrid mode)
+    out_by_tag = {o["tag"]: o for o in sb_vpn["outbounds"]}
+    assert out_by_tag["vpn-auto"]["interval"] == "10m"
+    assert out_by_tag["vpn-auto"]["tolerance"] == 200
 
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():

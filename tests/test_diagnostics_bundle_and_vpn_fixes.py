@@ -1215,3 +1215,53 @@ def test_manual_preferred_ai_node_never_evacuated(tmp_path: Path, monkeypatch: p
     assert res_main["action"] == "keep_auto"
     assert res_main["selected"] == "AI-Pinned"
     assert selected == []
+
+
+def test_youtube_vpn_ipv4_only_and_cluster_escalation_with_ipv6_tun(tmp_path: Path) -> None:
+    vpn_nodes = [
+        VpnNode(
+            tag="Fast-NL",
+            protocol="vless",
+            server="1.1.2.2",
+            server_port=443,
+            raw_outbound={"type": "vless", "tag": "Fast-NL", "server": "1.1.2.2", "server_port": 443, "uuid": "u1"},
+        ),
+    ]
+    decisions = [
+        Decision(network_key="k", domain="youtube.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select", status="active", pinned=False),
+        Decision(network_key="k", domain="googlevideo.com", protocol=Protocol.TLS, layer="dpi", strategy_id="s1", status="active", pinned=False),
+    ]
+    rs_dir = tmp_path / "rules"
+    cfg = generate_singbox_config(
+        decisions=decisions,
+        vpn_nodes=vpn_nodes,
+        output_path=tmp_path / "sb.json",
+        ruleset_dir=rs_dir,
+        routing_mode="vpn_first",
+        enable_ipv6_tun=True,
+    )
+    assert cfg["dns"]["final"] == "dns-vpn"
+    assert cfg["dns"]["strategy"] == "ipv4_only"
+
+    rs_vpn = json.loads((rs_dir / "rs-vpn.json").read_text(encoding="utf-8"))
+    rs_vpn_doms = set(rs_vpn["rules"][0]["domain_suffix"])
+    assert {"youtube.com", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com"} <= rs_vpn_doms
+
+    sniff_rule = next(r for r in cfg["route"]["rules"] if r.get("action") == "sniff")
+    assert sniff_rule["timeout"] == "300ms"
+
+
+def test_hosts_sinkhole_entries_filtered(tmp_path: Path) -> None:
+    from netdoctor.orchestrators import parse_windows_hosts_file
+
+    hosts_file = tmp_path / "hosts"
+    hosts_file.write_text(
+        "0.0.0.0 a.adobestats.io\n"
+        "127.0.0.1 b.adobestats.io\n"
+        ":: c.adobestats.io\n"
+        "::1 d.adobestats.io\n"
+        "45.10.20.30 valid-unlocker.example\n",
+        encoding="utf-8",
+    )
+    parsed = parse_windows_hosts_file(hosts_file)
+    assert parsed["domains"] == ["valid-unlocker.example"]

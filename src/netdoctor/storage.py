@@ -22,6 +22,7 @@ from netdoctor.models import (
     RecommendedAction,
     Strategy,
     VerdictClass,
+    parse_iso_utc,
 )
 
 
@@ -1602,9 +1603,11 @@ class Storage:
         stage: str = "https",
         error: str = "",
         tested_at: str | None = None,
+        decision_domain: str | None = None,
     ) -> dict[str, Any]:
         ts = tested_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         clean_dom = domain.strip().lower()
+        clean_dec_dom = (decision_domain or "").strip().lower()
         clean_layer = (layer or "").strip().lower()
         with self._lock, self.conn:
             cur = self.conn.execute(
@@ -1631,6 +1634,71 @@ class Storage:
                 ),
             )
             row_id = int(cur.lastrowid or 0)
+            dec_row = None
+            has_decisions = (
+                self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
+                ).fetchone()
+                is not None
+            )
+            if has_decisions:
+                for cand_dom in dict.fromkeys(d for d in (clean_dom, clean_dec_dom) if d):
+                    dec_row = self.conn.execute(
+                        """
+                        SELECT domain, layer, status, pinned, updated_at, ttl_sec, consecutive_fails
+                        FROM decisions
+                        WHERE network_key = ? AND domain = ? AND protocol = 'tls'
+                        """,
+                        (network_key, cand_dom),
+                    ).fetchone()
+                    if dec_row is not None:
+                        break
+            if dec_row is not None:
+                target_dom = str(dec_row["domain"])
+                if ok:
+                    if str(dec_row["status"]) == "active":
+                        self.conn.execute(
+                            """
+                            UPDATE decisions
+                            SET consecutive_fails = 0, updated_at = ?
+                            WHERE network_key = ? AND domain = ? AND protocol = 'tls'
+                            """,
+                            (ts, network_key, target_dom),
+                        )
+                    else:
+                        self.conn.execute(
+                            """
+                            UPDATE decisions
+                            SET consecutive_fails = 0
+                            WHERE network_key = ? AND domain = ? AND protocol = 'tls'
+                            """,
+                            (network_key, target_dom),
+                        )
+                else:
+                    new_fails = int(dec_row["consecutive_fails"] or 0) + 1
+                    is_dpi_unpinned = str(dec_row["layer"]) == "dpi" and not bool(dec_row["pinned"])
+                    updated_dt = parse_iso_utc(str(dec_row["updated_at"] or ""))
+                    ttl_sec = int(dec_row["ttl_sec"] or 0)
+                    now_utc = datetime.now(timezone.utc)
+                    expired = updated_dt is None or (now_utc - updated_dt).total_seconds() >= ttl_sec
+                    if is_dpi_unpinned and expired:
+                        self.conn.execute(
+                            """
+                            UPDATE decisions
+                            SET status = 'degraded', consecutive_fails = ?, updated_at = ?
+                            WHERE network_key = ? AND domain = ? AND protocol = 'tls'
+                            """,
+                            (new_fails, ts, network_key, target_dom),
+                        )
+                    else:
+                        self.conn.execute(
+                            """
+                            UPDATE decisions
+                            SET consecutive_fails = ?
+                            WHERE network_key = ? AND domain = ? AND protocol = 'tls'
+                            """,
+                            (new_fails, network_key, target_dom),
+                        )
             # Keep bounded history (last 30 runs per network+domain)
             self.conn.execute(
                 """

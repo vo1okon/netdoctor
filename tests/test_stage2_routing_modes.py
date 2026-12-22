@@ -134,7 +134,7 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     i_catchall = _idx(lambda r: r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select")
 
     assert i_probe < i_sniff < i_hijack < i_priv < i_apps_dir < i_apps_vpn < i_ru_dir < i_quic_rej < i_ai < i_rs_vpn < i_catchall
-    assert route_rules[i_sniff]["timeout"] == "100ms"
+    assert route_rules[i_sniff]["timeout"] == "300ms"
     assert route_rules[i_sniff]["port"] == [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443]
     assert cfg["route"]["final"] == "direct"
 

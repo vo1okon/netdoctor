@@ -57,12 +57,13 @@ def test_app_paths_and_cli_gui_ignore_system32_cwd(tmp_path: Path, monkeypatch: 
     fake_win = tmp_path / "CustomWin"
     etc_dir = fake_win / "System32" / "drivers" / "etc"
     etc_dir.mkdir(parents=True)
-    (etc_dir / "hosts").write_text("127.0.0.1 custom-unlocker.example\n127.0.0.1 discord.com\n", encoding="utf-8")
+    (etc_dir / "hosts").write_text("45.10.20.30 custom-unlocker.example\n45.10.20.30 discord.com\n0.0.0.0 ad.adobestats.io\n", encoding="utf-8")
     monkeypatch.setenv("SystemRoot", str(fake_win))
     parsed_hosts = parse_windows_hosts_file()
     assert Path(parsed_hosts["path"]) == etc_dir / "hosts"
     assert "custom-unlocker.example" in parsed_hosts["domains"]
     assert "discord.com" not in parsed_hosts["domains"]
+    assert "ad.adobestats.io" not in parsed_hosts["domains"]
 
 
 def test_cygwin_ascii_staging_when_8dot3_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
