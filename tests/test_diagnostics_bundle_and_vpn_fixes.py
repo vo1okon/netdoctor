@@ -705,7 +705,7 @@ def test_no_direct_proc_in_dns_games_ruleset_ipv4_strategy_and_ai_domains(tmp_pa
         assert cf_cidr not in tg_dc_rule["ip_cidr"]
 
 
-def test_tg_ws_proxy_skipped_in_vpn_first_with_active_vpn(tmp_path: Path) -> None:
+def test_tg_ws_proxy_runs_in_both_dpi_only_and_vpn_first(tmp_path: Path) -> None:
     eng = NetdoctorEngine(
         db_path=tmp_path / "netdoctor.db",
         configs_dir=tmp_path / "configs",
@@ -717,12 +717,12 @@ def test_tg_ws_proxy_skipped_in_vpn_first_with_active_vpn(tmp_path: Path) -> Non
     tg_script.parent.mkdir(parents=True, exist_ok=True)
     tg_script.write_text("pass\n", encoding="utf-8")
 
-    # Without VPN -> tg-ws-proxy runs
+    # Without VPN (dpi_only / no_vpn) -> tg-ws-proxy runs
     assert eng._should_run_tg_ws_proxy() is True
     specs_no_vpn = eng._build_stack_specs([], tmp_path / "sb.json")
     assert any(name == "tg-ws-proxy" for name, _, _ in specs_no_vpn)
 
-    # With active VPN (vpn_first) -> tg-ws-proxy is NOT started
+    # With active VPN (vpn_first) -> tg-ws-proxy STILL runs so 127.0.0.1:<port> stays alive
     st = Storage(eng.db_path)
     try:
         st.save_subscription(
@@ -732,9 +732,19 @@ def test_tg_ws_proxy_skipped_in_vpn_first_with_active_vpn(tmp_path: Path) -> Non
         )
     finally:
         st.close()
-    assert eng._should_run_tg_ws_proxy() is False
+    assert eng._should_run_tg_ws_proxy() is True
     specs_vpn = eng._build_stack_specs([], tmp_path / "sb.json")
-    assert not any(name == "tg-ws-proxy" for name, _, _ in specs_vpn)
+    assert any(name == "tg-ws-proxy" for name, _, _ in specs_vpn)
+
+    # Transparent mode -> tg-ws-proxy is NOT started
+    st = Storage(eng.db_path)
+    try:
+        st.set_setting("telegram_mode", "transparent")
+    finally:
+        st.close()
+    assert eng._should_run_tg_ws_proxy() is False
+    specs_tr = eng._build_stack_specs([], tmp_path / "sb.json")
+    assert not any(name == "tg-ws-proxy" for name, _, _ in specs_tr)
 
 
 def test_unconditional_evacuation_of_already_ru_tainted_select_and_ai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

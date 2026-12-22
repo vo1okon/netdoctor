@@ -590,7 +590,16 @@ def _is_truthy_flag(val: Any) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes")
 
 
-def _apply_v2ray_transport(outbound: dict[str, Any], net_type: str, host: str, path: str, service_name: str) -> None:
+def _apply_v2ray_transport(
+    outbound: dict[str, Any],
+    net_type: str,
+    host: str,
+    path: str,
+    service_name: str,
+    *,
+    mode: str = "",
+    extra: dict[str, Any] | None = None,
+) -> None:
     net = (net_type or "tcp").strip().lower()
     if net == "ws":
         clean_path = path or "/"
@@ -627,7 +636,18 @@ def _apply_v2ray_transport(outbound: dict[str, Any], net_type: str, host: str, p
         if host:
             http_obj["host"] = [h.strip() for h in host.split(",") if h.strip()]
         outbound["transport"] = http_obj
-    elif net in ("httpupgrade", "xhttp", "splithttp"):
+    elif net in ("xhttp", "splithttp"):
+        xhttp_obj: dict[str, Any] = {"type": net}
+        if path:
+            xhttp_obj["path"] = path
+        if host:
+            xhttp_obj["host"] = host
+        if mode:
+            xhttp_obj["mode"] = mode
+        if isinstance(extra, dict) and extra:
+            xhttp_obj["extra"] = extra
+        outbound["transport"] = xhttp_obj
+    elif net == "httpupgrade":
         outbound["transport"] = {
             "type": net,
             "host": host,
@@ -900,8 +920,23 @@ def _extract_xray_last_config_outbounds(
                 )
                 if not isinstance(hu, dict):
                     hu = {}
-                hu_host = str(hu.get("host") or server)
-                _apply_v2ray_transport(outbound, net, hu_host, str(hu.get("path") or "/"), "")
+                if net in ("xhttp", "splithttp"):
+                    raw_hu_host = str(hu.get("host") or "").strip()
+                    raw_hu_path = str(hu.get("path") or "").strip()
+                    raw_hu_mode = str(hu.get("mode") or "").strip()
+                    raw_hu_extra = hu.get("extra") if isinstance(hu.get("extra"), dict) else None
+                    _apply_v2ray_transport(
+                        outbound,
+                        net,
+                        raw_hu_host,
+                        raw_hu_path,
+                        "",
+                        mode=raw_hu_mode,
+                        extra=raw_hu_extra,
+                    )
+                else:
+                    hu_host = str(hu.get("host") or server)
+                    _apply_v2ray_transport(outbound, net, hu_host, str(hu.get("path") or "/"), "")
 
         nodes.append(
             _make_vpn_node(
@@ -1560,6 +1595,9 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         flow = qs.get("flow", [""])[0]
         if flow:
             outbound["flow"] = flow
+        encryption = (qs.get("encryption", [""])[0] or "").strip()
+        if encryption and encryption.lower() != "none":
+            outbound["encryption"] = encryption
         pkt_enc = qs.get("packetEncoding", qs.get("packet_encoding", [""]))[0]
         if pkt_enc:
             outbound["packet_encoding"] = pkt_enc
@@ -1574,13 +1612,38 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                 pbk=qs.get("pbk", [""])[0] if security == "reality" else "",
                 sid=qs.get("sid", [""])[0] if security == "reality" else "",
             )
-        _apply_v2ray_transport(
-            outbound,
-            net_type=qs.get("type", ["tcp"])[0],
-            host=qs.get("host", [server])[0] or server,
-            path=qs.get("path", ["/"])[0] or "/",
-            service_name=qs.get("serviceName", [""])[0],
-        )
+        net_type = qs.get("type", ["tcp"])[0]
+        net_low = net_type.strip().lower()
+        raw_host = (qs.get("host", [""])[0] or "").strip()
+        raw_path = (qs.get("path", [""])[0] or "").strip()
+        if net_low in ("xhttp", "splithttp"):
+            xhttp_mode = (qs.get("mode", [""])[0] or "").strip()
+            xhttp_extra: dict[str, Any] | None = None
+            extra_raw = (qs.get("extra", [""])[0] or "").strip()
+            if extra_raw:
+                try:
+                    parsed_extra = json.loads(extra_raw)
+                    if isinstance(parsed_extra, dict):
+                        xhttp_extra = parsed_extra
+                except (ValueError, TypeError):
+                    xhttp_extra = None
+            _apply_v2ray_transport(
+                outbound,
+                net_type=net_type,
+                host=raw_host,
+                path=raw_path,
+                service_name=qs.get("serviceName", [""])[0],
+                mode=xhttp_mode,
+                extra=xhttp_extra,
+            )
+        else:
+            _apply_v2ray_transport(
+                outbound,
+                net_type=net_type,
+                host=raw_host or server,
+                path=raw_path or "/",
+                service_name=qs.get("serviceName", [""])[0],
+            )
         return _make_vpn_node(tag=tag, protocol="vless", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme == "trojan":

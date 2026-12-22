@@ -423,9 +423,20 @@ def _build_summary_md(
         f"- **Admin:** {'yes' if _is_admin_safe() else 'no'}",
         f"- **Routing mode:** {routing_mode}",
         f"- **User comment:** {(user_comment or '—').strip()}",
+    ]
+    drift_raw = engine_state.get("clock_drift_sec") if isinstance(engine_state, dict) else None
+    if isinstance(drift_raw, (int, float)) and not isinstance(drift_raw, bool):
+        drift_val = float(drift_raw)
+        if abs(drift_val) > 30.0:
+            lines.append(
+                f"- **Clock drift:** WARNING {drift_val:+.1f}s (exceeds 30s — VLESS Reality may fail)"
+            )
+        else:
+            lines.append(f"- **Clock drift:** OK ({drift_val:+.1f}s)")
+    lines.extend([
         "",
         "## Processes",
-    ]
+    ])
     procs = (sup_state or {}).get("processes") or {}
     if isinstance(engine_state, dict) and isinstance(engine_state.get("processes"), dict):
         procs = {**procs, **engine_state["processes"]}

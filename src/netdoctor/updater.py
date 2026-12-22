@@ -372,7 +372,7 @@ def _resolve_console_python(executable: str | Path | None = None) -> str:
 
 
 def _build_pip_install_cmd(*, no_deps: bool = False) -> list[str]:
-    cmd = [_resolve_console_python(), "-m", "pip", "install", "-e", "."]
+    cmd = [_resolve_console_python(), "-m", "pip", "install", "--disable-pip-version-check", "-e", "."]
     if no_deps:
         cmd.append("--no-deps")
     if _has_build_setuptools():
@@ -384,6 +384,11 @@ def _is_locked_exe_pip_error(err_text: str) -> bool:
     low = (err_text or "").lower()
     is_lock_err = "winerror 32" in low or "winerror 5" in low or "access is denied" in low
     return is_lock_err and ("netdoctor-gui.exe" in low or "netdoctor.exe" in low)
+
+
+def _is_no_record_pip_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return "uninstall-no-record-file" in low or "no record file was found" in low
 
 
 _EXTRAS_PACKAGES: dict[str, tuple[str, ...]] = {
@@ -442,7 +447,11 @@ def ensure_python_deps(
     missing = find_missing_python_deps(resolved)
     if not missing:
         return True, [], ""
-    proc = _run_cmd([_resolve_console_python(), "-m", "pip", "install", *missing], cwd=resolved, timeout=timeout)
+    proc = _run_cmd(
+        [_resolve_console_python(), "-m", "pip", "install", "--disable-pip-version-check", *missing],
+        cwd=resolved,
+        timeout=timeout,
+    )
     if proc.returncode != 0:
         return False, [], _cmd_err(proc)
     return True, missing, ""
@@ -461,6 +470,34 @@ def _resolve_site_packages_dir(root: Path, site_packages: Path | None = None) ->
     if purelib.is_dir() and purelib.is_relative_to(root.resolve()):
         return purelib
     return None
+
+
+def _clean_broken_netdoctor_metadata(root: Path, *, site_packages: Path | None = None) -> list[Path]:
+    """Remove netdoctor dist-info/egg-info directories lacking a RECORD file so pip can upgrade cleanly."""
+    sp = _resolve_site_packages_dir(root, site_packages)
+    if sp is None and site_packages is None:
+        purelib = sysconfig.get_path("purelib")
+        if purelib:
+            sp = Path(purelib).resolve()
+    if sp is None or not sp.is_dir():
+        return []
+    patterns = (
+        "netdoctor-*.dist-info",
+        "~etdoctor-*.dist-info",
+        "netdoctor-*.egg-info",
+        "~etdoctor-*.egg-info",
+    )
+    seen: set[Path] = set()
+    removed: list[Path] = []
+    for pat in patterns:
+        for entry in sp.glob(pat):
+            if entry in seen or not entry.is_dir():
+                continue
+            seen.add(entry)
+            if not (entry / "RECORD").is_file():
+                shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry)
+    return removed
 
 
 def _remove_stale_netdoctor_metadata(sp: Path, root: Path) -> None:
@@ -566,6 +603,15 @@ def sync_editable_metadata(
             ep_lines.append("")
         if ep_lines:
             (recreated_dist / "entry_points.txt").write_text("\n".join(ep_lines), encoding="utf-8")
+        record_lines = [
+            f"__editable__.netdoctor-{new_version}.pth,,",
+            f"netdoctor-{new_version}.dist-info/METADATA,,",
+            f"netdoctor-{new_version}.dist-info/WHEEL,,",
+        ]
+        if ep_lines:
+            record_lines.append(f"netdoctor-{new_version}.dist-info/entry_points.txt,,")
+        record_lines.append(f"netdoctor-{new_version}.dist-info/RECORD,,")
+        (recreated_dist / "RECORD").write_text("\n".join(record_lines) + "\n", encoding="utf-8")
     if create_entrypoints:
         _generate_missing_entrypoints(resolved, console_scripts, gui_scripts)
     return True, f"synced editable metadata to {new_version}"
@@ -633,6 +679,10 @@ def _sync_editable_metadata_fallback(
                 if target_dir.exists():
                     shutil.rmtree(target_dir, ignore_errors=True)
                 dist_dir.rename(target_dir)
+                dist_dir = target_dir
+            record_file = dist_dir / "RECORD"
+            if not record_file.is_file():
+                record_file.write_text(f"{dist_dir.name}/RECORD,,\n", encoding="utf-8")
         return True, f"synced editable metadata to {new_version or 'current'}"
 
     return sync_editable_metadata(
@@ -648,11 +698,26 @@ def _run_pip_install(
     cwd: Path,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run pip install and recover cleanly when Windows locks running netdoctor-gui.exe (WinError 32) or setuptools is unavailable."""
+    """Run pip install and recover cleanly from missing RECORD metadata, locked netdoctor-gui.exe (WinError 32), or missing setuptools."""
+    _clean_broken_netdoctor_metadata(cwd)
     proc = _run_cmd(cmd, cwd=cwd, timeout=timeout)
     if proc.returncode != 0:
         err_text = _cmd_err(proc)
-        if _is_locked_exe_pip_error(err_text) or _is_setuptools_build_error(err_text):
+        if _is_no_record_pip_error(err_text):
+            _clean_broken_netdoctor_metadata(cwd)
+            retry_cmd = list(cmd)
+            for flag in ("--ignore-installed", "--no-deps"):
+                if flag not in retry_cmd:
+                    retry_cmd.append(flag)
+            proc = _run_cmd(retry_cmd, cwd=cwd, timeout=timeout)
+            if proc.returncode == 0:
+                return proc
+            err_text = _cmd_err(proc)
+        if (
+            _is_locked_exe_pip_error(err_text)
+            or _is_setuptools_build_error(err_text)
+            or _is_no_record_pip_error(err_text)
+        ):
             ok, detail = _sync_editable_metadata_fallback(cwd, timeout=timeout)
             if ok:
                 return subprocess.CompletedProcess(cmd, 0, stdout=detail, stderr="")

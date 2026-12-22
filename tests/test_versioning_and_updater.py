@@ -784,3 +784,76 @@ def test_updater_resolves_console_python_from_pythonw_and_never_pythonww(
         assert ok is True
         assert seen_cmds and seen_cmds[0][0].lower().endswith("\\scripts\\python.exe")
         assert "pythonww" not in seen_cmds[0][0].lower()
+
+
+def test_updater_cleans_missing_record_metadata_writes_record_and_recovers_pip_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import netdoctor.updater as updater_mod
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "netdoctor"\nversion = "0.5.3"\ndependencies = ["httpx>=0.27.0"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "netdoctor").mkdir(parents=True)
+    sp = tmp_path / ".venv" / "Lib" / "site-packages"
+    sp.mkdir(parents=True)
+
+    # 1. Broken dist-info without RECORD is removed; valid dist-info with RECORD is preserved.
+    broken = sp / "netdoctor-0.5.2.dist-info"
+    broken.mkdir()
+    (broken / "METADATA").write_text("Name: netdoctor\nVersion: 0.5.2\n", encoding="utf-8")
+    valid = sp / "netdoctor-0.5.1.dist-info"
+    valid.mkdir()
+    (valid / "RECORD").write_text("netdoctor-0.5.1.dist-info/RECORD,,\n", encoding="utf-8")
+
+    removed = updater_mod._clean_broken_netdoctor_metadata(tmp_path)
+    assert removed == [broken]
+    assert not broken.exists()
+    assert valid.is_dir()
+
+    # 2. sync_editable_metadata always writes a RECORD file inside the recreated .dist-info.
+    ok, msg = updater_mod.sync_editable_metadata(tmp_path, site_packages=sp, create_entrypoints=False)
+    assert ok is True and "0.5.3" in msg
+    record_file = sp / "netdoctor-0.5.3.dist-info" / "RECORD"
+    assert record_file.is_file()
+    assert "RECORD" in record_file.read_text(encoding="utf-8")
+
+    # 3. _run_pip_install pre-cleans broken metadata and retries with --ignore-installed --no-deps on uninstall-no-record-file.
+    broken_again = sp / "netdoctor-0.5.2.dist-info"
+    broken_again.mkdir()
+    (broken_again / "METADATA").write_text("Name: netdoctor\nVersion: 0.5.2\n", encoding="utf-8")
+
+    calls: list[tuple[list[str], bool]] = []
+
+    def fake_run(cmd: list[str], *, cwd: Path, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, broken_again.exists()))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="error: uninstall-no-record-file: Cannot uninstall netdoctor 0.5.2: no RECORD file was found for netdoctor.",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(updater_mod, "_run_cmd", fake_run)
+    res = updater_mod._run_pip_install(updater_mod._build_pip_install_cmd(), cwd=tmp_path)
+    assert res.returncode == 0
+    assert len(calls) == 2
+    assert calls[0][1] is False  # broken metadata removed BEFORE first pip invocation
+    assert "--ignore-installed" in calls[1][0]
+    assert "--no-deps" in calls[1][0]
+
+    # 4. Both pip commands include --disable-pip-version-check.
+    assert "--disable-pip-version-check" in updater_mod._build_pip_install_cmd()
+    dep_cmds: list[list[str]] = []
+    monkeypatch.setattr(updater_mod, "find_missing_python_deps", lambda _root=None: ["httpx>=0.27.0"])
+    monkeypatch.setattr(
+        updater_mod,
+        "_run_cmd",
+        lambda cmd, *, cwd, timeout=120.0: (dep_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))[1],
+    )
+    ok_deps, _, _ = updater_mod.ensure_python_deps(tmp_path)
+    assert ok_deps is True
+    assert dep_cmds and "--disable-pip-version-check" in dep_cmds[0]

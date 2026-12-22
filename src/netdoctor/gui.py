@@ -5367,6 +5367,7 @@ class NetdoctorGuiApp(tk.Tk):
                     snap = self.last_snapshot if isinstance(self.last_snapshot, dict) else {}
                     eng_state = {
                         "processes": snap.get("processes") or {},
+                        "clock_drift_sec": snap.get("clock_drift_sec"),
                     }
                     zip_path = build_diagnostics_bundle(
                         base,

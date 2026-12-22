@@ -1948,3 +1948,34 @@ async def probe_stream_shard(
             "stage": "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "tls",
             "error": f"{type(exc).__name__}: {exc}"[:120],
         }
+
+
+def check_system_clock_drift(timeout: float = 3.0) -> float | None:
+    """Measure local clock drift (seconds, local - server) via HTTP Date header, or None on error."""
+    from datetime import datetime, timezone
+    from email.utils import parsedate_to_datetime
+
+    urls = (
+        "https://www.gstatic.com/generate_204",
+        "http://cp.cloudflare.com/generate_204",
+    )
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+            for url in urls:
+                try:
+                    resp = client.head(url)
+                    date_hdr = resp.headers.get("date")
+                    if not date_hdr:
+                        continue
+                    server_dt = parsedate_to_datetime(date_hdr)
+                    if server_dt.tzinfo is None:
+                        server_dt = server_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        server_dt = server_dt.astimezone(timezone.utc)
+                    drift = (datetime.now(timezone.utc) - server_dt).total_seconds()
+                    return round(drift, 1)
+                except Exception:  # noqa: BLE001
+                    continue
+    except Exception:  # noqa: BLE001
+        return None
+    return None

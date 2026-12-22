@@ -2605,7 +2605,7 @@ class VpnLayerOrchestrator:
         else:
             consecutive_fails = prev_fails + 1
             ewma_rtt = prev_ewma
-            if live_peers_exist and (prev_state == "half_open" or consecutive_fails >= 3):
+            if consecutive_fails >= 3 or (live_peers_exist and prev_state == "half_open"):
                 cb_state = "open"
                 idx = min(max(consecutive_fails - 3, 0), len(self.QUARANTINE_BACKOFF_SEC) - 1)
                 backoff = self.QUARANTINE_BACKOFF_SEC[idx]
@@ -2613,7 +2613,7 @@ class VpnLayerOrchestrator:
                 effective_proto_ok = bool(protocol_ok)
                 last_error = error or ("protocol_block" if not effective_proto_ok else "probe_failed")
             else:
-                # 1–2 failures (or no live peers): soft penalty only, never quarantine into protocol_block
+                # 1–2 failures (or half_open with no live peers): soft penalty only
                 cb_state = "closed"
                 quarantined_until = ""
                 effective_proto_ok = True

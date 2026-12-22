@@ -131,6 +131,7 @@ from netdoctor.probes import (
     DEFAULT_SERVICE_TEST_TARGETS,
     clear_bypass_active_cache,
     clear_network_fingerprint_cache,
+    check_system_clock_drift,
     detect_bypass_active,
     detect_external_bypass_active,
     detect_network_fingerprint,
@@ -908,6 +909,10 @@ class NetdoctorEngine:
         self._vpn_reconciling: bool = False
         self._vpn_reconcile_lock = threading.Lock()
         self._enforce_winws2_storm_guard: bool = False
+        self._vpn_degraded_no_alive: bool = False
+        self._clock_drift_sec: float | None = None
+        self._clock_drift_checked_at: float = 0.0
+        self._clock_drift_in_progress: bool = False
 
     @property
     def pending_core_reload(self) -> bool:
@@ -1403,6 +1408,13 @@ class NetdoctorEngine:
             "app_groups": app_groups,
             "pending_bundle_alerts": self.get_pending_bundle_alerts(),
             "pending_core_reload": bool(self._pending_singbox_reload),
+            "vpn_degraded": bool(self._vpn_degraded_no_alive),
+            "vpn_degraded_reason": (
+                "Все VPN-ноды недоступны (0 живых) — системный DNS и трафик временно идут напрямую"
+                if self._vpn_degraded_no_alive
+                else ""
+            ),
+            "clock_drift_sec": self._clock_drift_sec,
             "preflight": self.run_preflight_checks(stack_mode=stack_mode),
         }
 
@@ -1472,6 +1484,28 @@ class NetdoctorEngine:
                     "severity": "warning",
                     "title": "Порт Telegram-прокси изменён",
                     "detail": self._tg_port_warning,
+                }
+            )
+
+        if self._vpn_degraded_no_alive:
+            issues.append(
+                {
+                    "id": "vpn_zero_alive_degraded",
+                    "severity": "warning",
+                    "title": "Нет живых VPN-нод (0 alive)",
+                    "detail": "Режим vpn_first временно деградирован: dns.final переключён на dns-local, catch-all TLS/HTTP отключён.",
+                }
+            )
+
+        self._schedule_clock_drift_check()
+        drift_sec = self._clock_drift_sec
+        if isinstance(drift_sec, (int, float)) and abs(float(drift_sec)) > 30.0:
+            issues.append(
+                {
+                    "id": "clock_drift",
+                    "severity": "warning",
+                    "title": "Сбиты системные часы Windows",
+                    "detail": f"Рассинхрон времени {float(drift_sec):+.1f}с (>30с) — VLESS Reality может не работать. Синхронизируйте время в Windows.",
                 }
             )
 
@@ -1819,7 +1853,27 @@ class NetdoctorEngine:
                 # Never mutate healthy live `vpn-select` from probe_all_vpn_nodes; unconditionally evacuate RU-tainted leaves.
                 self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
                 self._evacuate_ru_tainted_selectors(nodes, latest_health_map, vpn_policy_snap)
-            if geo_changed:
+            now_degraded = self._is_all_vpn_dead(nodes, latest_health_map)
+            with self._lock:
+                prev_degraded = self._vpn_degraded_no_alive
+                self._vpn_degraded_no_alive = now_degraded
+            degraded_changed = now_degraded != prev_degraded
+            if degraded_changed:
+                if now_degraded:
+                    logger.warning(
+                        "All enabled VPN nodes are dead/quarantined (0 alive); degrading vpn_first."
+                    )
+                else:
+                    logger.info("At least one VPN node recovered; restoring full vpn_first.")
+                if sb_running:
+                    self.reload_singbox_if_changed(
+                        min_interval_sec=3.0,
+                        defer_if_active=False,
+                        reason="vpn_zero_alive_fallback" if now_degraded else "vpn_recovered_from_zero_alive",
+                    )
+                else:
+                    self.trigger_apply_configs()
+            elif geo_changed:
                 if sb_running and self._active_working_connections(service="sing-box"):
                     with self._lock:
                         self._pending_singbox_reload = True
@@ -1980,19 +2034,64 @@ class NetdoctorEngine:
             if own_st:
                 st.close()
 
+    @staticmethod
+    def _is_all_vpn_dead(nodes: Sequence[Any], health_map: dict[str, dict[str, Any]]) -> bool:
+        """Return True iff there is >=1 enabled non-placeholder node and all are open or TLS-cert-blocked."""
+        enabled_tags: list[str] = []
+        for n in nodes:
+            enabled = n.get("enabled", True) if isinstance(n, dict) else getattr(n, "enabled", True)
+            tag = str((n.get("tag") if isinstance(n, dict) else getattr(n, "tag", "")) or "").strip()
+            if enabled and tag and not is_placeholder_node(n):
+                enabled_tags.append(tag)
+        if not enabled_tags:
+            return False
+        for tag in enabled_tags:
+            rec = health_map.get(tag)
+            if not isinstance(rec, dict):
+                return False
+            is_dead = (
+                str(rec.get("cb_state") or "").strip().lower() == "open"
+                or _is_tls_cert_error(str(rec.get("last_error") or ""))
+            )
+            if not is_dead:
+                return False
+        return True
+
+    def _schedule_clock_drift_check(self, ttl_sec: float = 600.0) -> None:
+        """Run non-blocking HTTP Date clock-drift check in a daemon thread when stale."""
+        now_m = time.monotonic()
+        with self._lock:
+            if self._clock_drift_in_progress:
+                return
+            if self._clock_drift_checked_at > 0.0 and (now_m - self._clock_drift_checked_at) < ttl_sec:
+                return
+            self._clock_drift_in_progress = True
+
+        def _worker() -> None:
+            drift: float | None = None
+            try:
+                drift = check_system_clock_drift(timeout=3.0)
+            except Exception:  # noqa: BLE001
+                drift = None
+            finally:
+                with self._lock:
+                    self._clock_drift_sec = drift
+                    self._clock_drift_checked_at = time.monotonic()
+                    self._clock_drift_in_progress = False
+            if drift is not None and abs(drift) > 30.0:
+                logger.warning(
+                    "System clock drift detected: %+.1fs (>30s) — VLESS Reality handshakes may fail; sync Windows clock.",
+                    drift,
+                )
+
+        threading.Thread(target=_worker, name="netdoctor-clock-drift", daemon=True).start()
+
     def _should_run_tg_ws_proxy(self, storage: Storage | None = None) -> bool:
-        """Run local tg-ws-proxy only in `mtproto` mode when no real VPN (`vpn_first`) is active."""
+        """Run local tg-ws-proxy whenever telegram_mode is `mtproto`, regardless of vpn_first vs dpi_only."""
         own_st = storage is None
         st = storage if storage is not None else Storage(self.db_path)
         try:
-            if self.get_telegram_mode(st) != "mtproto":
-                return False
-            stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
-            if stack_mode == "dpi_only":
-                return True
-            nodes = st.get_all_subscription_nodes()
-            has_real_vpn = any(n.get("enabled", True) and not is_placeholder_node(n) for n in nodes)
-            return not has_real_vpn
+            return self.get_telegram_mode(st) == "mtproto"
         finally:
             if own_st:
                 st.close()
@@ -6049,6 +6148,14 @@ class NetdoctorEngine:
 
             has_vpn_nodes = has_usable_vpn_nodes(vpn_nodes)
             has_real_vpn = stack_mode != "dpi_only" and has_vpn_nodes
+            all_vpn_dead = has_real_vpn and self._is_all_vpn_dead(vpn_nodes, health_map)
+            with self._lock:
+                self._vpn_degraded_no_alive = all_vpn_dead
+            if all_vpn_dead:
+                logger.warning(
+                    "All enabled VPN nodes are dead/quarantined (0 alive); degrading vpn_first: "
+                    "dns.final -> dns-local and disabling TLS/HTTP VPN catch-all."
+                )
             singbox_decisions = decisions
             winws_decisions = decisions
             if not has_real_vpn:
@@ -7009,9 +7116,9 @@ class NetdoctorEngine:
                 return {"ok": False, "reloaded": False, "error": str(exc)}
 
     def _restart_tg_ws_proxy(self) -> dict[str, Any]:
-        """Restart tg-ws-proxy via ProcessSupervisor if crashed (skipped in vpn_first mode with active VPN)."""
+        """Restart tg-ws-proxy via ProcessSupervisor if crashed (skipped only when telegram_mode != mtproto)."""
         if not self._should_run_tg_ws_proxy():
-            return {"ok": True, "reloaded": False, "skipped": "vpn_first"}
+            return {"ok": True, "reloaded": False, "skipped": "telegram_mode"}
         with self._lock:
             bin_path = self.bin_dir.resolve()
             tg_script = bin_path / "tg-ws-proxy" / "proxy" / "tg_ws_proxy.py"
@@ -7423,6 +7530,7 @@ class NetdoctorEngine:
                     daemon=True,
                 ).start()
             self._schedule_stale_subscription_refresh()
+            self._schedule_clock_drift_check()
             logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
             start_res: dict[str, Any] = {
                 "ok": True,
@@ -8202,6 +8310,7 @@ class NetdoctorEngine:
                 if (now_sub_chk - self._last_sub_auto_check_ts) >= 300.0:
                     self._last_sub_auto_check_ts = now_sub_chk
                     self._schedule_stale_subscription_refresh()
+            self._schedule_clock_drift_check()
             return {
                 "checked": True,
                 "healthy": True,
@@ -9127,8 +9236,30 @@ class NetdoctorEngine:
                         sel_p = next((p for p in probed_list if p.get("tag") == res["selected"]), None)
                         if sel_p is not None:
                             self._cached_vpn_health["best_ping_ms"] = sel_p.get("ping_ms")
+                    if act == "all_unavailable":
+                        self._cached_vpn_health["alive_count"] = 0
                     self._cached_vpn_health["pending_node"] = res.get("pending_node")
-                if x509_rebuild_needed and self._desired_running and not self._stopping:
+                now_degraded = self._is_all_vpn_dead(nodes, hmap_post)
+                with self._lock:
+                    prev_degraded = self._vpn_degraded_no_alive
+                    self._vpn_degraded_no_alive = now_degraded
+                degraded_changed = now_degraded != prev_degraded
+                if degraded_changed:
+                    if now_degraded:
+                        logger.warning(
+                            "All enabled VPN nodes are dead/quarantined (0 alive); degrading vpn_first."
+                        )
+                    else:
+                        logger.info("At least one VPN node recovered; restoring full vpn_first.")
+                    if self._desired_running and not self._stopping:
+                        self.reload_singbox_if_changed(
+                            min_interval_sec=3.0,
+                            defer_if_active=False,
+                            reason="vpn_zero_alive_fallback" if now_degraded else "vpn_recovered_from_zero_alive",
+                        )
+                    else:
+                        self.trigger_apply_configs()
+                if x509_rebuild_needed and not degraded_changed and self._desired_running and not self._stopping:
                     self.reload_singbox_if_changed(min_interval_sec=5.0, defer_if_active=True, reason="vpn_x509")
                 if x509_log_subs:
                     self.schedule_event_subscription_refresh(x509_log_subs, reason="x509")

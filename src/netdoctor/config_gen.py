@@ -105,6 +105,7 @@ TELEGRAM_CIDRS: tuple[str, ...] = (
     "91.105.192.0/23",
     "149.154.160.0/20",
     "185.76.151.0/24",
+    "95.161.64.0/20",
     "2001:b28:f23c::/48",
     "2001:b28:f23d::/48",
     "2001:b28:f23f::/48",
@@ -1924,7 +1925,8 @@ def generate_xray_bridge_config(
             }
         )
 
-        user_entry: dict[str, Any] = {"id": secret_cred, "encryption": "none"}
+        enc = str(ob.get("encryption") or "").strip() or "none"
+        user_entry: dict[str, Any] = {"id": secret_cred, "encryption": enc}
         flow = str(ob.get("flow") or "").strip()
         if flow and proto == "vless":
             user_entry["flow"] = flow
@@ -1963,13 +1965,39 @@ def generate_xray_bridge_config(
             elif isinstance(h_val, str) and h_val.strip():
                 http_obj["host"] = [h.strip() for h in h_val.split(",") if h.strip()]
             stream_settings["httpSettings"] = http_obj
-        elif xray_net in ("httpupgrade", "xhttp", "splithttp"):
+        elif xray_net in ("xhttp", "splithttp"):
             key = f"{xray_net}Settings"
-            tr_obj: dict[str, Any] = {"path": str(tr.get("path") or "/")}
+            tr_obj: dict[str, Any] = {}
+            tr_path = str(tr.get("path") or "").strip()
+            if tr_path:
+                tr_obj["path"] = tr_path
+            h_val = tr.get("host")
+            if isinstance(h_val, list):
+                host_str = str(h_val[0] or "").strip() if h_val else ""
+            else:
+                host_str = str(h_val or "").strip()
+            if host_str:
+                tr_obj["host"] = host_str
+            tr_mode = str(tr.get("mode") or "").strip()
+            if tr_mode:
+                tr_obj["mode"] = tr_mode
+            tr_extra = tr.get("extra")
+            if isinstance(tr_extra, str) and tr_extra.strip():
+                try:
+                    parsed_ex = json.loads(tr_extra)
+                    tr_extra = parsed_ex if isinstance(parsed_ex, dict) else None
+                except (ValueError, TypeError):
+                    tr_extra = None
+            if isinstance(tr_extra, dict) and tr_extra:
+                tr_obj["extra"] = tr_extra
+            stream_settings[key] = tr_obj
+        elif xray_net == "httpupgrade":
+            key = f"{xray_net}Settings"
+            tr_obj_hu: dict[str, Any] = {"path": str(tr.get("path") or "/")}
             if tr.get("host"):
                 h_val = tr["host"]
-                tr_obj["host"] = str(h_val[0]) if isinstance(h_val, list) and h_val else str(h_val)
-            stream_settings[key] = tr_obj
+                tr_obj_hu["host"] = str(h_val[0]) if isinstance(h_val, list) and h_val else str(h_val)
+            stream_settings[key] = tr_obj_hu
 
         tls = ob.get("tls") if isinstance(ob.get("tls"), dict) else {}
         reality = tls.get("reality") if isinstance(tls.get("reality"), dict) else {}
@@ -2710,11 +2738,24 @@ def generate_singbox_config(
         tr_type = str(tr.get("type") or "").strip().lower() if isinstance(tr, dict) else ""
         return tr_type in ("xhttp", "splithttp") and not xray_bridge_ports
 
-    has_usable_vpn = any(
-        getattr(n, "enabled", True) and not is_placeholder_node(n) and not _is_unbridged_xhttp(n)
+    usable_vpn_nodes = [
+        n
         for n in vpn_nodes
+        if getattr(n, "enabled", True) and not is_placeholder_node(n) and not _is_unbridged_xhttp(n)
+    ]
+    has_usable_vpn = bool(usable_vpn_nodes)
+    dead_tags = set(quarantined_tags or ()) | set(hard_blocked_tags or ())
+    has_alive_vpn = any(
+        str(getattr(n, "tag", "") or "").strip() not in dead_tags
+        for n in usable_vpn_nodes
     )
     is_vpn_first = has_usable_vpn and (str(routing_mode or "").strip().lower() not in ("no_vpn", "dpi_only"))
+    vpn_first_degraded = is_vpn_first and (not has_alive_vpn)
+    if vpn_first_degraded:
+        _log.warning(
+            "All enabled VPN nodes are dead/quarantined (0 alive); degrading vpn_first: "
+            "dns.final -> dns-local and disabling TLS/HTTP VPN catch-all."
+        )
     effective_smartdns_available = False if is_vpn_first else bool(smartdns_available)
 
     buckets = _collect_singbox_domain_buckets(
@@ -3061,7 +3102,7 @@ def generate_singbox_config(
                 dns_rules.append(_with_vpn_dns_strategy({"process_path_regex": br_vpn_dns_regexes, "server": vpn_dns_tag}))
             if br_vpn_dns_doms:
                 dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": br_vpn_dns_doms, "server": vpn_dns_tag}))
-        dns_final = vpn_dns_tag
+        dns_final = "dns-local" if vpn_first_degraded else vpn_dns_tag
     else:
         # Mode «Без VPN»: dns.final == dns-local; optional SmartDNS + DoH for DPI/blocked domains.
         if use_local_rulesets:
@@ -3770,7 +3811,8 @@ def generate_singbox_config(
             route_rules.append({"network": "udp", "port": 443, "action": "reject"})
             route_rules.append({"rule_set": ["rs-ai"], "outbound": "vpn-ai"})
             route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
-            route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
+            if not vpn_first_degraded:
+                route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
             if has_usable_vpn:
                 tg_dc_fallback: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
                 if enable_tun:
@@ -3841,7 +3883,8 @@ def generate_singbox_config(
                 "telegram.org" in br_vpn_dns_doms or "t.me" in br_vpn_dns_doms
             ):
                 route_rules.append({"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"})
-            route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
+            if not vpn_first_degraded:
+                route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
             if has_usable_vpn:
                 tg_dc_fallback_inline: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
                 if enable_tun:
