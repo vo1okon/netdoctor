@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -17,8 +18,11 @@ import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from pathlib import Path
 from typing import Any, Sequence
+
+logger = logging.getLogger(__name__)
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -2076,13 +2080,15 @@ def select_two_phase_probe_hosts(target: Any, recent_hosts: Sequence[str] = ()) 
     from netdoctor.core.services import get_default_probe_host, get_stream_probe_spec
 
     domains = tuple(str(d or "").strip().lower().strip(".") for d in (getattr(target, "domains", ()) or ()) if str(d or "").strip())
+    decl_payload = str(getattr(target, "payload_probe_host", None) or "").strip().lower().strip(".")
+    decl_discovery_url = str(getattr(target, "stream_discovery_url", None) or "").strip()
     if not domains:
-        return None, ""
+        return None, decl_payload
     recents = [str(h or "").strip().lower().strip(".") for h in recent_hosts if str(h or "").strip()]
 
     spec = get_stream_probe_spec(domains[0])
     if not spec:
-        return None, select_probe_host_for_target(target, recents)
+        return None, decl_payload or select_probe_host_for_target(target, recents)
 
     stream_roots = tuple(str(sd or "").strip().lower().strip(".") for sd in (spec.get("domains") or ()) if sd)
 
@@ -2090,25 +2096,28 @@ def select_two_phase_probe_hosts(target: Any, recent_hosts: Sequence[str] = ()) 
         return any(h == sr or h.endswith("." + sr) for sr in stream_roots)
 
     stream_host: str | None = None
-    for h in recents:
-        if any(h.endswith("." + sr) and h != sr for sr in stream_roots):
-            stream_host = h
-            break
+    # When declarative local stream discovery is configured, never take stream_host from VPN recent_hosts.
+    if not decl_discovery_url:
+        for h in recents:
+            if any(h.endswith("." + sr) and h != sr for sr in stream_roots):
+                stream_host = h
+                break
 
-    payload_host = ""
+    payload_host = decl_payload
     non_stream_domains = [d for d in domains if not _is_stream_host(d)]
-    # Prefer www.<primary> or subdomain of primary domain from recent traffic.
-    for h in recents:
-        if not _is_stream_host(h) and (h == f"www.{domains[0]}" or h.endswith("." + domains[0])):
-            payload_host = h
-            break
+    if not payload_host:
+        # Prefer www.<primary> or subdomain of primary domain from recent traffic.
+        for h in recents:
+            if not _is_stream_host(h) and (h == f"www.{domains[0]}" or h.endswith("." + domains[0])):
+                payload_host = h
+                break
     if not payload_host:
         for h in recents:
             if not _is_stream_host(h) and any(h == d or h.endswith("." + d) for d in non_stream_domains):
                 payload_host = h
                 break
     if not payload_host:
-        disc_url = str(spec.get("discovery_url") or "").strip()
+        disc_url = decl_discovery_url or str(spec.get("discovery_url") or "").strip()
         if disc_url:
             disc_host = (urllib.parse.urlparse(disc_url).hostname or "").strip().lower().strip(".")
             if disc_host and not _is_stream_host(disc_host) and any(disc_host == d or disc_host.endswith("." + d) for d in non_stream_domains):
@@ -2122,6 +2131,177 @@ def select_two_phase_probe_hosts(target: Any, recent_hosts: Sequence[str] = ()) 
     if not payload_host:
         payload_host = non_stream_domains[0] if non_stream_domains else domains[0]
     return stream_host, payload_host
+
+
+async def discover_local_stream_host(
+    discovery_url: str,
+    host_regex: str,
+    *,
+    timeout: float = 4.0,
+    ip: str | None = None,
+    local_port: int | None = None,
+    iface_idx: int | None = None,
+    open_conn_fn: Any | None = None,
+    max_bytes: int = 2 * 1024 * 1024,
+) -> str | None:
+    """Fetch `discovery_url` strictly over physical NIC and extract the first local host matching `host_regex`."""
+    silence_proactor_connection_reset()
+    parsed = urllib.parse.urlsplit(str(discovery_url or "").strip())
+    host = (parsed.hostname or "").strip().lower().strip(".")
+    if not host or not host_regex:
+        return None
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    rx = re.compile(host_regex, re.IGNORECASE)
+    target_ip = (ip or "").strip()
+    if not target_ip and open_conn_fn is None:
+        ips = await _resolve_host_ips_for_stream(host, timeout=min(timeout, 2.5))
+        if not ips:
+            return None
+        target_ip = ips[0]
+
+    deadline = time.perf_counter() + max(0.5, float(timeout))
+    writer: asyncio.StreamWriter | None = None
+    try:
+        rem = max(0.2, deadline - time.perf_counter())
+        if open_conn_fn is not None:
+            reader, writer = await open_conn_fn(host, target_ip or host, rem)
+        else:
+            ctx = ssl.create_default_context()
+            open_kw: dict[str, Any] = {
+                "timeout": rem,
+                "ssl_ctx": ctx,
+                "server_hostname": host,
+                "iface_idx": iface_idx,
+            }
+            if local_port is not None:
+                open_kw["local_port"] = local_port
+            reader, writer = await _open_physical_connection(target_ip, 443, **open_kw)
+    except Exception:  # noqa: BLE001
+        return None
+
+    try:
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n"
+            "Accept-Encoding: gzip\r\n"
+            "Accept-Language: en-US,en;q=0.9\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii", errors="ignore")
+        writer.write(req)
+        await asyncio.wait_for(writer.drain(), timeout=max(0.2, deadline - time.perf_counter()))
+
+        raw_buf = bytearray()
+        headers_parsed = False
+        is_chunked = False
+        is_gzip = False
+        chunk_buf = bytearray()
+        chunk_remaining = 0
+        chunk_done = False
+        decompressor: zlib._Decompress | None = None
+        text_tail = ""
+        total_raw = 0
+        limit = max(65536, int(max_bytes))
+
+        def _decode_chunked_bytes(data: bytes) -> bytes:
+            nonlocal chunk_remaining, chunk_done
+            if chunk_done:
+                return b""
+            chunk_buf.extend(data)
+            out = bytearray()
+            while not chunk_done and chunk_buf:
+                if chunk_remaining > 0:
+                    take = min(chunk_remaining, len(chunk_buf))
+                    out.extend(chunk_buf[:take])
+                    del chunk_buf[:take]
+                    chunk_remaining -= take
+                    if chunk_remaining == 0:
+                        if chunk_buf.startswith(b"\r\n"):
+                            del chunk_buf[:2]
+                        elif len(chunk_buf) < 2:
+                            break
+                    continue
+                if chunk_buf.startswith(b"\r\n"):
+                    del chunk_buf[:2]
+                nl = chunk_buf.find(b"\r\n")
+                if nl < 0:
+                    break
+                size_line = chunk_buf[:nl].split(b";", 1)[0].strip()
+                del chunk_buf[: nl + 2]
+                try:
+                    csize = int(size_line, 16)
+                except ValueError:
+                    chunk_done = True
+                    break
+                if csize == 0:
+                    chunk_done = True
+                    break
+                chunk_remaining = csize
+            return bytes(out)
+
+        def _scan_body(body_part: bytes) -> str | None:
+            nonlocal text_tail
+            if not body_part:
+                return None
+            decoded_bytes = body_part
+            if is_gzip and decompressor is not None:
+                try:
+                    decoded_bytes = decompressor.decompress(body_part)
+                except zlib.error:
+                    return None
+            if not decoded_bytes:
+                return None
+            haystack = text_tail + decoded_bytes.decode("utf-8", errors="ignore")
+            m = rx.search(haystack)
+            if m:
+                val = m.group(1) if m.lastindex else m.group(0)
+                return str(val).strip().lower().strip(".") or None
+            text_tail = haystack[-512:] if len(haystack) > 512 else haystack
+            return None
+
+        while total_raw < limit:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                break
+            chunk = await asyncio.wait_for(reader.read(32768), timeout=rem)
+            if not chunk:
+                break
+            total_raw += len(chunk)
+            if not headers_parsed:
+                raw_buf.extend(chunk)
+                sep = raw_buf.find(b"\r\n\r\n")
+                if sep < 0:
+                    if len(raw_buf) > 32768:
+                        return None
+                    continue
+                head_text = bytes(raw_buf[:sep]).decode("latin1", errors="ignore").lower()
+                body_init = bytes(raw_buf[sep + 4 :])
+                raw_buf.clear()
+                headers_parsed = True
+                is_chunked = "transfer-encoding:" in head_text and "chunked" in head_text
+                is_gzip = "content-encoding:" in head_text and "gzip" in head_text
+                if is_gzip:
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                payload_part = _decode_chunked_bytes(body_init) if is_chunked else body_init
+            else:
+                payload_part = _decode_chunked_bytes(chunk) if is_chunked else chunk
+            hit = _scan_body(payload_part)
+            if hit:
+                return hit
+            if chunk_done:
+                break
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return None
 
 
 async def probe_dpi_sni_reachability(
@@ -2230,25 +2410,15 @@ async def probe_dpi_two_phase(
     min_bytes: int = 131072,
     min_kbps: float = 64.0,
     timeout: float = 2.5,
+    discovery_timeout: float = 4.0,
+    cached_stream_host: str | None = None,
+    discover_fn: Any | None = None,
     open_conn_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Run Phase A (SNI/TLS reachability on stream shard) then Phase B (>=128KB HTTP 200..399 on payload host)."""
+    """Run Phase 1 (>=128KB HTTP 200..399 on payload host) then Phase 2 (local stream shard reachability)."""
     stream_host, payload_host = select_two_phase_probe_hosts(target, recent_hosts)
-    sni_res: dict[str, Any] | None = None
-    if stream_host and stream_host != payload_host:
-        sni_res = await probe_dpi_sni_reachability(
-            stream_host,
-            timeout=min(timeout, 2.5),
-            open_conn_fn=open_conn_fn,
-        )
-        if not sni_res.get("ok"):
-            return {
-                **sni_res,
-                "phase": "phase_a_sni",
-                "stream_host": stream_host,
-                "payload_host": payload_host,
-                "phase_a": sni_res,
-            }
+
+    # Phase 1: payload_host first (fail fast if strategy cannot even pass the canonical host).
     pay_res = await probe_dpi_payload(
         payload_host,
         min_bytes=min_bytes,
@@ -2256,12 +2426,86 @@ async def probe_dpi_two_phase(
         timeout=timeout,
         open_conn_fn=open_conn_fn,
     )
+    if not pay_res.get("ok"):
+        return {
+            **pay_res,
+            "phase": "phase_1_payload",
+            "stream_host": cached_stream_host or stream_host,
+            "payload_host": payload_host,
+            "phase_1": pay_res,
+            "phase_2": None,
+            "discovered_stream_host": None,
+        }
+
+    # Phase 2: local stream_host (discovered via physical NIC under the live DPI strategy when configured).
+    disc_url = str(getattr(target, "stream_discovery_url", None) or "").strip()
+    disc_rx = str(getattr(target, "stream_host_regex", None) or "").strip()
+    probe_path = str(getattr(target, "stream_probe_path", None) or "/generate_204").strip() or "/generate_204"
+
+    local_stream_host: str | None = None
+    discovered_stream_host: str | None = None
+    if cached_stream_host:
+        local_stream_host = str(cached_stream_host).strip().lower().strip(".") or None
+    elif disc_url and disc_rx:
+        if discover_fn is not None:
+            found = await discover_fn(disc_url, disc_rx, timeout=discovery_timeout)
+        else:
+            found = await discover_local_stream_host(
+                disc_url,
+                disc_rx,
+                timeout=discovery_timeout,
+                open_conn_fn=open_conn_fn,
+            )
+        if found:
+            local_stream_host = str(found).strip().lower().strip(".") or None
+            discovered_stream_host = local_stream_host
+        else:
+            logger.warning(
+                "Local stream host discovery returned empty: target=%s url=%s",
+                getattr(target, "key", ""),
+                disc_url,
+            )
+            return {
+                **pay_res,
+                "ok": True,
+                "phase": "ok",
+                "stream_host": None,
+                "payload_host": payload_host,
+                "phase_1": pay_res,
+                "phase_2": None,
+                "discovered_stream_host": None,
+            }
+    else:
+        local_stream_host = stream_host
+
+    sni_res: dict[str, Any] | None = None
+    if local_stream_host and local_stream_host != payload_host:
+        sni_res = await probe_dpi_sni_reachability(
+            local_stream_host,
+            path=probe_path,
+            timeout=min(timeout, 2.5),
+            open_conn_fn=open_conn_fn,
+        )
+        if not sni_res.get("ok"):
+            return {
+                **sni_res,
+                "phase": "phase_2_stream",
+                "stream_host": local_stream_host,
+                "payload_host": payload_host,
+                "phase_1": pay_res,
+                "phase_2": sni_res,
+                "discovered_stream_host": discovered_stream_host,
+            }
+
     return {
         **pay_res,
-        "phase": "ok" if pay_res.get("ok") else "phase_b_payload",
-        "stream_host": stream_host,
+        "ok": True,
+        "phase": "ok",
+        "stream_host": local_stream_host,
         "payload_host": payload_host,
-        "phase_a": sni_res,
+        "phase_1": pay_res,
+        "phase_2": sni_res,
+        "discovered_stream_host": discovered_stream_host,
     }
 
 

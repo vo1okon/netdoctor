@@ -152,6 +152,10 @@ clusters:
     default_probe_hosts:
       ytimg.com: i.ytimg.com
       ggpht.com: yt3.ggpht.com
+    payload_probe_host: "www.youtube.com"
+    stream_discovery_url: "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    stream_host_regex: "rr\\d+---sn-[a-z0-9-]+\\.googlevideo\\.com"
+    stream_probe_path: "/generate_204"
     stream_probe:
       domains:
         - googlevideo.com

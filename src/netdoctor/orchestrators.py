@@ -4754,6 +4754,7 @@ class VpnToDpiOffloadManager:
         canary_max_short_fails: int = 3,
         rollback_cooldown_sec: float = 3600.0,
         stage_reload_delay_sec: float = 1.15,
+        stream_host_cache_ttl_sec: float = 1800.0,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.traffic_threshold_bytes = int(traffic_threshold_bytes)
@@ -4764,6 +4765,7 @@ class VpnToDpiOffloadManager:
         self.canary_max_short_fails = int(canary_max_short_fails)
         self.rollback_cooldown_sec = float(rollback_cooldown_sec)
         self.stage_reload_delay_sec = float(stage_reload_delay_sec)
+        self.stream_host_cache_ttl_sec = float(stream_host_cache_ttl_sec)
         self._clock_fn: Callable[[], float] = clock_fn or time.monotonic
         self._lock = threading.RLock()
         self._conn_bytes: dict[str, int] = {}
@@ -4773,6 +4775,36 @@ class VpnToDpiOffloadManager:
         self._cooldown_until: dict[str, float] = {}
         self._active_canaries: dict[str, dict[str, Any]] = {}
         self._confirmed_keys: set[str] = set()
+        self._local_stream_host_cache: dict[str, tuple[str, float]] = {}
+        self._last_net_key: str | None = None
+
+    def reset_network_state(self, net_key: str | None = None) -> None:
+        """Invalidate cached local stream hosts whenever the active network key changes."""
+        with self._lock:
+            if net_key is None or (self._last_net_key is not None and net_key != self._last_net_key):
+                self._local_stream_host_cache.clear()
+            if net_key is not None:
+                self._last_net_key = net_key
+
+    def get_cached_local_stream_host(self, key: str, *, now: float | None = None) -> str | None:
+        t = float(self._clock_fn() if now is None else now)
+        with self._lock:
+            entry = self._local_stream_host_cache.get(key)
+            if not entry:
+                return None
+            host, expires_at = entry
+            if t >= expires_at:
+                self._local_stream_host_cache.pop(key, None)
+                return None
+            return host
+
+    def set_cached_local_stream_host(self, key: str, host: str, *, now: float | None = None) -> None:
+        clean = str(host or "").strip().lower().strip(".")
+        if not clean:
+            return
+        t = float(self._clock_fn() if now is None else now)
+        with self._lock:
+            self._local_stream_host_cache[key] = (clean, t + self.stream_host_cache_ttl_sec)
 
     def is_on_cooldown(self, key: str, now: float | None = None) -> bool:
         t = float(self._clock_fn() if now is None else now)
@@ -4969,6 +5001,18 @@ class VpnToDpiOffloadManager:
         except Exception:  # noqa: BLE001
             pass
 
+        # Ensure proven video strategies present in the active palette survive truncation.
+        available_palette_sids = set(palette_idx.keys()) | set(canonical_palette.keys())
+        proven_video_sids = (
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fake_tls_auto_alt2_1103",
+            "tls_alt9_youtube_video",
+            "tls_multidisorder_seqovl",
+        )
+        present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
+        for sid in present_proven:
+            _add(sid, allow_unknown=(sid in palette_idx))
+
         # 4) Top diverse strategies from active palette / preset.
         if hasattr(backend, "select_speculative_dpi_preset"):
             try:
@@ -5000,7 +5044,24 @@ class VpnToDpiOffloadManager:
         for default_sid in ("tls_syndata_multisplit_seqovl", "tls_fake_split_md5", "tls_multisplit_sni"):
             _add(default_sid)
 
-        return out[: max(1, int(max_candidates))]
+        limit = max(1, int(max_candidates))
+        if len(out) <= limit:
+            return out
+        result = out[:limit]
+        missing_proven = [sid for sid in present_proven if sid in out and sid not in result]
+        if missing_proven:
+            # Replace trailing non-proven items so all present proven video strategies fit in `limit`.
+            protected = set(present_proven)
+            replace_idx = len(result) - 1
+            for sid in missing_proven:
+                while replace_idx >= 0 and result[replace_idx] in protected:
+                    replace_idx -= 1
+                if replace_idx < 0:
+                    break
+                result[replace_idx] = sid
+                protected.add(sid)
+                replace_idx -= 1
+        return result
 
     @staticmethod
     def _stage_fallback_tsv(
@@ -5051,9 +5112,11 @@ class VpnToDpiOffloadManager:
         net_key: str,
         *,
         probe_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        discover_fn: Callable[..., Awaitable[str | None]] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Stage candidate DPI routes in dpi_routes.tsv, run 2-phase probe, then atomically move target.domains."""
+        self.reset_network_state(net_key)
         if target.policy == "never" or not target.domains:
             return {"ok": False, "stage": "policy_never", "key": target.key}
         t = float(self._clock_fn() if now is None else now)
@@ -5146,7 +5209,17 @@ class VpnToDpiOffloadManager:
             if probe_fn is not None:
                 probe_res = await probe_fn(probe_host, target=target, strategy_id=cand)
             else:
-                probe_res = await probe_dpi_two_phase(target, recent_hosts=recent_hosts, min_bytes=131072)
+                cached_sh = self.get_cached_local_stream_host(target.key, now=t)
+                probe_res = await probe_dpi_two_phase(
+                    target,
+                    recent_hosts=recent_hosts,
+                    min_bytes=131072,
+                    cached_stream_host=cached_sh,
+                    discover_fn=discover_fn,
+                )
+                discovered_sh = probe_res.get("discovered_stream_host") if isinstance(probe_res, dict) else None
+                if discovered_sh:
+                    self.set_cached_local_stream_host(target.key, str(discovered_sh), now=t)
 
             if isinstance(probe_res, dict) and probe_res.get("ok"):
                 chosen_strategy = cand
@@ -5353,6 +5426,7 @@ class VpnToDpiOffloadManager:
         now: float | None = None,
     ) -> list[dict[str, Any]]:
         """Monitor active post-offload canaries and confirm or atomically roll back."""
+        self.reset_network_state(net_key)
         t = float(self._clock_fn() if now is None else now)
         to_rollback: list[tuple[OffloadTarget, str]] = []
         results: list[dict[str, Any]] = []

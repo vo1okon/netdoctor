@@ -406,14 +406,22 @@ def test_two_phase_probe_googlevideo_404_phase_a_and_youtube_payload_phase_b() -
 
     yt = resolve_offload_target("rr3---sn-4g5e6nze.googlevideo.com")
     stream_h, payload_h = select_two_phase_probe_hosts(
-        yt, ["rr3---sn-4g5e6nze.googlevideo.com", "www.youtube.com"]
+        yt, ["accounts.youtube.com", "rr2---sn-2ohpa5-5c.googlevideo.com"]
     )
-    assert stream_h == "rr3---sn-4g5e6nze.googlevideo.com"
+    assert stream_h is None
     assert payload_h == "www.youtube.com"
 
-    # Case 1: googlevideo returns HTTP 404 (passes Phase A), www.youtube.com returns 200 + >=128KB (passes Phase B).
+    local_ggc = "rr2---sn-8ph2xajvh-n8vs.googlevideo.com"
+    disc_calls: list[str] = []
+
+    async def _fake_discover(url: str, rx: str, *, timeout: float = 4.0) -> str | None:
+        disc_calls.append(url)
+        return local_ggc
+
+    # Case 1: www.youtube.com returns 200 + >=128KB (Phase 1 ok), local GGC returns HTTP 404 (Phase 2 ok).
     async def _open_ok(host: str, ip: str, timeout: float):
         if host.endswith(".googlevideo.com"):
+            assert host == local_ggc
             return _FakeReader([b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"]), _FakeWriter()
         head = b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n"
         return _FakeReader([head, b"y" * 70000, b"z" * 70000]), _FakeWriter()
@@ -421,37 +429,43 @@ def test_two_phase_probe_googlevideo_404_phase_a_and_youtube_payload_phase_b() -
     r_ok = asyncio.run(
         probe_dpi_two_phase(
             yt,
-            recent_hosts=["rr3---sn-4g5e6nze.googlevideo.com", "www.youtube.com"],
+            recent_hosts=["accounts.youtube.com", "rr2---sn-2ohpa5-5c.googlevideo.com"],
             min_bytes=131072,
             min_kbps=10.0,
+            discover_fn=_fake_discover,
             open_conn_fn=_open_ok,
         )
     )
     assert r_ok["ok"] is True
-    assert r_ok["phase_a"]["ok"] is True
-    assert r_ok["phase_a"]["status_code"] == 404
-    assert r_ok["phase_a"]["stage"] == "sni_ok"
+    assert r_ok["phase"] == "ok"
+    assert r_ok["payload_host"] == "www.youtube.com"
+    assert r_ok["stream_host"] == local_ggc
+    assert r_ok["discovered_stream_host"] == local_ggc
+    assert r_ok["phase_2"]["ok"] is True
+    assert r_ok["phase_2"]["status_code"] == 404
+    assert r_ok["phase_2"]["stage"] == "sni_ok"
     assert r_ok["bytes_read"] >= 131072
+    assert len(disc_calls) == 1
 
-    # Case 2: www.youtube.com returns HTTP 404 even with big body -> Phase B rejects.
-    async def _open_bad_phase_b(host: str, ip: str, timeout: float):
-        if host.endswith(".googlevideo.com"):
-            return _FakeReader([b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"]), _FakeWriter()
+    # Case 2: www.youtube.com returns HTTP 404 even with big body -> Phase 1 rejects before discovery.
+    async def _open_bad_phase_1(host: str, ip: str, timeout: float):
         head = b"HTTP/1.1 404 Not Found\r\nContent-Length: 200000\r\n\r\n"
         return _FakeReader([head, b"y" * 140000]), _FakeWriter()
 
     r_bad = asyncio.run(
         probe_dpi_two_phase(
             yt,
-            recent_hosts=["rr3---sn-4g5e6nze.googlevideo.com", "www.youtube.com"],
+            recent_hosts=["accounts.youtube.com", "rr2---sn-2ohpa5-5c.googlevideo.com"],
             min_bytes=131072,
             min_kbps=10.0,
-            open_conn_fn=_open_bad_phase_b,
+            discover_fn=_fake_discover,
+            open_conn_fn=_open_bad_phase_1,
         )
     )
     assert r_bad["ok"] is False
-    assert r_bad["phase"] == "phase_b_payload"
+    assert r_bad["phase"] == "phase_1_payload"
     assert r_bad["stage"] == "http_404"
+    assert len(disc_calls) == 1  # Not called when Phase 1 fails.
 
 
 def test_offload_respects_manual_vpn_and_direct_pins(tmp_path: Path) -> None:
@@ -690,3 +704,186 @@ def test_v057_override_layer_changed_auto_picks_dpi_strategy() -> None:
     app.override_strategy_var.set("vpn-select")
     app._on_override_layer_changed()
     assert app.override_strategy_var.get() == "tls_first"
+
+
+def test_v058_discover_local_stream_host_gzip_and_chunked() -> None:
+    import gzip
+    from netdoctor.probes import discover_local_stream_host
+
+    yt = resolve_offload_target("youtube.com")
+    assert yt.payload_probe_host == "www.youtube.com"
+    assert yt.stream_discovery_url == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    assert yt.stream_probe_path == "/generate_204"
+    assert yt.stream_host_regex
+
+    html = (
+        '<html><script>var u="https://rr2---sn-8ph2xajvh-n8vs.googlevideo.com/videoplayback?expire=1";</script></html>'
+    ).encode("utf-8")
+    gz = gzip.compress(html)
+    mid = len(gz) // 2
+    chunk1, chunk2 = gz[:mid], gz[mid:]
+    wire = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Encoding: gzip\r\n"
+        b"Transfer-Encoding: chunked\r\n\r\n"
+        + f"{len(chunk1):x}\r\n".encode("ascii")
+        + chunk1
+        + b"\r\n"
+        + f"{len(chunk2):x}\r\n".encode("ascii")
+        + chunk2
+        + b"\r\n0\r\n\r\n"
+    )
+
+    async def _open_gz(host: str, ip: str, timeout: float):
+        return _FakeReader([wire[:40], wire[40:100], wire[100:]]), _FakeWriter()
+
+    found = asyncio.run(
+        discover_local_stream_host(
+            yt.stream_discovery_url,
+            yt.stream_host_regex,
+            ip="142.250.74.78",
+            open_conn_fn=_open_gz,
+        )
+    )
+    assert found == "rr2---sn-8ph2xajvh-n8vs.googlevideo.com"
+
+
+def test_v058_offload_caches_local_shard_and_rejects_phase2_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import netdoctor.orchestrators as orch_mod
+    from netdoctor.config_gen import update_dpi_routes_atomic
+
+    st = Storage(tmp_path / "v058.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        cfg_dir = tmp_path / "configs"
+        update_dpi_routes_atomic(cfg_dir, {"existing.example": 3})
+
+        class _StageBackend(_FakeBackend):
+            configs_dir = cfg_dir
+            _dpi_palette_index = {
+                "strat_bad_ggc": 3,
+                "strat_good_ggc": 2,
+            }
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.current_strat = ""
+
+            def stage_dpi_routes_temporary(self, domains, strategy_id, *, storage=None, net_key=None):
+                self.current_strat = strategy_id
+                return {"ok": True, "prev_routes": {"existing.example": 3}, "had_tsv": True, "strategy_id": strategy_id, "slot": self._dpi_palette_index[strategy_id]}
+
+            def restore_dpi_routes_snapshot(self, snapshot):
+                return True
+
+        backend = _StageBackend()
+        target = resolve_offload_target("youtube.com")
+        mgr = VpnToDpiOffloadManager(stage_reload_delay_sec=0.0)
+        mgr.record_vpn_connections(
+            [
+                {"id": "c1", "chains": ["DE-1", "vpn-select"], "download": 1024, "upload": 0, "metadata": {"host": "accounts.youtube.com"}},
+                {"id": "c2", "chains": ["DE-1", "vpn-select"], "download": 1024, "upload": 0, "metadata": {"host": "rr2---sn-2ohpa5-5c.googlevideo.com"}},
+            ],
+            now=100.0,
+        )
+
+        local_ggc = "rr2---sn-8ph2xajvh-n8vs.googlevideo.com"
+        disc_calls: list[str] = []
+        probe_log: list[tuple[str, str | None, str]] = []
+
+        async def _fake_discover(url: str, rx: str, *, timeout: float = 4.0) -> str | None:
+            disc_calls.append(url)
+            return local_ggc
+
+        async def _fake_two_phase(tgt, *, recent_hosts=(), min_bytes=131072, cached_stream_host=None, discover_fn=None, **kw):
+            sid = backend.current_strat
+            discovered = None
+            sh = cached_stream_host
+            if not sh and discover_fn is not None:
+                sh = await discover_fn(tgt.stream_discovery_url, tgt.stream_host_regex, timeout=4.0)
+                discovered = sh
+            probe_log.append((sid, sh, tgt.payload_probe_host))
+            # First candidate passes www.youtube.com (Phase 1) but fails local GGC (Phase 2).
+            if sid == "strat_bad_ggc":
+                return {
+                    "ok": False,
+                    "phase": "phase_2_stream",
+                    "stage": "timeout",
+                    "stream_host": sh,
+                    "payload_host": tgt.payload_probe_host,
+                    "discovered_stream_host": discovered,
+                }
+            # Second candidate passes both phases using cached local GGC.
+            return {
+                "ok": True,
+                "phase": "ok",
+                "bytes_read": 150000,
+                "stream_host": sh,
+                "payload_host": tgt.payload_probe_host,
+                "discovered_stream_host": discovered,
+            }
+
+        monkeypatch.setattr(orch_mod, "probe_dpi_two_phase", _fake_two_phase)
+
+        res = asyncio.run(
+            mgr.execute_atomic_offload(
+                target,
+                "strat_bad_ggc",
+                backend,
+                st,
+                nk,
+                discover_fn=_fake_discover,
+                now=100.0,
+            )
+        )
+        assert res["ok"] is True
+        assert res["strategy_id"] == "strat_good_ggc"
+        assert len(disc_calls) == 1  # Discovered once and cached for second candidate!
+        assert probe_log == [
+            ("strat_bad_ggc", local_ggc, "www.youtube.com"),
+            ("strat_good_ggc", local_ggc, "www.youtube.com"),
+        ]
+        assert mgr.get_cached_local_stream_host(target.key, now=1000.0) == local_ggc
+        # Cache cleared on network change.
+        mgr.reset_network_state("other:net:key")
+        assert mgr.get_cached_local_stream_host(target.key, now=1000.0) is None
+    finally:
+        st.close()
+
+
+def test_v058_collect_candidates_guarantees_proven_video_strategies(tmp_path: Path) -> None:
+    st = Storage(tmp_path / "proven.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+
+        class _PaletteBackend:
+            configs_dir = tmp_path / "cfg"
+            _dpi_palette_index = {
+                "pass": 1,
+                "tls_alt12_1104_sferum_seqovl": 2,
+                "tls_other_1": 3,
+                "tls_other_2": 4,
+                "tls_other_3": 5,
+                "tls_other_4": 6,
+                "tls_other_5": 7,
+                "tls_fake_tls_auto_alt2_1103": 8,
+                "tls_other_6": 9,
+                "tls_alt9_youtube_video": 26,
+                "tls_multidisorder_seqovl": 33,
+            }
+
+        mgr = VpnToDpiOffloadManager()
+        target = resolve_offload_target("youtube.com")
+        cands = mgr.collect_candidate_strategies(target, None, _PaletteBackend(), st, nk, max_candidates=8)
+        assert len(cands) == 8
+        for expected in (
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fake_tls_auto_alt2_1103",
+            "tls_alt9_youtube_video",
+            "tls_multidisorder_seqovl",
+        ):
+            assert expected in cands
+    finally:
+        st.close()

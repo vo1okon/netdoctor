@@ -81,6 +81,10 @@ class OffloadTarget(NamedTuple):
     policy: str  # "atomic_cluster" | "standalone" | "never"
     key: str
     domains: tuple[str, ...]
+    payload_probe_host: str | None = None
+    stream_discovery_url: str | None = None
+    stream_host_regex: str | None = None
+    stream_probe_path: str | None = None
 
 
 def _extract_etld1(host: str) -> str:
@@ -216,6 +220,19 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
                     "stream_probe": stream_probe,
+                    "payload_probe_host": _clean_dom(item.get("payload_probe_host")) or None,
+                    "stream_discovery_url": (
+                        str(item.get("stream_discovery_url") or (stream_probe.get("discovery_url") if stream_probe else "") or "").strip()
+                        or None
+                    ),
+                    "stream_host_regex": (
+                        str(item.get("stream_host_regex") or (stream_probe.get("shard_regex") if stream_probe else "") or "").strip()
+                        or None
+                    ),
+                    "stream_probe_path": (
+                        str(item.get("stream_probe_path") or (stream_probe.get("probe_path") if stream_probe else "") or "").strip()
+                        or None
+                    ),
                 }
             )
         data = {
@@ -281,7 +298,15 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
                     d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in never_domains
                 )
             )
-            return OffloadTarget("atomic_cluster", f"cluster:{cl['id']}", all_doms)
+            return OffloadTarget(
+                "atomic_cluster",
+                f"cluster:{cl['id']}",
+                all_doms,
+                payload_probe_host=cl.get("payload_probe_host"),
+                stream_discovery_url=cl.get("stream_discovery_url"),
+                stream_host_regex=cl.get("stream_host_regex"),
+                stream_probe_path=cl.get("stream_probe_path"),
+            )
 
     # 3. Bare or subdomain hits on shared multi-tenant CDN roots are forbidden.
     if low in blocked_roots or etld1 in shared_roots or any(low.endswith("." + r) for r in shared_roots):
