@@ -21,6 +21,7 @@ DEFAULT_SERVICES_PATH = (
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
+_PATH_RESOLVE_CACHE: dict[str, tuple[Path, str]] = {}
 
 
 DEFAULT_RU_DIRECT_DOMAINS: tuple[str, ...] = (
@@ -102,17 +103,33 @@ def _clean_dom(raw: Any) -> str:
 
 def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
     """Load configs/services.yaml with mtime caching."""
-    p = Path(path) if path is not None else DEFAULT_SERVICES_PATH
-    if not p.is_file():
-        alt = _REPO_ROOT / "configs" / "services.yaml"
-        if alt.is_file():
-            p = alt
-    key = str(p.resolve()) if p.is_file() else str(p)
+    raw_key = "__default__" if path is None else str(path)
+    with _LOCK:
+        resolved_entry = _PATH_RESOLVE_CACHE.get(raw_key)
+    if resolved_entry is not None:
+        p, key = resolved_entry
+    else:
+        p = Path(path) if path is not None else DEFAULT_SERVICES_PATH
+        exists = p.is_file()
+        if not exists:
+            alt = _REPO_ROOT / "configs" / "services.yaml"
+            if alt.is_file():
+                p = alt
+                exists = True
+        key = str(p.resolve()) if exists else str(p)
+        if exists:
+            with _LOCK:
+                if len(_PATH_RESOLVE_CACHE) > 16:
+                    _PATH_RESOLVE_CACHE.clear()
+                _PATH_RESOLVE_CACHE[raw_key] = (p, key)
     try:
         st = p.stat()
         sig: tuple[int, int] | None = (int(st.st_mtime_ns), int(st.st_size))
     except OSError:
         sig = None
+        if resolved_entry is not None:
+            with _LOCK:
+                _PATH_RESOLVE_CACHE.pop(raw_key, None)
 
     with _LOCK:
         cached = _CACHE.get(key)

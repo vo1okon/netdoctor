@@ -331,3 +331,223 @@ def test_atomic_offload_and_canary_rollback_with_60m_cooldown(tmp_path: Path) ->
         assert any(e.get("stage") == "confirmed" and e.get("key") == tw.key for e in conf)
     finally:
         st.close()
+
+
+def test_staging_before_probe_and_restore_on_all_fail(tmp_path: Path) -> None:
+    from netdoctor.config_gen import update_dpi_routes_atomic
+
+    st = Storage(tmp_path / "stage.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        cfg_dir = tmp_path / "configs"
+        update_dpi_routes_atomic(cfg_dir, {"existing.example": 2})
+
+        class _StagingBackend(_FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.configs_dir = cfg_dir
+                self._dpi_palette_index = {
+                    "strat_a": 2,
+                    "strat_b": 3,
+                }
+                self.staged_history: list[tuple[list[str], str]] = []
+                self.restored_count = 0
+
+            def stage_dpi_routes_temporary(self, domains, strategy_id, *, storage=None, net_key=None):
+                doms = list(domains)
+                self.staged_history.append((doms, strategy_id))
+                slot = self._dpi_palette_index[strategy_id]
+                prev_raw = (cfg_dir / "dpi_routes.tsv").read_text(encoding="ascii")
+                prev_map = {
+                    ln.split("\t")[0]: int(ln.split("\t")[1])
+                    for ln in prev_raw.splitlines()
+                    if "\t" in ln
+                }
+                merged = {**prev_map, **{d: slot for d in doms}}
+                update_dpi_routes_atomic(cfg_dir, merged)
+                return {"ok": True, "prev_routes": prev_map, "had_tsv": True, "strategy_id": strategy_id, "slot": slot}
+
+            def restore_dpi_routes_snapshot(self, snapshot):
+                self.restored_count += 1
+                update_dpi_routes_atomic(cfg_dir, dict(snapshot["prev_routes"]))
+                return True
+
+        backend = _StagingBackend()
+        target = resolve_offload_target("rare-cinema.example")
+        mgr = VpnToDpiOffloadManager(stage_reload_delay_sec=0.0, rollback_cooldown_sec=3600.0)
+        seen_during_probe: list[tuple[str, str]] = []
+
+        async def _fail_probe(host: str, *, target=None, strategy_id=None, **kw):
+            tsv_text = (cfg_dir / "dpi_routes.tsv").read_text(encoding="ascii")
+            seen_during_probe.append((strategy_id, tsv_text))
+            return {"ok": False, "stage": "timeout", "error": "timed out"}
+
+        res = asyncio.run(
+            mgr.execute_atomic_offload(target, "strat_a", backend, st, nk, probe_fn=_fail_probe, now=500.0)
+        )
+        assert res["ok"] is False
+        assert res["stage"] == "probe_failed"
+        # Candidate strategy MUST be written into dpi_routes.tsv BEFORE probe runs.
+        assert seen_during_probe
+        assert any("rare-cinema.example\t2" in txt for sid, txt in seen_during_probe if sid == "strat_a")
+        assert any("rare-cinema.example\t3" in txt for sid, txt in seen_during_probe if sid == "strat_b")
+        # All failed -> temporary entries removed, original dpi_routes.tsv restored, cooldown set.
+        assert backend.restored_count == 1
+        final_tsv = (cfg_dir / "dpi_routes.tsv").read_text(encoding="ascii").strip()
+        assert final_tsv == "existing.example\t2"
+        assert mgr.is_on_cooldown(target.key, now=501.0) is True
+        assert backend.sync_count == 0
+    finally:
+        st.close()
+
+
+def test_two_phase_probe_googlevideo_404_phase_a_and_youtube_payload_phase_b() -> None:
+    from netdoctor.probes import probe_dpi_two_phase, select_two_phase_probe_hosts
+
+    yt = resolve_offload_target("rr3---sn-4g5e6nze.googlevideo.com")
+    stream_h, payload_h = select_two_phase_probe_hosts(
+        yt, ["rr3---sn-4g5e6nze.googlevideo.com", "www.youtube.com"]
+    )
+    assert stream_h == "rr3---sn-4g5e6nze.googlevideo.com"
+    assert payload_h == "www.youtube.com"
+
+    # Case 1: googlevideo returns HTTP 404 (passes Phase A), www.youtube.com returns 200 + >=128KB (passes Phase B).
+    async def _open_ok(host: str, ip: str, timeout: float):
+        if host.endswith(".googlevideo.com"):
+            return _FakeReader([b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"]), _FakeWriter()
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n"
+        return _FakeReader([head, b"y" * 70000, b"z" * 70000]), _FakeWriter()
+
+    r_ok = asyncio.run(
+        probe_dpi_two_phase(
+            yt,
+            recent_hosts=["rr3---sn-4g5e6nze.googlevideo.com", "www.youtube.com"],
+            min_bytes=131072,
+            min_kbps=10.0,
+            open_conn_fn=_open_ok,
+        )
+    )
+    assert r_ok["ok"] is True
+    assert r_ok["phase_a"]["ok"] is True
+    assert r_ok["phase_a"]["status_code"] == 404
+    assert r_ok["phase_a"]["stage"] == "sni_ok"
+    assert r_ok["bytes_read"] >= 131072
+
+    # Case 2: www.youtube.com returns HTTP 404 even with big body -> Phase B rejects.
+    async def _open_bad_phase_b(host: str, ip: str, timeout: float):
+        if host.endswith(".googlevideo.com"):
+            return _FakeReader([b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"]), _FakeWriter()
+        head = b"HTTP/1.1 404 Not Found\r\nContent-Length: 200000\r\n\r\n"
+        return _FakeReader([head, b"y" * 140000]), _FakeWriter()
+
+    r_bad = asyncio.run(
+        probe_dpi_two_phase(
+            yt,
+            recent_hosts=["rr3---sn-4g5e6nze.googlevideo.com", "www.youtube.com"],
+            min_bytes=131072,
+            min_kbps=10.0,
+            open_conn_fn=_open_bad_phase_b,
+        )
+    )
+    assert r_bad["ok"] is False
+    assert r_bad["phase"] == "phase_b_payload"
+    assert r_bad["stage"] == "http_404"
+
+
+def test_offload_respects_manual_vpn_and_direct_pins(tmp_path: Path) -> None:
+    st = Storage(tmp_path / "pin.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        target = resolve_offload_target("youtube.com")
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="youtube.com",
+                protocol=Protocol.TLS,
+                layer="vpn",
+                strategy_id="vpn-select",
+                status="active",
+                pinned=True,
+            )
+        )
+        backend = _FakeBackend()
+        mgr = VpnToDpiOffloadManager(stage_reload_delay_sec=0.0)
+        called = []
+
+        async def _probe(host: str, **kw):
+            called.append(host)
+            return {"ok": True}
+
+        res = asyncio.run(mgr.execute_atomic_offload(target, "strat_a", backend, st, nk, probe_fn=_probe, now=100.0))
+        assert res["ok"] is False
+        assert res["stage"] == "pinned_skip"
+        assert called == []
+        assert backend.call_order == []
+    finally:
+        st.close()
+
+
+def test_updater_check_falls_back_to_releases_latest_redirect(tmp_path: Path) -> None:
+    import httpx
+    from netdoctor.updater import GITHUB_RELEASES_API, GITHUB_RELEASES_LATEST_PAGE, check_for_updates
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GITHUB_RELEASES_API:
+            return httpx.Response(403, json={"message": "API rate limit exceeded"})
+        if str(request.url) == GITHUB_RELEASES_LATEST_PAGE:
+            return httpx.Response(
+                302,
+                headers={"location": "https://github.com/vo1okon/netdoctor/releases/tag/v0.5.9"},
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    async def _run() -> dict[str, Any]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as cli:
+            return await check_for_updates(current_version="0.5.5", force=True, client=cli)
+
+    res = asyncio.run(_run())
+    assert res["ok"] is True
+    assert res["latest_version"] == "0.5.9"
+    assert res["release_tag"] == "v0.5.9"
+    assert res["update_available"] is True
+    assert res["download_url"] == "https://github.com/vo1okon/netdoctor/archive/refs/tags/v0.5.9.zip"
+
+
+def test_cleanup_orphaned_skips_cmdline_for_unrelated_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import netdoctor.supervisor as sup_mod
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    unrelated_cmdline_calls: list[str] = []
+
+    class _FakeProc:
+        def __init__(self, pid: int, name: str, exe: str = "", cmd: list[str] | None = None) -> None:
+            self.pid = pid
+            self.info = {"pid": pid, "name": name}
+            self._exe = exe
+            self._cmd = cmd or []
+
+        def exe(self) -> str:
+            if self.info["name"].lower() in ("chrome.exe", "svchost.exe"):
+                unrelated_cmdline_calls.append(f"exe:{self.info['name']}")
+            return self._exe
+
+        def cmdline(self) -> list[str]:
+            if self.info["name"].lower() in ("chrome.exe", "svchost.exe"):
+                unrelated_cmdline_calls.append(f"cmd:{self.info['name']}")
+            return self._cmd
+
+        def terminate(self) -> None:
+            pass
+
+    target_exe = str((bin_dir / "sing-box.exe").resolve())
+    fake_procs = [
+        _FakeProc(101, "chrome.exe", r"C:\Program Files\Chrome\chrome.exe", ["chrome.exe"]),
+        _FakeProc(102, "svchost.exe", r"C:\Windows\System32\svchost.exe", ["svchost.exe"]),
+        _FakeProc(103, "sing-box.exe", target_exe, [target_exe, "run"]),
+    ]
+    monkeypatch.setattr(sup_mod.psutil, "process_iter", lambda attrs: fake_procs)
+    monkeypatch.setattr(sup_mod, "terminate_process_tree", lambda pid, **kw: True)
+    cleaned = sup_mod.cleanup_orphaned_service_processes(bin_dir)
+    assert cleaned == ["sing-box"]
+    assert unrelated_cmdline_calls == []

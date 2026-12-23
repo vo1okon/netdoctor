@@ -1678,6 +1678,20 @@ def terminate_process_tree(
     return acted
 
 
+_ORPHAN_CANDIDATE_NAMES: frozenset[str] = frozenset(
+    {
+        "sing-box.exe",
+        "xray.exe",
+        "winws2.exe",
+        "ciadpi.exe",
+        "python.exe",
+        "pythonw.exe",
+        "tg-ws-proxy.exe",
+        "tgwsproxy_windows.exe",
+    }
+)
+
+
 def cleanup_orphaned_service_processes(
     bin_dir: str | Path,
     names: Sequence[str] | None = None,
@@ -1708,6 +1722,11 @@ def cleanup_orphaned_service_processes(
             info = proc.info if isinstance(proc.info, dict) else {}
             pid = int(info.get("pid") or 0)
             if pid <= 0 or pid == self_pid or pid in skip_pids:
+                continue
+            proc_name = str(info.get("name") or "").strip().lower()
+            if proc_name and proc_name not in _ORPHAN_CANDIDATE_NAMES:
+                continue
+            if not proc_name and "exe" not in info and "cmdline" not in info:
                 continue
             if "exe" in info and info.get("exe") is not None:
                 exe_raw = str(info.get("exe") or "").strip()

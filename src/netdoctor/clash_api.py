@@ -52,8 +52,36 @@ class ClashApiClient:
         self.timeout = float(timeout)
         self.flush_dns_on_switch = bool(flush_dns_on_switch)
         self._headers: dict[str, str] = {"Authorization": f"Bearer {secret}"} if secret else {}
+        self._verify_ssl: bool = not self.base_url.lower().startswith("http://")
         self._sync_lock = threading.Lock()
         self._sync_client: httpx.Client | None = None
+        self._async_client: httpx.AsyncClient | None = None
+        self._async_client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._async_client is None
+            or getattr(self._async_client, "is_closed", False)
+            or self._async_client_loop is not loop
+        ):
+            self._async_client = httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=self._headers,
+                timeout=self.timeout,
+                trust_env=False,
+                verify=self._verify_ssl,
+            )
+            self._async_client_loop = loop
+        return self._async_client
+
+    async def aclose(self) -> None:
+        """Close the pooled asynchronous HTTP client."""
+        client = self._async_client
+        self._async_client = None
+        self._async_client_loop = None
+        if client is not None and not getattr(client, "is_closed", False):
+            await client.aclose()
 
     def _get_sync_client(self) -> httpx.Client:
         with self._sync_lock:
@@ -63,6 +91,7 @@ class ClashApiClient:
                     headers=self._headers,
                     timeout=self.timeout,
                     trust_env=False,
+                    verify=self._verify_ssl,
                 )
             return self._sync_client
 
@@ -169,14 +198,9 @@ class ClashApiClient:
     async def get_proxies(self) -> dict[str, Any]:
         """Return `GET /proxies` payload or `{}` if Clash API is unavailable."""
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
-                timeout=self.timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.get("/proxies")
-                return self.unwrap_proxies(self._parse_json_dict(resp))
+            client = self._get_async_client()
+            resp = await client.get("/proxies")
+            return self.unwrap_proxies(self._parse_json_dict(resp))
         except Exception:
             return {}
 
@@ -189,17 +213,13 @@ class ClashApiClient:
         """Measure delay of a single proxy/outbound tag via Clash API."""
         req_timeout = self._delay_timeout(timeout_ms)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
+            client = self._get_async_client()
+            resp = await client.get(
+                f"/proxies/{self._quote(tag)}/delay",
+                params={"url": url, "timeout": int(timeout_ms)},
                 timeout=req_timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.get(
-                    f"/proxies/{self._quote(tag)}/delay",
-                    params={"url": url, "timeout": int(timeout_ms)},
-                )
-                return self._parse_delay_response(resp)
+            )
+            return self._parse_delay_response(resp)
         except Exception as exc:
             is_ctrl_err = isinstance(
                 exc,
@@ -222,51 +242,37 @@ class ClashApiClient:
         """Trigger Clash API URLTest re-evaluation for a group (`GET /group/{group}/delay`)."""
         req_timeout = self._delay_timeout(timeout_ms)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
+            client = self._get_async_client()
+            resp = await client.get(
+                f"/group/{self._quote(group_tag)}/delay",
+                params={"url": url, "timeout": int(timeout_ms)},
                 timeout=req_timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.get(
-                    f"/group/{self._quote(group_tag)}/delay",
-                    params={"url": url, "timeout": int(timeout_ms)},
-                )
-                return self._parse_json_dict(resp)
+            )
+            return self._parse_json_dict(resp)
         except Exception:
             return {}
 
     async def select_outbound(self, selector_tag: str, target_tag: str) -> bool:
         """Select `target_tag` inside a Clash selector outbound (`PUT /proxies/{selector}`)."""
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
-                timeout=self.timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.put(
-                    f"/proxies/{self._quote(selector_tag)}",
-                    json={"name": target_tag},
-                )
-                ok = 200 <= resp.status_code < 300
-                if ok and selector_tag in ("vpn-select", "vpn-ai") and self.flush_dns_on_switch:
-                    await asyncio.to_thread(_flush_windows_dns_cache_quiet)
-                return ok
+            client = self._get_async_client()
+            resp = await client.put(
+                f"/proxies/{self._quote(selector_tag)}",
+                json={"name": target_tag},
+            )
+            ok = 200 <= resp.status_code < 300
+            if ok and selector_tag in ("vpn-select", "vpn-ai") and self.flush_dns_on_switch:
+                await asyncio.to_thread(_flush_windows_dns_cache_quiet)
+            return ok
         except Exception:
             return False
 
     async def get_connections(self) -> dict[str, Any]:
         """Return `GET /connections` snapshot or `{}` if Clash API is unavailable."""
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
-                timeout=self.timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.get("/connections")
-                return self._parse_json_dict(resp)
+            client = self._get_async_client()
+            resp = await client.get("/connections")
+            return self._parse_json_dict(resp)
         except Exception:
             return {}
 
@@ -274,23 +280,18 @@ class ClashApiClient:
         """Close all active connections passing through `node_tag` and return closed count."""
         closed = 0
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
-                timeout=self.timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.get("/connections")
-                data = self._parse_json_dict(resp)
-                for conn in data.get("connections") or []:
-                    if not isinstance(conn, dict):
-                        continue
-                    chains = conn.get("chains") or []
-                    conn_id = conn.get("id")
-                    if conn_id and node_tag in chains:
-                        del_resp = await client.delete(f"/connections/{self._quote(str(conn_id))}")
-                        if 200 <= del_resp.status_code < 300:
-                            closed += 1
+            client = self._get_async_client()
+            resp = await client.get("/connections")
+            data = self._parse_json_dict(resp)
+            for conn in data.get("connections") or []:
+                if not isinstance(conn, dict):
+                    continue
+                chains = conn.get("chains") or []
+                conn_id = conn.get("id")
+                if conn_id and node_tag in chains:
+                    del_resp = await client.delete(f"/connections/{self._quote(str(conn_id))}")
+                    if 200 <= del_resp.status_code < 300:
+                        closed += 1
         except Exception:
             return closed
         return closed
@@ -298,14 +299,9 @@ class ClashApiClient:
     async def close_all_connections(self) -> bool:
         """Close all active connections via `DELETE /connections` (e.g. after internet outage recovery)."""
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                headers=self._headers,
-                timeout=self.timeout,
-                trust_env=False,
-            ) as client:
-                resp = await client.delete("/connections")
-                return 200 <= resp.status_code < 300
+            client = self._get_async_client()
+            resp = await client.delete("/connections")
+            return 200 <= resp.status_code < 300
         except Exception:
             return False
 
@@ -329,6 +325,7 @@ class ClashApiClient:
                 headers=self._headers,
                 timeout=self.timeout,
                 trust_env=False,
+                verify=self._verify_ssl,
             )
         return self._sync_client
 

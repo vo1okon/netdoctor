@@ -43,6 +43,7 @@ GITHUB_REPO = "vo1okon/netdoctor"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_RELEASES_LATEST_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
 DEFAULT_CHECK_TTL_SEC = 12 * 3600
 UPDATE_CACHE_SETTING_KEY = "update_check_cache"
 from netdoctor.paths import hidden_subprocess_kwargs
@@ -189,6 +190,13 @@ def _parse_expected_sha256(checksum_text: str, filename_hint: str = "") -> str:
     return single_hex if len(lines) == 1 else ""
 
 
+def _extract_tag_from_release_url(url: str) -> str:
+    """Extract a release tag from a GitHub `/releases/tag/<tag>` URL."""
+    clean = str(url or "").strip()
+    match = re.search(r"/releases/tag/([^/?#]+)", clean)
+    return match.group(1).strip() if match else ""
+
+
 async def check_for_updates(
     *,
     current_version: str = __version__,
@@ -255,16 +263,56 @@ async def check_for_updates(
         "error": "",
     }
 
+    async def _fetch_latest_redirect_fallback(active_client: httpx.AsyncClient) -> dict[str, Any] | None:
+        try:
+            fb_resp = await active_client.get(
+                GITHUB_RELEASES_LATEST_PAGE,
+                headers={"User-Agent": f"netdoctor/{current_version}"},
+                follow_redirects=False,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        loc = str(fb_resp.headers.get("location") or "").strip()
+        tag_name = _extract_tag_from_release_url(loc) or _extract_tag_from_release_url(str(fb_resp.url))
+        if not tag_name:
+            return None
+        latest_version = tag_name[1:].strip() if tag_name[:1].lower() == "v" else tag_name
+        if not latest_version:
+            return None
+        result = {
+            **base_result,
+            "ok": True,
+            "update_available": is_newer_version(latest_version, current_version),
+            "latest_version": latest_version,
+            "release_tag": tag_name,
+            "release_url": f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}",
+            "download_url": f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag_name}.zip",
+        }
+        if storage is not None:
+            storage.set_setting(UPDATE_CACHE_SETTING_KEY, json.dumps(result, ensure_ascii=False))
+        return result
+
     async def _fetch(active_client: httpx.AsyncClient) -> dict[str, Any]:
-        resp = await active_client.get(
-            GITHUB_RELEASES_API,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": f"netdoctor/{current_version}",
-            },
-        )
+        try:
+            resp = await active_client.get(
+                GITHUB_RELEASES_API,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"netdoctor/{current_version}",
+                },
+            )
+        except Exception as api_exc:  # noqa: BLE001
+            fb = await _fetch_latest_redirect_fallback(active_client)
+            if fb is not None:
+                return fb
+            return {**base_result, "error": str(api_exc)}
         if resp.status_code == 404:
             return {**base_result, "ok": True}
+        if resp.status_code in (403, 429) or resp.status_code >= 500:
+            fb = await _fetch_latest_redirect_fallback(active_client)
+            if fb is not None:
+                return fb
+            return {**base_result, "error": f"GitHub API HTTP {resp.status_code}"}
         if not resp.is_success:
             return {**base_result, "error": f"GitHub API HTTP {resp.status_code}"}
 

@@ -23,7 +23,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Coroutine, Sequence, TypeVar
+from typing import Any, Coroutine, Iterable, Sequence, TypeVar
 
 import psutil
 
@@ -5111,6 +5111,100 @@ class NetdoctorEngine:
             "ver_path": str(ver_path),
             "version": ver_token,
         }
+
+    def _read_current_dpi_routes_map(self) -> tuple[dict[str, int], bool]:
+        tsv_path = self.configs_dir / "dpi_routes.tsv"
+        if tsv_path.is_file():
+            parsed: dict[str, int] = {}
+            try:
+                for line in tsv_path.read_text(encoding="ascii", errors="ignore").splitlines():
+                    parts = line.strip().split("\t")
+                    if len(parts) == 2 and parts[0].strip():
+                        try:
+                            parsed[parts[0].strip().lower()] = int(parts[1].strip())
+                        except ValueError:
+                            continue
+                return parsed, True
+            except OSError:
+                pass
+        with self._lock:
+            return dict(self._dpi_routes_cache), False
+
+    def stage_dpi_routes_temporary(
+        self,
+        domains: Iterable[str],
+        strategy_id: str,
+        *,
+        storage: Storage | None = None,
+        net_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Temporarily write strategy slot for domains into dpi_routes.tsv/.ver without touching DB or sing-box."""
+        clean_domains = list(
+            dict.fromkeys(str(d or "").strip().lower().strip(".") for d in domains if str(d or "").strip())
+        )
+        sid = str(strategy_id or "").strip()
+        if not clean_domains or not sid:
+            return {"ok": False, "error": "missing_domains_or_strategy"}
+
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            palette = dict(self._dpi_palette_index)
+            if sid not in palette:
+                eff_nk = net_key
+                if not eff_nk:
+                    eff_nk, _, _, _ = self._resolve_network_info(st)
+                self._seed_default_strategies(st)
+                strategies = {s.id: s for s in st.get_strategies()}
+                prof = st.get_network_profile(eff_nk)
+                isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
+                _, canonical_palette = build_dpi_palette(strategies, isp_best_tls=isp_best_tls)
+                if not palette:
+                    palette = canonical_palette
+                elif sid in canonical_palette:
+                    palette.setdefault(sid, canonical_palette[sid])
+        finally:
+            if own_st:
+                st.close()
+
+        slot = int(palette.get(sid) or 0)
+        if slot <= 0:
+            return {"ok": False, "error": f"strategy_not_in_palette:{sid}"}
+
+        with self._lock:
+            prev_routes, had_tsv = self._read_current_dpi_routes_map()
+            staged_routes = dict(prev_routes)
+            for dom in clean_domains:
+                staged_routes[dom] = slot
+            tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, staged_routes)
+        return {
+            "ok": True,
+            "prev_routes": prev_routes,
+            "had_tsv": had_tsv,
+            "strategy_id": sid,
+            "slot": slot,
+            "domains": clean_domains,
+            "tsv_path": str(tsv_path),
+            "ver_path": str(ver_path),
+            "version": ver_token,
+        }
+
+    def restore_dpi_routes_snapshot(self, snapshot: dict[str, Any]) -> bool:
+        """Restore dpi_routes.tsv/.ver from a snapshot captured by `stage_dpi_routes_temporary`."""
+        if not isinstance(snapshot, dict) or "prev_routes" not in snapshot:
+            return False
+        prev_routes = dict(snapshot.get("prev_routes") or {})
+        with self._lock:
+            tsv_path = self.configs_dir / "dpi_routes.tsv"
+            ver_path = self.configs_dir / "dpi_routes.ver"
+            if not snapshot.get("had_tsv", True) and not prev_routes:
+                tsv_path.unlink(missing_ok=True)
+                ver_path.unlink(missing_ok=True)
+                self._dpi_routes_cache = {}
+                return True
+            update_dpi_routes_atomic(self.configs_dir, prev_routes)
+            self._dpi_routes_cache = prev_routes
+        return True
 
     def select_speculative_dpi_preset(self, storage: Storage | None = None, net_key: str | None = None) -> str:
         """Pick the best proven DPI preset for the current network (never preferring weak fake-only presets)."""

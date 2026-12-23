@@ -1979,6 +1979,200 @@ def select_probe_host_for_target(target: Any, recent_hosts: Sequence[str] = ()) 
     return domains[0]
 
 
+def select_two_phase_probe_hosts(target: Any, recent_hosts: Sequence[str] = ()) -> tuple[str | None, str]:
+    """Return `(stream_probe_host, payload_probe_host)` for an OffloadTarget (zero service hardcode)."""
+    from netdoctor.core.services import get_default_probe_host, get_stream_probe_spec
+
+    domains = tuple(str(d or "").strip().lower().strip(".") for d in (getattr(target, "domains", ()) or ()) if str(d or "").strip())
+    if not domains:
+        return None, ""
+    recents = [str(h or "").strip().lower().strip(".") for h in recent_hosts if str(h or "").strip()]
+
+    spec = get_stream_probe_spec(domains[0])
+    if not spec:
+        return None, select_probe_host_for_target(target, recents)
+
+    stream_roots = tuple(str(sd or "").strip().lower().strip(".") for sd in (spec.get("domains") or ()) if sd)
+
+    def _is_stream_host(h: str) -> bool:
+        return any(h == sr or h.endswith("." + sr) for sr in stream_roots)
+
+    stream_host: str | None = None
+    for h in recents:
+        if any(h.endswith("." + sr) and h != sr for sr in stream_roots):
+            stream_host = h
+            break
+
+    payload_host = ""
+    non_stream_domains = [d for d in domains if not _is_stream_host(d)]
+    # Prefer www.<primary> or subdomain of primary domain from recent traffic.
+    for h in recents:
+        if not _is_stream_host(h) and (h == f"www.{domains[0]}" or h.endswith("." + domains[0])):
+            payload_host = h
+            break
+    if not payload_host:
+        for h in recents:
+            if not _is_stream_host(h) and any(h == d or h.endswith("." + d) for d in non_stream_domains):
+                payload_host = h
+                break
+    if not payload_host:
+        disc_url = str(spec.get("discovery_url") or "").strip()
+        if disc_url:
+            disc_host = (urllib.parse.urlparse(disc_url).hostname or "").strip().lower().strip(".")
+            if disc_host and not _is_stream_host(disc_host) and any(disc_host == d or disc_host.endswith("." + d) for d in non_stream_domains):
+                payload_host = disc_host
+    if not payload_host:
+        for d in non_stream_domains:
+            def_host = get_default_probe_host(d)
+            if def_host and not _is_stream_host(def_host):
+                payload_host = def_host
+                break
+    if not payload_host:
+        payload_host = non_stream_domains[0] if non_stream_domains else domains[0]
+    return stream_host, payload_host
+
+
+async def probe_dpi_sni_reachability(
+    host: str,
+    *,
+    ip: str | None = None,
+    path: str = "/",
+    timeout: float = 5.0,
+    local_port: int | None = None,
+    iface_idx: int | None = None,
+    open_conn_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Phase A DPI probe: TLS handshake + any valid HTTP response (including 400/403/404)."""
+    silence_proactor_connection_reset()
+    clean_host = (host or "").strip().lower().strip(".")
+    clean_path = path if path.startswith("/") else f"/{path}"
+    if not clean_host:
+        return {"ok": False, "host": "", "bytes_read": 0, "status_code": None, "stage": "invalid_host", "error": "empty_host"}
+
+    target_ip = (ip or "").strip()
+    if not target_ip and open_conn_fn is None:
+        ips = await _resolve_host_ips_for_stream(clean_host, timeout=min(timeout, 2.5))
+        if not ips:
+            return {"ok": False, "host": clean_host, "bytes_read": 0, "status_code": None, "stage": "dns", "error": "dns_failed"}
+        target_ip = ips[0]
+
+    deadline = time.perf_counter() + max(0.5, float(timeout))
+    writer: asyncio.StreamWriter | None = None
+    try:
+        rem = max(0.2, deadline - time.perf_counter())
+        if open_conn_fn is not None:
+            reader, writer = await open_conn_fn(clean_host, target_ip or clean_host, rem)
+        else:
+            ctx = ssl.create_default_context()
+            open_kw: dict[str, Any] = {
+                "timeout": rem,
+                "ssl_ctx": ctx,
+                "server_hostname": clean_host,
+                "iface_idx": iface_idx,
+            }
+            if local_port is not None:
+                open_kw["local_port"] = local_port
+            reader, writer = await _open_physical_connection(target_ip, 443, **open_kw)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "host": clean_host,
+            "ip": target_ip,
+            "bytes_read": 0,
+            "status_code": None,
+            "stage": "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "tls",
+            "error": f"{type(exc).__name__}: {exc}"[:120],
+        }
+
+    raw_head = bytearray()
+    read_err: BaseException | None = None
+    try:
+        req = (
+            f"GET {clean_path} HTTP/1.1\r\n"
+            f"Host: {clean_host}\r\n"
+            "User-Agent: Mozilla/5.0\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii", errors="ignore")
+        writer.write(req)
+        await asyncio.wait_for(writer.drain(), timeout=max(0.2, deadline - time.perf_counter()))
+        while len(raw_head) < 4096 and b"\r\n\r\n" not in raw_head:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                read_err = asyncio.TimeoutError("sni_head_timeout")
+                break
+            chunk = await asyncio.wait_for(reader.read(4096 - len(raw_head)), timeout=rem)
+            if not chunk:
+                break
+            raw_head.extend(chunk)
+    except Exception as exc:  # noqa: BLE001
+        read_err = exc
+    finally:
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    meta = _parse_http_head_meta(bytes(raw_head))
+    http_status = meta["http_status"]
+    if meta["isp_block"]:
+        return {"ok": False, "host": clean_host, "ip": target_ip, "bytes_read": len(raw_head), "status_code": http_status, "stage": "isp_block", "error": "isp_block_page"}
+    if http_status is not None and 100 <= http_status < 600:
+        return {"ok": True, "host": clean_host, "ip": target_ip, "bytes_read": len(raw_head), "status_code": http_status, "stage": "sni_ok", "error": ""}
+    if read_err is not None:
+        return {
+            "ok": False,
+            "host": clean_host,
+            "ip": target_ip,
+            "bytes_read": len(raw_head),
+            "status_code": http_status,
+            "stage": "timeout" if isinstance(read_err, (TimeoutError, asyncio.TimeoutError)) else "read_error",
+            "error": f"{type(read_err).__name__}: {read_err}"[:120],
+        }
+    return {"ok": False, "host": clean_host, "ip": target_ip, "bytes_read": len(raw_head), "status_code": http_status, "stage": "invalid_http", "error": "no_http_status"}
+
+
+async def probe_dpi_two_phase(
+    target: Any,
+    *,
+    recent_hosts: Sequence[str] = (),
+    min_bytes: int = 131072,
+    min_kbps: float = 64.0,
+    timeout: float = 6.0,
+    open_conn_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Run Phase A (SNI/TLS reachability on stream shard) then Phase B (>=128KB HTTP 200..399 on payload host)."""
+    stream_host, payload_host = select_two_phase_probe_hosts(target, recent_hosts)
+    sni_res: dict[str, Any] | None = None
+    if stream_host and stream_host != payload_host:
+        sni_res = await probe_dpi_sni_reachability(
+            stream_host,
+            timeout=min(timeout, 5.0),
+            open_conn_fn=open_conn_fn,
+        )
+        if not sni_res.get("ok"):
+            return {
+                **sni_res,
+                "phase": "phase_a_sni",
+                "stream_host": stream_host,
+                "payload_host": payload_host,
+                "phase_a": sni_res,
+            }
+    pay_res = await probe_dpi_payload(
+        payload_host,
+        min_bytes=min_bytes,
+        min_kbps=min_kbps,
+        timeout=timeout,
+        open_conn_fn=open_conn_fn,
+    )
+    return {
+        **pay_res,
+        "phase": "ok" if pay_res.get("ok") else "phase_b_payload",
+        "stream_host": stream_host,
+        "payload_host": payload_host,
+        "phase_a": sni_res,
+    }
+
+
 async def probe_dpi_payload(
     host: str,
     *,
@@ -2090,6 +2284,8 @@ async def probe_dpi_payload(
         return {**base, "ok": False, "stage": "isp_block", "error": "isp_block_page"}
     if total_read == 0 or http_status in (204, 304):
         return {**base, "ok": False, "stage": "empty_or_204", "error": f"status_{http_status}_no_payload"}
+    if http_status is not None and not (200 <= http_status < 400):
+        return {**base, "ok": False, "stage": f"http_{http_status}", "error": f"bad_status_{http_status}"}
     if read_err is not None and total_read < min_bytes:
         stage = "stall_16kb" if 8192 <= total_read <= 40960 else "incomplete"
         return {**base, "ok": False, "stage": stage, "error": f"{type(read_err).__name__}: {read_err}"[:120]}
@@ -2102,6 +2298,8 @@ async def probe_dpi_payload(
         if content_length is not None and body_received < content_length:
             stage = "stall_16kb" if 8192 <= total_read <= 40960 else "truncated"
             return {**base, "ok": False, "stage": stage, "error": f"truncated_{body_received}_of_{content_length}"}
+    if http_status is None:
+        return {**base, "ok": False, "stage": "http_invalid", "error": "missing_http_status"}
     if min_kbps > 0 and kbps < min_kbps:
         return {**base, "ok": False, "stage": "low_throughput", "error": f"kbps_{kbps}_lt_{min_kbps}"}
     return {**base, "ok": True, "stage": "ok", "error": ""}

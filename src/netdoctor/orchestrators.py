@@ -33,7 +33,7 @@ from netdoctor.classifier import (
     classify_probes,
     is_geoblock_or_ai_domain,
 )
-from netdoctor.config_gen import is_game_process, parse_process_list
+from netdoctor.config_gen import build_dpi_palette, is_game_process, parse_process_list, update_dpi_routes_atomic
 from netdoctor.core.services import (
     OffloadTarget,
     get_domain_aliases,
@@ -73,13 +73,17 @@ from netdoctor.probes import (
     is_stub_ip,
     probe_dns,
     probe_dpi_payload,
+    probe_dpi_two_phase,
     probe_domain_connectivity,
     probe_stall,
     probe_tcp,
     run_domain_probes,
     run_fast_triage_probes,
     select_probe_host_for_target,
+    select_two_phase_probe_hosts,
 )
+
+logger = logging.getLogger(__name__)
 
 _ORIG_RUN_DOMAIN_PROBES = run_domain_probes
 _ORIG_PROBE_DNS = probe_dns
@@ -4749,6 +4753,7 @@ class VpnToDpiOffloadManager:
         canary_short_fail_max_bytes: int = 40 * 1024,
         canary_max_short_fails: int = 3,
         rollback_cooldown_sec: float = 3600.0,
+        stage_reload_delay_sec: float = 0.2,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.traffic_threshold_bytes = int(traffic_threshold_bytes)
@@ -4758,6 +4763,7 @@ class VpnToDpiOffloadManager:
         self.canary_short_fail_max_bytes = int(canary_short_fail_max_bytes)
         self.canary_max_short_fails = int(canary_max_short_fails)
         self.rollback_cooldown_sec = float(rollback_cooldown_sec)
+        self.stage_reload_delay_sec = float(stage_reload_delay_sec)
         self._clock_fn: Callable[[], float] = clock_fn or time.monotonic
         self._lock = threading.RLock()
         self._conn_bytes: dict[str, int] = {}
@@ -4846,13 +4852,145 @@ class VpnToDpiOffloadManager:
                 if window_bytes >= self.traffic_threshold_bytes:
                     tgt = self._targets_by_key.get(key)
                     if tgt is not None:
+                        logger.info(
+                            "VPN->DPI offload threshold hit: key=%s mb=%.2f threshold_mb=%.2f",
+                            key,
+                            window_bytes / (1024 * 1024),
+                            self.traffic_threshold_bytes / (1024 * 1024),
+                        )
                         ready.append(tgt)
         return ready
+
+    def collect_candidate_strategies(
+        self,
+        target: OffloadTarget,
+        strategy_id: str | None,
+        backend: Any,
+        storage: Storage,
+        net_key: str,
+        *,
+        max_candidates: int = 4,
+    ) -> list[str]:
+        """Collect up to `max_candidates` deduplicated DPI strategy IDs (excluding pass/1)."""
+        excluded = {"", "pass", "none", "1", "vpn-select", "vpn-auto"}
+        target_doms_set = {str(d or "").strip().lower() for d in target.domains if str(d or "").strip()}
+        strategies_map: dict[str, Strategy] = {}
+        try:
+            strategies_map = {s.id: s for s in (storage.get_strategies() or ())}
+        except Exception:  # noqa: BLE001
+            strategies_map = {}
+
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _add(cand: str | None, *, allow_unknown: bool = False) -> None:
+            sid = str(cand or "").strip()
+            if not sid or sid.lower() in excluded or sid in seen:
+                return
+            if strategies_map and not allow_unknown and sid not in strategies_map:
+                return
+            seen.add(sid)
+            out.append(sid)
+
+        active_decs: list[Decision] = []
+        try:
+            active_decs = list(storage.get_decisions(net_key, active_only=True) or ())
+        except Exception:  # noqa: BLE001
+            active_decs = []
+
+        # 1) Already-active DPI strategy on other domains of the same cluster.
+        for d in active_decs:
+            if d.layer == "dpi" and d.strategy_id and (d.domain or "").strip().lower() in target_doms_set:
+                _add(d.strategy_id)
+
+        # 2) Explicit requested strategy (allowed even if unit-test DB has no seeded strategies).
+        if strategy_id:
+            _add(strategy_id, allow_unknown=True)
+
+        # 3) best_tls_strategy from network_profiles.
+        try:
+            prof = storage.get_network_profile(net_key)
+            _add(str((prof or {}).get("best_tls_strategy") or "").strip())
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 4) 2-3 top preset candidates (excluding pass / strategy=1).
+        if hasattr(backend, "select_speculative_dpi_preset"):
+            try:
+                _add(backend.select_speculative_dpi_preset(storage=storage, net_key=net_key))
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(storage, "get_top_strategies_for_network"):
+            try:
+                for top_sid in storage.get_top_strategies_for_network(net_key, limit=4) or ():
+                    _add(top_sid)
+            except Exception:  # noqa: BLE001
+                pass
+
+        palette_idx = getattr(backend, "_dpi_palette_index", None)
+        if isinstance(palette_idx, dict):
+            for sid, slot in sorted(palette_idx.items(), key=lambda kv: int(kv[1] or 0)):
+                if int(slot or 0) >= 2:
+                    _add(sid)
+
+        if strategies_map:
+            try:
+                _, canonical_palette = build_dpi_palette(strategies_map)
+                for sid, slot in sorted(canonical_palette.items(), key=lambda kv: int(kv[1] or 0)):
+                    if int(slot or 0) >= 2:
+                        _add(sid)
+            except Exception:  # noqa: BLE001
+                pass
+
+        for default_sid in ("tls_syndata_multisplit_seqovl", "tls_fake_split_md5", "tls_multisplit_sni"):
+            _add(default_sid)
+
+        return out[: max(1, int(max_candidates))]
+
+    @staticmethod
+    def _stage_fallback_tsv(
+        configs_dir: Path,
+        domains: Sequence[str],
+        strategy_id: str,
+        storage: Storage,
+        backend: Any,
+    ) -> dict[str, Any] | None:
+        tsv_path = configs_dir / "dpi_routes.tsv"
+        prev_routes: dict[str, int] = {}
+        had_tsv = tsv_path.is_file()
+        if had_tsv:
+            try:
+                for line in tsv_path.read_text(encoding="ascii", errors="ignore").splitlines():
+                    parts = line.strip().split("\t")
+                    if len(parts) == 2 and parts[0].strip():
+                        try:
+                            prev_routes[parts[0].strip().lower()] = int(parts[1].strip())
+                        except ValueError:
+                            continue
+            except OSError:
+                pass
+        palette = dict(getattr(backend, "_dpi_palette_index", None) or {})
+        if strategy_id not in palette:
+            try:
+                strats = {s.id: s for s in (storage.get_strategies() or ())}
+                if strats:
+                    _, palette = build_dpi_palette(strats)
+            except Exception:  # noqa: BLE001
+                pass
+        slot = int(palette.get(strategy_id) or 0)
+        if slot <= 0:
+            return None
+        staged = dict(prev_routes)
+        for dom in domains:
+            if dom:
+                staged[dom] = slot
+        update_dpi_routes_atomic(configs_dir, staged)
+        return {"ok": True, "prev_routes": prev_routes, "had_tsv": had_tsv, "strategy_id": strategy_id, "slot": slot}
 
     async def execute_atomic_offload(
         self,
         target: OffloadTarget,
-        strategy_id: str,
+        strategy_id: str | None,
         backend: Any,
         storage: Storage,
         net_key: str,
@@ -4860,27 +4998,148 @@ class VpnToDpiOffloadManager:
         probe_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Probe >128KB payload, then atomically move all target.domains from VPN to DPI."""
+        """Stage candidate DPI routes in dpi_routes.tsv, run 2-phase probe, then atomically move target.domains."""
         if target.policy == "never" or not target.domains:
             return {"ok": False, "stage": "policy_never", "key": target.key}
         t = float(self._clock_fn() if now is None else now)
         if self.is_on_cooldown(target.key, now=t):
             return {"ok": False, "stage": "cooldown", "key": target.key}
 
-        probe_host = select_probe_host_for_target(target, self.get_recent_hosts(target.key))
-        if probe_fn is not None:
-            probe_res = await probe_fn(probe_host, target=target, strategy_id=strategy_id)
-        else:
-            probe_res = await probe_dpi_payload(probe_host, min_bytes=131072)
+        # 1. Respect manual pins in vpn or direct layer.
+        target_doms_set = {str(d or "").strip().lower() for d in target.domains if str(d or "").strip()}
+        try:
+            active_decs = list(storage.get_decisions(net_key, active_only=True) or ())
+        except Exception:  # noqa: BLE001
+            active_decs = []
+        pinned_doms = sorted(
+            {
+                (d.domain or "").strip().lower()
+                for d in active_decs
+                if (d.domain or "").strip().lower() in target_doms_set
+                and bool(getattr(d, "pinned", False))
+                and str(d.layer or "").strip().lower() in ("vpn", "direct")
+            }
+        )
+        if pinned_doms:
+            logger.info(
+                "VPN->DPI offload skipped (manual pin): key=%s pinned=%s",
+                target.key,
+                ",".join(pinned_doms),
+            )
+            with self._lock:
+                self._traffic_events.pop(target.key, None)
+            return {"ok": False, "stage": "pinned_skip", "key": target.key, "domains": pinned_doms}
 
-        if not isinstance(probe_res, dict) or not probe_res.get("ok"):
+        candidates = self.collect_candidate_strategies(target, strategy_id, backend, storage, net_key, max_candidates=4)
+        if not candidates:
             with self._lock:
                 self._cooldown_until[target.key] = t + self.rollback_cooldown_sec
                 self._traffic_events.pop(target.key, None)
-            return {"ok": False, "stage": "probe_failed", "key": target.key, "probe_host": probe_host, "probe": probe_res}
+            logger.warning("VPN->DPI offload skipped (no candidate strategies): key=%s", target.key)
+            return {"ok": False, "stage": "no_candidates", "key": target.key}
 
+        recent_hosts = self.get_recent_hosts(target.key)
+        stream_host, payload_host = select_two_phase_probe_hosts(target, recent_hosts)
+        probe_host = select_probe_host_for_target(target, recent_hosts)
+        stage_domains = list(
+            dict.fromkeys(
+                d for d in (*target.domains, stream_host, payload_host, probe_host) if d and str(d).strip()
+            )
+        )
+
+        # 2. Temporarily stage each candidate strategy in dpi_routes.tsv BEFORE probing.
+        has_backend_stage = hasattr(backend, "stage_dpi_routes_temporary") and hasattr(backend, "restore_dpi_routes_snapshot")
+        fallback_cfg_dir = Path(backend.configs_dir) if (not has_backend_stage and getattr(backend, "configs_dir", None)) else None
+        initial_snapshot: dict[str, Any] | None = None
+        chosen_strategy: str | None = None
+        probe_res: dict[str, Any] = {}
+
+        for cand in candidates:
+            staged_info: dict[str, Any] | None = None
+            if has_backend_stage:
+                try:
+                    res_stage = backend.stage_dpi_routes_temporary(
+                        stage_domains, cand, storage=storage, net_key=net_key
+                    )
+                    if isinstance(res_stage, dict) and res_stage.get("ok"):
+                        staged_info = res_stage
+                        if initial_snapshot is None:
+                            initial_snapshot = res_stage
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("VPN->DPI stage failed: key=%s strategy=%s error=%s", target.key, cand, exc)
+            elif fallback_cfg_dir is not None:
+                try:
+                    res_stage = self._stage_fallback_tsv(fallback_cfg_dir, stage_domains, cand, storage, backend)
+                    if res_stage is not None:
+                        staged_info = res_stage
+                        if initial_snapshot is None:
+                            initial_snapshot = res_stage
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("VPN->DPI fallback stage failed: key=%s strategy=%s error=%s", target.key, cand, exc)
+
+            if staged_info is not None and self.stage_reload_delay_sec > 0:
+                await asyncio.sleep(self.stage_reload_delay_sec)
+
+            logger.info(
+                "VPN->DPI offload probe: key=%s strategy=%s stream_host=%s payload_host=%s staged=%s",
+                target.key,
+                cand,
+                stream_host or "-",
+                payload_host or probe_host,
+                bool(staged_info),
+            )
+            if probe_fn is not None:
+                probe_res = await probe_fn(probe_host, target=target, strategy_id=cand)
+            else:
+                probe_res = await probe_dpi_two_phase(target, recent_hosts=recent_hosts, min_bytes=131072)
+
+            if isinstance(probe_res, dict) and probe_res.get("ok"):
+                chosen_strategy = cand
+                break
+            logger.warning(
+                "VPN->DPI offload probe failed: key=%s strategy=%s stage=%s error=%s",
+                target.key,
+                cand,
+                (probe_res or {}).get("stage") if isinstance(probe_res, dict) else "invalid",
+                (probe_res or {}).get("error") if isinstance(probe_res, dict) else repr(probe_res),
+            )
+
+        if chosen_strategy is None:
+            if initial_snapshot is not None:
+                try:
+                    if has_backend_stage:
+                        backend.restore_dpi_routes_snapshot(initial_snapshot)
+                    elif fallback_cfg_dir is not None:
+                        tsv_p = fallback_cfg_dir / "dpi_routes.tsv"
+                        ver_p = fallback_cfg_dir / "dpi_routes.ver"
+                        if not initial_snapshot.get("had_tsv", True) and not initial_snapshot.get("prev_routes"):
+                            tsv_p.unlink(missing_ok=True)
+                            ver_p.unlink(missing_ok=True)
+                        else:
+                            update_dpi_routes_atomic(fallback_cfg_dir, dict(initial_snapshot.get("prev_routes") or {}))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("VPN->DPI restore dpi_routes failed: key=%s error=%s", target.key, exc)
+            with self._lock:
+                self._cooldown_until[target.key] = t + self.rollback_cooldown_sec
+                self._traffic_events.pop(target.key, None)
+            logger.warning(
+                "VPN->DPI offload aborted (all candidates failed): key=%s tried=%s cooldown_sec=%.0f",
+                target.key,
+                ",".join(candidates),
+                self.rollback_cooldown_sec,
+            )
+            return {
+                "ok": False,
+                "stage": "probe_failed",
+                "key": target.key,
+                "probe_host": payload_host or probe_host,
+                "tried_strategies": candidates,
+                "probe": probe_res,
+            }
+
+        strategy_id = chosen_strategy
         preserve_sub = target.policy == "atomic_cluster"
-        # 1. Persist DPI decisions for ALL domains in target atomically before reloading routers.
+        # 3. Persist DPI decisions for ALL domains in target atomically before reloading routers.
         for dom in target.domains:
             storage.save_decision(
                 Decision(
@@ -4897,7 +5156,7 @@ class VpnToDpiOffloadManager:
                 preserve_subdomain=preserve_sub,
             )
 
-        # 2. Write dpi_routes.tsv + dpi_routes.ver FIRST (before sing-box reload -> zero bare-packet window).
+        # 4. Write dpi_routes.tsv + dpi_routes.ver FIRST (before sing-box reload -> zero bare-packet window).
         if hasattr(backend, "apply_dpi_route_hot_reload"):
             backend.apply_dpi_route_hot_reload(
                 target.domains[0],
@@ -4908,13 +5167,13 @@ class VpnToDpiOffloadManager:
                 save=False,
             )
 
-        # 3. Single atomic sing-box ruleset/config update moving all domains to rs-direct + dns-doh.
+        # 5. Single atomic sing-box ruleset/config update moving all domains to rs-direct + dns-doh.
         if hasattr(backend, "sync_rulesets_live"):
             backend.sync_rulesets_live(storage=storage)
         elif hasattr(backend, "reload_singbox_if_changed"):
             backend.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=False)
 
-        # 4. Gently close old VPN sockets for this cluster so player switches off VPN-signed URLs.
+        # 6. Gently close old VPN sockets for this cluster so player switches off VPN-signed URLs.
         closed_vpn = 0
         clash_api = getattr(backend, "clash_api", None)
         if clash_api is not None and hasattr(clash_api, "close_vpn_connections_for_domains_sync"):
@@ -4923,7 +5182,7 @@ class VpnToDpiOffloadManager:
             except Exception:  # noqa: BLE001
                 closed_vpn = 0
 
-        # 5. Start passive canary window.
+        # 7. Start passive canary window.
         with self._lock:
             self._traffic_events.pop(target.key, None)
             self._active_canaries[target.key] = {
@@ -4936,6 +5195,13 @@ class VpnToDpiOffloadManager:
                 "last_active_ids": set(),
             }
 
+        logger.info(
+            "VPN->DPI atomic offload active (canary): key=%s strategy=%s domains=%d closed_vpn=%d",
+            target.key,
+            strategy_id,
+            len(target.domains),
+            closed_vpn,
+        )
         return {
             "ok": True,
             "stage": "offloaded_canary",
@@ -5005,6 +5271,13 @@ class VpnToDpiOffloadManager:
             self._traffic_events.pop(target.key, None)
             self._cooldown_until[target.key] = cooldown_until
 
+        logger.warning(
+            "VPN->DPI canary rollback: key=%s reason=%s cooldown_sec=%.0f closed_direct=%d",
+            target.key,
+            reason,
+            self.rollback_cooldown_sec,
+            closed_direct,
+        )
         return {
             "ok": True,
             "stage": "rolled_back",
@@ -5071,6 +5344,7 @@ class VpnToDpiOffloadManager:
                 elif total_direct >= self.canary_confirm_bytes:
                     self._active_canaries.pop(key, None)
                     self._confirmed_keys.add(key)
+                    logger.info("VPN->DPI canary confirmed: key=%s bytes=%d", key, total_direct)
                     results.append({"ok": True, "stage": "confirmed", "key": key, "bytes": total_direct})
 
         for target, reason in to_rollback:
@@ -6349,21 +6623,20 @@ class RealtimeConnectionMonitor:
                         best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
                         if not best_tls and hasattr(backend, "select_speculative_dpi_preset"):
                             best_tls = str(backend.select_speculative_dpi_preset(storage=storage, net_key=net_key) or "").strip()
-                        if best_tls:
-                            off_res = await self.offload_manager.execute_atomic_offload(
-                                heavy_targets[0], best_tls, backend, storage, net_key, now=now_mono
+                        off_res = await self.offload_manager.execute_atomic_offload(
+                            heavy_targets[0], best_tls or None, backend, storage, net_key, now=now_mono
+                        )
+                        offload_events.append(off_res)
+                        if off_res.get("ok"):
+                            self.record_event(
+                                heavy_targets[0].domains[0],
+                                "auto-offload",
+                                "vpn_to_dpi_canary",
+                                "dpi",
+                                str(off_res.get("strategy_id") or best_tls),
                             )
-                            offload_events.append(off_res)
-                            if off_res.get("ok"):
-                                self.record_event(
-                                    heavy_targets[0].domains[0],
-                                    "auto-offload",
-                                    "vpn_to_dpi_canary",
-                                    "dpi",
-                                    best_tls,
-                                )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("VPN->DPI offload tick failed: %s", exc, exc_info=True)
             vpn_hosts_set, vpn_ips_set = extract_vpn_node_targets(storage.get_all_subscription_nodes())
             vpn_server_hosts = vpn_hosts_set | vpn_ips_set
             candidates = self._collect_fix_candidates(
