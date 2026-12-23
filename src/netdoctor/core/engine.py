@@ -139,6 +139,7 @@ from netdoctor.probes import (
     infer_service_group,
     probe_domain_connectivity,
     probe_stream_shard,
+    resolve_connectivity_probe_url,
     run_domain_probes,
     run_fast_triage_probes,
 )
@@ -4068,11 +4069,20 @@ class NetdoctorEngine:
                 return
             seen_doms.add(clean)
             known = known_targets.get(clean)
+            if url:
+                resolved_url = url
+                resolved_host = (urllib.parse.urlsplit(url).hostname or clean).lower()
+            elif known:
+                resolved_url = str(known["url"])
+                resolved_host = (urllib.parse.urlsplit(resolved_url).hostname or clean).lower()
+            else:
+                resolved_url, resolved_host = resolve_connectivity_probe_url(clean)
             targets.append(
                 {
                     "domain": clean,
                     "label": label or (str(known["label"]) if known else clean),
-                    "url": url or (str(known["url"]) if known else f"https://{clean}/"),
+                    "url": resolved_url,
+                    "probe_host": resolved_host,
                     "service_group": service_group or (str(known["service_group"]) if known else infer_service_group(clean)),
                     "min_bytes": int(min_bytes or (known.get("min_bytes", 0) if known else 0)),
                 }
@@ -4144,6 +4154,11 @@ class NetdoctorEngine:
                             min_bytes=int(t.get("min_bytes") or 0),
                         )
                     item = dict(res)
+                    item["domain"] = dom
+                    item["url"] = str(t["url"])
+                    item["probe_host"] = str(
+                        t.get("probe_host") or urllib.parse.urlsplit(str(t["url"])).hostname or dom
+                    )
                     item["label"] = str(t["label"])
                     item["layer"] = dec.layer if dec is not None else ("preset" if active_preset_id != "auto" else "direct")
                     item["strategy_id"] = (dec.strategy_id or "") if dec is not None else ""

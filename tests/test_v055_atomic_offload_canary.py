@@ -551,3 +551,142 @@ def test_cleanup_orphaned_skips_cmdline_for_unrelated_processes(tmp_path: Path, 
     cleaned = sup_mod.cleanup_orphaned_service_processes(bin_dir)
     assert cleaned == ["sing-box"]
     assert unrelated_cmdline_calls == []
+
+
+def test_v057_default_stage_reload_delay_exceeds_lua_1s_throttle() -> None:
+    mgr = VpnToDpiOffloadManager()
+    assert mgr.stage_reload_delay_sec >= 1.1
+
+
+def test_v057_collect_candidates_pulls_active_tsv_strategies(tmp_path: Path) -> None:
+    from netdoctor.config_gen import update_dpi_routes_atomic
+
+    st = Storage(tmp_path / "cand.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        cfg_dir = tmp_path / "configs"
+        update_dpi_routes_atomic(
+            cfg_dir,
+            {
+                "accounts.youtube.com": 3,
+                "i.ytimg.com": 3,
+                "example.com": 1,
+                "other.org": 4,
+            },
+        )
+
+        class _PaletteBackend:
+            configs_dir = cfg_dir
+            _dpi_palette_index = {
+                "pass": 1,
+                "tls_alpha": 2,
+                "tls_alt13_1104_sochi_hostfakesplit": 3,
+                "tls_beta_fakedsplit": 4,
+                "tls_gamma_multidisorder": 5,
+                "tls_delta_seqovl": 6,
+                "tls_eps": 7,
+                "tls_zeta": 8,
+                "tls_eta": 9,
+                "tls_theta": 10,
+                "tls_iota": 11,
+            }
+
+        mgr = VpnToDpiOffloadManager()
+        target = resolve_offload_target("youtube.com")
+        cands = mgr.collect_candidate_strategies(target, None, _PaletteBackend(), st, nk)
+        assert cands[0] == "tls_alt13_1104_sochi_hostfakesplit"
+        assert len(cands) == 8
+        assert len(cands) == len(set(cands))
+        assert all(c not in ("pass", "1", "none", "") for c in cands)
+    finally:
+        st.close()
+
+
+def test_v057_connectivity_tests_use_valid_probe_urls_for_headless_cdns(tmp_path: Path) -> None:
+    from netdoctor.core.engine import NetdoctorEngine
+
+    engine = NetdoctorEngine(
+        db_path=tmp_path / "conn.db",
+        configs_dir=tmp_path / "cfg",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    seen: list[tuple[str, str]] = []
+
+    async def _fake_probe(dom: str, *, url: str = "", service_group: str = "", proxy_url=None, timeout: float = 3.5):
+        seen.append((dom, url))
+        return {
+            "domain": dom,
+            "service_group": service_group,
+            "url": url,
+            "ok": True,
+            "status_code": 200,
+            "latency_ms": 42.0,
+            "stage": "https",
+            "error": "",
+        }
+
+    res = engine.run_connectivity_tests(
+        domains=["googlevideo.com", "ytimg.com"],
+        include_key_services=False,
+        probe_fn=_fake_probe,
+    )
+    assert ("googlevideo.com", "https://www.youtube.com/") in seen
+    assert ("ytimg.com", "https://i.ytimg.com/") in seen
+    by_dom = {r["domain"]: r for r in res["results"]}
+    assert by_dom["googlevideo.com"]["probe_host"] == "www.youtube.com"
+    assert by_dom["ytimg.com"]["probe_host"] == "i.ytimg.com"
+
+
+def test_v057_override_layer_changed_auto_picks_dpi_strategy() -> None:
+    from netdoctor.gui import NetdoctorGuiApp
+
+    class _Var:
+        def __init__(self, val: str = "") -> None:
+            self.val = val
+
+        def get(self) -> str:
+            return self.val
+
+        def set(self, val: str) -> None:
+            self.val = val
+
+    class _Widget:
+        def __init__(self) -> None:
+            self.cfg: dict[str, Any] = {}
+
+        def configure(self, **kw: Any) -> None:
+            self.cfg.update(kw)
+
+    app = NetdoctorGuiApp.__new__(NetdoctorGuiApp)
+    app.override_layer_var = _Var("dpi")
+    app.override_strategy_var = _Var("vpn-select")
+    app._override_layer_hint_lbl = _Widget()
+    app.override_strategy_cb = _Widget()
+    app.dns_catalog = []
+    app.catalog = [
+        {"id": "tls_first", "protocol": "tls"},
+        {"id": "tls_best", "protocol": "tls"},
+        {"id": "tls_cluster", "protocol": "tls"},
+    ]
+    app.selected_row = {"domain": "googlevideo.com", "protocol": "tls"}
+    app.all_rows = [{"domain": "youtube.com", "layer": "dpi", "strategy_id": "tls_cluster"}]
+    app.rows_by_iid = {}
+    app.last_snapshot = {"best_tls_strategy": "tls_best"}
+
+    # 1) Cluster DPI strategy wins over vpn-select.
+    app._on_override_layer_changed()
+    assert app.override_strategy_var.get() == "tls_cluster"
+
+    # 2) Without cluster DPI peer and empty strategy -> best_tls_strategy.
+    app.all_rows = []
+    app.override_strategy_var.set("")
+    app._on_override_layer_changed()
+    assert app.override_strategy_var.get() == "tls_best"
+
+    # 3) Without best_tls_strategy -> first valid catalog DPI strategy.
+    app.last_snapshot = {}
+    app.override_strategy_var.set("vpn-select")
+    app._on_override_layer_changed()
+    assert app.override_strategy_var.get() == "tls_first"

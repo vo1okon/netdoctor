@@ -4753,7 +4753,7 @@ class VpnToDpiOffloadManager:
         canary_short_fail_max_bytes: int = 40 * 1024,
         canary_max_short_fails: int = 3,
         rollback_cooldown_sec: float = 3600.0,
-        stage_reload_delay_sec: float = 0.2,
+        stage_reload_delay_sec: float = 1.15,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.traffic_threshold_bytes = int(traffic_threshold_bytes)
@@ -4869,7 +4869,7 @@ class VpnToDpiOffloadManager:
         storage: Storage,
         net_key: str,
         *,
-        max_candidates: int = 4,
+        max_candidates: int = 8,
     ) -> list[str]:
         """Collect up to `max_candidates` deduplicated DPI strategy IDs (excluding pass/1)."""
         excluded = {"", "pass", "none", "1", "vpn-select", "vpn-auto"}
@@ -4879,6 +4879,25 @@ class VpnToDpiOffloadManager:
             strategies_map = {s.id: s for s in (storage.get_strategies() or ())}
         except Exception:  # noqa: BLE001
             strategies_map = {}
+
+        palette_idx_raw = getattr(backend, "_dpi_palette_index", None)
+        palette_idx: dict[str, int] = dict(palette_idx_raw) if isinstance(palette_idx_raw, dict) else {}
+        canonical_palette: dict[str, int] = {}
+        if strategies_map:
+            try:
+                _, canonical_palette = build_dpi_palette(strategies_map)
+            except Exception:  # noqa: BLE001
+                canonical_palette = {}
+
+        slot_to_sid: dict[int, str] = {}
+        for sid, slot in canonical_palette.items():
+            s_int = int(slot or 0)
+            if s_int >= 2:
+                slot_to_sid[s_int] = str(sid)
+        for sid, slot in palette_idx.items():
+            s_int = int(slot or 0)
+            if s_int >= 2:
+                slot_to_sid[s_int] = str(sid)
 
         out: list[str] = []
         seen: set[str] = set()
@@ -4892,29 +4911,65 @@ class VpnToDpiOffloadManager:
             seen.add(sid)
             out.append(sid)
 
+        # 1) Actively used DPI strategies right now in dpi_routes.tsv (cluster domains first, then global freq).
+        cfg_dir_raw = getattr(backend, "configs_dir", None)
+        if cfg_dir_raw:
+            tsv_path = Path(cfg_dir_raw) / "dpi_routes.tsv"
+            if tsv_path.is_file():
+                cluster_counts: Counter[int] = Counter()
+                other_counts: Counter[int] = Counter()
+                try:
+                    for line in tsv_path.read_text(encoding="ascii", errors="ignore").splitlines():
+                        parts = line.strip().split("\t")
+                        if len(parts) != 2:
+                            continue
+                        dom = parts[0].strip().lower()
+                        if not dom:
+                            continue
+                        try:
+                            slot = int(parts[1].strip())
+                        except ValueError:
+                            continue
+                        if slot < 2:
+                            continue
+                        if dom in target_doms_set or any(dom.endswith("." + td) for td in target_doms_set):
+                            cluster_counts[slot] += 1
+                        else:
+                            other_counts[slot] += 1
+                except OSError:
+                    pass
+                for slot, _cnt in cluster_counts.most_common():
+                    sid = slot_to_sid.get(slot)
+                    if sid:
+                        _add(sid, allow_unknown=(sid in palette_idx))
+                for slot, _cnt in other_counts.most_common():
+                    sid = slot_to_sid.get(slot)
+                    if sid:
+                        _add(sid, allow_unknown=(sid in palette_idx))
+
         active_decs: list[Decision] = []
         try:
             active_decs = list(storage.get_decisions(net_key, active_only=True) or ())
         except Exception:  # noqa: BLE001
             active_decs = []
 
-        # 1) Already-active DPI strategy on other domains of the same cluster.
+        # 2) Already-active DPI strategy on domains of the same cluster from decisions.
         for d in active_decs:
-            if d.layer == "dpi" and d.strategy_id and (d.domain or "").strip().lower() in target_doms_set:
-                _add(d.strategy_id)
+            if d.layer == "dpi" and d.strategy_id:
+                dom = (d.domain or "").strip().lower()
+                if dom in target_doms_set or any(dom.endswith("." + td) for td in target_doms_set):
+                    _add(d.strategy_id)
 
-        # 2) Explicit requested strategy (allowed even if unit-test DB has no seeded strategies).
+        # 3) Explicit requested strategy & network_profiles.best_tls_strategy.
         if strategy_id:
             _add(strategy_id, allow_unknown=True)
-
-        # 3) best_tls_strategy from network_profiles.
         try:
             prof = storage.get_network_profile(net_key)
             _add(str((prof or {}).get("best_tls_strategy") or "").strip())
         except Exception:  # noqa: BLE001
             pass
 
-        # 4) 2-3 top preset candidates (excluding pass / strategy=1).
+        # 4) Top diverse strategies from active palette / preset.
         if hasattr(backend, "select_speculative_dpi_preset"):
             try:
                 _add(backend.select_speculative_dpi_preset(storage=storage, net_key=net_key))
@@ -4922,25 +4977,25 @@ class VpnToDpiOffloadManager:
                 pass
         if hasattr(storage, "get_top_strategies_for_network"):
             try:
-                for top_sid in storage.get_top_strategies_for_network(net_key, limit=4) or ():
+                for top_sid in storage.get_top_strategies_for_network(net_key, limit=8) or ():
                     _add(top_sid)
             except Exception:  # noqa: BLE001
                 pass
 
-        palette_idx = getattr(backend, "_dpi_palette_index", None)
-        if isinstance(palette_idx, dict):
-            for sid, slot in sorted(palette_idx.items(), key=lambda kv: int(kv[1] or 0)):
-                if int(slot or 0) >= 2:
-                    _add(sid)
+        ordered_palette_sids: list[str] = []
+        for src in (palette_idx, canonical_palette):
+            for sid, slot in sorted(src.items(), key=lambda kv: int(kv[1] or 0)):
+                if int(slot or 0) >= 2 and sid not in ordered_palette_sids:
+                    ordered_palette_sids.append(sid)
 
-        if strategies_map:
-            try:
-                _, canonical_palette = build_dpi_palette(strategies_map)
-                for sid, slot in sorted(canonical_palette.items(), key=lambda kv: int(kv[1] or 0)):
-                    if int(slot or 0) >= 2:
-                        _add(sid)
-            except Exception:  # noqa: BLE001
-                pass
+        for family in ("hostfakesplit", "fakedsplit", "multidisorder", "seqovl"):
+            for sid in ordered_palette_sids:
+                if family in sid.lower():
+                    _add(sid, allow_unknown=(sid in palette_idx))
+                    break
+
+        for sid in ordered_palette_sids:
+            _add(sid, allow_unknown=(sid in palette_idx))
 
         for default_sid in ("tls_syndata_multisplit_seqovl", "tls_fake_split_md5", "tls_multisplit_sni"):
             _add(default_sid)
@@ -5030,7 +5085,7 @@ class VpnToDpiOffloadManager:
                 self._traffic_events.pop(target.key, None)
             return {"ok": False, "stage": "pinned_skip", "key": target.key, "domains": pinned_doms}
 
-        candidates = self.collect_candidate_strategies(target, strategy_id, backend, storage, net_key, max_candidates=4)
+        candidates = self.collect_candidate_strategies(target, strategy_id, backend, storage, net_key, max_candidates=8)
         if not candidates:
             with self._lock:
                 self._cooldown_until[target.key] = t + self.rollback_cooldown_sec

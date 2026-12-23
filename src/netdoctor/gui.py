@@ -25,6 +25,7 @@ from typing import Any, Callable
 from netdoctor import __version__
 from netdoctor.config_gen import parse_process_list
 from netdoctor.core.engine import NetdoctorEngine, elevate_gui, merge_domain_and_live_rows
+from netdoctor.core.services import get_atomic_cluster_domains
 from netdoctor.hang_watchdog import UiHangWatchdog
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.paths import resolve_workspace_root
@@ -3569,6 +3570,41 @@ class NetdoctorGuiApp(tk.Tk):
         self._override_layer_hint_lbl.configure(text=OVERRIDE_LAYER_HINTS.get(layer, ""))
         proto = str(self.selected_row.get("protocol", "")) if self.selected_row else ""
         self._refresh_strategy_choices(proto)
+        if layer == "dpi":
+            excluded = {"", "pass", "none", "1", "vpn-select", "vpn-auto", "byedpi-out"}
+            valid_ids = [
+                str(s.get("id")).strip()
+                for s in self.catalog
+                if str(s.get("id") or "").strip().lower() not in excluded
+                and (not proto or str(s.get("protocol", "")).lower() == proto.lower())
+            ]
+            cur = (self.override_strategy_var.get() or "").strip()
+            if valid_ids and (not cur or cur not in valid_ids):
+                chosen = ""
+                sel_dom = str((self.selected_row or {}).get("domain") or "").strip().lower()
+                if sel_dom:
+                    cluster_doms = {d.lower() for d in get_atomic_cluster_domains(sel_dom)}
+                    if cluster_doms:
+                        rows_iter = list(getattr(self, "all_rows", None) or ())
+                        if not rows_iter:
+                            rows_iter = list((getattr(self, "rows_by_iid", None) or {}).values())
+                        for r in rows_iter:
+                            r_dom = str(r.get("domain") or "").strip().lower()
+                            r_sid = str(r.get("strategy_id") or "").strip()
+                            if (
+                                str(r.get("layer") or "").lower() == "dpi"
+                                and r_sid in valid_ids
+                                and (r_dom in cluster_doms or any(r_dom.endswith("." + cd) for cd in cluster_doms))
+                            ):
+                                chosen = r_sid
+                                break
+                if not chosen:
+                    snap = getattr(self, "last_snapshot", None) or {}
+                    prof = snap.get("network_profile") if isinstance(snap.get("network_profile"), dict) else {}
+                    best_tls = str(snap.get("best_tls_strategy") or prof.get("best_tls_strategy") or "").strip()
+                    if best_tls and best_tls in valid_ids:
+                        chosen = best_tls
+                self.override_strategy_var.set(chosen or valid_ids[0])
 
     def _refresh_strategy_choices(self, protocol: str = "") -> None:
         layer = (self.override_layer_var.get() or "dpi").lower()
@@ -5870,7 +5906,12 @@ class NetdoctorGuiApp(tk.Tk):
             r0 = (res.get("results") or [{}])[0]
             ok = bool(r0.get("ok"))
             ms = r0.get("latency_ms")
-            msg = f"Тест {dom}: {'✔ ДОСТУПЕН' + (f' ({ms:.0f}ms)' if ms is not None else '') if ok else '✖ НЕДОСТУПЕН (' + str(r0.get('stage') or 'err') + ')'}"
+            probe_host = str(r0.get("probe_host") or "").strip().lower()
+            via_note = f" [через {probe_host}]" if (probe_host and probe_host != dom.strip().lower()) else ""
+            msg = (
+                f"Тест {dom}{via_note}: "
+                f"{'✔ ДОСТУПЕН' + (f' ({ms:.0f}ms)' if ms is not None else '') if ok else '✖ НЕДОСТУПЕН (' + str(r0.get('stage') or 'err') + ')'}"
+            )
             self.log_console(msg)
             self.set_status(msg, OK_TEXT if ok else ERR_TEXT)
             self.refresh_async()

@@ -890,6 +890,52 @@ async def probe_tls(
     return TlsProbeResult(real_sni=real_res, neutral_sni=neutral_res, ttfb_ms=ttfb)
 
 
+_HEADLESS_CDN_PROBE_URLS: dict[str, str] = {
+    "ytimg.com": "https://i.ytimg.com/",
+    "googlevideo.com": "https://www.youtube.com/",
+    "ggpht.com": "https://www.youtube.com/",
+    "ttvnw.net": "https://www.twitch.tv/",
+    "jtvnw.net": "https://www.twitch.tv/",
+    "sndcdn.com": "https://soundcloud.com/",
+    "vimeocdn.com": "https://vimeo.com/",
+    "cdninstagram.com": "https://www.instagram.com/",
+    "fbcdn.net": "https://www.facebook.com/",
+    "twimg.com": "https://x.com/",
+    "discordcdn.com": "https://discord.com/",
+    "discordapp.net": "https://media.discordapp.net/attachments/0/0/test.png",
+    "discordapp.com": "https://cdn.discordapp.com/embed/avatars/0.png",
+}
+
+
+def resolve_connectivity_probe_url(domain: str) -> tuple[str, str]:
+    """Return `(probe_url, probe_host)` avoiding bare headless CDN roots without matching root TLS certs."""
+    clean = (domain or "").strip().lower().rstrip(".")
+    if not clean:
+        return "https:///", ""
+    mapped = _HEADLESS_CDN_PROBE_URLS.get(clean)
+    if mapped:
+        host = (urllib.parse.urlsplit(mapped).hostname or clean).lower()
+        return mapped, host
+    try:
+        from netdoctor.core.services import get_default_probe_host, load_service_catalog
+
+        default_host = get_default_probe_host(clean)
+        if default_host:
+            return f"https://{default_host}/", default_host.lower()
+        for cl in load_service_catalog().get("clusters") or ():
+            if cl.get("offload_policy") != "atomic_cluster":
+                continue
+            primary = cl.get("domains") or ()
+            companions = cl.get("companion_domains") or ()
+            if clean in companions and clean not in primary and primary:
+                p_host = str(primary[0]).strip().lower()
+                if p_host:
+                    return f"https://{p_host}/", p_host
+    except Exception:  # noqa: BLE001
+        pass
+    return f"https://{clean}/", clean
+
+
 _ISP_BLOCK_MARKERS: tuple[str, ...] = ("warning.rt.ru", "eais", "zapret-info", "доступ ограничен")
 _GEO_BLOCK_BODY_MARKERS: tuple[str, ...] = (
     "unsupported_country",
@@ -1544,6 +1590,52 @@ def infer_service_group(domain: str) -> str:
     return "other"
 
 
+_HEADLESS_CDN_PROBE_URLS: dict[str, str] = {
+    "ytimg.com": "https://i.ytimg.com/",
+    "googlevideo.com": "https://www.youtube.com/",
+    "ggpht.com": "https://www.youtube.com/",
+    "ttvnw.net": "https://www.twitch.tv/",
+    "jtvnw.net": "https://www.twitch.tv/",
+    "sndcdn.com": "https://soundcloud.com/",
+    "vimeocdn.com": "https://vimeo.com/",
+    "cdninstagram.com": "https://www.instagram.com/",
+    "fbcdn.net": "https://www.facebook.com/",
+    "twimg.com": "https://x.com/",
+    "discordcdn.com": "https://discord.com/",
+    "discordapp.net": "https://media.discordapp.net/attachments/0/0/test.png",
+    "discordapp.com": "https://cdn.discordapp.com/embed/avatars/0.png",
+}
+
+
+def resolve_connectivity_probe_url(domain: str) -> tuple[str, str]:
+    """Return `(probe_url, probe_host)` avoiding bare headless CDN roots without matching root TLS certs."""
+    clean = (domain or "").strip().lower().rstrip(".")
+    if not clean:
+        return "https:///", ""
+    mapped = _HEADLESS_CDN_PROBE_URLS.get(clean)
+    if mapped:
+        host = (urllib.parse.urlsplit(mapped).hostname or clean).lower()
+        return mapped, host
+    try:
+        from netdoctor.core.services import get_default_probe_host, load_service_catalog
+
+        default_host = get_default_probe_host(clean)
+        if default_host:
+            return f"https://{default_host}/", default_host.lower()
+        for cl in load_service_catalog().get("clusters") or ():
+            if cl.get("offload_policy") != "atomic_cluster":
+                continue
+            primary = cl.get("domains") or ()
+            companions = cl.get("companion_domains") or ()
+            if clean in companions and clean not in primary and primary:
+                p_host = str(primary[0]).strip().lower()
+                if p_host:
+                    return f"https://{p_host}/", p_host
+    except Exception:  # noqa: BLE001
+        pass
+    return f"https://{clean}/", clean
+
+
 _ISP_BLOCK_MARKERS: tuple[str, ...] = ("warning.rt.ru", "eais", "zapret-info", "доступ ограничен")
 
 
@@ -2037,7 +2129,7 @@ async def probe_dpi_sni_reachability(
     *,
     ip: str | None = None,
     path: str = "/",
-    timeout: float = 5.0,
+    timeout: float = 2.5,
     local_port: int | None = None,
     iface_idx: int | None = None,
     open_conn_fn: Any | None = None,
@@ -2137,7 +2229,7 @@ async def probe_dpi_two_phase(
     recent_hosts: Sequence[str] = (),
     min_bytes: int = 131072,
     min_kbps: float = 64.0,
-    timeout: float = 6.0,
+    timeout: float = 2.5,
     open_conn_fn: Any | None = None,
 ) -> dict[str, Any]:
     """Run Phase A (SNI/TLS reachability on stream shard) then Phase B (>=128KB HTTP 200..399 on payload host)."""
@@ -2146,7 +2238,7 @@ async def probe_dpi_two_phase(
     if stream_host and stream_host != payload_host:
         sni_res = await probe_dpi_sni_reachability(
             stream_host,
-            timeout=min(timeout, 5.0),
+            timeout=min(timeout, 2.5),
             open_conn_fn=open_conn_fn,
         )
         if not sni_res.get("ok"):
