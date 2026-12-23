@@ -325,15 +325,16 @@ def test_builtin_36_dns_catalog_custom_dns_game_filter_and_presets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counts = Counter(s["category"] for s in BUILTIN_DNS_CATALOG)
-    assert len(BUILTIN_DNS_CATALOG) == 35
-    assert counts["popular"] == 3
-    assert counts["security"] == 12
+    assert len(BUILTIN_DNS_CATALOG) == 31
+    assert counts["popular"] == 2
+    assert counts["security"] == 10
     assert counts["uncommon"] == 16
-    assert counts["ai_bypass"] == 4
+    assert counts["ai_bypass"] == 3
     assert any(s["name"] == "Comss DNS" and s["ip"] == "91.107.124.176" for s in BUILTIN_DNS_CATALOG)
     assert any(s["name"] == "LibreDNS" and s["ip"] == "116.202.176.26" for s in BUILTIN_DNS_CATALOG)
     assert not any(s["id"] == "bezmezhau" or s["ip"] == "143.20.64.55" for s in BUILTIN_DNS_CATALOG)
-    assert any(s["name"] == "Malw.link" and s["ip"] == "179.254.166.171" for s in BUILTIN_DNS_CATALOG)
+    assert any(s["name"] == "Malw.link" and s["ip"] == "164.5.224.81" for s in BUILTIN_DNS_CATALOG)
+    assert any(s["name"] == "Xbox DNS" and s["ip"] == "111.88.96.54" for s in BUILTIN_DNS_CATALOG)
 
     db_path = tmp_path / "dns_test.db"
     _seed_db(db_path)
@@ -474,11 +475,12 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     dns_orch = DnsLayerOrchestrator()
     st = Storage(db_path)
     try:
+        st.set_setting("stack_mode", "dpi_only")
         async def fake_probe(domain: str, srv: dict[str, Any]) -> dict[str, Any]:
             winners = {
-                "chatgpt.com": ("malw_link", 18.0),
+                "chatgpt.com": ("comss_dns", 18.0),
                 "claude.ai": ("malw_link_2", 21.0),
-                "grok.com": ("geohide_eu", 19.5),
+                "grok.com": ("xbox_dns", 19.5),
             }
             win_id, rtt = winners[domain]
             if srv["id"] == win_id:
@@ -519,7 +521,7 @@ def test_per_domain_dns_rolling_and_singbox_rules(
         assert by_dom["claude.ai"].strategy_id.startswith("smartdns:")
         assert by_dom["grok.com"].strategy_id.startswith("smartdns:")
         winner_sd = st.get_setting("active_smartdns_id")
-        assert winner_sd in ("malw_link", "malw_link_2", "geohide_eu")
+        assert winner_sd in ("comss_dns", "malw_link_2", "xbox_dns")
     finally:
         st.close()
 
@@ -537,12 +539,12 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     server_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
     # Global default kept intact (Quad9) and per-provider SmartDNS domains route via dns-smartdns-<id>
     assert server_by_tag["dns-doh"]["server"] == "9.9.9.9"
-    for pid in ("malw_link", "malw_link_2", "geohide_eu"):
+    for pid in ("comss_dns", "malw_link_2", "xbox_dns"):
         assert f"dns-smartdns-{pid}" in server_by_tag
     assert "dns-bezmezhau" not in server_by_tag
 
     rules_dir = tmp_path / "configs" / "rules"
-    for pid, dom in (("malw_link", "chatgpt.com"), ("malw_link_2", "claude.ai"), ("geohide_eu", "grok.com")):
+    for pid, dom in (("comss_dns", "chatgpt.com"), ("malw_link_2", "claude.ai"), ("xbox_dns", "grok.com")):
         assert any(r.get("rule_set") == [f"rs-smartdns-{pid}"] and r.get("server") == f"dns-smartdns-{pid}" for r in sb_cfg["dns"]["rules"])
         rs_doc = json.loads((rules_dir / f"rs-smartdns-{pid}.json").read_text(encoding="utf-8"))
         assert any(dom in (r.get("domain_suffix") or []) for r in rs_doc["rules"])
@@ -2199,12 +2201,18 @@ def test_find_best_bypass_for_domain_cascade_dpi_dns_vpn(
     def fake_dns_roll(dom: str, net_k: str) -> Decision:
         return Decision(network_key=net_k, domain=dom, protocol=Protocol.TLS, layer="dns", strategy_id="dns:comss_dns", ttfb_ms=30.0)
 
+    # Scenario 2: in dpi_only, direct + all DPI fail, SmartDNS succeeds -> picks dns
+    st_s2 = Storage(db_path)
+    try:
+        st_s2.set_setting("stack_mode", "dpi_only")
+    finally:
+        st_s2.close()
     res2 = backend.find_best_bypass_for_domain("site2.example", probe_fn=probe_2, dns_roll_fn=fake_dns_roll)
     assert res2["ok"] is True
     assert res2["winner"]["layer"] == "dns"
     assert res2["winner"]["strategy_id"] == "dns:comss_dns"
 
-    # Scenario 3: direct + DPI + DNS fail, VPN succeeds -> picks vpn
+    # Scenario 3: in hybrid (vpn_first), direct + DPI fail (SmartDNS disabled), VPN succeeds -> picks vpn
     def probe_3(dom: str, *, proxy_url: str | None = None, timeout: float = 3.0) -> dict[str, Any]:
         st_chk = Storage(db_path)
         try:
@@ -2215,6 +2223,11 @@ def test_find_best_bypass_for_domain_cascade_dpi_dns_vpn(
             st_chk.close()
         return {"ok": False, "error": "blocked"}
 
+    st_s3 = Storage(db_path)
+    try:
+        st_s3.set_setting("stack_mode", "hybrid")
+    finally:
+        st_s3.close()
     res3 = backend.find_best_bypass_for_domain("site3.example", probe_fn=probe_3, dns_roll_fn=fake_dns_roll)
     assert res3["ok"] is True
     assert res3["winner"]["layer"] == "vpn"
@@ -2467,8 +2480,8 @@ def test_dns_infra_domains_ignored_by_noise_filter_and_purged_on_apply(tmp_path:
     from netdoctor.orchestrators import _is_telemetry_noise_domain, is_dns_infra_domain
 
     for dns_dom in (
-        "dns.bezmezhau.com",
-        "dns.dns-ai.ru",
+        "xbox-dns.ru",
+        "dns.comss.one",
         "doh.libredns.gr",
         "dnsforge.de",
         "dns9.quad9.net",

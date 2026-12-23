@@ -1884,10 +1884,10 @@ def test_auto_tune_all_sync_cleans_broken_state_and_picks_fast_dns(
     )
     fake_roll = {
         "selected": {
-            "id": "yandex",
-            "name": "Яндекс DNS",
-            "ip": "77.88.8.8",
-            "category": "popular",
+            "id": "dnssb",
+            "name": "Dns.SB",
+            "ip": "185.222.222.222",
+            "category": "uncommon",
             "ping_ms": 22.0,
             "alive": True,
             "doh_ok": True,
@@ -1897,8 +1897,8 @@ def test_auto_tune_all_sync_cleans_broken_state_and_picks_fast_dns(
         "results": [],
         "all_results": [
             {
-                "dns_id": "yandex",
-                "server": {"id": "yandex", "name": "Яндекс DNS", "ip": "77.88.8.8", "category": "popular"},
+                "dns_id": "dnssb",
+                "server": {"id": "dnssb", "name": "Dns.SB", "ip": "185.222.222.222", "category": "uncommon"},
                 "ok": True,
                 "doh_ok": True,
                 "rtt_ms": 22.0,
@@ -1916,14 +1916,14 @@ def test_auto_tune_all_sync_cleans_broken_state_and_picks_fast_dns(
     assert res["reset"]["stale_removed"] >= 1
     assert res["reset"]["failing_removed"] >= 1
     assert res["reset"]["vpn_reset"] == 1
-    assert res["base_dns"]["id"] == "yandex"
+    assert res["base_dns"]["id"] == "dnssb"
     assert res["vpn_alive"] == 1
     assert res["vpn_best"] == "NL-Test"
 
     st_after = Storage(db_path)
     try:
-        assert st_after.get_setting("active_dns_id") == "yandex"
-        assert st_after.get_setting(f"base_dns_id:{nk}") == "yandex"
+        assert st_after.get_setting("active_dns_id") == "dnssb"
+        assert st_after.get_setting(f"base_dns_id:{nk}") == "dnssb"
         decs = {(d.domain, d.protocol): d for d in st_after.get_decisions(nk, active_only=False)}
         assert ("discord.com", Protocol.TLS) not in decs
         assert ("discord.gg", Protocol.TLS) not in decs

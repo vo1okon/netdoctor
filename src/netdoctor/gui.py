@@ -2740,6 +2740,8 @@ class NetdoctorGuiApp(tk.Tk):
             None,
         )
         tg_warn_issue = next((iss for iss in preflight_issues if iss.get("id") == "tg_port_changed"), None)
+        vpn_degraded = bool(snap.get("vpn_degraded"))
+        vpn_degraded_reason = str(snap.get("vpn_degraded_reason") or "").strip()
         banner_issue = err_issue or tg_warn_issue
         if dns_alert:
             self._home_alert_lbl.configure(text=f"⚠ {dns_alert}")
@@ -2749,6 +2751,14 @@ class NetdoctorGuiApp(tk.Tk):
                 self._home_alert_frame.pack(fill="x", padx=16, pady=(0, 5), before=self._home_section1_lbl)
         elif banner_issue:
             self._home_alert_lbl.configure(text=f"⚠ {banner_issue.get('detail') or banner_issue.get('title') or ''}")
+            if hasattr(self, "_home_alert_dns_btn") and self._home_alert_dns_btn.winfo_manager():
+                self._home_alert_dns_btn.pack_forget()
+            if not self._home_alert_frame.winfo_manager():
+                self._home_alert_frame.pack(fill="x", padx=16, pady=(0, 5), before=self._home_section1_lbl)
+        elif vpn_degraded:
+            self._home_alert_lbl.configure(
+                text=f"⚠ {vpn_degraded_reason or 'VPN-серверы не отвечают — включён безопасный режим без VPN'}"
+            )
             if hasattr(self, "_home_alert_dns_btn") and self._home_alert_dns_btn.winfo_manager():
                 self._home_alert_dns_btn.pack_forget()
             if not self._home_alert_frame.winfo_manager():
@@ -3219,22 +3229,37 @@ class NetdoctorGuiApp(tk.Tk):
 
         vpn = orch.get("vpn") or {}
         vpn_running = bool(vpn.get("running"))
+        vpn_phase = str(self.last_snapshot.get("vpn_refresh_phase") or "")
+        vpn_phase_txt = str(self.last_snapshot.get("vpn_refresh_status_text") or "").strip()
         alive_txt = (
             f"{vpn.get('alive_count')}/{vpn.get('total_count', 0)} живых"
             if vpn.get("alive_count") is not None
             else f"Узлов: {vpn.get('total_count', 0)}"
         )
         ping_txt = f" ({vpn['best_ping_ms']} мс)" if vpn.get("best_ping_ms") is not None else ""
+        vpn_val_prefix = (
+            "ПРОВЕРКА..."
+            if vpn_phase == "checking"
+            else (
+                "БЕЗ VPN"
+                if vpn_phase == "all_unavailable"
+                else ("АКТИВЕН" if vpn_running else "ГОТОВ")
+            )
+        )
         self.card_vpn_val.configure(
-            text=f"{'АКТИВЕН' if vpn_running else 'ГОТОВ'} • {alive_txt}{ping_txt}",
-            fg=OK_TEXT if vpn_running else (WARN_TEXT if vpn.get("total_count", 0) else MUTED),
+            text=f"{vpn_val_prefix} • {alive_txt}{ping_txt}",
+            fg=(
+                WARN_TEXT
+                if vpn_phase in ("checking", "all_unavailable")
+                else (OK_TEXT if vpn_running else (WARN_TEXT if vpn.get("total_count", 0) else MUTED))
+            ),
         )
         tg_ok = "✔" if (vpn.get("tg_proxy_running") or vpn.get("tg_proxy_alive")) else "выкл"
         best_n = str(vpn.get("best_node") or "").strip()
         sel_mode = str(vpn.get("selection_mode") or self._vpn_policy.get("mode") or "auto")
         mode_short = "Приор." if sel_mode == "priority" else "Авто"
         best_short = (best_n[:18] + "…") if len(best_n) > 20 else best_n
-        node_part = f" • {mode_short}: {best_short}" if best_short else ""
+        node_part = f" • {vpn_phase_txt}" if vpn_phase_txt else (f" • {mode_short}: {best_short}" if best_short else "")
         proc_part = f" • {len(self._vpn_processes)} прил." if self._vpn_processes else ""
         self.card_vpn_sub.configure(text=f"Через VPN: {vpn.get('vpn_domains_count', 0)} сайтов{proc_part} • TG-WS: {tg_ok}{node_part}")
 
@@ -4114,8 +4139,11 @@ class NetdoctorGuiApp(tk.Tk):
                 err_cnt = sum(1 for s in subs_meta if str(s.get("last_status") or "").strip().startswith("error:"))
                 sub_lbl = f" • Подписок: {len(subs_meta)}" + (f" (ошибок: {err_cnt})" if err_cnt else "")
         self._sync_vpn_subs_combo(subs_meta)
+        snap = self.last_snapshot if isinstance(self.last_snapshot, dict) else {}
+        phase_txt = str(snap.get("vpn_refresh_status_text") or "").strip()
+        phase_lbl = f" • {phase_txt}" if phase_txt else ""
         self._vpn_summary_lbl.configure(
-            text=f"Живых: {alive_cnt} / {real_cnt} • Gemini OK: {gemini_ok_cnt} • Режим: {mode_lbl}{active_lbl}{ai_lbl}{ph_lbl}{sub_lbl}"
+            text=f"Живых: {alive_cnt} / {real_cnt} • Gemini OK: {gemini_ok_cnt} • Режим: {mode_lbl}{active_lbl}{ai_lbl}{ph_lbl}{phase_lbl}{sub_lbl}"
         )
         self._sync_vpn_mode_combo()
         self._update_nav_badge(self.tab_vpn, str(len(nodes)))
@@ -5570,7 +5598,7 @@ class NetdoctorGuiApp(tk.Tk):
             new_map[pid] = p
             is_active = pid == self.active_preset_id
             is_user = not bool(p.get("builtin", True))
-            src = "Мой рабочий" if is_user else ("ZDY .bat" if p.get("source") == "builtin_zdy" else "Zapret2")
+            src = "Мой рабочий" if is_user else "Zapret2"
             if is_active:
                 status_txt = "🔒 АКТИВЕН"
                 tag = "active"
@@ -6359,46 +6387,6 @@ class NetdoctorGuiApp(tk.Tk):
                 include_group=True,
                 defer_if_active=False,
             ),
-            done,
-        )
-
-    def on_fix_app_group(self, exe_path: str, *, group_name: str = "") -> None:
-        self._mark_app_group_interacted(exe_path)
-        label_name = group_name or Path(str(exe_path).replace("\\", "/")).name or exe_path
-
-        def done(res: dict[str, Any]) -> None:
-            winner = res.get("winner") if isinstance(res.get("winner"), dict) else {}
-            mode = str(winner.get("layer") or res.get("route_mode") or winner.get("mode") or "")
-            mode_lbl = {
-                "direct": "Напрямую",
-                "auto": "Авто",
-                "direct_dpi": "DPI",
-                "dpi": "DPI",
-                "dns": "SmartDNS",
-                "tcp_vpn_udp_direct": "TCP→VPN / UDP→прямо",
-                "vpn": "VPN",
-            }.get(mode, mode or "Авто")
-            if res.get("ok"):
-                msg = f"{label_name}: {mode_lbl}"
-                self.set_status(msg, OK_TEXT)
-                self.log_console(f"Починка программы {label_name} -> {mode}")
-            else:
-                reason = str(res.get("reason") or "")
-                udp_chk = res.get("udp_check") if isinstance(res.get("udp_check"), dict) else {}
-                udp_reason = str(udp_chk.get("reason") or "")
-                detail = (
-                    "нет наблюдаемых доменов/сокетов"
-                    if reason == "no_observed_targets"
-                    else (udp_reason or reason or "не удалось пробить маршрут")
-                )
-                msg = f"{label_name}: {detail}"
-                self.set_status(msg, WARN_TEXT)
-                self.log_console(f"[WARN] Починка программы {label_name}: {detail}")
-            self._after_change()
-
-        self.run_bg(
-            f"Починка программы ({label_name})",
-            lambda: self.backend.find_best_bypass_for_app(exe_path, budget="interactive"),
             done,
         )
 

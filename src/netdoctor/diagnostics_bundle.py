@@ -401,6 +401,58 @@ def _extract_active_node_info(
     }
 
 
+DEFAULT_REPORT_SETTINGS: dict[str, str] = {
+    "expert_mode": "0",
+    "ui_theme": "dark",
+    "telegram_mode": "mtproto",
+    "stack_mode": "hybrid",
+    "tun_stack": "mixed",
+    "game_filter": "0",
+    "auto_start_protection": "0",
+    "auto_heal_enabled": "1",
+    "byedpi_fallback": "0",
+    "winws2_debug_log": "0",
+    "active_zapret_preset_id": "auto",
+    "active_dns_id": "quad9",
+    "dns_selection_mode": "auto",
+    "smartdns_enabled": "1",
+    "unlocker_guard": "1",
+    "vpn_selection_mode": "auto",
+    "vpn_sub_auto_update_enabled": "1",
+    "vpn_sub_auto_update_hours": "6",
+    "custom_bundles": "[]",
+}
+
+_EPHEMERAL_SETTING_PREFIXES = ("update_cache", "base_dns_id:", "network_profile:", "last_")
+
+
+def _build_non_default_settings_lines(
+    settings: dict[str, Any],
+    *,
+    extra_literals: Iterable[str] = (),
+) -> list[str]:
+    lines: list[str] = []
+    for key in sorted(settings.keys()):
+        k = str(key)
+        k_low = k.lower()
+        if any(k_low.startswith(pref) for pref in _EPHEMERAL_SETTING_PREFIXES):
+            continue
+        raw_val = "" if settings[key] is None else str(settings[key])
+        if k in DEFAULT_REPORT_SETTINGS:
+            if raw_val == DEFAULT_REPORT_SETTINGS[k]:
+                continue
+        elif not raw_val.strip():
+            continue
+        if _is_sensitive_setting_key(k):
+            safe_val = "***REDACTED***"
+        else:
+            safe_val = scrub_secrets(raw_val, extra_literals=extra_literals).replace("\n", " ").strip()
+            if len(safe_val) > 120:
+                safe_val = safe_val[:117] + "..."
+        lines.append(f"- `{k}` = `{safe_val}`")
+    return lines or ["- (all default)"]
+
+
 def _build_summary_md(
     *,
     user_comment: str,
@@ -415,6 +467,11 @@ def _build_summary_md(
     extra_literals: Iterable[str] = (),
 ) -> str:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    settings_map = db_snapshot.get("settings") if isinstance(db_snapshot.get("settings"), dict) else {}
+    if isinstance(engine_state, dict) and "expert_mode" in engine_state:
+        expert_on = bool(engine_state.get("expert_mode"))
+    else:
+        expert_on = str(settings_map.get("expert_mode", "0")).strip().lower() in ("1", "true", "yes", "on")
     lines = [
         "# Netdoctor Diagnostic Report",
         f"- **Generated:** {now_str}",
@@ -422,6 +479,7 @@ def _build_summary_md(
         f"- **OS:** {platform.platform()}",
         f"- **Admin:** {'yes' if _is_admin_safe() else 'no'}",
         f"- **Routing mode:** {routing_mode}",
+        f"- **Expert mode:** {'on' if expert_on else 'off'}",
         f"- **User comment:** {(user_comment or '—').strip()}",
     ]
     drift_raw = engine_state.get("clock_drift_sec") if isinstance(engine_state, dict) else None
@@ -433,6 +491,8 @@ def _build_summary_md(
             )
         else:
             lines.append(f"- **Clock drift:** OK ({drift_val:+.1f}s)")
+    lines.extend(["", "## Non-default settings"])
+    lines.extend(_build_non_default_settings_lines(settings_map, extra_literals=extra_literals))
     lines.extend([
         "",
         "## Processes",

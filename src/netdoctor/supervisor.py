@@ -181,8 +181,8 @@ def _safe_rel_path(member_name: str, *, strip_root: bool = True) -> PurePosixPat
     return PurePosixPath(*parts)
 
 
-def _write_bytes_atomic(target: Path, data: bytes) -> Path:
-    """Atomically write bytes to target using a temporary file in the same directory."""
+def _write_bytes_atomic(target: Path, data: bytes, *, attempts: int = 8, base_delay: float = 0.15) -> Path:
+    """Atomically write bytes to target using a temporary file in the same directory with Windows lock retry."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
@@ -191,7 +191,16 @@ def _write_bytes_atomic(target: Path, data: bytes) -> Path:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, target)
+        max_tries = max(1, int(attempts))
+        for attempt in range(1, max_tries + 1):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except OSError as exc:
+                is_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                if not is_lock or attempt >= max_tries:
+                    raise
+                time.sleep(min(0.6, base_delay * attempt))
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -1481,12 +1490,53 @@ def stop_persisted_supervisor(
         return stopped
 
 
+MANAGED_SERVICE_NAMES: tuple[str, ...] = (
+    "sing-box",
+    "xray",
+    "winws2-tcp",
+    "winws2-udp",
+    "winws2",
+    "tg-ws-proxy",
+    "byedpi",
+)
+
 SERVICE_PORTS: dict[str, tuple[int, ...]] = {
     "sing-box": (2080, 2081, 19090),
     "tg-ws-proxy": (10808,),
     "byedpi": (10809,),
     "xray": (18100,),
 }
+
+
+def wait_file_handles_released(
+    paths: Sequence[Path],
+    *,
+    timeout: float = 4.0,
+    poll_interval: float = 0.15,
+) -> bool:
+    """Poll until existing files can be opened read-write without Windows sharing violations."""
+    if os.name != "nt":
+        return True
+    targets = [Path(p) for p in paths if Path(p).is_file()]
+    if not targets:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        locked: list[Path] = []
+        for p in targets:
+            if not p.is_file():
+                continue
+            try:
+                fd = os.open(str(p), os.O_RDWR)
+                os.close(fd)
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32):
+                    locked.append(p)
+        if not locked:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(max(0.05, float(poll_interval)))
 
 
 def is_local_port_busy(port: int, host: str = "127.0.0.1") -> bool:

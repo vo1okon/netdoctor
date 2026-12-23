@@ -13,8 +13,10 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import tomllib
 import zipfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, distribution as importlib_distribution, version as importlib_version
 from pathlib import Path, PurePosixPath
@@ -25,7 +27,17 @@ import httpx
 from netdoctor import __version__
 from netdoctor.paths import resolve_workspace_root
 from netdoctor.storage import Storage
-from netdoctor.supervisor import _download_bytes, _safe_extract_file, _safe_rel_path
+from netdoctor.supervisor import (
+    MANAGED_SERVICE_NAMES,
+    SERVICE_PORTS,
+    _download_bytes,
+    _safe_extract_file,
+    _safe_rel_path,
+    cleanup_orphaned_service_processes,
+    stop_persisted_supervisor,
+    wait_file_handles_released,
+    wait_ports_released,
+)
 
 GITHUB_REPO = "vo1okon/netdoctor"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
@@ -795,17 +807,81 @@ def _sync_bins_subprocess(root: Path, bin_dir: Path | None, lists_dir: Path | No
     return True, ""
 
 
+_UPDATE_LOCKED_BIN_NAMES: tuple[str, ...] = (
+    "sing-box.exe",
+    "xray.exe",
+    "winws2.exe",
+    "tg-ws-proxy.exe",
+    "ciadpi.exe",
+)
+
+
+def _copy_file_with_retry(src: Path, dst: Path, *, attempts: int = 8, base_delay: float = 0.15) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    max_tries = max(1, int(attempts))
+    for attempt in range(1, max_tries + 1):
+        try:
+            shutil.copy2(src, dst)
+            return
+        except OSError as exc:
+            is_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_lock or attempt >= max_tries:
+                raise
+            time.sleep(min(0.6, base_delay * attempt))
+
+
+def _stop_services_before_update(
+    bin_dir: Path | None,
+    logs_dir: Path | None = None,
+    *,
+    pre_stop_fn: Callable[[], Any] | None = None,
+    handle_timeout: float = 4.0,
+) -> None:
+    """Stop all managed child processes and wait for ports/file handles to release before updating."""
+    if pre_stop_fn is not None:
+        try:
+            pre_stop_fn()
+        except Exception:  # noqa: BLE001
+            pass
+    if logs_dir is not None or bin_dir is not None:
+        try:
+            stop_persisted_supervisor(
+                logs_dir=Path(logs_dir) if logs_dir is not None else Path("logs"),
+                bin_dir=Path(bin_dir).resolve() if bin_dir is not None else None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    if bin_dir is not None:
+        resolved_bin = Path(bin_dir).resolve()
+        try:
+            cleanup_orphaned_service_processes(resolved_bin, names=MANAGED_SERVICE_NAMES)
+        except Exception:  # noqa: BLE001
+            pass
+        all_ports = [p for plist in SERVICE_PORTS.values() for p in plist]
+        try:
+            wait_ports_released(all_ports, timeout=min(3.0, handle_timeout))
+        except Exception:  # noqa: BLE001
+            pass
+        exe_paths = [resolved_bin / name for name in _UPDATE_LOCKED_BIN_NAMES]
+        try:
+            wait_file_handles_released(exe_paths, timeout=handle_timeout)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def apply_app_update(
     *,
     repo_root: Path | None = None,
     bin_dir: Path | None = None,
     lists_dir: Path | None = None,
+    logs_dir: Path | None = None,
     storage: Storage | None = None,
     download_url: str | None = None,
     expected_sha256: str | None = None,
     target_version: str | None = None,
     timeout: float = 120.0,
     client: httpx.AsyncClient | None = None,
+    pre_stop_fn: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Update netdoctor via `git pull` (git mode) or safe ZIP overlay (portable mode) and sync bins."""
     root = resolve_repo_root(repo_root)
@@ -835,6 +911,8 @@ async def apply_app_update(
                     "mode": "git",
                     "error": "В репозитории есть незакоммиченные изменения. Сохраните или отмените их перед автообновлением.",
                 }
+
+            _stop_services_before_update(bin_dir, logs_dir, pre_stop_fn=pre_stop_fn)
 
             head_full = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root, timeout=15.0)
             old_sha = head_full.stdout.strip() if head_full.returncode == 0 else ""
@@ -929,8 +1007,7 @@ async def apply_app_update(
                 if bak_file is None:
                     target.unlink(missing_ok=True)
                 elif bak_file.is_file():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(bak_file, target)
+                    _copy_file_with_retry(bak_file, target)
             except OSError:
                 pass
 
@@ -966,6 +1043,7 @@ async def apply_app_update(
                 if rel is None or not _is_allowed_portable_relpath(rel):
                     continue
                 staged.append((rel, zf.read(info.filename)))
+        _stop_services_before_update(bin_dir, logs_dir, pre_stop_fn=pre_stop_fn)
         updated_files = 0
         for rel, data in staged:
             target = (root_resolved / rel.as_posix()).resolve()

@@ -1095,11 +1095,11 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(tmp_path: P
     from netdoctor.config_gen import generate_singbox_config
     from netdoctor.models import VpnNode
 
-    yandex_dns = {
-        "id": "yandex",
-        "name": "Yandex DNS",
-        "ip": "77.88.8.8",
-        "doh_url": "https://common.dot.dns.yandex.net/dns-query",
+    ru_dns = {
+        "id": "ru_custom",
+        "name": "RU Custom DNS",
+        "ip": "195.208.4.1",
+        "doh_url": "https://dns.example.ru/dns-query",
         "category": "popular",
     }
     node = VpnNode(
@@ -1113,9 +1113,9 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(tmp_path: P
     sb_cfg = generate_singbox_config(
         decisions=decs,
         vpn_nodes=[node],
-        doh_server="77.88.8.8",
-        dns_catalog={"yandex": yandex_dns},
-        base_dns=yandex_dns,
+        doh_server="195.208.4.1",
+        dns_catalog={"ru_custom": ru_dns},
+        base_dns=ru_dns,
         ruleset_dir=tmp_path / "rules",
         enable_tun=False,
     )

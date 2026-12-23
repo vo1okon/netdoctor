@@ -813,10 +813,11 @@ def test_regression_smartdns_live_comss_ips_and_ai_403_proxy(monkeypatch: pytest
     catalog = {s["id"]: s for s in orch_mod.BUILTIN_DNS_CATALOG}
     assert "comss_east" not in catalog
     assert "zapret_dns" not in catalog
-    assert "xbox_dns" not in catalog
+    assert "geohide_eu" not in catalog
+    assert "malw_link" not in catalog
     assert catalog["comss_dns"]["ip"] == "91.107.124.176"
-    assert catalog["malw_link"]["ip"] == "179.254.166.171"
     assert catalog["malw_link_2"]["ip"] == "164.5.224.81"
+    assert catalog["xbox_dns"]["ip"] == "111.88.96.54"
 
     sb_cfg = generate_singbox_config(
         decisions=[],
@@ -825,7 +826,7 @@ def test_regression_smartdns_live_comss_ips_and_ai_403_proxy(monkeypatch: pytest
         smartdns_domains=["chatgpt.com", "claude.ai"],
     )
     smart_srv = next(s for s in sb_cfg["dns"]["servers"] if s["tag"] == "dns-smartdns")
-    assert smart_srv["server"] in ("91.107.124.176", "179.254.166.171", "164.5.224.81")
+    assert smart_srv["server"] in ("91.107.124.176", "164.5.224.81", "111.88.96.54")
 
     # Direct Cloudflare IP (8.6.112.0) or 403 block MUST fail Proxy Validation
     monkeypatch.setattr(orch_mod, "probe_dns", lambda *a, **kw: asyncio.sleep(0, result=DnsProbeResult(doh="ok", doh_ips=["8.6.112.0"])))
@@ -859,7 +860,7 @@ def test_regression_smartdns_live_comss_ips_and_ai_403_proxy(monkeypatch: pytest
     good_res = asyncio.run(
         orch.probe_dns_server_for_domain(
             "chatgpt.com",
-            catalog["malw_link"],
+            catalog["malw_link_2"],
             baseline_ips={"172.64.155.209"},
             timeout=1.5,
         )

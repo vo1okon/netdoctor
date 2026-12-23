@@ -933,14 +933,11 @@ def compile_zapret_preset(
 
 def discover_builtin_zapret_presets(
     presets_dir: str | Path = DEFAULT_ZAPRET2_PRESETS_DIR,
-    zdy_dir: str | Path = DEFAULT_ZDY_PRESETS_DIR,
+    zdy_dir: str | Path = DEFAULT_ZDY_PRESETS_DIR,  # noqa: ARG001 - kept for signature compatibility
 ) -> list[dict[str, Any]]:
-    """Return built-in Zapret2 presets from presets/zapret2/*.txt and presets/zapret-discord-youtube/*.bat."""
+    """Return built-in Zapret2 presets from presets/zapret2/*.txt."""
     z2_path = Path(presets_dir)
-    zdy_path = Path(zdy_dir)
-
     z2_files: list[Path] = sorted(z2_path.glob("*.txt")) if z2_path.is_dir() else []
-    zdy_files: list[Path] = sorted(zdy_path.glob("general*.bat")) if zdy_path.is_dir() else []
 
     def _stat_sig(paths: list[Path]) -> tuple[tuple[str, int, int], ...]:
         sig: list[tuple[str, int, int]] = []
@@ -952,7 +949,7 @@ def discover_builtin_zapret_presets(
                 continue
         return tuple(sig)
 
-    cache_key = (str(z2_path.resolve()), str(zdy_path.resolve()), _stat_sig(z2_files), _stat_sig(zdy_files))
+    cache_key = (str(z2_path.resolve()), _stat_sig(z2_files))
     cached = _BUILTIN_PRESETS_CACHE.get(cache_key)
     if cached is not None:
         return [dict(item) for item in cached]
@@ -987,35 +984,6 @@ def discover_builtin_zapret_presets(
                 "is_working": prio < 15,
                 "featured": prio < 15,
                 "priority": prio,
-                "success_rate": None,
-                "last_tested_at": "",
-            }
-        )
-
-    for bpath in zdy_files:
-        if not bpath.is_file():
-            continue
-        try:
-            raw_bat = bpath.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        pid = slugify_preset_id(bpath.stem, prefix="zdy")
-        if pid in seen_ids:
-            continue
-        seen_ids.add(pid)
-        converted = parse_bat_to_winws2_text(raw_bat, preset_name=bpath.stem)
-        items.append(
-            {
-                "id": pid,
-                "name": f"[ZDY] {bpath.stem}",
-                "description": f"Конвертирован из {bpath.name}",
-                "content": converted,
-                "source": "builtin_zdy",
-                "file_path": str(bpath),
-                "builtin": True,
-                "is_working": False,
-                "featured": False,
-                "priority": 200,
                 "success_rate": None,
                 "last_tested_at": "",
             }

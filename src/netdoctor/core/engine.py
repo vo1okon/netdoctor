@@ -1410,9 +1410,41 @@ class NetdoctorEngine:
             "pending_core_reload": bool(self._pending_singbox_reload),
             "vpn_degraded": bool(self._vpn_degraded_no_alive),
             "vpn_degraded_reason": (
-                "Все VPN-ноды недоступны (0 живых) — системный DNS и трафик временно идут напрямую"
+                "VPN-серверы не отвечают — включён безопасный режим без VPN"
                 if self._vpn_degraded_no_alive
                 else ""
+            ),
+            "vpn_refresh_phase": (
+                "checking"
+                if bool(self._sub_refresh_in_progress)
+                else (
+                    "all_unavailable"
+                    if bool(self._vpn_degraded_no_alive)
+                    else (
+                        "active"
+                        if (
+                            str((orchestrators.get("vpn") or {}).get("best_node") or "").strip()
+                            and int((orchestrators.get("vpn") or {}).get("alive_count") or 0) > 0
+                        )
+                        else "idle"
+                    )
+                )
+            ),
+            "vpn_refresh_status_text": (
+                "Проверка серверов..."
+                if bool(self._sub_refresh_in_progress)
+                else (
+                    "Все ноды недоступны"
+                    if bool(self._vpn_degraded_no_alive)
+                    else (
+                        f"Активная нода: {str((orchestrators.get('vpn') or {}).get('best_node') or '').strip()}"
+                        if (
+                            str((orchestrators.get("vpn") or {}).get("best_node") or "").strip()
+                            and int((orchestrators.get("vpn") or {}).get("alive_count") or 0) > 0
+                        )
+                        else ""
+                    )
+                )
             ),
             "clock_drift_sec": self._clock_drift_sec,
             "preflight": self.run_preflight_checks(stack_mode=stack_mode),
@@ -2746,17 +2778,21 @@ class NetdoctorEngine:
         any_probed_ok = (not probed_enabled) or any(
             s.get("alive") is True and s.get("proxy_valid") is not False for s in probed_enabled
         )
+        stack_mode = str(storage.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
+        in_vpn_first = stack_mode not in ("dpi_only", "no_vpn") and storage.has_usable_vpn()
         available = (
-            enabled
+            (not in_vpn_first)
+            and enabled
             and bool(enabled_providers)
             and (self._smartdns_healthy is not False)
             and any_probed_ok
             and ((self._smartdns_healthy is True) or has_verified_provider_decs)
         )
-        domains_count = sum(len(v) for v in provider_domains.values()) if enabled else 0
-        providers_count = (len(provider_domains) if provider_domains else len(enabled_providers)) if enabled else 0
+        domains_count = sum(len(v) for v in provider_domains.values()) if (enabled and not in_vpn_first) else 0
+        providers_count = (len(provider_domains) if provider_domains else len(enabled_providers)) if (enabled and not in_vpn_first) else 0
         return {
             "enabled": enabled,
+            "active_in_mode": not in_vpn_first,
             "disabled_ids": disabled_ids,
             "enabled_providers": enabled_providers,
             "enabled_ids": enabled_ids,
@@ -9542,20 +9578,18 @@ class NetdoctorEngine:
         target_version: str | None = None,
     ) -> dict[str, Any]:
         """Stop running bypass services, apply the app update, and sync pinned binaries."""
-        try:
-            self.stop_services()
-        except Exception:  # noqa: BLE001
-            pass
         storage = Storage(self.db_path)
         try:
             return _run_coro_sync(
                 apply_app_update(
                     bin_dir=self.bin_dir,
                     lists_dir=self.lists_dir,
+                    logs_dir=self.logs_dir,
                     storage=storage,
                     download_url=download_url,
                     expected_sha256=expected_sha256,
                     target_version=target_version,
+                    pre_stop_fn=self.stop_services,
                 )
             )
         finally:

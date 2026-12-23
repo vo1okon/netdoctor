@@ -1059,17 +1059,6 @@ def render_bundles_subview(
 
         btn_col = tk.Frame(row, bg=CARD)
         btn_col.pack(side="right", padx=(10, 0))
-        fix_btn = app.make_button(
-            btn_col,
-            "Починить программу",
-            lambda exe=root_exe, gn=name: app.on_fix_app_group(exe, group_name=gn),
-            "cyan_ghost",
-            font=FONT_MICRO,
-            padx=8,
-            pady=3,
-            tooltip="Подобрать обход для группы приложений (direct → DNS → DPI → VPN).",
-        )
-        fix_btn.pack(side="left", padx=(0, 6))
 
         mode_btns: dict[str, Any] = {}
         for m_key, m_lbl, m_tip in APP_GROUP_MODE_DEFS:
@@ -1089,7 +1078,6 @@ def render_bundles_subview(
 
         app._app_group_widgets[root_exe] = {
             "card": card_wrap,
-            "fix_btn": fix_btn,
             "mode_buttons": mode_btns,
             "mode": mode,
             "processes": procs,
@@ -1160,15 +1148,6 @@ def render_bundles_subview(
 
             btn_col = tk.Frame(row, bg=CARD)
             btn_col.pack(side="right", padx=(10, 0))
-            app.make_button(
-                btn_col,
-                "Починить программу",
-                lambda b_id=bid: app.on_find_best_bypass_bundle(b_id),
-                "cyan_ghost",
-                font=FONT_MICRO,
-                padx=7,
-                pady=3,
-            ).pack(side="left", padx=(0, 4))
             for m_key, m_lbl in custom_mode_defs:
                 app.make_button(
                     btn_col,

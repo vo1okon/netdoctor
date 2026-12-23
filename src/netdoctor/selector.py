@@ -752,7 +752,21 @@ async def run_strategy_pipeline(
     if eff_respect_pinned and existing_decision is not None and getattr(existing_decision, "pinned", False):
         return _out(existing_decision, skipped="pinned")
 
-    smartdns_enabled = storage.get_setting("smartdns_enabled", "1") == "1" if (storage is not None and hasattr(storage, "get_setting")) else True
+    stack_mode = (
+        str(storage.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
+        if (storage is not None and hasattr(storage, "get_setting"))
+        else "dpi_only"
+    )
+    is_vpn_first = bool(vpn_available) and stack_mode not in ("dpi_only", "no_vpn")
+    smartdns_enabled = (
+        False
+        if is_vpn_first
+        else (
+            storage.get_setting("smartdns_enabled", "1") == "1"
+            if (storage is not None and hasattr(storage, "get_setting"))
+            else True
+        )
+    )
     eff_ip = ip
     eff_verdicts = list(verdicts) if verdicts is not None else None
     eff_skip_dpi = bool(skip_dpi)

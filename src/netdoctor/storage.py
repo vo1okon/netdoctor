@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -2223,6 +2224,16 @@ class Storage:
 
     # ---------------------------------------------------------------- App Graph (v4)
 
+    @staticmethod
+    def _norm_exe_path(exe_path: str) -> str:
+        raw = str(exe_path or "").strip()
+        if not raw:
+            return ""
+        is_win_like = os.name == "nt" or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+        if is_win_like:
+            return os.path.normpath(raw.replace("/", "\\")).lower()
+        return os.path.normpath(raw)
+
     def upsert_app(
         self,
         exe_path: str,
@@ -2235,9 +2246,10 @@ class Storage:
         route_mode: str | None = None,
         last_seen: str | None = None,
     ) -> None:
-        exe_clean = str(exe_path or "").strip()
+        exe_clean = self._norm_exe_path(exe_path)
         if not exe_clean:
             return
+        root_clean = self._norm_exe_path(install_root) if install_root else ""
         if route_mode is not None and route_mode not in ("auto", "direct", "direct_dpi", "tcp_vpn_udp_direct", "vpn"):
             raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
         now = last_seen or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -2256,7 +2268,7 @@ class Storage:
                         has_raw_sockets = MAX(apps.has_raw_sockets, excluded.has_raw_sockets),
                         last_seen = excluded.last_seen
                     """,
-                    (exe_clean, str(install_root or ""), str(publisher or ""), int(mtime), int(size), raw_val, now),
+                    (exe_clean, root_clean, str(publisher or ""), int(mtime), int(size), raw_val, now),
                 )
             else:
                 self.conn.execute(
@@ -2274,7 +2286,7 @@ class Storage:
                     """,
                     (
                         exe_clean,
-                        str(install_root or ""),
+                        root_clean,
                         str(publisher or ""),
                         int(mtime),
                         int(size),
@@ -2285,10 +2297,13 @@ class Storage:
                 )
 
     def get_app(self, exe_path: str) -> dict[str, Any] | None:
+        exe_clean = self._norm_exe_path(exe_path)
+        if not exe_clean:
+            return None
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM apps WHERE exe_path = ?",
-                (str(exe_path or "").strip(),),
+                "SELECT * FROM apps WHERE LOWER(REPLACE(exe_path, '/', '\\')) = ? OR exe_path = ?",
+                (exe_clean.replace("/", "\\").lower(), exe_clean),
             ).fetchone()
         return dict(row) if row is not None else None
 
@@ -2319,14 +2334,14 @@ class Storage:
         mode = str(route_mode or "").strip().lower()
         if mode not in ("auto", "direct", "direct_dpi", "tcp_vpn_udp_direct", "vpn"):
             raise ValueError(f"Unsupported app route_mode: {route_mode!r}")
-        exe_clean = str(exe_path or "").strip()
+        exe_clean = self._norm_exe_path(exe_path)
         if not exe_clean:
             return False
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         with self._lock, self.conn:
             cur = self.conn.execute(
-                "UPDATE apps SET route_mode = ?, last_seen = ? WHERE exe_path = ?",
-                (mode, now, exe_clean),
+                "UPDATE apps SET route_mode = ?, last_seen = ? WHERE LOWER(REPLACE(exe_path, '/', '\\')) = ? OR exe_path = ?",
+                (mode, now, exe_clean.replace("/", "\\").lower(), exe_clean),
             )
             if cur.rowcount == 0:
                 self.conn.execute(
@@ -2348,8 +2363,8 @@ class Storage:
     ) -> None:
         if kind not in ("parent", "publisher", "shared_domain"):
             raise ValueError(f"Unsupported app_edge kind: {kind!r}")
-        s = str(src_exe or "").strip()
-        d = str(dst_exe or "").strip()
+        s = self._norm_exe_path(src_exe)
+        d = self._norm_exe_path(dst_exe)
         if not s or not d or s == d:
             return
         now = last_seen or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -2366,10 +2381,11 @@ class Storage:
     def get_app_edges(self, exe_path: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             if exe_path is not None:
-                exe = str(exe_path).strip()
+                exe = self._norm_exe_path(exe_path)
+                exe_sql = exe.replace("/", "\\").lower()
                 rows = self.conn.execute(
-                    "SELECT * FROM app_edges WHERE src_exe = ? OR dst_exe = ?",
-                    (exe, exe),
+                    "SELECT * FROM app_edges WHERE LOWER(REPLACE(src_exe, '/', '\\')) = ? OR LOWER(REPLACE(dst_exe, '/', '\\')) = ?",
+                    (exe_sql, exe_sql),
                 ).fetchall()
             else:
                 rows = self.conn.execute("SELECT * FROM app_edges").fetchall()
@@ -2382,7 +2398,7 @@ class Storage:
         *,
         last_seen: str | None = None,
     ) -> None:
-        exe = str(exe_path or "").strip()
+        exe = self._norm_exe_path(exe_path)
         dom = str(domain or "").strip().lower()
         if not exe or not dom:
             return
@@ -2400,9 +2416,10 @@ class Storage:
     def get_app_domains(self, exe_path: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             if exe_path is not None:
+                exe_sql = self._norm_exe_path(exe_path).replace("/", "\\").lower()
                 rows = self.conn.execute(
-                    "SELECT * FROM app_domains WHERE exe_path = ? ORDER BY domain ASC",
-                    (str(exe_path).strip(),),
+                    "SELECT * FROM app_domains WHERE LOWER(REPLACE(exe_path, '/', '\\')) = ? ORDER BY domain ASC",
+                    (exe_sql,),
                 ).fetchall()
             else:
                 rows = self.conn.execute("SELECT * FROM app_domains").fetchall()
@@ -2418,7 +2435,7 @@ class Storage:
 
     def get_app_group(self, exe_path: str, *, max_depth: int = 4) -> list[dict[str, Any]]:
         """Traverse apps + parent edges structurally with barrier isolation (no shared_domain/publisher)."""
-        start = str(exe_path or "").strip()
+        start = self._norm_exe_path(exe_path)
         if not start:
             return []
         visited: set[str] = {start}
@@ -2429,14 +2446,15 @@ class Storage:
                     break
                 next_frontier: list[str] = []
                 for cur in frontier:
+                    cur_sql = cur.replace("/", "\\").lower()
                     cur_barrier = is_barrier_process(cur)
                     # Directed parent -> child edges ONLY (never shared_domain or bare publisher)
                     down_rows = self.conn.execute(
-                        "SELECT dst_exe FROM app_edges WHERE kind = 'parent' AND src_exe = ?",
-                        (cur,),
+                        "SELECT dst_exe FROM app_edges WHERE kind = 'parent' AND LOWER(REPLACE(src_exe, '/', '\\')) = ?",
+                        (cur_sql,),
                     ).fetchall()
                     for dr in down_rows:
-                        child = str(dr["dst_exe"] or "").strip()
+                        child = self._norm_exe_path(dr["dst_exe"] or "")
                         if not child or child in visited:
                             continue
                         if cur_barrier and not is_wrapper_service_exe(child):
@@ -2445,11 +2463,11 @@ class Storage:
                         if not is_barrier_process(child):
                             next_frontier.append(child)
                     up_rows = self.conn.execute(
-                        "SELECT src_exe FROM app_edges WHERE kind = 'parent' AND dst_exe = ?",
-                        (cur,),
+                        "SELECT src_exe FROM app_edges WHERE kind = 'parent' AND LOWER(REPLACE(dst_exe, '/', '\\')) = ?",
+                        (cur_sql,),
                     ).fetchall()
                     for ur in up_rows:
-                        parent = str(ur["src_exe"] or "").strip()
+                        parent = self._norm_exe_path(ur["src_exe"] or "")
                         if not parent or parent in visited:
                             continue
                         if is_barrier_process(parent) and not is_wrapper_service_exe(cur):
@@ -2461,27 +2479,29 @@ class Storage:
                         continue
                     # Merge siblings sharing exact non-generic install_root (excluding barrier processes)
                     app_row = self.conn.execute(
-                        "SELECT install_root FROM apps WHERE exe_path = ?",
-                        (cur,),
+                        "SELECT install_root FROM apps WHERE LOWER(REPLACE(exe_path, '/', '\\')) = ?",
+                        (cur_sql,),
                     ).fetchone()
-                    root = str(app_row["install_root"] or "").strip() if app_row is not None else ""
+                    root = self._norm_exe_path(app_row["install_root"] or "") if app_row is not None else ""
                     if root and not is_generic_install_root(root):
+                        root_sql = root.replace("/", "\\").lower()
                         sib_rows = self.conn.execute(
-                            "SELECT exe_path FROM apps WHERE install_root = ?",
-                            (root,),
+                            "SELECT exe_path FROM apps WHERE LOWER(REPLACE(install_root, '/', '\\')) = ?",
+                            (root_sql,),
                         ).fetchall()
                         for sr in sib_rows:
-                            cand = str(sr["exe_path"] or "").strip()
+                            cand = self._norm_exe_path(sr["exe_path"] or "")
                             if cand and not is_barrier_process(cand) and cand not in visited:
                                 visited.add(cand)
                                 next_frontier.append(cand)
                 frontier = next_frontier
 
+        visited_sql = sorted({v.replace("/", "\\").lower() for v in visited})
         with self._lock:
-            placeholders = ",".join("?" for _ in visited)
+            placeholders = ",".join("?" for _ in visited_sql)
             rows = self.conn.execute(
-                f"SELECT * FROM apps WHERE exe_path IN ({placeholders}) ORDER BY exe_path ASC",
-                tuple(sorted(visited)),
+                f"SELECT * FROM apps WHERE LOWER(REPLACE(exe_path, '/', '\\')) IN ({placeholders}) ORDER BY exe_path ASC",
+                tuple(visited_sql),
             ).fetchall()
         return [dict(r) for r in rows]
 

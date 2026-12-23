@@ -935,21 +935,15 @@ def _doh_rank_penalty(srv: dict[str, Any]) -> float:
     return 0.0
 
 
-_RU_AUTO_EXCLUDED_DNS_IDS: frozenset[str] = frozenset(
-    {"yandex", "yandex_safe", "yandex_family", "bizone"}
-)
+_RU_AUTO_EXCLUDED_DNS_IDS: frozenset[str] = frozenset({"bizone"})
 
 
 def _is_ru_auto_excluded_dns(srv: dict[str, Any] | None) -> bool:
-    """Return True if resolver is a Russian/Yandex DNS excluded from automatic default selection."""
+    """Return True if resolver is a Russian DNS excluded from automatic default selection."""
     if not isinstance(srv, dict):
         return False
     sid = str(srv.get("id") or "").strip().lower()
-    if sid in _RU_AUTO_EXCLUDED_DNS_IDS:
-        return True
-    ip_s = str(srv.get("ip") or "").strip()
-    doh_s = str(srv.get("doh_url") or "").strip().lower()
-    return ip_s.startswith("77.88.8.") or ".yandex.net" in doh_s
+    return sid in _RU_AUTO_EXCLUDED_DNS_IDS
 
 
 BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
@@ -957,13 +951,10 @@ BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
     _dns("quad9", "Quad9", "9.9.9.9", "Антивирус, без цензуры", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query", role="standard", filtered=False),
     _dns("cloudflare", "Cloudflare", "1.1.1.1", "Быстрый и приватный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://1.1.1.1/dns-query", role="standard", filtered=False),
     _dns("google", "Google DNS", "8.8.8.8", "Надёжный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://8.8.8.8/dns-query", role="standard", filtered=False),
-    _dns("yandex", "Яндекс DNS", "77.88.8.8", "Российский, быстрый", "popular", ["IPv6", "DoH"], "https://common.dot.dns.yandex.net/dns-query", role="standard", filtered=False),
-    # Безопасные (11) — фильтрующие резолверы (исключаются из автовыбора dns-doh)
+    # Безопасные (9) — фильтрующие резолверы (исключаются из автовыбора dns-doh)
     _dns("adguard", "AdGuard", "94.140.14.14", "Без рекламы", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://dns.adguard-dns.com/dns-query", role="standard", filtered=True),
     _dns("adguard_family", "AdGuard Семейный", "94.140.14.15", "Без рекламы и 18+", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://family.adguard-dns.com/dns-query", role="standard", filtered=True),
     _dns("opendns", "OpenDNS", "208.67.222.222", "Фильтрация", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://doh.opendns.com/dns-query", role="standard", filtered=True),
-    _dns("yandex_safe", "Яндекс Безопасный", "77.88.8.88", "Антивирус, российский", "security", ["IPv6", "DoH"], "https://safe.dot.dns.yandex.net/dns-query", role="standard", filtered=True),
-    _dns("yandex_family", "Яндекс Семейный", "77.88.8.7", "Без 18+, российский", "security", ["IPv6", "DoH"], "https://family.dot.dns.yandex.net/dns-query", role="standard", filtered=True),
     _dns("bizone", "BI.ZONE", "185.191.32.7", "Антивирус, российский", "security", ["IPv6"], "", role="standard", filtered=True),
     _dns("dns4eu_protective", "DNS4EU Защитный", "86.54.11.1", "Антивирус, Евросоюз", "security", ["DNSSEC", "IPv6", "DoH"], "https://protective.joindns4.eu/dns-query", role="standard", filtered=True),
     _dns("cleanbrowsing", "CleanBrowsing", "185.228.168.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://doh.cleanbrowsing.org/doh/security-filter/", role="standard", filtered=True),
@@ -987,11 +978,10 @@ BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
     _dns("wikimedia_dns", "Wikimedia DNS", "185.71.138.138", "Без фильтров, Википедия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://wikimedia-dns.org/dns-query", role="standard", filtered=False),
     _dns("rethinkdns", "RethinkDNS", "104.21.83.62", "Без цензуры, быстрый DoH", "uncommon", ["DNSSEC", "DoH"], "https://sky.rethinkdns.com/dns-query", role="standard", filtered=False),
     _dns("libredns", "LibreDNS", "116.202.176.26", "Без цензуры и логов, Греция", "uncommon", ["DNSSEC", "DoH"], "https://doh.libredns.gr/dns-query", role="standard", filtered=False),
-    # Для ИИ (4) — пул SmartDNS SNI-прокси
+    # Для ИИ (3) — пул SmartDNS SNI-прокси (только для режима dpi_only)
     _dns("comss_dns", "Comss DNS", "91.107.124.176", "Нейросети и сайты, без рекламы", "ai_bypass", ["DoH"], "https://dns.comss.one/dns-query", role="smartdns", filtered=False),
-    _dns("malw_link", "Malw.link", "179.254.166.171", "SmartDNS прокси для ИИ и сайтов", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query", role="smartdns", filtered=False),
-    _dns("malw_link_2", "Malw.link (резерв)", "164.5.224.81", "Резервный DoH/SmartDNS узел Malw.link", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query", role="smartdns", filtered=False),
-    _dns("geohide_eu", "GeoHide EU", "5.175.161.3", "SmartDNS прокси EU (UDP/53)", "ai_bypass", ["SmartDNS"], "", role="smartdns", filtered=False),
+    _dns("malw_link_2", "Malw.link", "164.5.224.81", "SmartDNS прокси для ИИ и сайтов", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query", role="smartdns", filtered=False),
+    _dns("xbox_dns", "Xbox DNS", "111.88.96.54", "SmartDNS прокси для ИИ и игр", "ai_bypass", ["DoH", "SmartDNS"], "https://xbox-dns.ru/dns-query", role="smartdns", filtered=False),
 ]
 
 _LEGACY_SMARTDNS_IDS: frozenset[str] = frozenset(
@@ -1022,15 +1012,11 @@ _DNS_INFRA_EXPLICIT: tuple[str, ...] = (
     "quad9.net",
     "adguard-dns.com",
     "dns.adguard.com",
-    "dns.yandex.net",
     "doh.opendns.com",
     "dns.nextdns.io",
     "dns.comss.one",
     "dns.malw.link",
-    "dns.bezmezhau.com",
-    "bezmezhau.com",
-    "dns.dns-ai.ru",
-    "dns-ai.ru",
+    "xbox-dns.ru",
     "doh.libredns.gr",
     "dnsforge.de",
     "dnsdoh.art",
@@ -1860,8 +1846,12 @@ class DnsLayerOrchestrator:
         probe_fn: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         timeout: float = 1.8,
         min_https_bytes: int = 0,
-    ) -> Decision:
+    ) -> Decision | None:
         """Concurrently test candidate bypass DNS servers for `domain` and pick the fastest working one."""
+        if storage is not None:
+            stack_mode = str(storage.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
+            if stack_mode not in ("dpi_only", "no_vpn") and storage.has_usable_vpn():
+                return None
         clean_domain = domain.strip().lower()
         all_servers = self.get_all_dns_servers(storage)
         disabled_ids = _get_disabled_smartdns_ids(storage)
@@ -2167,9 +2157,10 @@ class DnsLayerOrchestrator:
                 for d in clean_domains
             )
         )
-        for dec in decisions:
+        valid_decisions = [dec for dec in decisions if dec is not None]
+        for dec in valid_decisions:
             storage.save_decision(dec)
-        return decisions
+        return valid_decisions
 
     async def check_health(self, timeout: float = 2.0) -> dict[str, Any]:
         """Concurrently measure TCP/443 RTT to all configured DoH resolvers and choose fastest."""

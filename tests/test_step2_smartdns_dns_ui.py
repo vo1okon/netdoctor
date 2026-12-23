@@ -55,7 +55,10 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
             Decision(network_key=nk, domain="deepl.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:comss_dns")
         )
         st.save_decision(
-            Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:malw_link")
+            Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:malw_link_2")
+        )
+        st.save_decision(
+            Decision(network_key=nk, domain="chatgpt.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns:xbox_dns")
         )
     finally:
         st.close()
@@ -86,13 +89,16 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
 
     srv_by_tag = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
     assert "dns-smartdns-comss_dns" in srv_by_tag
-    assert "dns-smartdns-malw_link" in srv_by_tag
+    assert "dns-smartdns-malw_link_2" in srv_by_tag
+    assert "dns-smartdns-xbox_dns" in srv_by_tag
     assert srv_by_tag["dns-smartdns-comss_dns"]["server"] == "91.107.124.176"
-    assert srv_by_tag["dns-smartdns-malw_link"]["server"] == "179.254.166.171"
+    assert srv_by_tag["dns-smartdns-malw_link_2"]["server"] == "164.5.224.81"
+    assert srv_by_tag["dns-smartdns-xbox_dns"]["server"] == "111.88.96.54"
     # Identical base_dns and active_dns should not emit duplicate dns-base
     assert "dns-base" not in srv_by_tag
     assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-    assert {"rule_set": ["rs-smartdns-malw_link"], "server": "dns-smartdns-malw_link", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-malw_link_2"], "server": "dns-smartdns-malw_link_2", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-xbox_dns"], "server": "dns-smartdns-xbox_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
 
     # In dpi_only mode, VPN outbounds are omitted even if subscription nodes exist
     assert not any(o["tag"] == "vpn-auto" for o in sb_cfg["outbounds"])
@@ -111,6 +117,7 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     sb_vpn = json.loads(sb_path.read_text(encoding="utf-8"))
     assert sb_vpn["dns"]["final"] == "dns-vpn"
     assert not any(s["tag"].startswith("dns-smartdns") for s in sb_vpn["dns"]["servers"])
+    assert not any(str(rs.get("tag") or "").startswith("rs-smartdns") for rs in sb_vpn["route"]["rule_set"])
     assert any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in sb_vpn["route"]["rules"])
     # Anti-flapping vpn-auto check (hybrid mode)
     out_by_tag = {o["tag"]: o for o in sb_vpn["outbounds"]}
@@ -140,8 +147,8 @@ def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
     st = Storage(db_path)
     try:
         nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
-        st.set_setting("active_dns_id", "yandex_safe")
-        st.set_setting(f"base_dns_id:{nk}", "yandex_safe")
+        st.set_setting("active_dns_id", "adguard")
+        st.set_setting(f"base_dns_id:{nk}", "adguard")
         st.set_setting("dns_selection_mode", "auto")
     finally:
         st.close()
@@ -159,7 +166,7 @@ def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
     st2 = Storage(db_path)
     try:
         # Must NOT overwrite DB setting with an unverified/dead fallback
-        assert st2.get_setting("active_dns_id") == "yandex_safe"
+        assert st2.get_setting("active_dns_id") == "adguard"
     finally:
         st2.close()
 

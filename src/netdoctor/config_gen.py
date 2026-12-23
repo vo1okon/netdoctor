@@ -2960,14 +2960,14 @@ def generate_singbox_config(
     else:
         vpn_outbound_resolver = "dns-local"
 
-    _RU_DNS_SERVERS = {"77.88.8.8", "77.88.8.1", "77.88.8.88", "77.88.8.2", "195.208.4.1", "195.208.5.1"}
+    _RU_DNS_SERVERS = {"195.208.4.1", "195.208.5.1"}
 
     def _is_ru_resolver(entry: dict[str, Any] | None) -> bool:
         if not isinstance(entry, dict):
             return False
         srv = str(entry.get("server") or "").strip()
         sni = str((entry.get("tls") or {}).get("server_name") or "").strip().lower()
-        return srv in _RU_DNS_SERVERS or sni.endswith(".yandex.net") or sni.endswith(".ru")
+        return srv in _RU_DNS_SERVERS or sni.endswith(".ru")
 
     if has_usable_vpn:
         if base_entry is not None and not _is_ru_resolver(base_entry):

@@ -250,12 +250,21 @@ def _get_crypt32() -> Any | None:
         return _CRYPT32
 
 
+_VERSION_DIR_RE = re.compile(
+    r"^(?:app|version|ver|v|release|build|rel)?[-_.]?\d+(?:\.\d+){1,4}(?:[-_][a-z0-9.]+)?$",
+    re.IGNORECASE,
+)
+
+
 def normalize_exe_path(exe_path: str | Path) -> str:
     raw = str(exe_path or "").strip()
     if not raw:
         return ""
-    norm = os.path.normpath(raw)
-    return norm.lower() if os.name == "nt" else norm
+    is_win_like = os.name == "nt" or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+    if is_win_like:
+        norm = os.path.normpath(raw.replace("/", "\\"))
+        return norm.lower()
+    return os.path.normpath(raw)
 
 
 def exe_basename(exe_path: str | Path) -> str:
@@ -272,16 +281,17 @@ def derive_install_root(exe_path: str | Path) -> str:
     parent = p.parent
     if not str(parent) or parent == p:
         return norm
-    # Walk up past typical binary leaf folders (e.g. bin/win64/x64) to the app folder
+    # Walk up past typical binary leaf folders (e.g. bin/win64/x64) and versioned dirs (e.g. app-1.0.9163)
     cur = parent
-    for _ in range(3):
-        if cur.name.lower() in {"bin", "bin64", "bin32", "binaries", "win64", "win32", "x64", "x86", "app"}:
+    for _ in range(4):
+        name_low = cur.name.lower()
+        if name_low in {"bin", "bin64", "bin32", "binaries", "win64", "win32", "x64", "x86", "app"} or _VERSION_DIR_RE.match(name_low):
             nxt = cur.parent
             if nxt != cur and nxt.name.lower() not in _GENERIC_ROOT_DIRS and nxt.name:
                 cur = nxt
                 continue
         break
-    return str(cur).lower() if os.name == "nt" else str(cur)
+    return str(cur).lower() if (os.name == "nt" or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha())) else str(cur)
 
 
 def is_system_runtime_publisher(publisher: str) -> bool:
@@ -837,6 +847,7 @@ class AppGraphIndexer:
             base = exe_basename(exe_norm).lower()
             return exe_norm.lower() in run_exes_low or (bool(base) and base in run_names_low)
 
+        mode_priority = {"vpn": 4, "tcp_vpn_udp_direct": 3, "direct_dpi": 2, "direct": 1, "auto": 0}
         apps_by_exe: dict[str, dict[str, Any]] = {}
         for row in all_apps:
             exe = normalize_exe_path(row.get("exe_path") or "")
@@ -844,10 +855,31 @@ class AppGraphIndexer:
                 continue
             item = dict(row)
             item["exe_path"] = exe
-            apps_by_exe[exe] = item
+            prev = apps_by_exe.get(exe)
+            if prev is None:
+                apps_by_exe[exe] = item
+            else:
+                prev_mode = str(prev.get("route_mode") or "auto").strip().lower()
+                cur_mode = str(item.get("route_mode") or "auto").strip().lower()
+                if mode_priority.get(cur_mode, 0) > mode_priority.get(prev_mode, 0):
+                    prev["route_mode"] = cur_mode
+                prev["last_seen"] = max(str(prev.get("last_seen") or ""), str(item.get("last_seen") or ""))
+                prev["has_raw_sockets"] = int(bool(prev.get("has_raw_sockets")) or bool(item.get("has_raw_sockets")))
+                if not str(prev.get("publisher") or "").strip() and str(item.get("publisher") or "").strip():
+                    prev["publisher"] = item["publisher"]
+                if not str(prev.get("install_root") or "").strip() and str(item.get("install_root") or "").strip():
+                    prev["install_root"] = item["install_root"]
 
         if not apps_by_exe:
             return []
+
+        by_canonical_root: dict[str, list[str]] = {}
+        for exe in apps_by_exe:
+            if is_barrier_process(exe):
+                continue
+            c_root = derive_install_root(exe)
+            if c_root and not is_generic_install_root(c_root):
+                by_canonical_root.setdefault(c_root, []).append(exe)
 
         parent_edges: set[tuple[str, str]] = set()
         for edge in all_edges:
@@ -878,7 +910,6 @@ class AppGraphIndexer:
                 ram_domains_by_exe.setdefault(ev_exe, set()).add(dom)
                 ram_domains_by_name.setdefault(exe_basename(ev_exe).lower(), set()).add(dom)
 
-        mode_priority = {"vpn": 4, "tcp_vpn_udp_direct": 3, "direct_dpi": 2, "direct": 1, "auto": 0}
         ordered_exes = sorted(
             apps_by_exe.keys(),
             key=lambda e: (1 if is_barrier_process(e) else 0, e),
@@ -901,6 +932,15 @@ class AppGraphIndexer:
                     continue
                 seen_m.add(g_exe)
                 members.append(apps_by_exe[g_exe])
+            # Also merge non-barrier siblings sharing the same canonical (version-stripped) install_root
+            if not seed_is_barrier:
+                seed_root = derive_install_root(seed_exe)
+                if seed_root and not is_generic_install_root(seed_root):
+                    for sib_exe in by_canonical_root.get(seed_root, ()):
+                        if sib_exe in seen_m or sib_exe in assigned or sib_exe not in apps_by_exe:
+                            continue
+                        seen_m.add(sib_exe)
+                        members.append(apps_by_exe[sib_exe])
             if not members:
                 members = [apps_by_exe[seed_exe]]
             for m in members:
@@ -913,15 +953,22 @@ class AppGraphIndexer:
                 if src in member_set and dst in member_set:
                     in_deg[dst] += 1
 
-            def _root_sort_key(exe: str) -> tuple[int, int, int, int, str]:
+            def _last_seen_ts(exe: str) -> str:
+                return str(apps_by_exe.get(exe, {}).get("last_seen") or "")
+
+            def _root_sort_key(exe: str) -> tuple[int, int, int, int, int, str]:
+                # Prefer lower in_deg, non-barrier, non-wrapper, running, newest version (reverse last_seen via tuple negate unavailable for str -> use rank)
                 return (
                     in_deg[exe],
                     1 if is_barrier_process(exe) else 0,
                     1 if is_wrapper_service_exe(exe) else 0,
                     0 if _is_running_exe(exe) else 1,
+                    -last_seen_rank[exe],
                     exe,
                 )
 
+            last_seen_vals = sorted({_last_seen_ts(e) for e in member_exes})
+            last_seen_rank = {e: last_seen_vals.index(_last_seen_ts(e)) for e in member_exes}
             root_exe = min(member_exes, key=_root_sort_key)
             root_name = exe_basename(root_exe) or root_exe
             stem = Path(root_name).stem or root_name

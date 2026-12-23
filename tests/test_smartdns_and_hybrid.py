@@ -55,9 +55,9 @@ def _seed_hybrid_db(db_path: Path, *, with_vpn: bool = True) -> str:
 
 def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     catalog = {s["id"]: s for s in orch_mod.BUILTIN_DNS_CATALOG}
-    for dead_id in ("comss_east", "comss_west", "zapret_dns", "astracat", "geohide", "geohide_us", "dns_ai", "xbox_dns", "bezmezhau"):
+    for dead_id in ("comss_east", "comss_west", "zapret_dns", "astracat", "geohide", "geohide_eu", "geohide_us", "malw_link", "dns_ai", "bezmezhau", "yandex", "yandex_safe", "yandex_family"):
         assert dead_id not in catalog
-    assert {"comss_dns", "malw_link", "malw_link_2", "geohide_eu"} <= set(catalog)
+    assert {"comss_dns", "malw_link_2", "xbox_dns"} <= set(catalog)
 
     orch = orch_mod.DnsLayerOrchestrator()
 
@@ -98,7 +98,7 @@ def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.Monke
         ),
     )
     res_403 = asyncio.run(
-        orch.probe_dns_server_for_domain("chatgpt.com", catalog["malw_link"], baseline_ips={"172.64.155.209"})
+        orch.probe_dns_server_for_domain("chatgpt.com", catalog["malw_link_2"], baseline_ips={"172.64.155.209"})
     )
     assert res_403["ok"] is False
     assert res_403["proxy_valid"] is False
@@ -110,7 +110,7 @@ def test_smartdns_catalog_cleanup_and_proxy_validation(monkeypatch: pytest.Monke
         lambda *a, **kw: asyncio.sleep(0, result=StallProbeResult(result="ok", bytes_read=4096, http_status=200)),
     )
     res_ok = asyncio.run(
-        orch.probe_dns_server_for_domain("chatgpt.com", catalog["malw_link"], baseline_ips={"172.64.155.209"})
+        orch.probe_dns_server_for_domain("chatgpt.com", catalog["malw_link_2"], baseline_ips={"172.64.155.209"})
     )
     assert res_ok["ok"] is True
     assert res_ok["proxy_valid"] is True
@@ -127,9 +127,9 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
         bin_dir=tmp_path / "bin",
     )
 
-    # Phase 1: comss_dns fails Proxy Validation, malw_link passes -> dns-smartdns selects malw_link
+    # Phase 1: comss_dns fails Proxy Validation, malw_link_2 passes -> dns-smartdns selects malw_link_2
     async def probe_malw_wins(domain: str, srv: dict[str, Any]) -> dict[str, Any]:
-        if srv["id"] == "malw_link":
+        if srv["id"] == "malw_link_2":
             return {
                 "dns_id": srv["id"],
                 "name": srv["name"],
@@ -171,12 +171,12 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
 
     res1 = eng.check_and_failover_smartdns_sync(force=True, probe_fn=probe_malw_wins)
     assert res1["ok"] is True
-    assert res1["active_id"] == "malw_link"
+    assert res1["active_id"] == "malw_link_2"
     assert res1["fallback_to_vpn"] is False
 
     sb1 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     srvs1 = {s["tag"]: s for s in sb1["dns"]["servers"]}
-    assert srvs1["dns-smartdns"]["server"] == "179.254.166.171"
+    assert srvs1["dns-smartdns"]["server"] == "164.5.224.81"
     rs_sd1 = json.loads((tmp_path / "configs" / "rules" / "rs-smartdns.json").read_text(encoding="utf-8"))
     assert any("chatgpt.com" in (r.get("domain_suffix") or []) for r in rs_sd1["rules"])
     assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-smartdns" for r in sb1["dns"]["rules"])
@@ -316,22 +316,22 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     assert chosen["ip"] == "185.222.222.222"
     assert chosen["alive"] is True
 
-    # Auto mode must also reject filtered base_dns (e.g. yandex_safe), while manual mode (allow_filtered_preferred=True) permits it.
+    # Auto mode must also reject filtered base_dns (e.g. adguard), while manual mode (allow_filtered_preferred=True) permits it.
     async def fake_probe_both_alive(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
-        if "safe.dot.dns.yandex.net" in doh_url:
+        if "dns.adguard-dns.com" in doh_url:
             return True, 8.0
         if "doh.dns.sb" in doh_url:
             return True, 18.0
         return False, None
 
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_both_alive)
-    yandex_safe = next(s for s in orch.get_all_dns_servers() if s["id"] == "yandex_safe")
-    chosen_auto = asyncio.run(orch.select_live_doh_server(preferred=yandex_safe, base_dns=yandex_safe, timeout=2.0))
+    adguard_dns = next(s for s in orch.get_all_dns_servers() if s["id"] == "adguard")
+    chosen_auto = asyncio.run(orch.select_live_doh_server(preferred=adguard_dns, base_dns=adguard_dns, timeout=2.0))
     assert chosen_auto["id"] == "dnssb"
     chosen_manual = asyncio.run(
-        orch.select_live_doh_server(preferred=yandex_safe, base_dns=yandex_safe, timeout=2.0, allow_filtered_preferred=True)
+        orch.select_live_doh_server(preferred=adguard_dns, base_dns=adguard_dns, timeout=2.0, allow_filtered_preferred=True)
     )
-    assert chosen_manual["id"] == "yandex_safe"
+    assert chosen_manual["id"] == "adguard"
     assert chosen_manual["alive"] is True
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
 
