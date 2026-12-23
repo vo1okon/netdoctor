@@ -35,11 +35,13 @@ from netdoctor.classifier import (
 )
 from netdoctor.config_gen import is_game_process, parse_process_list
 from netdoctor.core.services import (
+    OffloadTarget,
     get_domain_aliases,
     get_geo_sensitive_domains,
     get_multi_tenant_cdn_suffixes,
     get_service_presets,
     load_service_catalog,
+    resolve_offload_target,
 )
 from netdoctor.self_exclusion import (
     DEFAULT_BYPASS_PROCESSES,
@@ -70,11 +72,13 @@ from netdoctor.probes import (
     ips_overlap_or_same_subnet24,
     is_stub_ip,
     probe_dns,
+    probe_dpi_payload,
     probe_domain_connectivity,
     probe_stall,
     probe_tcp,
     run_domain_probes,
     run_fast_triage_probes,
+    select_probe_host_for_target,
 )
 
 _ORIG_RUN_DOMAIN_PROBES = run_domain_probes
@@ -4732,6 +4736,349 @@ def format_clash_chain_and_rule(clash_conn: dict[str, Any]) -> tuple[str, str, s
     return route_display, rule_display, net_ip_display
 
 
+class VpnToDpiOffloadManager:
+    """Declarative traffic-thresholded VPN->DPI atomic offload with passive canary and rollback."""
+
+    def __init__(
+        self,
+        *,
+        traffic_threshold_bytes: int = 12 * 1024 * 1024,
+        traffic_window_sec: float = 60.0,
+        canary_window_sec: float = 28.0,
+        canary_confirm_bytes: int = 256 * 1024,
+        canary_short_fail_max_bytes: int = 40 * 1024,
+        canary_max_short_fails: int = 3,
+        rollback_cooldown_sec: float = 3600.0,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.traffic_threshold_bytes = int(traffic_threshold_bytes)
+        self.traffic_window_sec = float(traffic_window_sec)
+        self.canary_window_sec = float(canary_window_sec)
+        self.canary_confirm_bytes = int(canary_confirm_bytes)
+        self.canary_short_fail_max_bytes = int(canary_short_fail_max_bytes)
+        self.canary_max_short_fails = int(canary_max_short_fails)
+        self.rollback_cooldown_sec = float(rollback_cooldown_sec)
+        self._clock_fn: Callable[[], float] = clock_fn or time.monotonic
+        self._lock = threading.RLock()
+        self._conn_bytes: dict[str, int] = {}
+        self._traffic_events: dict[str, deque[tuple[float, int]]] = {}
+        self._targets_by_key: dict[str, OffloadTarget] = {}
+        self._recent_hosts: dict[str, deque[str]] = {}
+        self._cooldown_until: dict[str, float] = {}
+        self._active_canaries: dict[str, dict[str, Any]] = {}
+        self._confirmed_keys: set[str] = set()
+
+    def is_on_cooldown(self, key: str, now: float | None = None) -> bool:
+        t = float(self._clock_fn() if now is None else now)
+        with self._lock:
+            return t < float(self._cooldown_until.get(key, 0.0))
+
+    def get_recent_hosts(self, key: str) -> list[str]:
+        with self._lock:
+            return list(self._recent_hosts.get(key) or ())
+
+    def record_vpn_connections(
+        self,
+        clash_connections: Sequence[dict[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> list[OffloadTarget]:
+        """Accumulate VPN traffic per OffloadTarget key and return targets exceeding threshold."""
+        t = float(self._clock_fn() if now is None else now)
+        cutoff = t - self.traffic_window_sec
+        seen_ids: set[str] = set()
+        ready: list[OffloadTarget] = []
+        with self._lock:
+            for conn in clash_connections:
+                if not isinstance(conn, dict):
+                    continue
+                cid = str(conn.get("id") or "")
+                chains_low = [str(ch).strip().lower() for ch in (conn.get("chains") or ())]
+                if "direct" in chains_low or "vpn-ai" in chains_low:
+                    continue
+                if not any(tag in chains_low for tag in ("vpn-select", "vpn-auto")):
+                    continue
+                meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().strip(".")
+                if not host:
+                    continue
+                target = resolve_offload_target(host)
+                if target.policy == "never" or not target.domains:
+                    continue
+                if t < float(self._cooldown_until.get(target.key, 0.0)):
+                    continue
+                if target.key in self._active_canaries or target.key in self._confirmed_keys:
+                    continue
+
+                total_b = int(conn.get("download") or 0) + int(conn.get("upload") or 0)
+                if cid:
+                    seen_ids.add(cid)
+                    prev_b = self._conn_bytes.get(cid, 0)
+                    delta_b = max(0, total_b - prev_b)
+                    self._conn_bytes[cid] = max(prev_b, total_b)
+                else:
+                    delta_b = max(0, total_b)
+
+                self._targets_by_key[target.key] = target
+                rh = self._recent_hosts.setdefault(target.key, deque(maxlen=16))
+                if host in rh:
+                    rh.remove(host)
+                rh.appendleft(host)
+
+                dq = self._traffic_events.setdefault(target.key, deque())
+                if delta_b > 0:
+                    dq.append((t, delta_b))
+
+            for old_cid in list(self._conn_bytes.keys()):
+                if old_cid not in seen_ids:
+                    self._conn_bytes.pop(old_cid, None)
+
+            for key, dq in list(self._traffic_events.items()):
+                while dq and dq[0][0] < cutoff:
+                    dq.popleft()
+                if not dq:
+                    continue
+                if t < float(self._cooldown_until.get(key, 0.0)):
+                    continue
+                if key in self._active_canaries or key in self._confirmed_keys:
+                    continue
+                window_bytes = sum(b for _, b in dq)
+                if window_bytes >= self.traffic_threshold_bytes:
+                    tgt = self._targets_by_key.get(key)
+                    if tgt is not None:
+                        ready.append(tgt)
+        return ready
+
+    async def execute_atomic_offload(
+        self,
+        target: OffloadTarget,
+        strategy_id: str,
+        backend: Any,
+        storage: Storage,
+        net_key: str,
+        *,
+        probe_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Probe >128KB payload, then atomically move all target.domains from VPN to DPI."""
+        if target.policy == "never" or not target.domains:
+            return {"ok": False, "stage": "policy_never", "key": target.key}
+        t = float(self._clock_fn() if now is None else now)
+        if self.is_on_cooldown(target.key, now=t):
+            return {"ok": False, "stage": "cooldown", "key": target.key}
+
+        probe_host = select_probe_host_for_target(target, self.get_recent_hosts(target.key))
+        if probe_fn is not None:
+            probe_res = await probe_fn(probe_host, target=target, strategy_id=strategy_id)
+        else:
+            probe_res = await probe_dpi_payload(probe_host, min_bytes=131072)
+
+        if not isinstance(probe_res, dict) or not probe_res.get("ok"):
+            with self._lock:
+                self._cooldown_until[target.key] = t + self.rollback_cooldown_sec
+                self._traffic_events.pop(target.key, None)
+            return {"ok": False, "stage": "probe_failed", "key": target.key, "probe_host": probe_host, "probe": probe_res}
+
+        preserve_sub = target.policy == "atomic_cluster"
+        # 1. Persist DPI decisions for ALL domains in target atomically before reloading routers.
+        for dom in target.domains:
+            storage.save_decision(
+                Decision(
+                    network_key=net_key,
+                    domain=dom,
+                    probe_host=probe_host if dom == target.domains[0] else None,
+                    protocol=Protocol.TLS,
+                    layer="dpi",
+                    strategy_id=strategy_id,
+                    status="active",
+                    consecutive_fails=0,
+                    pinned=True,
+                ),
+                preserve_subdomain=preserve_sub,
+            )
+
+        # 2. Write dpi_routes.tsv + dpi_routes.ver FIRST (before sing-box reload -> zero bare-packet window).
+        if hasattr(backend, "apply_dpi_route_hot_reload"):
+            backend.apply_dpi_route_hot_reload(
+                target.domains[0],
+                strategy_id,
+                layer="dpi",
+                storage=storage,
+                net_key=net_key,
+                save=False,
+            )
+
+        # 3. Single atomic sing-box ruleset/config update moving all domains to rs-direct + dns-doh.
+        if hasattr(backend, "sync_rulesets_live"):
+            backend.sync_rulesets_live(storage=storage)
+        elif hasattr(backend, "reload_singbox_if_changed"):
+            backend.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=False)
+
+        # 4. Gently close old VPN sockets for this cluster so player switches off VPN-signed URLs.
+        closed_vpn = 0
+        clash_api = getattr(backend, "clash_api", None)
+        if clash_api is not None and hasattr(clash_api, "close_vpn_connections_for_domains_sync"):
+            try:
+                closed_vpn = int(clash_api.close_vpn_connections_for_domains_sync(target.domains) or 0)
+            except Exception:  # noqa: BLE001
+                closed_vpn = 0
+
+        # 5. Start passive canary window.
+        with self._lock:
+            self._traffic_events.pop(target.key, None)
+            self._active_canaries[target.key] = {
+                "target": target,
+                "strategy_id": strategy_id,
+                "started_at": t,
+                "conn_max_bytes": {},
+                "closed_short_fails": 0,
+                "closed_good_bytes": 0,
+                "last_active_ids": set(),
+            }
+
+        return {
+            "ok": True,
+            "stage": "offloaded_canary",
+            "key": target.key,
+            "domains": list(target.domains),
+            "strategy_id": strategy_id,
+            "probe_host": probe_host,
+            "closed_vpn_conns": closed_vpn,
+            "probe": probe_res,
+        }
+
+    def rollback_atomic_offload(
+        self,
+        target: OffloadTarget,
+        backend: Any,
+        storage: Storage,
+        net_key: str,
+        *,
+        reason: str = "canary_failed",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically roll back ALL target.domains to vpn-select, clear DPI slots, and apply 60m cooldown."""
+        t = float(self._clock_fn() if now is None else now)
+        preserve_sub = target.policy == "atomic_cluster"
+        for dom in target.domains:
+            storage.save_decision(
+                Decision(
+                    network_key=net_key,
+                    domain=dom,
+                    protocol=Protocol.TLS,
+                    layer="vpn",
+                    strategy_id="vpn-select",
+                    status="active",
+                    consecutive_fails=0,
+                    pinned=True,
+                ),
+                preserve_subdomain=preserve_sub,
+            )
+
+        if hasattr(backend, "apply_dpi_route_hot_reload"):
+            backend.apply_dpi_route_hot_reload(
+                target.domains[0],
+                None,
+                layer="vpn",
+                storage=storage,
+                net_key=net_key,
+                save=False,
+            )
+
+        if hasattr(backend, "sync_rulesets_live"):
+            backend.sync_rulesets_live(storage=storage)
+        elif hasattr(backend, "reload_singbox_if_changed"):
+            backend.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=False)
+
+        closed_direct = 0
+        clash_api = getattr(backend, "clash_api", None)
+        if clash_api is not None and hasattr(clash_api, "close_direct_connections_for_domains_sync"):
+            try:
+                closed_direct = int(clash_api.close_direct_connections_for_domains_sync(target.domains) or 0)
+            except Exception:  # noqa: BLE001
+                closed_direct = 0
+
+        cooldown_until = t + self.rollback_cooldown_sec
+        with self._lock:
+            self._active_canaries.pop(target.key, None)
+            self._confirmed_keys.discard(target.key)
+            self._traffic_events.pop(target.key, None)
+            self._cooldown_until[target.key] = cooldown_until
+
+        return {
+            "ok": True,
+            "stage": "rolled_back",
+            "key": target.key,
+            "domains": list(target.domains),
+            "reason": reason,
+            "closed_direct_conns": closed_direct,
+            "cooldown_sec": self.rollback_cooldown_sec,
+        }
+
+    def evaluate_canaries(
+        self,
+        clash_connections: Sequence[dict[str, Any]],
+        backend: Any,
+        storage: Storage,
+        net_key: str,
+        *,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Monitor active post-offload canaries and confirm or atomically roll back."""
+        t = float(self._clock_fn() if now is None else now)
+        to_rollback: list[tuple[OffloadTarget, str]] = []
+        results: list[dict[str, Any]] = []
+
+        with self._lock:
+            for key, state in list(self._active_canaries.items()):
+                target: OffloadTarget = state["target"]
+                doms = target.domains
+                cur_ids: set[str] = set()
+                conn_max: dict[str, int] = state["conn_max_bytes"]
+                for conn in clash_connections:
+                    if not isinstance(conn, dict):
+                        continue
+                    chains_low = [str(ch).strip().lower() for ch in (conn.get("chains") or ())]
+                    if "direct" not in chains_low or "vpn-select" in chains_low:
+                        continue
+                    meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                    host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().strip(".")
+                    if not host or not any(host == d or host.endswith("." + d) for d in doms):
+                        continue
+                    cid = str(conn.get("id") or f"anon:{host}:{len(cur_ids)}")
+                    b = int(conn.get("download") or 0) + int(conn.get("upload") or 0)
+                    cur_ids.add(cid)
+                    if b > conn_max.get(cid, 0):
+                        conn_max[cid] = b
+
+                prev_ids: set[str] = state["last_active_ids"]
+                for closed_id in prev_ids - cur_ids:
+                    cb = int(conn_max.pop(closed_id, 0))
+                    if 0 < cb <= self.canary_short_fail_max_bytes:
+                        state["closed_short_fails"] += 1
+                    elif cb > 0:
+                        state["closed_good_bytes"] += cb
+                state["last_active_ids"] = cur_ids
+
+                total_direct = int(state["closed_good_bytes"]) + sum(conn_max.values())
+                short_fails = int(state["closed_short_fails"])
+                elapsed = t - float(state["started_at"])
+
+                if short_fails >= self.canary_max_short_fails:
+                    to_rollback.append((target, f"short_fails:{short_fails}"))
+                elif elapsed >= self.canary_window_sec and total_direct < self.canary_confirm_bytes:
+                    to_rollback.append((target, f"insufficient_bytes:{total_direct}"))
+                elif total_direct >= self.canary_confirm_bytes:
+                    self._active_canaries.pop(key, None)
+                    self._confirmed_keys.add(key)
+                    results.append({"ok": True, "stage": "confirmed", "key": key, "bytes": total_direct})
+
+        for target, reason in to_rollback:
+            rb = self.rollback_atomic_offload(target, backend, storage, net_key, reason=reason, now=t)
+            results.append(rb)
+        return results
+
+
 class RealtimeConnectionMonitor:
     """Real-time connection scanner & automatic per-domain strategy orchestrator."""
 
@@ -4778,6 +5125,7 @@ class RealtimeConnectionMonitor:
         self._strike_min_window_sec: float = 15.0
         self._strike_max_window_sec: float = 180.0
         self._clock_fn: Callable[[], float] = time.monotonic
+        self.offload_manager = VpnToDpiOffloadManager(clock_fn=self._clock_fn)
 
     def _record_dead_host_backoff(self, dom: str) -> float:
         dom_low = dom.strip().lower()
@@ -5984,6 +6332,38 @@ class RealtimeConnectionMonitor:
             is_dpi_only = storage.get_setting("stack_mode", "hybrid").strip().lower() == "dpi_only"
             has_real_vpn = (not is_dpi_only) and storage.has_usable_vpn()
             can_dns_bypass = True
+            offload_events: list[dict[str, Any]] = []
+            if has_real_vpn and shared_clash_conns:
+                try:
+                    self.offload_manager._clock_fn = self._clock_fn
+                    offload_events.extend(
+                        self.offload_manager.evaluate_canaries(
+                            shared_clash_conns, backend, storage, net_key, now=now_mono
+                        )
+                    )
+                    heavy_targets = self.offload_manager.record_vpn_connections(
+                        shared_clash_conns, now=now_mono
+                    )
+                    if heavy_targets and _is_admin():
+                        prof = storage.get_network_profile(net_key)
+                        best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
+                        if not best_tls and hasattr(backend, "select_speculative_dpi_preset"):
+                            best_tls = str(backend.select_speculative_dpi_preset(storage=storage, net_key=net_key) or "").strip()
+                        if best_tls:
+                            off_res = await self.offload_manager.execute_atomic_offload(
+                                heavy_targets[0], best_tls, backend, storage, net_key, now=now_mono
+                            )
+                            offload_events.append(off_res)
+                            if off_res.get("ok"):
+                                self.record_event(
+                                    heavy_targets[0].domains[0],
+                                    "auto-offload",
+                                    "vpn_to_dpi_canary",
+                                    "dpi",
+                                    best_tls,
+                                )
+                except Exception:  # noqa: BLE001
+                    pass
             vpn_hosts_set, vpn_ips_set = extract_vpn_node_targets(storage.get_all_subscription_nodes())
             vpn_server_hosts = vpn_hosts_set | vpn_ips_set
             candidates = self._collect_fix_candidates(

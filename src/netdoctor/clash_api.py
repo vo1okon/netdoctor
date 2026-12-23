@@ -468,6 +468,34 @@ class ClashApiClient:
             return closed
         return closed
 
+    def close_vpn_connections_for_domains_sync(self, domains: Iterable[str]) -> int:
+        """Close active VPN-routed (`vpn-select`/`vpn-auto`) connections matching `domains`."""
+        dom_list = [str(d or "").strip().lower().rstrip(".") for d in domains if str(d or "").strip()]
+        if not dom_list:
+            return 0
+        closed = 0
+        try:
+            with self._sync_lock:
+                resp = self._get_sync_client_unlocked().get("/connections")
+            data = self._parse_json_dict(resp)
+            conn_ids: list[str] = []
+            for conn in data.get("connections") or []:
+                if not isinstance(conn, dict) or not conn.get("id"):
+                    continue
+                chains_low = [str(ch).strip().lower() for ch in (conn.get("chains") or [])]
+                if "direct" in chains_low:
+                    continue
+                if not any(tag in chains_low for tag in ("vpn-select", "vpn-auto")):
+                    continue
+                meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().rstrip(".")
+                if host and any(host == d or host.endswith("." + d) for d in dom_list):
+                    conn_ids.append(str(conn["id"]))
+            closed = self.close_connections_by_ids_sync(conn_ids)
+        except Exception:
+            return closed
+        return closed
+
     def close_connections_for_ai_sync(
         self,
         ai_domains: Iterable[str],

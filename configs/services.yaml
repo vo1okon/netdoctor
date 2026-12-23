@@ -1,4 +1,12 @@
 # Declarative service clusters, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
+shared_cdn_roots:
+  - akamaized.net
+  - cloudfront.net
+  - fastly.net
+  - cloudflare.net
+  - edgekey.net
+  - edgesuite.net
+
 multi_tenant_cdn_suffixes:
   - storage.googleapis.com
   - googleapis.com
@@ -94,6 +102,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: true
+    offload_policy: atomic_cluster
     domains:
       - discord.com
       - discord.gg
@@ -119,6 +128,7 @@ clusters:
     geo_sensitive: false
     quic_reject: true
     atomic_cluster: true
+    offload_policy: atomic_cluster
     domains:
       - youtube.com
     companion_domains:
@@ -179,6 +189,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: true
+    offload_policy: atomic_cluster
     domains:
       - instagram.com
     companion_domains:
@@ -192,6 +203,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: true
+    offload_policy: atomic_cluster
     domains:
       - facebook.com
     companion_domains:
@@ -205,6 +217,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: false
     quic_reject: false
+    offload_policy: atomic_cluster
     domains:
       - x.com
     companion_domains:
@@ -218,6 +231,7 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
+    offload_policy: never
     domains:
       - chatgpt.com
       - openai.com
@@ -236,6 +250,7 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
+    offload_policy: never
     domains:
       - claude.ai
       - claude.com
@@ -250,6 +265,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: true
     quic_reject: true
+    offload_policy: never
     domains:
       - gemini.google.com
       - aistudio.google.com
@@ -295,6 +311,7 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
+    offload_policy: never
     domains:
       - grok.com
       - x.ai
@@ -307,6 +324,7 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: true
+    offload_policy: never
     domains:
       - perplexity.ai
       - copilot.microsoft.com
@@ -320,6 +338,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: true
     quic_reject: false
+    offload_policy: never
     domains:
       - notion.so
       - canva.com
@@ -332,6 +351,7 @@ clusters:
     recommended_dns: null
     geo_sensitive: true
     quic_reject: false
+    offload_policy: never
     domains:
       - login.live.com
       - login.microsoftonline.com
@@ -348,6 +368,7 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: false
+    offload_policy: never
     domains:
       - spotify.com
     companion_domains:
@@ -360,9 +381,38 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: false
     quic_reject: false
+    offload_policy: atomic_cluster
     domains:
       - twitch.tv
-    companion_domains: []
+    companion_domains:
+      - ttvnw.net
+      - jtvnw.net
+
+  - id: soundcloud
+    title: "SoundCloud"
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: true
+    offload_policy: atomic_cluster
+    domains:
+      - soundcloud.com
+    companion_domains:
+      - sndcdn.com
+
+  - id: vimeo
+    title: "Vimeo"
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    geo_sensitive: false
+    quic_reject: true
+    offload_policy: atomic_cluster
+    domains:
+      - vimeo.com
+    companion_domains:
+      - vimeocdn.com
 
   - id: rutracker
     title: "RuTracker"

@@ -1804,7 +1804,7 @@ def is_game_process(proc_name: str, extra_processes: Iterable[str] = ()) -> bool
 
 
 def needs_xray_bridge(node: VpnNode | dict[str, Any]) -> bool:
-    """Return True if a VLESS/Trojan node requires Xray-core sidecar bridging (Reality or xhttp/splithttp)."""
+    """Return True if a VLESS/Trojan node requires Xray-core sidecar bridging (Reality, xhttp/splithttp, or VLESS encryption)."""
     if isinstance(node, VpnNode):
         enabled = bool(getattr(node, "enabled", True))
         proto = str(node.protocol or "").strip().lower()
@@ -1818,6 +1818,11 @@ def needs_xray_bridge(node: VpnNode | dict[str, Any]) -> bool:
 
     if not enabled or proto not in ("vless", "trojan") or is_placeholder_node(node):
         return False
+
+    if proto == "vless":
+        enc = str(ob.get("encryption") or "").strip().lower()
+        if enc and enc != "none":
+            return True
 
     tls = ob.get("tls")
     if isinstance(tls, dict):
@@ -2732,16 +2737,18 @@ def generate_singbox_config(
 
         catalog_map = {s["id"]: s for s in BUILTIN_DNS_CATALOG}
 
-    def _is_unbridged_xhttp(n: VpnNode) -> bool:
+    def _is_unbridged_xray_only(n: VpnNode) -> bool:
         raw_ob = n.raw_outbound if isinstance(n.raw_outbound, dict) else {}
         tr = raw_ob.get("transport")
         tr_type = str(tr.get("type") or "").strip().lower() if isinstance(tr, dict) else ""
-        return tr_type in ("xhttp", "splithttp") and not xray_bridge_ports
+        proto = str(n.protocol or raw_ob.get("type") or "").strip().lower()
+        enc = str(raw_ob.get("encryption") or "").strip().lower() if proto == "vless" else ""
+        return (tr_type in ("xhttp", "splithttp") or (proto == "vless" and enc not in ("", "none"))) and not xray_bridge_ports
 
     usable_vpn_nodes = [
         n
         for n in vpn_nodes
-        if getattr(n, "enabled", True) and not is_placeholder_node(n) and not _is_unbridged_xhttp(n)
+        if getattr(n, "enabled", True) and not is_placeholder_node(n) and not _is_unbridged_xray_only(n)
     ]
     has_usable_vpn = bool(usable_vpn_nodes)
     dead_tags = set(quarantined_tags or ()) | set(hard_blocked_tags or ())
@@ -3079,7 +3086,7 @@ def generate_singbox_config(
         # Mode «С VPN»: SmartDNS off; RU/direct -> dns-local (no rs-apps-direct in dns.rules); AI -> dns-ai; explicit pinned DPI -> dns-doh; final -> dns-vpn.
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
-            dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
+            dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh", "strategy": "ipv4_only"})
             dns_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"})
             if has_usable_vpn:
                 dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-ai"], "server": "dns-ai"}))
@@ -3090,7 +3097,7 @@ def generate_singbox_config(
             dns_rules.append({"rule_set": ["geosite-category-games"], "server": "dns-local"})
         else:
             if dpi_doh_only:
-                dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh"})
+                dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh", "strategy": "ipv4_only"})
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
             if ru_and_direct:
                 dns_rules.append({"domain_suffix": ru_and_direct, "server": "dns-local"})
@@ -3381,8 +3388,10 @@ def generate_singbox_config(
                     "version": "5",
                 }
             )
-        elif tr_type in ("xhttp", "splithttp"):
-            # sing-box 1.14.4 rejects xhttp/splithttp transports natively; skip unless bridged via Xray.
+        elif tr_type in ("xhttp", "splithttp") or (
+            ob.get("type") == "vless" and str(ob.get("encryption") or "").strip().lower() not in ("", "none")
+        ):
+            # sing-box 1.14.4 rejects xhttp/splithttp transports and PQ VLESS encryption natively; skip unless bridged via Xray.
             continue
         elif is_ts:
             endpoints.append(_build_tailscale_endpoint(ob, node))
@@ -3410,8 +3419,10 @@ def generate_singbox_config(
                     ob["domain_resolver"] = vpn_outbound_resolver
             elif srv_host and not _is_ip_address(srv_host):
                 ob["domain_resolver"] = vpn_outbound_resolver
-            if ob.get("type") == "vless" and "packet_encoding" not in ob:
-                ob["packet_encoding"] = "xudp"
+            if ob.get("type") == "vless":
+                ob.pop("encryption", None)
+                if "packet_encoding" not in ob:
+                    ob["packet_encoding"] = "xudp"
             outbounds.append(ob)
 
         raw_prio = getattr(node, "priority", 100)

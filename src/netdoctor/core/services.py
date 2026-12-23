@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 import yaml
 
@@ -39,6 +40,62 @@ DEFAULT_RU_DIRECT_DOMAINS: tuple[str, ...] = (
 )
 
 
+DEFAULT_SHARED_CDN_ROOTS: tuple[str, ...] = (
+    "akamaized.net",
+    "cloudfront.net",
+    "fastly.net",
+    "cloudflare.net",
+    "edgekey.net",
+    "edgesuite.net",
+)
+
+_MULTI_LABEL_TLDS: frozenset[str] = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "com.br",
+        "com.ua",
+        "org.ua",
+        "net.ua",
+        "co.in",
+        "com.tr",
+        "com.mx",
+        "co.kr",
+        "com.cn",
+    }
+)
+
+
+class OffloadTarget(NamedTuple):
+    """Declarative VPN->DPI offload target descriptor."""
+
+    policy: str  # "atomic_cluster" | "standalone" | "never"
+    key: str
+    domains: tuple[str, ...]
+
+
+def _extract_etld1(host: str) -> str:
+    """Self-contained eTLD+1 extractor (avoids importing storage.py)."""
+    clean = _clean_dom(host)
+    if not clean or "." not in clean:
+        return clean
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    tail2 = ".".join(parts[-2:])
+    if tail2 in _MULTI_LABEL_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
 def _clean_dom(raw: Any) -> str:
     return str(raw or "").strip().lower().strip(".")
 
@@ -64,6 +121,7 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
 
     if not p.is_file():
         data: dict[str, Any] = {
+            "shared_cdn_roots": DEFAULT_SHARED_CDN_ROOTS,
             "multi_tenant_cdn_suffixes": (),
             "shared_cloud_hosts": (),
             "ru_direct_domains": DEFAULT_RU_DIRECT_DOMAINS,
@@ -71,6 +129,14 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
         }
     else:
         raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        raw_shared_roots = raw.get("shared_cdn_roots")
+        shared_cdn_roots = tuple(
+            dict.fromkeys(
+                _clean_dom(x)
+                for x in (raw_shared_roots if raw_shared_roots is not None else DEFAULT_SHARED_CDN_ROOTS)
+                if _clean_dom(x)
+            )
+        )
         raw_cdn = raw.get("multi_tenant_cdn_suffixes")
         if raw_cdn is None:
             raw_cdn = raw.get("shared_cloud_hosts")
@@ -107,6 +173,17 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                         "probe_path": str(raw_sp.get("probe_path") or "/generate_204").strip() or "/generate_204",
                         "require_throughput": bool(raw_sp.get("require_throughput", True)),
                     }
+            raw_policy = str(item.get("offload_policy") or "").strip().lower()
+            is_geo = bool(item.get("geo_sensitive", False))
+            is_atomic_flag = bool(item.get("atomic_cluster", False))
+            if raw_policy in ("atomic_cluster", "never", "standalone"):
+                offload_policy = raw_policy
+            elif cid.startswith("ai_") or is_geo:
+                offload_policy = "never"
+            elif is_atomic_flag:
+                offload_policy = "atomic_cluster"
+            else:
+                offload_policy = "standalone"
             clusters.append(
                 {
                     "id": cid,
@@ -114,9 +191,10 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "preset_group": (str(item.get("preset_group")).strip().lower() if item.get("preset_group") else None),
                     "enable_game_filter": bool(item.get("enable_game_filter", False)),
                     "recommended_dns": (str(item.get("recommended_dns")).strip() if item.get("recommended_dns") else None),
-                    "geo_sensitive": bool(item.get("geo_sensitive", False)),
+                    "geo_sensitive": is_geo,
                     "quic_reject": bool(item.get("quic_reject", False)),
-                    "atomic_cluster": bool(item.get("atomic_cluster", False)),
+                    "atomic_cluster": is_atomic_flag or offload_policy == "atomic_cluster",
+                    "offload_policy": offload_policy,
                     "domains": domains,
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
@@ -124,6 +202,7 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                 }
             )
         data = {
+            "shared_cdn_roots": shared_cdn_roots,
             "multi_tenant_cdn_suffixes": cdn_suffixes,
             "shared_cloud_hosts": cdn_suffixes,
             "ru_direct_domains": ru_direct,
@@ -135,6 +214,64 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             _CACHE.clear()
         _CACHE[key] = (sig, data)
     return data
+
+
+def get_shared_cdn_roots(path: str | Path | None = None) -> frozenset[str]:
+    """Return bare shared multi-tenant CDN root domains that must never be offloaded as a whole."""
+    return frozenset(load_service_catalog(path).get("shared_cdn_roots") or DEFAULT_SHARED_CDN_ROOTS)
+
+
+def resolve_offload_target(domain: str, path: str | Path | None = None) -> OffloadTarget:
+    """Resolve `domain` to a declarative OffloadTarget(policy, key, domains)."""
+    low = _clean_dom(domain)
+    if not low or "." not in low:
+        return OffloadTarget("never", low, ())
+    try:
+        ipaddress.ip_address(low)
+        return OffloadTarget("never", low, ())
+    except ValueError:
+        pass
+
+    cat = load_service_catalog(path)
+    ru_direct = cat.get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS
+    if any(low == d or low.endswith("." + d) for d in ru_direct):
+        return OffloadTarget("never", low, ())
+
+    shared_roots = frozenset(cat.get("shared_cdn_roots") or DEFAULT_SHARED_CDN_ROOTS)
+    multi_tenant = frozenset(cat.get("multi_tenant_cdn_suffixes") or ())
+    blocked_roots = shared_roots | multi_tenant
+    etld1 = _extract_etld1(low)
+    clusters = cat.get("clusters") or ()
+
+    # 1. Explicit `never` clusters (AI, geo-restricted, etc.) always win.
+    never_domains: set[str] = set()
+    for cl in clusters:
+        if cl.get("offload_policy") != "never":
+            continue
+        never_domains.update(d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots)
+        members = [d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots]
+        if any(low == d or low.endswith("." + d) for d in members):
+            return OffloadTarget("never", f"cluster:{cl['id']}", ())
+
+    # 2. Declared `atomic_cluster` services move all non-`never` member domains together.
+    for cl in clusters:
+        if cl.get("offload_policy") != "atomic_cluster":
+            continue
+        members = [d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots]
+        if any(low == d or low.endswith("." + d) for d in members):
+            all_doms = tuple(
+                dict.fromkeys(
+                    d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in never_domains
+                )
+            )
+            return OffloadTarget("atomic_cluster", f"cluster:{cl['id']}", all_doms)
+
+    # 3. Bare or subdomain hits on shared multi-tenant CDN roots are forbidden.
+    if low in blocked_roots or etld1 in shared_roots or any(low.endswith("." + r) for r in shared_roots):
+        return OffloadTarget("never", etld1, ())
+
+    # 4. Unknown/standalone sites offload strictly by eTLD+1.
+    return OffloadTarget("standalone", etld1, (etld1,))
 
 
 def get_multi_tenant_cdn_suffixes(path: str | Path | None = None) -> frozenset[str]:

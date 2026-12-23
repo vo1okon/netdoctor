@@ -1950,6 +1950,163 @@ async def probe_stream_shard(
         }
 
 
+def select_probe_host_for_target(target: Any, recent_hosts: Sequence[str] = ()) -> str:
+    """Pick the best concrete probe host for an OffloadTarget (declarative, zero service hardcode)."""
+    from netdoctor.core.services import get_default_probe_host, get_stream_probe_spec
+
+    domains = tuple(str(d or "").strip().lower().strip(".") for d in (getattr(target, "domains", ()) or ()) if str(d or "").strip())
+    if not domains:
+        return ""
+    recents = [str(h or "").strip().lower().strip(".") for h in recent_hosts if str(h or "").strip()]
+
+    spec = get_stream_probe_spec(domains[0])
+    if spec:
+        stream_roots = tuple(str(sd or "").strip().lower().strip(".") for sd in (spec.get("domains") or ()) if sd)
+        for h in recents:
+            if any(h.endswith("." + sr) and h != sr for sr in stream_roots):
+                return h
+
+    for h in recents:
+        if any(h.endswith("." + d) and h != d for d in domains):
+            return h
+    for h in recents:
+        if h in domains:
+            return h
+    for d in domains:
+        def_host = get_default_probe_host(d)
+        if def_host:
+            return def_host
+    return domains[0]
+
+
+async def probe_dpi_payload(
+    host: str,
+    *,
+    ip: str | None = None,
+    path: str = "/",
+    min_bytes: int = 131072,
+    min_kbps: float = 64.0,
+    timeout: float = 6.0,
+    local_port: int | None = None,
+    iface_idx: int | None = None,
+    open_conn_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Honest DPI probe: requires TLS handshake + real GET payload >= min_bytes (or full non-empty EOF), rejecting 16KB stalls and 204."""
+    silence_proactor_connection_reset()
+    clean_host = (host or "").strip().lower().strip(".")
+    clean_path = path if path.startswith("/") else f"/{path}"
+    if not clean_host:
+        return {"ok": False, "host": "", "bytes_read": 0, "kbps": 0.0, "status_code": None, "stage": "invalid_host", "error": "empty_host"}
+
+    target_ip = (ip or "").strip()
+    if not target_ip and open_conn_fn is None:
+        ips = await _resolve_host_ips_for_stream(clean_host, timeout=min(timeout, 2.5))
+        if not ips:
+            return {"ok": False, "host": clean_host, "bytes_read": 0, "kbps": 0.0, "status_code": None, "stage": "dns", "error": "dns_failed"}
+        target_ip = ips[0]
+
+    t0 = time.perf_counter()
+    deadline = t0 + max(0.5, float(timeout))
+    total_read = 0
+    raw_head = bytearray()
+    eof_clean = False
+    read_err: BaseException | None = None
+    writer: asyncio.StreamWriter | None = None
+    try:
+        rem = max(0.2, deadline - time.perf_counter())
+        if open_conn_fn is not None:
+            reader, writer = await open_conn_fn(clean_host, target_ip or clean_host, rem)
+        else:
+            ctx = ssl.create_default_context()
+            open_kw: dict[str, Any] = {
+                "timeout": rem,
+                "ssl_ctx": ctx,
+                "server_hostname": clean_host,
+                "iface_idx": iface_idx,
+            }
+            if local_port is not None:
+                open_kw["local_port"] = local_port
+            reader, writer = await _open_physical_connection(target_ip, 443, **open_kw)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "host": clean_host,
+            "ip": target_ip,
+            "bytes_read": 0,
+            "kbps": 0.0,
+            "status_code": None,
+            "stage": "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "tls",
+            "error": f"{type(exc).__name__}: {exc}"[:120],
+        }
+
+    try:
+        req = (
+            f"GET {clean_path} HTTP/1.1\r\n"
+            f"Host: {clean_host}\r\n"
+            "User-Agent: Mozilla/5.0\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii", errors="ignore")
+        writer.write(req)
+        await asyncio.wait_for(writer.drain(), timeout=max(0.2, deadline - time.perf_counter()))
+        while total_read < min_bytes:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                read_err = asyncio.TimeoutError("payload_timeout")
+                break
+            chunk = await asyncio.wait_for(reader.read(16384), timeout=rem)
+            if not chunk:
+                eof_clean = True
+                break
+            if len(raw_head) < 4096:
+                raw_head.extend(chunk[: 4096 - len(raw_head)])
+            total_read += len(chunk)
+    except Exception as exc:  # noqa: BLE001
+        read_err = exc
+    finally:
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    elapsed = max(time.perf_counter() - t0, 0.001)
+    kbps = round((total_read * 8.0 / 1000.0) / elapsed, 2)
+    meta = _parse_http_head_meta(bytes(raw_head))
+    http_status = meta["http_status"]
+    content_length = meta["content_length"]
+    header_len = int(meta["header_len"] or 0)
+    isp_block = bool(meta["isp_block"])
+    body_received = max(0, total_read - header_len) if header_len > 0 else total_read
+
+    base = {
+        "host": clean_host,
+        "ip": target_ip,
+        "bytes_read": total_read,
+        "body_bytes": body_received,
+        "kbps": kbps,
+        "status_code": http_status,
+        "eof_clean": eof_clean,
+    }
+    if isp_block:
+        return {**base, "ok": False, "stage": "isp_block", "error": "isp_block_page"}
+    if total_read == 0 or http_status in (204, 304):
+        return {**base, "ok": False, "stage": "empty_or_204", "error": f"status_{http_status}_no_payload"}
+    if read_err is not None and total_read < min_bytes:
+        stage = "stall_16kb" if 8192 <= total_read <= 40960 else "incomplete"
+        return {**base, "ok": False, "stage": stage, "error": f"{type(read_err).__name__}: {read_err}"[:120]}
+    if total_read < min_bytes:
+        if not eof_clean:
+            stage = "stall_16kb" if 8192 <= total_read <= 40960 else "incomplete"
+            return {**base, "ok": False, "stage": stage, "error": "truncated_before_eof"}
+        if http_status is None or not (200 <= http_status < 400) or body_received <= 0:
+            return {**base, "ok": False, "stage": f"http_{http_status or 'invalid'}", "error": "insufficient_response"}
+        if content_length is not None and body_received < content_length:
+            stage = "stall_16kb" if 8192 <= total_read <= 40960 else "truncated"
+            return {**base, "ok": False, "stage": stage, "error": f"truncated_{body_received}_of_{content_length}"}
+    if min_kbps > 0 and kbps < min_kbps:
+        return {**base, "ok": False, "stage": "low_throughput", "error": f"kbps_{kbps}_lt_{min_kbps}"}
+    return {**base, "ok": True, "stage": "ok", "error": ""}
+
+
 def check_system_clock_drift(timeout: float = 3.0) -> float | None:
     """Measure local clock drift (seconds, local - server) via HTTP Date header, or None on error."""
     from datetime import datetime, timezone
