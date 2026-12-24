@@ -216,6 +216,52 @@ def extract_vpn_node_targets(vpn_nodes: Iterable[Any]) -> tuple[set[str], set[st
     return hosts, ips
 
 
+def collect_vpn_infrastructure_domains(
+    vpn_nodes: Iterable[Any],
+    subscriptions: Iterable[Any] = (),
+) -> set[str]:
+    """Collect VPN server hostnames, non-Reality TLS SNIs, and subscription URL hostnames."""
+    import urllib.parse
+    from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, is_placeholder_node
+
+    hosts: set[str] = set()
+    _ips: set[str] = set()
+    node_hosts, _node_ips = extract_vpn_node_targets(vpn_nodes)
+    hosts.update(node_hosts)
+
+    for node in vpn_nodes or ():
+        if is_placeholder_node(node):
+            continue
+        raw_ob = node.get("raw_outbound") if isinstance(node, dict) else getattr(node, "raw_outbound", None)
+        if not isinstance(raw_ob, dict):
+            continue
+        tls = raw_ob.get("tls")
+        if isinstance(tls, dict):
+            reality = tls.get("reality")
+            is_reality = isinstance(reality, dict) and bool(reality.get("enabled", False))
+            if not is_reality:
+                sni = tls.get("server_name") or tls.get("serverName")
+                _collect_target_addr(sni, hosts, _ips, _NON_ROUTABLE_IP_NETS)
+        stream = raw_ob.get("streamSettings")
+        if isinstance(stream, dict):
+            security = str(stream.get("security") or "").strip().lower()
+            if security == "tls":
+                tls_s = stream.get("tlsSettings")
+                if isinstance(tls_s, dict):
+                    _collect_target_addr(tls_s.get("serverName"), hosts, _ips, _NON_ROUTABLE_IP_NETS)
+
+    for sub in subscriptions or ():
+        url = str((sub.get("url_or_uri") if isinstance(sub, dict) else sub) or "").strip()
+        if not url:
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            continue
+        _collect_target_addr(parsed.hostname, hosts, _ips, _NON_ROUTABLE_IP_NETS)
+
+    return hosts
+
+
 def extract_xray_server_targets(xray_source: dict[str, Any] | str | Path | None) -> tuple[set[str], set[str]]:
     """Extract (hostnames, ips) of real Xray proxy servers (never Reality/TLS SNI)."""
     from netdoctor.vpn import _NON_ROUTABLE_IP_NETS

@@ -197,7 +197,10 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             raw_policy = str(item.get("offload_policy") or "").strip().lower()
             is_geo = bool(item.get("geo_sensitive", False))
             is_atomic_flag = bool(item.get("atomic_cluster", False))
-            if raw_policy in ("atomic_cluster", "never", "standalone"):
+            offload_eligible = item.get("offload_eligible")
+            if offload_eligible is False:
+                offload_policy = "never"
+            elif raw_policy in ("atomic_cluster", "never", "standalone"):
                 offload_policy = raw_policy
             elif cid.startswith("ai_") or is_geo:
                 offload_policy = "never"
@@ -205,6 +208,17 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                 offload_policy = "atomic_cluster"
             else:
                 offload_policy = "standalone"
+            process_names = tuple(
+                dict.fromkeys(str(p).strip() for p in (item.get("process_names") or ()) if str(p).strip())
+            )
+            raw_tcp_ports_list: list[int] = []
+            for p_raw in item.get("raw_tcp_ports") or ():
+                try:
+                    p_int = int(p_raw)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= p_int <= 65535 and p_int not in raw_tcp_ports_list:
+                    raw_tcp_ports_list.append(p_int)
             clusters.append(
                 {
                     "id": cid,
@@ -216,6 +230,9 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "quic_reject": bool(item.get("quic_reject", False)),
                     "atomic_cluster": is_atomic_flag or offload_policy == "atomic_cluster",
                     "offload_policy": offload_policy,
+                    "offload_eligible": offload_policy != "never",
+                    "process_names": process_names,
+                    "raw_tcp_ports": tuple(raw_tcp_ports_list),
                     "domains": domains,
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
@@ -552,6 +569,25 @@ def is_stream_domain(domain: str, path: str | Path | None = None) -> bool:
     if not sp:
         return False
     return any(low == sd or low.endswith("." + sd) for sd in sp["domains"])
+
+
+def get_cluster_raw_tcp_rules(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return declarative raw-TCP process/port rules for clusters defining both `process_names` and `raw_tcp_ports`."""
+    rules: list[dict[str, Any]] = []
+    for cl in load_service_catalog(path).get("clusters") or ():
+        procs = tuple(cl.get("process_names") or ())
+        ports = tuple(cl.get("raw_tcp_ports") or ())
+        if not procs or not ports:
+            continue
+        rules.append(
+            {
+                "id": cl["id"],
+                "domains": tuple(cl.get("domains") or ()),
+                "process_names": procs,
+                "raw_tcp_ports": ports,
+            }
+        )
+    return rules
 
 
 def get_auto_tune_seed_domains(path: str | Path | None = None) -> list[str]:

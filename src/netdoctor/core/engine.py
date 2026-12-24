@@ -81,8 +81,10 @@ from netdoctor.core.services import (
     get_service_presets,
     get_stream_probe_spec,
     is_stream_domain,
+    resolve_offload_target,
 )
 from netdoctor.self_exclusion import (
+    collect_vpn_infrastructure_domains,
     extract_vpn_node_targets,
     extract_xray_server_targets,
     is_probe_port,
@@ -1078,6 +1080,18 @@ class NetdoctorEngine:
     ) -> list[dict[str, Any]]:
         self._seed_default_strategies(storage)
         rows = storage.query_domain_decision_rows(net_key)
+        vpn_infra_hosts = collect_vpn_infrastructure_domains(
+            storage.get_all_subscription_nodes(),
+            storage.get_subscriptions() if hasattr(storage, "get_subscriptions") else (),
+        )
+        if vpn_infra_hosts:
+            vpn_infra_etld1 = {normalize_domain_etld1(h) for h in vpn_infra_hosts}
+            rows = [
+                r
+                for r in rows
+                if not is_self_excluded_host(str(r["domain"] or ""), vpn_infra_hosts, set())
+                and str(r["domain"] or "").strip().lower().rstrip(".") not in vpn_infra_etld1
+            ]
 
         dns_map = {s["id"]: s for s in self.orchestrator.dns.get_all_dns_servers(storage)}
         domain_layers = self._build_domain_layers_map(rows)
@@ -1122,6 +1136,7 @@ class NetdoctorEngine:
                 and str(r["protocol"]).lower() != "quic"
                 and row_layer in ("dpi", "direct")
                 and not row_pinned
+                and str(r["status"]).lower() != "offloaded"
                 and dom_low not in b_dpi
                 and dom_low not in b_dir
             ):
@@ -2317,6 +2332,13 @@ class NetdoctorEngine:
         prev_game_udp = self._last_game_udp_dpi
         applied = self.trigger_apply_configs()
         self.sync_rulesets_live()
+        try:
+            self.clash_api.close_connections_for_targets_sync(
+                processes=[*match.processes, *(custom_processes or [])],
+                domains=[*match.auth_domains, *match.game_domains],
+            )
+        except Exception:  # noqa: BLE001
+            pass
         need_winws = (
             self._last_pass_domains_sig != prev_pass
             or self._last_game_udp_dpi != prev_game_udp
@@ -2657,6 +2679,10 @@ class NetdoctorEngine:
             st.close()
         applied = self.trigger_apply_configs()
         self.sync_rulesets_live()
+        try:
+            self.clash_api.close_connections_for_targets_sync(processes=updated)
+        except Exception:  # noqa: BLE001
+            pass
         if _is_admin() and bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
             self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
         return {"ok": True, "route_mode": clean_mode, "updated_exes": updated, "applied": applied}
@@ -3725,6 +3751,8 @@ class NetdoctorEngine:
         proto = protocol if isinstance(protocol, Protocol) else Protocol(protocol.strip().lower())
         clean_layer = layer.strip().lower()
         clean_strategy_id = strategy_id.strip() if isinstance(strategy_id, str) and strategy_id.strip() else None
+        if clean_layer == "vpn" and not clean_strategy_id:
+            clean_strategy_id = "vpn-select"
 
         storage = Storage(self.db_path)
         try:
@@ -3762,6 +3790,12 @@ class NetdoctorEngine:
 
         self.trigger_apply_configs()
         reload_res = self._reload_running_services(winws2=False, singbox=True, domain_only=True)
+        try:
+            self.clash_api.close_connections_for_targets_sync(
+                domains=[clean_domain, *get_companion_domains(clean_domain)],
+            )
+        except Exception:  # noqa: BLE001
+            pass
         out = decision.model_dump(mode="json")
         out["reload"] = reload_res
         if reload_res.get("requires_admin"):
@@ -4025,6 +4059,10 @@ class NetdoctorEngine:
             net_key, _, _, _ = self._resolve_network_info(storage)
             active_preset_id, active_preset_name, _ = self._resolve_active_zapret_preset(storage)
             decisions = storage.get_decisions(net_key, active_only=True)
+            vpn_infra_hosts = collect_vpn_infrastructure_domains(
+                storage.get_all_subscription_nodes(),
+                storage.get_subscriptions() if hasattr(storage, "get_subscriptions") else (),
+            )
         finally:
             storage.close()
 
@@ -4056,6 +4094,8 @@ class NetdoctorEngine:
         targets: list[dict[str, Any]] = []
         seen_doms: set[str] = set()
 
+        vpn_infra_etld1 = {normalize_domain_etld1(h) for h in vpn_infra_hosts}
+
         def _add_target(
             dom: str,
             *,
@@ -4067,14 +4107,24 @@ class NetdoctorEngine:
             clean = dom.strip().lower()
             if not clean or clean in seen_doms:
                 return
+            if vpn_infra_hosts and (
+                is_self_excluded_host(clean, vpn_infra_hosts, set())
+                or clean in vpn_infra_etld1
+            ):
+                return
             seen_doms.add(clean)
             known = known_targets.get(clean)
+            dec_for_dom = _resolve_decision_for_domain(clean)
+            saved_ph = (getattr(dec_for_dom, "probe_host", None) or "").strip().lower().rstrip(".") if dec_for_dom else ""
             if url:
                 resolved_url = url
                 resolved_host = (urllib.parse.urlsplit(url).hostname or clean).lower()
             elif known:
                 resolved_url = str(known["url"])
                 resolved_host = (urllib.parse.urlsplit(resolved_url).hostname or clean).lower()
+            elif saved_ph and saved_ph != clean:
+                resolved_host = saved_ph
+                resolved_url = f"https://{saved_ph}/"
             else:
                 resolved_url, resolved_host = resolve_connectivity_probe_url(clean)
             targets.append(
@@ -4716,6 +4766,12 @@ class NetdoctorEngine:
                     )
             return _test(proxy_url=p_url)
 
+        offload_tgt = resolve_offload_target(dom)
+        is_geo_cluster = bool(
+            is_geoblock_or_ai_domain(dom)
+            or (offload_tgt.policy == "never" and offload_tgt.key.startswith("cluster:"))
+        )
+        eff_layers = layers if layers is not None else (("dns", "vpn") if is_geo_cluster else None)
         eff_vpn_avail = foreign_vpn_ok if is_geoblock_or_ai_domain(dom) else has_real_vpn
         winner: Decision | None = None
         pipe_res: dict[str, Any] = {"tried": [], "budget": budget, "requires_admin": False, "skipped": None}
@@ -4736,7 +4792,7 @@ class NetdoctorEngine:
                     timeout=timeout,
                     existing_decision=existing,
                     respect_pinned=respect_pinned,
-                    layers=layers,
+                    layers=eff_layers,
                     probe_host=probe_host,
                     direct_probe_fn=_direct_probe,
                     dns_roll_fn=_dns_roll_and_verify if can_dns else None,
@@ -4840,10 +4896,7 @@ class NetdoctorEngine:
         winner_ms = winner.ttfb_ms if winner is not None else None
         hot_reloaded = False
         if winner is not None and pipe_res.get("skipped") != "pinned":
-            pin_winner = bool(
-                (existing is not None and getattr(existing, "pinned", False))
-                or (budget == "interactive" and winner.layer in ("dpi", "direct"))
-            )
+            pin_winner = bool(existing is not None and getattr(existing, "pinned", False))
             winner = winner.model_copy(update={"pinned": pin_winner})
             quic_set = set(get_quic_reject_domains()) | set(QUIC_HOSTLIST_DOMAINS)
             quic_seeded = False
@@ -4880,6 +4933,30 @@ class NetdoctorEngine:
                     fallback_strategies=winner.fallback_strategies,
                     stream_probe_host=stream_verified_shard,
                 )
+                if is_geo_cluster and winner.layer in ("vpn", "dns"):
+                    geo_peers = {d.strip().lower() for d in get_companion_domains(dom) if d.strip()}
+                    if geo_peers:
+                        for peer_dec in st_cl.get_decisions(net_key, active_only=True):
+                            p_dom = (peer_dec.domain or "").strip().lower()
+                            if (
+                                peer_dec.protocol == Protocol.TLS
+                                and p_dom in geo_peers
+                                and peer_dec.layer == "direct"
+                                and not getattr(peer_dec, "pinned", False)
+                            ):
+                                st_cl.save_decision(
+                                    Decision(
+                                        network_key=net_key,
+                                        domain=p_dom,
+                                        probe_host=peer_dec.probe_host,
+                                        protocol=Protocol.TLS,
+                                        layer=winner.layer,
+                                        strategy_id=winner.strategy_id,
+                                        status="active",
+                                        consecutive_fails=0,
+                                        pinned=False,
+                                    )
+                                )
             finally:
                 st_cl.close()
 
@@ -5955,6 +6032,10 @@ class NetdoctorEngine:
                 net_key, _, _, _ = self._resolve_network_info(storage)
                 raw_vpn_nodes = storage.get_all_subscription_nodes()
                 vpn_server_hosts, vpn_server_ips = extract_vpn_node_targets(raw_vpn_nodes)
+                vpn_server_hosts = vpn_server_hosts | collect_vpn_infrastructure_domains(
+                    raw_vpn_nodes,
+                    storage.get_subscriptions() if hasattr(storage, "get_subscriptions") else (),
+                )
                 try:
                     self.app_graph.set_excluded_targets(vpn_server_hosts, vpn_server_ips)
                 except Exception:

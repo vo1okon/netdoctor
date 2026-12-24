@@ -4776,6 +4776,7 @@ class VpnToDpiOffloadManager:
         self._active_canaries: dict[str, dict[str, Any]] = {}
         self._confirmed_keys: set[str] = set()
         self._local_stream_host_cache: dict[str, tuple[str, float]] = {}
+        self._pin_skip_log_at: dict[str, float] = {}
         self._last_net_key: str | None = None
 
     def reset_network_state(self, net_key: str | None = None) -> None:
@@ -4943,6 +4944,20 @@ class VpnToDpiOffloadManager:
             seen.add(sid)
             out.append(sid)
 
+        available_palette_sids = set(palette_idx.keys()) | set(canonical_palette.keys())
+        proven_video_sids = (
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fake_tls_auto_alt2_1103",
+            "tls_alt9_youtube_video",
+            "tls_multidisorder_seqovl",
+        )
+        present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
+
+        # 0) For stream-discovery clusters (e.g. YouTube), rank proven video strategies first (positions 0..3).
+        if getattr(target, "stream_discovery_url", None):
+            for sid in present_proven:
+                _add(sid, allow_unknown=(sid in palette_idx))
+
         # 1) Actively used DPI strategies right now in dpi_routes.tsv (cluster domains first, then global freq).
         cfg_dir_raw = getattr(backend, "configs_dir", None)
         if cfg_dir_raw:
@@ -5002,14 +5017,6 @@ class VpnToDpiOffloadManager:
             pass
 
         # Ensure proven video strategies present in the active palette survive truncation.
-        available_palette_sids = set(palette_idx.keys()) | set(canonical_palette.keys())
-        proven_video_sids = (
-            "tls_alt12_1104_sferum_seqovl",
-            "tls_fake_tls_auto_alt2_1103",
-            "tls_alt9_youtube_video",
-            "tls_multidisorder_seqovl",
-        )
-        present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
         for sid in present_proven:
             _add(sid, allow_unknown=(sid in palette_idx))
 
@@ -5139,13 +5146,19 @@ class VpnToDpiOffloadManager:
             }
         )
         if pinned_doms:
-            logger.info(
-                "VPN->DPI offload skipped (manual pin): key=%s pinned=%s",
-                target.key,
-                ",".join(pinned_doms),
-            )
+            should_log = False
             with self._lock:
+                last_log = float(self._pin_skip_log_at.get(target.key, -1e9))
+                if (t - last_log) >= 300.0:
+                    self._pin_skip_log_at[target.key] = t
+                    should_log = True
                 self._traffic_events.pop(target.key, None)
+            if should_log:
+                logger.info(
+                    "VPN->DPI offload skipped (manual pin): key=%s pinned=%s",
+                    target.key,
+                    ",".join(pinned_doms),
+                )
             return {"ok": False, "stage": "pinned_skip", "key": target.key, "domains": pinned_doms}
 
         candidates = self.collect_candidate_strategies(target, strategy_id, backend, storage, net_key, max_candidates=8)
@@ -5171,8 +5184,11 @@ class VpnToDpiOffloadManager:
         initial_snapshot: dict[str, Any] | None = None
         chosen_strategy: str | None = None
         probe_res: dict[str, Any] = {}
+        tried_cands: list[str] = []
+        effective_cooldown = self.rollback_cooldown_sec
 
         for cand in candidates:
+            tried_cands.append(cand)
             staged_info: dict[str, Any] | None = None
             if has_backend_stage:
                 try:
@@ -5224,13 +5240,42 @@ class VpnToDpiOffloadManager:
             if isinstance(probe_res, dict) and probe_res.get("ok"):
                 chosen_strategy = cand
                 break
+            stage_str = str((probe_res or {}).get("stage") or "").strip().lower() if isinstance(probe_res, dict) else "invalid"
+            err_str = str((probe_res or {}).get("error") or "").strip() if isinstance(probe_res, dict) else repr(probe_res)
+            disc_sh_log = (probe_res or {}).get("discovered_stream_host") if isinstance(probe_res, dict) else None
+            p1_ms = (probe_res or {}).get("phase1_ms") if isinstance(probe_res, dict) else None
+            p2_ms = (probe_res or {}).get("phase2_ms") if isinstance(probe_res, dict) else None
             logger.warning(
-                "VPN->DPI offload probe failed: key=%s strategy=%s stage=%s error=%s",
+                "VPN->DPI offload probe failed: key=%s strategy=%s stage=%s error=%s discovered_stream_host=%s phase1_ms=%s phase2_ms=%s",
                 target.key,
                 cand,
-                (probe_res or {}).get("stage") if isinstance(probe_res, dict) else "invalid",
-                (probe_res or {}).get("error") if isinstance(probe_res, dict) else repr(probe_res),
+                stage_str,
+                err_str,
+                disc_sh_log or "-",
+                p1_ms if p1_ms is not None else "-",
+                p2_ms if p2_ms is not None else "-",
             )
+            has_declared_payload_host = bool(getattr(target, "payload_probe_host", None))
+            is_deterministic_non_dpi = (
+                "SSLCertVerificationError" in err_str
+                or stage_str in ("http_400", "http_403", "http_404")
+                or (
+                    not has_declared_payload_host
+                    and err_str == "insufficient_response"
+                    and stage_str in ("http_200", "http_302")
+                )
+            )
+            if is_deterministic_non_dpi:
+                effective_cooldown = max(self.rollback_cooldown_sec, 3600.0)
+                logger.info(
+                    "VPN->DPI offload early-exit (non-DPI failure): key=%s strategy=%s stage=%s error=%s cooldown_sec=%.0f",
+                    target.key,
+                    cand,
+                    stage_str,
+                    err_str,
+                    effective_cooldown,
+                )
+                break
 
         if chosen_strategy is None:
             if initial_snapshot is not None:
@@ -5248,20 +5293,20 @@ class VpnToDpiOffloadManager:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("VPN->DPI restore dpi_routes failed: key=%s error=%s", target.key, exc)
             with self._lock:
-                self._cooldown_until[target.key] = t + self.rollback_cooldown_sec
+                self._cooldown_until[target.key] = t + effective_cooldown
                 self._traffic_events.pop(target.key, None)
             logger.warning(
                 "VPN->DPI offload aborted (all candidates failed): key=%s tried=%s cooldown_sec=%.0f",
                 target.key,
-                ",".join(candidates),
-                self.rollback_cooldown_sec,
+                ",".join(tried_cands),
+                effective_cooldown,
             )
             return {
                 "ok": False,
                 "stage": "probe_failed",
                 "key": target.key,
                 "probe_host": payload_host or probe_host,
-                "tried_strategies": candidates,
+                "tried_strategies": tried_cands,
                 "probe": probe_res,
             }
 
@@ -5277,9 +5322,9 @@ class VpnToDpiOffloadManager:
                     protocol=Protocol.TLS,
                     layer="dpi",
                     strategy_id=strategy_id,
-                    status="active",
+                    status="offloaded",
                     consecutive_fails=0,
-                    pinned=True,
+                    pinned=False,
                 ),
                 preserve_subdomain=preserve_sub,
             )
@@ -5323,12 +5368,18 @@ class VpnToDpiOffloadManager:
                 "last_active_ids": set(),
             }
 
+        disc_sh_ok = (probe_res or {}).get("discovered_stream_host") or (probe_res or {}).get("stream_host") if isinstance(probe_res, dict) else None
+        p1_ms_ok = (probe_res or {}).get("phase1_ms") if isinstance(probe_res, dict) else None
+        p2_ms_ok = (probe_res or {}).get("phase2_ms") if isinstance(probe_res, dict) else None
         logger.info(
-            "VPN->DPI atomic offload active (canary): key=%s strategy=%s domains=%d closed_vpn=%d",
+            "VPN->DPI atomic offload active (canary): key=%s strategy=%s domains=%d closed_vpn=%d discovered_stream_host=%s phase1_ms=%s phase2_ms=%s",
             target.key,
             strategy_id,
             len(target.domains),
             closed_vpn,
+            disc_sh_ok or "-",
+            p1_ms_ok if p1_ms_ok is not None else "-",
+            p2_ms_ok if p2_ms_ok is not None else "-",
         )
         return {
             "ok": True,
@@ -5364,7 +5415,7 @@ class VpnToDpiOffloadManager:
                     strategy_id="vpn-select",
                     status="active",
                     consecutive_fails=0,
-                    pinned=True,
+                    pinned=False,
                 ),
                 preserve_subdomain=preserve_sub,
             )
@@ -6766,7 +6817,12 @@ class RealtimeConnectionMonitor:
                             )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("VPN->DPI offload tick failed: %s", exc, exc_info=True)
-            vpn_hosts_set, vpn_ips_set = extract_vpn_node_targets(storage.get_all_subscription_nodes())
+            from netdoctor.self_exclusion import collect_vpn_infrastructure_domains as _collect_vpn_infra
+
+            _raw_nodes = storage.get_all_subscription_nodes()
+            _subs = storage.get_subscriptions() if hasattr(storage, "get_subscriptions") else ()
+            vpn_hosts_set = _collect_vpn_infra(_raw_nodes, _subs)
+            _, vpn_ips_set = extract_vpn_node_targets(_raw_nodes)
             vpn_server_hosts = vpn_hosts_set | vpn_ips_set
             candidates = self._collect_fix_candidates(
                 connections,

@@ -521,6 +521,41 @@ class ClashApiClient:
         except Exception:
             return 0
 
+    def close_connections_for_targets_sync(
+        self,
+        *,
+        domains: Iterable[str] = (),
+        processes: Iterable[str] = (),
+    ) -> int:
+        """Close active Clash connections on ANY chain matching `domains` or `processes` (best-effort)."""
+        dom_list = [str(d or "").strip().lower().rstrip(".") for d in domains if str(d or "").strip()]
+        proc_set = {
+            Path(str(p or "").strip().replace("\\", "/")).name.lower()
+            for p in processes
+            if str(p or "").strip()
+        }
+        if not dom_list and not proc_set:
+            return 0
+        try:
+            with self._sync_lock:
+                resp = self._get_sync_client_unlocked().get("/connections")
+            data = self._parse_json_dict(resp)
+            conn_ids: list[str] = []
+            for conn in data.get("connections") or []:
+                if not isinstance(conn, dict) or not conn.get("id"):
+                    continue
+                meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+                host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().rstrip(".")
+                raw_proc = str(meta.get("process") or meta.get("processPath") or "").strip()
+                proc_name = Path(raw_proc.replace("\\", "/")).name.lower() if raw_proc else ""
+                dom_match = bool(host and any(host == d or host.endswith("." + d) for d in dom_list))
+                proc_match = bool(proc_name and proc_name in proc_set)
+                if dom_match or proc_match:
+                    conn_ids.append(str(conn["id"]))
+            return self.close_connections_by_ids_sync(conn_ids)
+        except Exception:
+            return 0
+
     def close_all_connections_sync(self) -> bool:
         """Synchronous counterpart of `close_all_connections()`."""
         try:

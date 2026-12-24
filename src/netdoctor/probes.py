@@ -2137,7 +2137,7 @@ async def discover_local_stream_host(
     discovery_url: str,
     host_regex: str,
     *,
-    timeout: float = 4.0,
+    timeout: float = 6.0,
     ip: str | None = None,
     local_port: int | None = None,
     iface_idx: int | None = None,
@@ -2409,8 +2409,8 @@ async def probe_dpi_two_phase(
     recent_hosts: Sequence[str] = (),
     min_bytes: int = 131072,
     min_kbps: float = 64.0,
-    timeout: float = 2.5,
-    discovery_timeout: float = 4.0,
+    timeout: float = 3.5,
+    discovery_timeout: float = 6.0,
     cached_stream_host: str | None = None,
     discover_fn: Any | None = None,
     open_conn_fn: Any | None = None,
@@ -2419,6 +2419,7 @@ async def probe_dpi_two_phase(
     stream_host, payload_host = select_two_phase_probe_hosts(target, recent_hosts)
 
     # Phase 1: payload_host first (fail fast if strategy cannot even pass the canonical host).
+    t_p1 = time.perf_counter()
     pay_res = await probe_dpi_payload(
         payload_host,
         min_bytes=min_bytes,
@@ -2426,6 +2427,7 @@ async def probe_dpi_two_phase(
         timeout=timeout,
         open_conn_fn=open_conn_fn,
     )
+    phase1_ms = round((time.perf_counter() - t_p1) * 1000.0, 1)
     if not pay_res.get("ok"):
         return {
             **pay_res,
@@ -2434,6 +2436,8 @@ async def probe_dpi_two_phase(
             "payload_host": payload_host,
             "phase_1": pay_res,
             "phase_2": None,
+            "phase1_ms": phase1_ms,
+            "phase2_ms": None,
             "discovered_stream_host": None,
         }
 
@@ -2447,45 +2451,59 @@ async def probe_dpi_two_phase(
     if cached_stream_host:
         local_stream_host = str(cached_stream_host).strip().lower().strip(".") or None
     elif disc_url and disc_rx:
-        if discover_fn is not None:
-            found = await discover_fn(disc_url, disc_rx, timeout=discovery_timeout)
-        else:
-            found = await discover_local_stream_host(
-                disc_url,
-                disc_rx,
-                timeout=discovery_timeout,
-                open_conn_fn=open_conn_fn,
-            )
+        async def _try_discover(eff_timeout: float) -> str | None:
+            try:
+                if discover_fn is not None:
+                    return await discover_fn(disc_url, disc_rx, timeout=eff_timeout)
+                return await discover_local_stream_host(
+                    disc_url,
+                    disc_rx,
+                    timeout=eff_timeout,
+                    open_conn_fn=open_conn_fn,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                return None
+
+        found = await _try_discover(discovery_timeout)
+        if not found:
+            found = await _try_discover(min(discovery_timeout, 4.0))
         if found:
             local_stream_host = str(found).strip().lower().strip(".") or None
             discovered_stream_host = local_stream_host
         else:
             logger.warning(
-                "Local stream host discovery returned empty: target=%s url=%s",
+                "Local stream host discovery failed (fail-closed): target=%s url=%s",
                 getattr(target, "key", ""),
                 disc_url,
             )
             return {
                 **pay_res,
-                "ok": True,
-                "phase": "ok",
+                "ok": False,
+                "phase": "phase_2_discovery",
+                "stage": "discovery_failed",
+                "error": "discovery_failed",
                 "stream_host": None,
                 "payload_host": payload_host,
                 "phase_1": pay_res,
                 "phase_2": None,
+                "phase1_ms": phase1_ms,
+                "phase2_ms": None,
                 "discovered_stream_host": None,
             }
     else:
         local_stream_host = stream_host
 
     sni_res: dict[str, Any] | None = None
+    phase2_ms: float | None = None
     if local_stream_host and local_stream_host != payload_host:
+        t_p2 = time.perf_counter()
         sni_res = await probe_dpi_sni_reachability(
             local_stream_host,
             path=probe_path,
             timeout=min(timeout, 2.5),
             open_conn_fn=open_conn_fn,
         )
+        phase2_ms = round((time.perf_counter() - t_p2) * 1000.0, 1)
         if not sni_res.get("ok"):
             return {
                 **sni_res,
@@ -2494,6 +2512,8 @@ async def probe_dpi_two_phase(
                 "payload_host": payload_host,
                 "phase_1": pay_res,
                 "phase_2": sni_res,
+                "phase1_ms": phase1_ms,
+                "phase2_ms": phase2_ms,
                 "discovered_stream_host": discovered_stream_host,
             }
 
@@ -2505,6 +2525,8 @@ async def probe_dpi_two_phase(
         "payload_host": payload_host,
         "phase_1": pay_res,
         "phase_2": sni_res,
+        "phase1_ms": phase1_ms,
+        "phase2_ms": phase2_ms,
         "discovered_stream_host": discovered_stream_host,
     }
 

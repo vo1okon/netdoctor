@@ -282,7 +282,8 @@ def test_atomic_offload_and_canary_rollback_with_60m_cooldown(tmp_path: Path) ->
         by_dom = {d.domain: d for d in decs}
         for dom in target.domains:
             assert by_dom[dom].layer == "dpi"
-            assert by_dom[dom].pinned is True
+            assert by_dom[dom].pinned is False
+            assert by_dom[dom].status == "offloaded"
 
         # Verify sing-box rulesets & dns-doh ipv4_only for offloaded cluster.
         rulesets = build_singbox_rulesets_payload(decs, has_usable_vpn=True, routing_mode="vpn_first")
@@ -319,6 +320,8 @@ def test_atomic_offload_and_canary_rollback_with_60m_cooldown(tmp_path: Path) ->
         for dom in target.domains:
             assert decs_after[dom].layer == "vpn"
             assert decs_after[dom].strategy_id == "vpn-select"
+            assert decs_after[dom].pinned is False
+            assert decs_after[dom].status == "active"
 
         # Healthy canary (>= 256 KB direct) confirms offload on another target.
         tw = resolve_offload_target("twitch.tv")
@@ -887,3 +890,346 @@ def test_v058_collect_candidates_guarantees_proven_video_strategies(tmp_path: Pa
             assert expected in cands
     finally:
         st.close()
+
+
+# ---- v0.5.9 regression tests ----
+
+def test_v059_offloaded_status_isolation_and_pin_log_throttle(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    decs = [
+        # Old unpinned dpi_only decision MUST stay out of rs-direct in vpn_first.
+        Decision(network_key="k", domain="rutracker.org", protocol=Protocol.TLS, layer="dpi", strategy_id="s1", status="active", pinned=False),
+        Decision(network_key="k", domain="rbxcdn.com", protocol=Protocol.TLS, layer="dpi", strategy_id="s1", status="active", pinned=False),
+        # Explicitly offloaded decision (pinned=False, status="offloaded") MUST enter rs-direct & rs-doh.
+        Decision(network_key="k", domain="youtube.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_alt12_1104_sferum_seqovl", status="offloaded", pinned=False),
+        # Never-offload cluster marked offloaded MUST still stay out of rs-direct.
+        Decision(network_key="k", domain="spotify.com", protocol=Protocol.TLS, layer="dpi", strategy_id="s1", status="offloaded", pinned=False),
+    ]
+    payload = build_singbox_rulesets_payload(decs, has_usable_vpn=True, routing_mode="vpn_first")
+    rs_direct = set(payload["rs-direct"][0]["domain_suffix"])
+    rs_doh = set(payload["rs-doh"][0]["domain_suffix"])
+    assert "youtube.com" in rs_direct
+    assert "youtube.com" in rs_doh
+    assert "rutracker.org" not in rs_direct
+    assert "rbxcdn.com" not in rs_direct
+    assert "spotify.com" not in rs_direct
+
+    # Throttle manual-pin skip log to once per 5 minutes per target.key.
+    st = Storage(tmp_path / "throttle.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        st.save_decision(
+            Decision(network_key=nk, domain="youtube.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select", pinned=True)
+        )
+        mgr = VpnToDpiOffloadManager(stage_reload_delay_sec=0.0)
+        target = resolve_offload_target("youtube.com")
+        backend = _FakeBackend()
+
+        with caplog.at_level(logging.INFO, logger="netdoctor.orchestrators"):
+            asyncio.run(mgr.execute_atomic_offload(target, "s1", backend, st, nk, now=1000.0))
+            asyncio.run(mgr.execute_atomic_offload(target, "s1", backend, st, nk, now=1015.0))
+            asyncio.run(mgr.execute_atomic_offload(target, "s1", backend, st, nk, now=1299.0))
+            asyncio.run(mgr.execute_atomic_offload(target, "s1", backend, st, nk, now=1305.0))
+        skip_logs = [r for r in caplog.records if "skipped (manual pin)" in r.message]
+        assert len(skip_logs) == 2
+    finally:
+        st.close()
+
+
+def test_v059_find_best_bypass_never_auto_pins_and_keeps_spotify_cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from netdoctor.core.engine import NetdoctorEngine
+
+    # Spotify cluster contains spotifycdn.com and has offload_policy=never.
+    sp = resolve_offload_target("spotifycdn.com")
+    assert sp.policy == "never"
+    assert sp.key == "cluster:spotify"
+    assert resolve_offload_target("audio-ak-spotify-com.akamaized.net").key == "cluster:spotify"
+
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "fb.db",
+        configs_dir=tmp_path / "cfg",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    st = Storage(eng.db_path)
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        st.save_decision(Decision(network_key=nk, domain="scdn.co", protocol=Protocol.TLS, layer="direct", status="active", pinned=False))
+        st.save_subscription("sub1", "https://sub.example.com/list", [_plain_vless_node().model_dump(mode="json")])
+    finally:
+        st.close()
+
+    monkeypatch.setattr(eng, "trigger_apply_configs", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(eng, "sync_rulesets_live", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(eng, "apply_dpi_route_hot_reload", lambda *a, **kw: {"ok": True, "hot_reloaded": False})
+
+    # 1) Standalone domain with direct ok -> NOT auto-pinned even in interactive budget.
+    res_direct = eng.find_best_bypass_for_domain(
+        "mobalytics.gg",
+        budget="interactive",
+        probe_fn=lambda dom, proxy_url=None, timeout=3.0: {"ok": True, "latency_ms": 20.0},
+    )
+    assert res_direct["ok"] is True
+    assert res_direct["winner"]["layer"] == "direct"
+    st = Storage(eng.db_path)
+    try:
+        mob = next(d for d in st.get_decisions(nk, active_only=True) if d.domain == "mobalytics.gg")
+        assert mob.pinned is False
+    finally:
+        st.close()
+
+    # 2) spotifycdn.com MUST NOT pick direct and MUST sync unpinned direct peer scdn.co to vpn.
+    res_sp = eng.find_best_bypass_for_domain(
+        "spotifycdn.com",
+        budget="interactive",
+        dns_roll_fn=lambda d, k: None,
+        probe_fn=lambda dom, proxy_url=None, timeout=3.0: {"ok": proxy_url is not None, "latency_ms": 55.0},
+    )
+    assert res_sp["ok"] is True
+    assert res_sp["winner"]["layer"] == "vpn"
+    st = Storage(eng.db_path)
+    try:
+        decs = {d.domain: d for d in st.get_decisions(nk, active_only=True)}
+        assert decs["spotifycdn.com"].layer == "vpn"
+        assert decs["spotifycdn.com"].pinned is False
+        assert decs["scdn.co"].layer == "vpn"
+        assert decs["scdn.co"].pinned is False
+    finally:
+        st.close()
+
+
+def test_v059_singbox_apps_direct_above_quic_and_declarative_spotify_4070(tmp_path: Path) -> None:
+    from netdoctor.core.services import get_cluster_raw_tcp_rules
+
+    raw_rules = get_cluster_raw_tcp_rules()
+    assert any(r["id"] == "spotify" and "Spotify.exe" in r["process_names"] and 4070 in r["raw_tcp_ports"] for r in raw_rules)
+
+    cfg = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=[_plain_vless_node()],
+        output_path=tmp_path / "sb.json",
+        ruleset_dir=tmp_path / "rules",
+        routing_mode="vpn_first",
+        enable_tun=True,
+    )
+    rules = cfg["route"]["rules"]
+    i_apps_dir = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-apps-direct"])
+    i_quic_rej = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-quic-reject"])
+    i_sp_4070 = next(
+        i for i, r in enumerate(rules)
+        if r.get("process_name") == ["Spotify.exe"] and r.get("port") == [4070] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select"
+    )
+    assert i_apps_dir < i_sp_4070 < i_quic_rej
+
+    # When spotify.com is explicitly pinned in rs-direct, the :4070 rule MUST NOT be emitted.
+    cfg_dir = generate_singbox_config(
+        decisions=[
+            Decision(network_key="k", domain="spotify.com", protocol=Protocol.TLS, layer="direct", status="active", pinned=True),
+        ],
+        vpn_nodes=[_plain_vless_node()],
+        output_path=tmp_path / "sb_dir.json",
+        ruleset_dir=tmp_path / "rules_dir",
+        routing_mode="vpn_first",
+        enable_tun=True,
+    )
+    assert not any(
+        r.get("process_name") == ["Spotify.exe"] and r.get("port") == [4070]
+        for r in cfg_dir["route"]["rules"]
+    )
+
+
+def test_v059_youtube_discovery_fail_closed_and_proven_strategies_first(tmp_path: Path) -> None:
+    from netdoctor.probes import probe_dpi_two_phase
+
+    yt = resolve_offload_target("youtube.com")
+    disc_attempts = 0
+
+    async def _empty_discover(url: str, rx: str, *, timeout: float = 6.0) -> str | None:
+        nonlocal disc_attempts
+        disc_attempts += 1
+        return None
+
+    async def _open_ok_p1(host: str, ip: str, timeout: float):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n"
+        return _FakeReader([head, b"y" * 140000]), _FakeWriter()
+
+    res = asyncio.run(
+        probe_dpi_two_phase(
+            yt,
+            min_bytes=131072,
+            min_kbps=10.0,
+            discover_fn=_empty_discover,
+            open_conn_fn=_open_ok_p1,
+        )
+    )
+    assert res["ok"] is False
+    assert res["stage"] == "discovery_failed"
+    assert res["phase"] == "phase_2_discovery"
+    assert res["phase1_ms"] is not None
+    assert res["phase2_ms"] is None
+    assert disc_attempts == 2  # initial + 1 fast retry
+
+    st = Storage(tmp_path / "rank.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+
+        class _RankBackend:
+            configs_dir = tmp_path / "cfg"
+            _dpi_palette_index = {
+                "pass": 1,
+                "tls_rostelecom_multidisorder": 21,
+                "tls_alt12_1104_sferum_seqovl": 2,
+                "tls_fake_tls_auto_alt2_1103": 8,
+                "tls_alt9_youtube_video": 26,
+                "tls_multidisorder_seqovl": 33,
+            }
+
+        mgr = VpnToDpiOffloadManager()
+        cands = mgr.collect_candidate_strategies(yt, "tls_rostelecom_multidisorder", _RankBackend(), st, nk, max_candidates=8)
+        assert cands[:4] == [
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fake_tls_auto_alt2_1103",
+            "tls_alt9_youtube_video",
+            "tls_multidisorder_seqovl",
+        ]
+        assert cands.index("tls_rostelecom_multidisorder") >= 4
+    finally:
+        st.close()
+
+
+@pytest.mark.parametrize(
+    "probe_result",
+    [
+        {"ok": False, "stage": "http_404", "error": "bad_status_404"},
+        {"ok": False, "stage": "http_403", "error": "bad_status_403"},
+        {"ok": False, "stage": "tls", "error": "SSLCertVerificationError: cert mismatch"},
+        {"ok": False, "stage": "http_302", "error": "insufficient_response"},
+    ],
+)
+def test_v059_cdn_early_exit_after_first_candidate(tmp_path: Path, probe_result: dict[str, Any]) -> None:
+    st = Storage(tmp_path / "early.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        target = resolve_offload_target("cdn.userplay.live")
+        assert target.payload_probe_host is None
+        mgr = VpnToDpiOffloadManager(stage_reload_delay_sec=0.0, rollback_cooldown_sec=300.0)
+        calls: list[str] = []
+
+        async def _probe(host: str, *, target=None, strategy_id=None, **kw):
+            calls.append(str(strategy_id))
+            return dict(probe_result)
+
+        class _MultiBackend(_FakeBackend):
+            configs_dir = tmp_path / "cfg"
+            _dpi_palette_index = {f"strat_{i}": i + 2 for i in range(6)}
+
+        res = asyncio.run(mgr.execute_atomic_offload(target, "strat_0", _MultiBackend(), st, nk, probe_fn=_probe, now=100.0))
+        assert res["ok"] is False
+        assert len(calls) == 1
+        assert len(res["tried_strategies"]) == 1
+        assert mgr.is_on_cooldown(target.key, now=100.0 + 3500.0) is True
+        assert mgr.is_on_cooldown(target.key, now=100.0 + 3700.0) is False
+    finally:
+        st.close()
+
+
+def test_v059_vpn_infra_filter_probe_host_vpn_select_and_app_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from netdoctor.core.app_graph import AppGraphIndexer
+    from netdoctor.core.engine import NetdoctorEngine
+    from netdoctor.self_exclusion import collect_vpn_infrastructure_domains
+
+    reality_node = {
+        "tag": "R-1",
+        "protocol": "vless",
+        "server": "edge.your-durev.com",
+        "server_port": 443,
+        "enabled": True,
+        "raw_outbound": {
+            "type": "vless",
+            "server": "edge.your-durev.com",
+            "tls": {"enabled": True, "server_name": "www.microsoft.com", "reality": {"enabled": True, "public_key": "abc"}},
+        },
+    }
+    tls_node = {
+        "tag": "T-1",
+        "protocol": "trojan",
+        "server": "198.51.100.77",
+        "server_port": 443,
+        "enabled": True,
+        "raw_outbound": {
+            "type": "trojan",
+            "server": "198.51.100.77",
+            "tls": {"enabled": True, "server_name": "panel.myvpn.example"},
+        },
+    }
+    infra = collect_vpn_infrastructure_domains([reality_node, tls_node], [{"url_or_uri": "https://sub.your-durev.com/api"}])
+    assert "edge.your-durev.com" in infra
+    assert "sub.your-durev.com" in infra
+    assert "panel.myvpn.example" in infra
+    assert "www.microsoft.com" not in infra  # Reality camouflage SNI must NOT be excluded.
+
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "infra.db",
+        configs_dir=tmp_path / "cfg",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    st = Storage(eng.db_path)
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        st.save_subscription("s1", "https://sub.your-durev.com/api", [reality_node])
+        st.save_decision(Decision(network_key=nk, domain="your-durev.com", protocol=Protocol.TLS, layer="direct", status="active"))
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="spotifycdn.com",
+                probe_host="blend-playlist-covers.spotifycdn.com",
+                protocol=Protocol.TLS,
+                layer="vpn",
+                strategy_id="vpn-select",
+                status="active",
+            )
+        )
+    finally:
+        st.close()
+
+    rows = eng.get_domain_rows()
+    assert all("your-durev.com" not in r["domain"] for r in rows)
+
+    seen_urls: list[tuple[str, str]] = []
+
+    async def _fake_probe(dom: str, *, url: str = "", service_group: str = "", proxy_url=None, timeout: float = 3.5):
+        seen_urls.append((dom, url))
+        return {"domain": dom, "url": url, "ok": True, "status_code": 200, "latency_ms": 12.0, "stage": "https", "error": ""}
+
+    eng.run_connectivity_tests(
+        domains=["your-durev.com", "spotifycdn.com"],
+        include_key_services=False,
+        probe_fn=_fake_probe,
+    )
+    assert seen_urls == [("spotifycdn.com", "https://blend-playlist-covers.spotifycdn.com/")]
+
+    monkeypatch.setattr(eng, "trigger_apply_configs", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(eng, "_reload_running_services", lambda *a, **kw: {"ok": True})
+    pinned = eng.pin_domain_strategy("example.org", "tls", "vpn", None, pinned=True)
+    assert pinned["strategy_id"] == "vpn-select"
+
+    # Deduplicate duplicate spotify.exe cards preserving publisher, raw sockets, domains, and highest route_mode.
+    st_ag = Storage(tmp_path / "ag.db")
+    try:
+        ag = AppGraphIndexer()
+        st_ag.upsert_app(r"C:\Users\A\AppData\Roaming\Spotify\Spotify.exe", publisher="Spotify AB", has_raw_sockets=True, route_mode="direct")
+        st_ag.upsert_app_domain(r"C:\Users\A\AppData\Roaming\Spotify\Spotify.exe", "spotify.com")
+        st_ag.upsert_app(r"C:\Program Files\Spotify\spotify.exe", publisher="", has_raw_sockets=False, route_mode="auto")
+        groups = ag.list_app_groups(st_ag)
+        sp_groups = [g for g in groups if g["root_name"].lower() == "spotify.exe"]
+        assert len(sp_groups) == 1
+        assert sp_groups[0]["publisher"] == "Spotify AB"
+        assert sp_groups[0]["has_raw_sockets"] is True
+        assert "spotify.com" in sp_groups[0]["domains"]
+        assert sp_groups[0]["route_mode"] == "direct"
+    finally:
+        st_ag.close()

@@ -990,7 +990,7 @@ class Storage:
         query = "SELECT * FROM decisions WHERE network_key = ?"
         params: list[Any] = [network_key]
         if active_only:
-            query += " AND status = 'active'"
+            query += " AND status IN ('active', 'offloaded')"
         with self._lock:
             rows = self.conn.execute(query, params).fetchall()
         return [
@@ -2711,7 +2711,7 @@ class Storage:
                     """
                     SELECT strategy_id
                     FROM decisions
-                    WHERE network_key = ? AND layer = 'dpi' AND status = 'active'
+                    WHERE network_key = ? AND layer = 'dpi' AND status IN ('active', 'offloaded')
                       AND strategy_id IS NOT NULL AND strategy_id != ''
                     GROUP BY strategy_id
                     ORDER BY COUNT(*) DESC, MAX(updated_at) DESC

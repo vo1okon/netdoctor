@@ -1016,6 +1016,48 @@ class AppGraphIndexer:
                 }
             )
 
+        # Merge duplicate cards sharing the same executable basename (case-insensitive).
+        merged_by_name: dict[str, dict[str, Any]] = {}
+        for g in groups:
+            key = str(g.get("root_name") or "").strip().lower()
+            if not key or key not in merged_by_name:
+                if key:
+                    merged_by_name[key] = g
+                continue
+            prev = merged_by_name[key]
+            prev_mode = str(prev.get("route_mode") or "auto").strip().lower()
+            cur_mode = str(g.get("route_mode") or "auto").strip().lower()
+            if mode_priority.get(cur_mode, 0) > mode_priority.get(prev_mode, 0):
+                prev["route_mode"] = cur_mode
+            prev["running"] = bool(prev.get("running") or g.get("running"))
+            prev["running_processes"] = sorted(
+                set(prev.get("running_processes") or ()) | set(g.get("running_processes") or ()),
+                key=str.lower,
+            )
+            prev["processes"] = sorted(
+                set(prev.get("processes") or ()) | set(g.get("processes") or ()),
+                key=str.lower,
+            )
+            prev["exe_paths"] = sorted(
+                set(prev.get("exe_paths") or ()) | set(g.get("exe_paths") or ())
+            )
+            prev["domains"] = sorted(
+                set(prev.get("domains") or ()) | set(g.get("domains") or ())
+            )
+            prev["has_raw_sockets"] = bool(prev.get("has_raw_sockets") or g.get("has_raw_sockets"))
+            prev["last_seen"] = max(str(prev.get("last_seen") or ""), str(g.get("last_seen") or ""))
+            prev_pub = str(prev.get("publisher") or "").strip()
+            cur_pub = str(g.get("publisher") or "").strip()
+            if cur_pub and (not prev_pub or (is_system_runtime_publisher(prev_pub) and not is_system_runtime_publisher(cur_pub))):
+                prev["publisher"] = cur_pub
+            prev_rich = (1 if prev_pub else 0, 1 if prev["has_raw_sockets"] else 0, len(prev["domains"]), len(prev["root_exe"]))
+            cur_rich = (1 if cur_pub else 0, 1 if g.get("has_raw_sockets") else 0, len(g.get("domains") or ()), len(str(g.get("root_exe") or "")))
+            if cur_rich > prev_rich:
+                prev["root_exe"] = g["root_exe"]
+                prev["root_name"] = g["root_name"]
+                prev["name"] = g["name"]
+
+        groups = list(merged_by_name.values())
         groups.sort(key=lambda g: (0 if g["running"] else 1, g["name"].lower(), g["root_exe"]))
         return groups
 
@@ -1037,7 +1079,23 @@ class AppGraphIndexer:
         targets = [norm]
         if include_group:
             group_rows = storage.get_app_group(norm)
-            targets = sorted({norm, *(normalize_exe_path(r["exe_path"]) for r in group_rows if r.get("exe_path"))})
+            base_low = exe_basename(norm).lower()
+            same_name_exes = (
+                [
+                    normalize_exe_path(r.get("exe_path") or "")
+                    for r in (storage.get_all_apps() or ())
+                    if r.get("exe_path") and exe_basename(str(r.get("exe_path") or "")).lower() == base_low
+                ]
+                if base_low
+                else []
+            )
+            targets = sorted(
+                {
+                    norm,
+                    *(normalize_exe_path(r["exe_path"]) for r in group_rows if r.get("exe_path")),
+                    *(e for e in same_name_exes if e),
+                }
+            )
         for exe in targets:
             if storage.get_app(exe) is None:
                 self.observe_process(storage, exe)

@@ -372,11 +372,20 @@ clusters:
     recommended_dns: smartdns
     geo_sensitive: true
     quic_reject: false
+    offload_eligible: false
     offload_policy: never
+    process_names:
+      - Spotify.exe
+    raw_tcp_ports:
+      - 4070
     domains:
       - spotify.com
     companion_domains:
       - scdn.co
+      - spotifycdn.com
+      - spotilocal.com
+      - pscdn.co
+      - audio-ak-spotify-com.akamaized.net
 
   - id: twitch
     title: "🎵 Spotify & Twitch"
