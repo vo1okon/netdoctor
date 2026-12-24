@@ -85,6 +85,9 @@ class OffloadTarget(NamedTuple):
     stream_discovery_url: str | None = None
     stream_host_regex: str | None = None
     stream_probe_path: str | None = None
+    payload_probe_path: str = "/"
+    secondary_probe_hosts: tuple[str, ...] = ()
+    canary_idle_probe_confirm: bool = False
 
 
 def _extract_etld1(host: str) -> str:
@@ -238,6 +241,15 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "default_probe_hosts": probe_map,
                     "stream_probe": stream_probe,
                     "payload_probe_host": _clean_dom(item.get("payload_probe_host")) or None,
+                    "payload_probe_path": (
+                        (lambda p: p if p.startswith("/") else f"/{p}")(
+                            str(item.get("payload_probe_path") or "/").strip() or "/"
+                        )
+                    ),
+                    "secondary_probe_hosts": tuple(
+                        dict.fromkeys(_clean_dom(h) for h in (item.get("secondary_probe_hosts") or ()) if _clean_dom(h))
+                    ),
+                    "canary_idle_probe_confirm": bool(item.get("canary_idle_probe_confirm", False)),
                     "stream_discovery_url": (
                         str(item.get("stream_discovery_url") or (stream_probe.get("discovery_url") if stream_probe else "") or "").strip()
                         or None
@@ -323,6 +335,9 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
                 stream_discovery_url=cl.get("stream_discovery_url"),
                 stream_host_regex=cl.get("stream_host_regex"),
                 stream_probe_path=cl.get("stream_probe_path"),
+                payload_probe_path=cl.get("payload_probe_path") or "/",
+                secondary_probe_hosts=tuple(cl.get("secondary_probe_hosts") or ()),
+                canary_idle_probe_confirm=bool(cl.get("canary_idle_probe_confirm", False)),
             )
 
     # 3. Bare or subdomain hits on shared multi-tenant CDN roots are forbidden.

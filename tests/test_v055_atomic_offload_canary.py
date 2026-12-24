@@ -1233,3 +1233,170 @@ def test_v059_vpn_infra_filter_probe_host_vpn_select_and_app_dedup(tmp_path: Pat
         assert sp_groups[0]["route_mode"] == "direct"
     finally:
         st_ag.close()
+
+
+# ---- v0.5.10 regression tests ----
+
+def test_v0510_discord_declarative_profile_and_cf_candidate_ranking(tmp_path: Path) -> None:
+    from netdoctor.probes import select_two_phase_probe_hosts
+
+    dc = resolve_offload_target("discord.com")
+    assert dc.policy == "atomic_cluster"
+    assert dc.key == "cluster:discord"
+    assert dc.payload_probe_host == "discord.com"
+    assert dc.payload_probe_path == "/"
+    assert dc.secondary_probe_hosts == ("gateway.discord.gg", "cdn.discordapp.com")
+    assert dc.canary_idle_probe_confirm is True
+
+    # Even with noisy recent_hosts, payload_probe_host stays "discord.com".
+    assert select_probe_host_for_target(dc, ["stable.dl2.discordapp.net"]) == "discord.com"
+    stream_h, payload_h = select_two_phase_probe_hosts(dc, ["stable.dl2.discordapp.net"])
+    assert stream_h is None
+    assert payload_h == "discord.com"
+
+    # Proven Cloudflare TLS strategies stay ranked at top instead of video-specific strategies.
+    st = Storage(tmp_path / "dc_rank.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+
+        class _CfBackend:
+            configs_dir = tmp_path / "cfg"
+            _dpi_palette_index = {
+                "pass": 1,
+                "tls_alt9_youtube_video": 26,
+                "tls_multidisorder_seqovl": 33,
+                "tls_fake_tls_auto_alt2_1103": 8,
+                "tls_other_1": 20,
+                "tls_other_2": 21,
+                "tls_other_3": 22,
+                "tls_other_4": 23,
+                "tls_hostfakesplit_ozon": 16,
+                "tls_alt1_199_fake_fakedsplit": 5,
+                "tls_alt12_1104_sferum_seqovl": 2,
+                "tls_fakedsplit_vk_kyber": 11,
+                "tls_simple_fake_badseq": 24,
+            }
+
+        mgr = VpnToDpiOffloadManager()
+        cands = mgr.collect_candidate_strategies(dc, "tls_alt9_youtube_video", _CfBackend(), st, nk, max_candidates=8)
+        assert cands[:5] == [
+            "tls_hostfakesplit_ozon",
+            "tls_alt1_199_fake_fakedsplit",
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fakedsplit_vk_kyber",
+            "tls_simple_fake_badseq",
+        ]
+    finally:
+        st.close()
+
+
+def test_v0510_phase2_secondary_probe_hosts_accepts_4xx_and_rejects_failures() -> None:
+    from netdoctor.probes import probe_dpi_two_phase
+
+    dc = resolve_offload_target("discord.com")
+
+    # 1) Secondary hosts returning 404/403/426 after TLS handshake pass Phase 2.
+    def _make_opener(sec_outcomes: dict[str, Any]):
+        async def _open(host: str, ip: str, timeout: float):
+            if host == "discord.com":
+                head = b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n"
+                return _FakeReader([head, b"d" * 140000]), _FakeWriter()
+            outcome = sec_outcomes[host]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return _FakeReader([outcome]), _FakeWriter()
+        return _open
+
+    for codes in (
+        {"gateway.discord.gg": b"HTTP/1.1 404 Not Found\r\n\r\n", "cdn.discordapp.com": b"HTTP/1.1 403 Forbidden\r\n\r\n"},
+        {"gateway.discord.gg": b"HTTP/1.1 426 Upgrade Required\r\n\r\n", "cdn.discordapp.com": b"HTTP/1.1 404 Not Found\r\n\r\n"},
+    ):
+        res_ok = asyncio.run(
+            probe_dpi_two_phase(
+                dc,
+                recent_hosts=["stable.dl2.discordapp.net"],
+                min_bytes=131072,
+                min_kbps=10.0,
+                open_conn_fn=_make_opener(codes),
+            )
+        )
+        assert res_ok["ok"] is True
+        assert res_ok["phase"] == "ok"
+        assert res_ok["payload_host"] == "discord.com"
+        assert res_ok["phase1_ms"] is not None
+        assert res_ok["phase2_ms"] is not None
+        assert len(res_ok["secondary_results"]) == 2
+        assert all(r["ok"] is True and r["stage"] == "sni_ok" for r in res_ok["secondary_results"])
+
+    # 2) TimeoutError, TLS reset, or HTTP 500 on any secondary host fails Phase 2.
+    for bad_outcome in (
+        TimeoutError("sec timeout"),
+        ConnectionResetError("tls reset"),
+        b"HTTP/1.1 500 Internal Server Error\r\n\r\n",
+    ):
+        res_fail = asyncio.run(
+            probe_dpi_two_phase(
+                dc,
+                min_bytes=131072,
+                min_kbps=10.0,
+                open_conn_fn=_make_opener(
+                    {"gateway.discord.gg": b"HTTP/1.1 404 Not Found\r\n\r\n", "cdn.discordapp.com": bad_outcome}
+                ),
+            )
+        )
+        assert res_fail["ok"] is False
+        assert res_fail["phase"] == "phase_2_secondary"
+        assert res_fail["stream_host"] == "cdn.discordapp.com"
+        assert res_fail["phase2_ms"] is not None
+
+
+def test_v0510_canary_idle_probe_confirm_and_rollback(tmp_path: Path) -> None:
+    st = Storage(tmp_path / "idle_canary.db")
+    try:
+        nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        dc = resolve_offload_target("discord.com")
+        backend = _FakeBackend()
+        mgr = VpnToDpiOffloadManager(canary_window_sec=28.0, canary_confirm_bytes=256 * 1024, rollback_cooldown_sec=3600.0)
+
+        async def _good_offload_probe(host: str, **kw):
+            return {"ok": True, "bytes_read": 140000, "kbps": 4000.0}
+
+        # Case 1: 0 bytes in canary window + control probe ok=True -> confirmed (idle_probe), stays offloaded.
+        res1 = asyncio.run(mgr.execute_atomic_offload(dc, "tls_hostfakesplit_ozon", backend, st, nk, probe_fn=_good_offload_probe, now=1000.0))
+        assert res1["ok"] is True
+        probe_calls: list[str] = []
+
+        async def _ctrl_ok(tgt):
+            probe_calls.append(tgt.key)
+            return {"ok": True, "phase": "ok"}
+
+        events_ok = asyncio.run(mgr.evaluate_canaries_async([], backend, st, nk, probe_fn=_ctrl_ok, now=1030.0))
+        assert probe_calls == ["cluster:discord"]
+        assert any(e.get("stage") == "confirmed" and e.get("reason") == "idle_probe" and e.get("key") == "cluster:discord" for e in events_ok)
+        decs_ok = {d.domain: d for d in st.get_decisions(nk, active_only=True)}
+        assert decs_ok["discord.com"].layer == "dpi"
+        assert decs_ok["discord.com"].status == "offloaded"
+
+        # Case 2: 0 bytes in canary window + control probe ok=False -> rollback to vpn (pinned=False, 3600s cooldown).
+        mgr2 = VpnToDpiOffloadManager(canary_window_sec=28.0, canary_confirm_bytes=256 * 1024, rollback_cooldown_sec=3600.0)
+        res2 = asyncio.run(mgr2.execute_atomic_offload(dc, "tls_hostfakesplit_ozon", backend, st, nk, probe_fn=_good_offload_probe, now=2000.0))
+        assert res2["ok"] is True
+        probe_calls2: list[str] = []
+
+        async def _ctrl_fail(tgt):
+            probe_calls2.append(tgt.key)
+            return {"ok": False, "phase": "phase_2_secondary", "stage": "timeout"}
+
+        events_fail = asyncio.run(mgr2.evaluate_canaries_async([], backend, st, nk, probe_fn=_ctrl_fail, now=2030.0))
+        assert probe_calls2 == ["cluster:discord"]
+        assert any(e.get("stage") == "rolled_back" and e.get("key") == "cluster:discord" for e in events_fail)
+        assert mgr2.is_on_cooldown("cluster:discord", now=2030.0 + 3500.0) is True
+        assert mgr2.is_on_cooldown("cluster:discord", now=2030.0 + 3700.0) is False
+        decs_fail = {d.domain: d for d in st.get_decisions(nk, active_only=True)}
+        for dom in dc.domains:
+            assert decs_fail[dom].layer == "vpn"
+            assert decs_fail[dom].strategy_id == "vpn-select"
+            assert decs_fail[dom].pinned is False
+            assert decs_fail[dom].status == "active"
+    finally:
+        st.close()

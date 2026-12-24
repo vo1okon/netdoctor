@@ -119,6 +119,12 @@ clusters:
       discord.gg: gateway.discord.gg
       discordapp.net: media.discordapp.net
       discordapp.com: cdn.discordapp.com
+    payload_probe_host: "discord.com"
+    payload_probe_path: "/"
+    secondary_probe_hosts:
+      - gateway.discord.gg
+      - cdn.discordapp.com
+    canary_idle_probe_confirm: true
 
   - id: youtube
     title: "▶ YouTube 4K"

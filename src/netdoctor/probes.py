@@ -2062,6 +2062,10 @@ def select_probe_host_for_target(target: Any, recent_hosts: Sequence[str] = ()) 
             if any(h.endswith("." + sr) and h != sr for sr in stream_roots):
                 return h
 
+    decl_payload = str(getattr(target, "payload_probe_host", None) or "").strip().lower().strip(".")
+    if decl_payload:
+        return decl_payload
+
     for h in recents:
         if any(h.endswith("." + d) and h != d for d in domains):
             return h
@@ -2310,6 +2314,7 @@ async def probe_dpi_sni_reachability(
     ip: str | None = None,
     path: str = "/",
     timeout: float = 2.5,
+    max_status: int = 600,
     local_port: int | None = None,
     iface_idx: int | None = None,
     open_conn_fn: Any | None = None,
@@ -2388,8 +2393,10 @@ async def probe_dpi_sni_reachability(
     http_status = meta["http_status"]
     if meta["isp_block"]:
         return {"ok": False, "host": clean_host, "ip": target_ip, "bytes_read": len(raw_head), "status_code": http_status, "stage": "isp_block", "error": "isp_block_page"}
-    if http_status is not None and 100 <= http_status < 600:
+    if http_status is not None and 100 <= http_status < max_status:
         return {"ok": True, "host": clean_host, "ip": target_ip, "bytes_read": len(raw_head), "status_code": http_status, "stage": "sni_ok", "error": ""}
+    if http_status is not None and http_status >= max_status:
+        return {"ok": False, "host": clean_host, "ip": target_ip, "bytes_read": len(raw_head), "status_code": http_status, "stage": f"http_{http_status}", "error": f"bad_status_{http_status}"}
     if read_err is not None:
         return {
             "ok": False,
@@ -2417,11 +2424,15 @@ async def probe_dpi_two_phase(
 ) -> dict[str, Any]:
     """Run Phase 1 (>=128KB HTTP 200..399 on payload host) then Phase 2 (local stream shard reachability)."""
     stream_host, payload_host = select_two_phase_probe_hosts(target, recent_hosts)
+    payload_path = str(getattr(target, "payload_probe_path", None) or "/").strip() or "/"
+    if not payload_path.startswith("/"):
+        payload_path = f"/{payload_path}"
 
     # Phase 1: payload_host first (fail fast if strategy cannot even pass the canonical host).
     t_p1 = time.perf_counter()
     pay_res = await probe_dpi_payload(
         payload_host,
+        path=payload_path,
         min_bytes=min_bytes,
         min_kbps=min_kbps,
         timeout=timeout,
@@ -2441,10 +2452,67 @@ async def probe_dpi_two_phase(
             "discovered_stream_host": None,
         }
 
-    # Phase 2: local stream_host (discovered via physical NIC under the live DPI strategy when configured).
+    # Phase 2: local stream_host (discovered via physical NIC under the live DPI strategy when configured)
+    # or declarative secondary_probe_hosts (TLS + HTTP 100..499 reachability).
     disc_url = str(getattr(target, "stream_discovery_url", None) or "").strip()
     disc_rx = str(getattr(target, "stream_host_regex", None) or "").strip()
     probe_path = str(getattr(target, "stream_probe_path", None) or "/generate_204").strip() or "/generate_204"
+    secondary_hosts = tuple(
+        dict.fromkeys(
+            str(h or "").strip().lower().strip(".")
+            for h in (getattr(target, "secondary_probe_hosts", ()) or ())
+            if str(h or "").strip()
+            and str(h or "").strip().lower().strip(".") != payload_host
+        )
+    )
+
+    if not (disc_url and disc_rx) and not cached_stream_host and secondary_hosts:
+        t_p2 = time.perf_counter()
+        sec_results: list[dict[str, Any]] = []
+        for sec_host in secondary_hosts:
+            sec_res = await probe_dpi_sni_reachability(
+                sec_host,
+                path="/",
+                timeout=min(timeout, 2.5),
+                max_status=500,
+                open_conn_fn=open_conn_fn,
+            )
+            sec_results.append(sec_res)
+            if not sec_res.get("ok"):
+                phase2_ms = round((time.perf_counter() - t_p2) * 1000.0, 1)
+                return {
+                    **sec_res,
+                    "ok": False,
+                    "phase": "phase_2_secondary",
+                    "stream_host": sec_host,
+                    "payload_host": payload_host,
+                    "phase_1": pay_res,
+                    "phase_2": sec_res,
+                    "secondary_results": sec_results,
+                    "phase1_ms": phase1_ms,
+                    "phase2_ms": phase2_ms,
+                    "discovered_stream_host": None,
+                }
+        phase2_ms = round((time.perf_counter() - t_p2) * 1000.0, 1)
+        sni_summary = {
+            "ok": True,
+            "stage": "sni_ok",
+            "hosts": [r["host"] for r in sec_results],
+            "results": sec_results,
+        }
+        return {
+            **pay_res,
+            "ok": True,
+            "phase": "ok",
+            "stream_host": secondary_hosts[0],
+            "payload_host": payload_host,
+            "phase_1": pay_res,
+            "phase_2": sni_summary,
+            "secondary_results": sec_results,
+            "phase1_ms": phase1_ms,
+            "phase2_ms": phase2_ms,
+            "discovered_stream_host": None,
+        }
 
     local_stream_host: str | None = None
     discovered_stream_host: str | None = None

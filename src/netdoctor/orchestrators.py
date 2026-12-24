@@ -4951,12 +4951,27 @@ class VpnToDpiOffloadManager:
             "tls_alt9_youtube_video",
             "tls_multidisorder_seqovl",
         )
-        present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
-
-        # 0) For stream-discovery clusters (e.g. YouTube), rank proven video strategies first (positions 0..3).
-        if getattr(target, "stream_discovery_url", None):
+        proven_cloudflare_sids = (
+            "tls_hostfakesplit_ozon",
+            "tls_alt1_199_fake_fakedsplit",
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fakedsplit_vk_kyber",
+            "tls_simple_fake_badseq",
+        )
+        has_stream_disc = bool(getattr(target, "stream_discovery_url", None))
+        has_secondary_hosts = bool(getattr(target, "secondary_probe_hosts", ()))
+        if has_stream_disc:
+            present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
+            # 0) For stream-discovery clusters (e.g. YouTube), rank proven video strategies first (positions 0..3).
             for sid in present_proven:
                 _add(sid, allow_unknown=(sid in palette_idx))
+        elif has_secondary_hosts:
+            present_proven = [sid for sid in proven_cloudflare_sids if sid in available_palette_sids]
+            # 0) For secondary-probe clusters (e.g. Cloudflare/Discord), rank proven TLS strategies first.
+            for sid in present_proven:
+                _add(sid, allow_unknown=(sid in palette_idx))
+        else:
+            present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
 
         # 1) Actively used DPI strategies right now in dpi_routes.tsv (cluster domains first, then global freq).
         cfg_dir_raw = getattr(backend, "configs_dir", None)
@@ -5174,7 +5189,15 @@ class VpnToDpiOffloadManager:
         probe_host = select_probe_host_for_target(target, recent_hosts)
         stage_domains = list(
             dict.fromkeys(
-                d for d in (*target.domains, stream_host, payload_host, probe_host) if d and str(d).strip()
+                d
+                for d in (
+                    *target.domains,
+                    stream_host,
+                    payload_host,
+                    probe_host,
+                    *(getattr(target, "secondary_probe_hosts", ()) or ()),
+                )
+                if d and str(d).strip()
             )
         )
 
@@ -5467,19 +5490,14 @@ class VpnToDpiOffloadManager:
             "cooldown_sec": self.rollback_cooldown_sec,
         }
 
-    def evaluate_canaries(
+    def _collect_canary_actions(
         self,
         clash_connections: Sequence[dict[str, Any]],
-        backend: Any,
-        storage: Storage,
-        net_key: str,
-        *,
-        now: float | None = None,
-    ) -> list[dict[str, Any]]:
-        """Monitor active post-offload canaries and confirm or atomically roll back."""
-        self.reset_network_state(net_key)
-        t = float(self._clock_fn() if now is None else now)
+        t: float,
+    ) -> tuple[list[dict[str, Any]], list[tuple[OffloadTarget, str]], list[tuple[str, OffloadTarget, int]]]:
+        """Inspect active canaries and return (immediate_results, to_rollback, to_idle_probe)."""
         to_rollback: list[tuple[OffloadTarget, str]] = []
+        to_idle_probe: list[tuple[str, OffloadTarget, int]] = []
         results: list[dict[str, Any]] = []
 
         with self._lock:
@@ -5520,12 +5538,119 @@ class VpnToDpiOffloadManager:
                 if short_fails >= self.canary_max_short_fails:
                     to_rollback.append((target, f"short_fails:{short_fails}"))
                 elif elapsed >= self.canary_window_sec and total_direct < self.canary_confirm_bytes:
-                    to_rollback.append((target, f"insufficient_bytes:{total_direct}"))
+                    if bool(getattr(target, "canary_idle_probe_confirm", False)):
+                        self._active_canaries.pop(key, None)
+                        to_idle_probe.append((key, target, total_direct))
+                    else:
+                        to_rollback.append((target, f"insufficient_bytes:{total_direct}"))
                 elif total_direct >= self.canary_confirm_bytes:
                     self._active_canaries.pop(key, None)
                     self._confirmed_keys.add(key)
                     logger.info("VPN->DPI canary confirmed: key=%s bytes=%d", key, total_direct)
                     results.append({"ok": True, "stage": "confirmed", "key": key, "bytes": total_direct})
+
+        return results, to_rollback, to_idle_probe
+
+    async def evaluate_canaries_async(
+        self,
+        clash_connections: Sequence[dict[str, Any]],
+        backend: Any,
+        storage: Storage,
+        net_key: str,
+        *,
+        probe_fn: Callable[..., Any] | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Monitor active post-offload canaries; run 1 control probe for idle-confirm targets."""
+        self.reset_network_state(net_key)
+        t = float(self._clock_fn() if now is None else now)
+        results, to_rollback, to_idle_probe = self._collect_canary_actions(clash_connections, t)
+
+        for key, target, total_direct in to_idle_probe:
+            try:
+                if probe_fn is not None:
+                    raw_res = probe_fn(target)
+                    probe_res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+                else:
+                    probe_res = await probe_dpi_two_phase(
+                        target,
+                        recent_hosts=self.get_recent_hosts(key),
+                        min_bytes=131072,
+                        cached_stream_host=self.get_cached_local_stream_host(key, now=t),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                probe_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+            if isinstance(probe_res, dict) and probe_res.get("ok"):
+                with self._lock:
+                    self._confirmed_keys.add(key)
+                logger.info("VPN->DPI canary confirmed (idle-probe): key=%s bytes=%d", key, total_direct)
+                results.append(
+                    {
+                        "ok": True,
+                        "stage": "confirmed",
+                        "reason": "idle_probe",
+                        "key": key,
+                        "bytes": total_direct,
+                        "probe": probe_res,
+                    }
+                )
+            else:
+                to_rollback.append((target, f"insufficient_bytes_idle_probe_failed:{total_direct}"))
+
+        for target, reason in to_rollback:
+            rb = self.rollback_atomic_offload(target, backend, storage, net_key, reason=reason, now=t)
+            results.append(rb)
+        return results
+
+    def evaluate_canaries(
+        self,
+        clash_connections: Sequence[dict[str, Any]],
+        backend: Any,
+        storage: Storage,
+        net_key: str,
+        *,
+        probe_fn: Callable[..., Any] | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Sync wrapper for monitoring active post-offload canaries and confirming or rolling back."""
+        self.reset_network_state(net_key)
+        t = float(self._clock_fn() if now is None else now)
+        results, to_rollback, to_idle_probe = self._collect_canary_actions(clash_connections, t)
+
+        for key, target, total_direct in to_idle_probe:
+            try:
+                if probe_fn is not None:
+                    raw_res = probe_fn(target)
+                    probe_res = asyncio.run(raw_res) if inspect.isawaitable(raw_res) else raw_res
+                else:
+                    probe_res = asyncio.run(
+                        probe_dpi_two_phase(
+                            target,
+                            recent_hosts=self.get_recent_hosts(key),
+                            min_bytes=131072,
+                            cached_stream_host=self.get_cached_local_stream_host(key, now=t),
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
+                probe_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+            if isinstance(probe_res, dict) and probe_res.get("ok"):
+                with self._lock:
+                    self._confirmed_keys.add(key)
+                logger.info("VPN->DPI canary confirmed (idle-probe): key=%s bytes=%d", key, total_direct)
+                results.append(
+                    {
+                        "ok": True,
+                        "stage": "confirmed",
+                        "reason": "idle_probe",
+                        "key": key,
+                        "bytes": total_direct,
+                        "probe": probe_res,
+                    }
+                )
+            else:
+                to_rollback.append((target, f"insufficient_bytes_idle_probe_failed:{total_direct}"))
 
         for target, reason in to_rollback:
             rb = self.rollback_atomic_offload(target, backend, storage, net_key, reason=reason, now=t)
@@ -6791,7 +6916,7 @@ class RealtimeConnectionMonitor:
                 try:
                     self.offload_manager._clock_fn = self._clock_fn
                     offload_events.extend(
-                        self.offload_manager.evaluate_canaries(
+                        await self.offload_manager.evaluate_canaries_async(
                             shared_clash_conns, backend, storage, net_key, now=now_mono
                         )
                     )
