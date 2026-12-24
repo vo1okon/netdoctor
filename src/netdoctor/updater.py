@@ -68,6 +68,7 @@ _ALLOWED_PORTABLE_CONFIG_FILES: frozenset[str] = frozenset(
         "configs/strategies.yaml",
         "configs/targets.yaml",
         "configs/bundles.yaml",
+        "configs/services.yaml",
     }
 )
 

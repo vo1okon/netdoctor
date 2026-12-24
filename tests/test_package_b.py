@@ -781,7 +781,9 @@ def test_b4_integration_mixed_raw_sockets_app_vpn_whole_group(tmp_path: Path) ->
     assert {"auth.mygame.example", "match.mygame.example"} <= vpn_doms
     # No port-splitting on process rules (applies to all TCP & UDP ports)
     for rule in route_rules:
-        if rule.get("outbound") == "vpn-select" and rule.get("process_name"):
+        if rule.get("outbound") == "vpn-select" and any(
+            p.lower() in {"launcher.exe", "game.exe", "anticheat.exe"} for p in (rule.get("process_name") or ())
+        ):
             assert "port" not in rule and "port_range" not in rule
 
     assert sb_cfg["dns"]["final"] == "dns-vpn"

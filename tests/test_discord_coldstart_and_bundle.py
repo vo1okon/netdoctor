@@ -70,7 +70,7 @@ def test_universal_rs_quic_reject_for_dpi_decisions_autobundles_and_catalog(tmp_
     assert {"bar.example", "foo.example", "baz.example"}.issubset(rs_domains)
     assert {"discord.com", "discord.gg", "discordapp.com", "discordapp.net"}.issubset(rs_domains)
 
-    # Remote rulesets mode: rs-quic-reject (UDP 443 reject) must precede rs-apps-direct, rs-apps-vpn, and rs-vpn.
+    # Remote rulesets mode: rs-apps-direct precedes rs-quic-reject (UDP 443 reject), which precedes rs-apps-vpn and rs-vpn.
     cfg_remote = generate_singbox_config(
         decisions=decisions,
         vpn_nodes=_sample_vpn_nodes(),
@@ -90,7 +90,7 @@ def test_universal_rs_quic_reject_for_dpi_decisions_autobundles_and_catalog(tmp_
     idx_bundle_dir = next(i for i, r in enumerate(rules_r) if r.get("rule_set") == ["rs-apps-direct"])
     idx_bundle_vpn = next(i for i, r in enumerate(rules_r) if r.get("rule_set") == ["rs-apps-vpn"])
     idx_vpn = next(i for i, r in enumerate(rules_r) if r.get("rule_set") == ["rs-vpn"])
-    assert idx_quic_r < idx_bundle_dir < idx_bundle_vpn < idx_vpn
+    assert idx_bundle_dir < idx_quic_r < idx_bundle_vpn < idx_vpn
 
     # Inline mode: both catalog and dynamic DPI/bundle domains are in the UDP 443 reject rule.
     cfg_inline = generate_singbox_config(

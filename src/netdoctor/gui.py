@@ -8,6 +8,7 @@ import ctypes.wintypes
 from datetime import datetime
 import gc
 import json
+import logging
 import math
 import os
 import queue
@@ -1045,6 +1046,7 @@ class NetdoctorGuiApp(tk.Tk):
             try:
                 on_ok(result)
             except Exception as exc:  # noqa: BLE001
+                logger.exception("GUI callback failed (%s): %s", label, exc)
                 self.set_status(f"Ошибка обработки ({label}): {exc}", ERR_TEXT)
                 self.log_console(f"[ERROR] {label} (обработка результата): {exc}\n{traceback.format_exc()}")
 
@@ -1052,12 +1054,19 @@ class NetdoctorGuiApp(tk.Tk):
         self._active_bg_labels.discard(label)
         self._busy = max(0, self._busy - 1)
         self._progress_update()
+        logger.error(
+            "GUI background task failed (%s): %s",
+            label,
+            exc,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
         self.set_status(f"Ошибка ({label}): {exc}", ERR_TEXT)
         self.log_console(f"[ERROR] {label}: {exc}")
         if on_err is not None:
             try:
                 on_err(exc)
             except Exception as cb_exc:  # noqa: BLE001
+                logger.exception("GUI on_err callback failed (%s): %s", label, cb_exc)
                 self.log_console(f"[ERROR] {label} (on_err): {cb_exc}")
 
     def _progress_update(self) -> None:
@@ -6662,6 +6671,9 @@ def launch_gui(
                 pass
         _release_mutex()
     return ctrl.get_status_snapshot()
+
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_arg_path(raw: str, base: Path) -> Path:

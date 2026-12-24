@@ -2216,6 +2216,27 @@ def _collect_singbox_domain_buckets(
                 per_dns_override_hosts.update(doms)
 
     cdn_expansions = get_cdn_domain_expansions()
+    pinned_direct_domains = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.status in ("active", "offloaded")
+        and d.protocol != Protocol.QUIC
+        and d.layer in ("direct", "dpi")
+        and bool(getattr(d, "pinned", False))
+        and _norm_domain(d.domain)
+        and not _is_bypassed(d.domain)
+    }
+    pinned_vpn_domains = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.status in ("active", "offloaded")
+        and d.protocol != Protocol.QUIC
+        and d.layer == "vpn"
+        and bool(getattr(d, "pinned", False))
+        and _norm_domain(d.domain)
+        and not _is_bypassed(d.domain)
+    }
+    pinned_vpn_only = pinned_vpn_domains - pinned_direct_domains
     non_vpn_decided_domains = {
         _norm_domain(d.domain)
         for d in decisions
@@ -2254,6 +2275,11 @@ def _collect_singbox_domain_buckets(
         and _norm_domain(d.domain)
         and (not is_vpn_first or bool(getattr(d, "pinned", False)))
     }
+    direct_domains_set -= pinned_vpn_only
+    vpn_select_set -= pinned_direct_domains
+    byedpi_set -= pinned_direct_domains
+    vpn_select_set -= direct_domains_set
+    byedpi_set -= direct_domains_set
     all_vpn_route_domains = vpn_select_set | byedpi_set
     if per_dns_domains and all_vpn_route_domains:
         per_dns_domains = {
@@ -2378,6 +2404,13 @@ def _collect_singbox_domain_buckets(
         if bd and not _is_bypassed(bd) and bd not in all_vpn_route_domains:
             dpi_domains_set.add(bd)
 
+    dpi_domains_set -= pinned_vpn_only
+    if is_vpn_first:
+        direct_priority = set(direct_domains_set) | set(dpi_domains_set)
+        vpn_select_set -= direct_priority
+        byedpi_set -= direct_priority
+        all_vpn_route_domains = vpn_select_set | byedpi_set
+
     return {
         "per_dns_domains": per_dns_domains,
         "per_dns_override_hosts": per_dns_override_hosts,
@@ -2389,6 +2422,8 @@ def _collect_singbox_domain_buckets(
         "all_vpn_route_domains": all_vpn_route_domains,
         "direct_domains_set": direct_domains_set,
         "dpi_domains_set": dpi_domains_set,
+        "pinned_direct_domains": pinned_direct_domains,
+        "pinned_vpn_domains": pinned_vpn_domains,
         "doh_domains": sorted(doh_set),
         "quic_reject_set": quic_reject_set,
     }
@@ -2632,15 +2667,18 @@ def build_singbox_rulesets_payload(
         # Explicit DPI/direct_dpi domains bypass the VPN catch-all so winws2 handles them.
         rs_direct_doms |= (dpi_domains_set - vpn_select_set)
     rs_direct_doms = {d for d in rs_direct_doms if not _conflicts_with_ai_domains(d, ai_doms_set)}
-    rs_direct_rules: list[dict[str, Any]] = (
-        [{"domain_suffix": sorted(rs_direct_doms)}] if rs_direct_doms else []
-    )
 
     eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or []))
     if eff_vpn_doms & _YOUTUBE_VPN_TRIGGERS:
         for yt_dom in _YOUTUBE_VPN_REQUIRED:
             if not any(yt_dom == b or yt_dom.endswith("." + b) for b in bypass_list):
                 eff_vpn_doms.add(yt_dom)
+    pinned_vpn_only = set(buckets.get("pinned_vpn_domains") or ()) - set(buckets.get("pinned_direct_domains") or ())
+    rs_direct_doms -= pinned_vpn_only
+    eff_vpn_doms -= rs_direct_doms
+    rs_direct_rules: list[dict[str, Any]] = (
+        [{"domain_suffix": sorted(rs_direct_doms)}] if rs_direct_doms else []
+    )
     rs_vpn_rules: list[dict[str, Any]] = []
     if eff_vpn_doms:
         rs_vpn_rules.append({"domain_suffix": sorted(eff_vpn_doms)})
@@ -3707,7 +3745,7 @@ def generate_singbox_config(
     if bypass_list:
         route_rules.append({"domain_suffix": bypass_list, "outbound": "direct"})
 
-    # 5. Explicit per-app/group rules & local rule_sets (rs-apps-direct / rs-apps-vpn ABOVE rs-quic-reject)
+    # 5. Explicit per-app/group rules & local rule_sets (rs-apps-direct ABOVE rs-quic-reject; rs-apps-vpn BELOW rs-quic-reject)
     def _append_tcp_vpn_udp_direct_rules(match_key: str, match_val: list[str], *, allow_udp_direct: bool) -> None:
         if not match_val:
             return
@@ -3831,12 +3869,6 @@ def generate_singbox_config(
 
         _append_cluster_raw_tcp_rules()
 
-        if is_vpn_first:
-            rs_apps_vpn_rule: dict[str, Any] = {"rule_set": ["rs-apps-vpn"], "outbound": "vpn-select"}
-            if enable_tun:
-                rs_apps_vpn_rule["inbound"] = ["tun-in"]
-            route_rules.append(rs_apps_vpn_rule)
-
         route_rules.append(
             {
                 "rule_set": ["rs-quic-reject"],
@@ -3847,6 +3879,10 @@ def generate_singbox_config(
         )
 
         if is_vpn_first:
+            rs_apps_vpn_rule: dict[str, Any] = {"rule_set": ["rs-apps-vpn"], "outbound": "vpn-select"}
+            if enable_tun:
+                rs_apps_vpn_rule["inbound"] = ["tun-in"]
+            route_rules.append(rs_apps_vpn_rule)
             _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
             route_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "outbound": "direct"})
             route_rules.append({"protocol": "quic", "action": "reject"})

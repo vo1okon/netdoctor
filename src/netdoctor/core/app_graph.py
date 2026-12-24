@@ -1083,7 +1083,7 @@ class AppGraphIndexer:
             same_name_exes = (
                 [
                     normalize_exe_path(r.get("exe_path") or "")
-                    for r in (storage.get_all_apps() or ())
+                    for r in (storage.list_apps() or ())
                     if r.get("exe_path") and exe_basename(str(r.get("exe_path") or "")).lower() == base_low
                 ]
                 if base_low
