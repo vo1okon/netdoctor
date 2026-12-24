@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import os
+import shutil
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
@@ -18,10 +21,13 @@ DEFAULT_SERVICES_PATH = (
     if (_REPO_ROOT / "configs" / "services.yaml").is_file()
     else (Path("configs") / "services.yaml")
 )
+BUILTIN_SERVICES_PATH = Path(__file__).resolve().parent / "default_services.yaml"
+BUILTIN_CATALOG_VERSION = 2
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 _PATH_RESOLVE_CACHE: dict[str, tuple[Path, str]] = {}
+_SYNC_CHECKED_SIGS: dict[str, tuple[int, int] | None] = {}
 
 
 DEFAULT_RU_DIRECT_DOMAINS: tuple[str, ...] = (
@@ -88,6 +94,33 @@ class OffloadTarget(NamedTuple):
     payload_probe_path: str = "/"
     secondary_probe_hosts: tuple[str, ...] = ()
     canary_idle_probe_confirm: bool = False
+    offload_threshold_mb: float | None = None
+    default_layer_vpn_first: str | None = None
+    strategy_family: str = "general"
+
+
+class ServiceSpec(NamedTuple):
+    """Normalized declarative service entry loaded from services.yaml v2."""
+
+    id: str
+    title: str
+    archetype: str | None
+    preset_group: str | None
+    domains: tuple[str, ...]
+    companion_domains: tuple[str, ...]
+    geo_sensitive: bool
+    quic_reject: bool
+    offload_policy: str
+    atomic_cluster: bool
+    offload_threshold_mb: float | None
+    default_layer_vpn_first: str | None
+    strategy_family: str
+    payload_probe_host: str | None = None
+    payload_probe_path: str = "/"
+    secondary_probe_hosts: tuple[str, ...] = ()
+    canary_idle_probe_confirm: bool = False
+    process_names: tuple[str, ...] = ()
+    raw_tcp_ports: tuple[int, ...] = ()
 
 
 def _extract_etld1(host: str) -> str:
@@ -108,17 +141,101 @@ def _clean_dom(raw: Any) -> str:
     return str(raw or "").strip().lower().strip(".")
 
 
+def _parse_catalog_version(raw: Any) -> int:
+    try:
+        return int(raw or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _parse_optional_positive_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0.0 else None
+
+
+def _parse_default_layer(raw: Any) -> str | None:
+    low = str(raw or "").strip().lower()
+    if low in ("direct", "vpn"):
+        return low
+    return None
+
+
+def ensure_services_catalog_synced(path: Path | None = None) -> bool:
+    """Auto-sync `configs/services.yaml` from the built-in reference if missing or outdated."""
+    if not BUILTIN_SERVICES_PATH.is_file():
+        return False
+    p = Path(path) if path is not None else DEFAULT_SERVICES_PATH
+    try:
+        builtin_bytes = BUILTIN_SERVICES_PATH.read_bytes()
+    except OSError:
+        return False
+
+    needs_sync = not p.is_file()
+    existing_bytes: bytes | None = None
+    if not needs_sync:
+        try:
+            existing_bytes = p.read_bytes()
+            raw = yaml.safe_load(existing_bytes.decode("utf-8")) or {}
+            ver = _parse_catalog_version(raw.get("catalog_version")) if isinstance(raw, dict) else 1
+            if ver < BUILTIN_CATALOG_VERSION:
+                needs_sync = True
+        except Exception:  # noqa: BLE001
+            needs_sync = True
+
+    if not needs_sync:
+        return False
+
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if existing_bytes is not None and existing_bytes != builtin_bytes:
+            bak_path = p.with_name(p.name + ".bak")
+            shutil.copy2(p, bak_path)
+        fd, tmp_name = tempfile.mkstemp(prefix=".services_sync_", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(builtin_bytes)
+            os.replace(tmp_name, p)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        with _LOCK:
+            _CACHE.pop(str(p.resolve()), None)
+            _CACHE.pop(str(p), None)
+            _PATH_RESOLVE_CACHE.pop("__default__", None)
+            _SYNC_CHECKED_SIGS.pop(str(p.resolve()), None)
+        return True
+    except OSError:
+        return False
+
+
+def _stat_sig(p: Path) -> tuple[int, int] | None:
+    try:
+        st = p.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
 def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
-    """Load configs/services.yaml with mtime caching."""
-    raw_key = "__default__" if path is None else str(path)
+    """Load configs/services.yaml (v2 with archetype inheritance) with mtime caching."""
+    is_default = path is None
+    raw_key = "__default__" if is_default else str(path)
     with _LOCK:
         resolved_entry = _PATH_RESOLVE_CACHE.get(raw_key)
     if resolved_entry is not None:
         p, key = resolved_entry
     else:
-        p = Path(path) if path is not None else DEFAULT_SERVICES_PATH
+        p = Path(path) if not is_default else DEFAULT_SERVICES_PATH
         exists = p.is_file()
-        if not exists:
+        if not exists and is_default:
             alt = _REPO_ROOT / "configs" / "services.yaml"
             if alt.is_file():
                 p = alt
@@ -129,22 +246,37 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                 if len(_PATH_RESOLVE_CACHE) > 16:
                     _PATH_RESOLVE_CACHE.clear()
                 _PATH_RESOLVE_CACHE[raw_key] = (p, key)
-    try:
-        st = p.stat()
-        sig: tuple[int, int] | None = (int(st.st_mtime_ns), int(st.st_size))
-    except OSError:
-        sig = None
-        if resolved_entry is not None:
+
+    sig = _stat_sig(p)
+    if is_default:
+        with _LOCK:
+            checked_sig = _SYNC_CHECKED_SIGS.get(key)
+        if sig is None or checked_sig != sig:
+            if ensure_services_catalog_synced(p):
+                sig = _stat_sig(p)
+                key = str(p.resolve()) if sig is not None else str(p)
             with _LOCK:
-                _PATH_RESOLVE_CACHE.pop(raw_key, None)
+                _SYNC_CHECKED_SIGS[key] = sig
+
+    if sig is None and resolved_entry is not None:
+        with _LOCK:
+            _PATH_RESOLVE_CACHE.pop(raw_key, None)
+
+    read_path = p
+    if not read_path.is_file() and is_default and BUILTIN_SERVICES_PATH.is_file():
+        read_path = BUILTIN_SERVICES_PATH
+        sig = _stat_sig(read_path)
+        key = str(read_path.resolve())
 
     with _LOCK:
         cached = _CACHE.get(key)
         if cached is not None and cached[0] == sig:
             return cached[1]
 
-    if not p.is_file():
+    if not read_path.is_file():
         data: dict[str, Any] = {
+            "catalog_version": 1,
+            "archetypes": {},
             "shared_cdn_roots": DEFAULT_SHARED_CDN_ROOTS,
             "multi_tenant_cdn_suffixes": (),
             "shared_cloud_hosts": (),
@@ -152,7 +284,18 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             "clusters": [],
         }
     else:
-        raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        raw = yaml.safe_load(read_path.read_text(encoding="utf-8")) or {}
+        catalog_version = _parse_catalog_version(raw.get("catalog_version"))
+        archetypes: dict[str, dict[str, Any]] = {}
+        raw_archetypes = raw.get("archetypes")
+        if isinstance(raw_archetypes, dict):
+            for arch_name, arch_val in raw_archetypes.items():
+                if not isinstance(arch_val, dict):
+                    continue
+                aname = str(arch_name or "").strip().lower()
+                if aname:
+                    archetypes[aname] = dict(arch_val)
+
         raw_shared_roots = raw.get("shared_cdn_roots")
         shared_cdn_roots = tuple(
             dict.fromkeys(
@@ -176,14 +319,19 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             cid = str(item.get("id") or "").strip().lower()
             if not cid:
                 continue
-            domains = tuple(_clean_dom(d) for d in (item.get("domains") or ()) if _clean_dom(d))
-            companions = tuple(_clean_dom(d) for d in (item.get("companion_domains") or ()) if _clean_dom(d))
+            arch_name_raw = str(item.get("archetype") or "").strip().lower()
+            arch_name = arch_name_raw or None
+            arch_defaults = archetypes.get(arch_name_raw, {}) if arch_name_raw else {}
+            merged = {**arch_defaults, **item}
+
+            domains = tuple(_clean_dom(d) for d in (merged.get("domains") or ()) if _clean_dom(d))
+            companions = tuple(_clean_dom(d) for d in (merged.get("companion_domains") or ()) if _clean_dom(d))
             probe_map = {
                 _clean_dom(k): _clean_dom(v)
-                for k, v in (item.get("default_probe_hosts") or {}).items()
+                for k, v in (merged.get("default_probe_hosts") or {}).items()
                 if _clean_dom(k) and _clean_dom(v)
             }
-            raw_sp = item.get("stream_probe")
+            raw_sp = merged.get("stream_probe")
             stream_probe: dict[str, Any] | None = None
             if isinstance(raw_sp, dict):
                 sp_doms = tuple(_clean_dom(d) for d in (raw_sp.get("domains") or ()) if _clean_dom(d))
@@ -197,13 +345,16 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                         "probe_path": str(raw_sp.get("probe_path") or "/generate_204").strip() or "/generate_204",
                         "require_throughput": bool(raw_sp.get("require_throughput", True)),
                     }
-            raw_policy = str(item.get("offload_policy") or "").strip().lower()
-            is_geo = bool(item.get("geo_sensitive", False))
-            is_atomic_flag = bool(item.get("atomic_cluster", False))
-            offload_eligible = item.get("offload_eligible")
-            if offload_eligible is False:
+            raw_policy = str(merged.get("offload_policy") or "").strip().lower()
+            is_geo = bool(merged.get("geo_sensitive", False))
+            is_atomic_flag = bool(merged.get("atomic_cluster", False))
+            offload_eligible = merged.get("offload_eligible")
+            if offload_eligible is False or raw_policy == "never":
                 offload_policy = "never"
-            elif raw_policy in ("atomic_cluster", "never", "standalone"):
+            elif raw_policy == "eligible":
+                offload_policy = "eligible"
+                is_atomic_flag = bool(merged.get("atomic_cluster", True))
+            elif raw_policy in ("atomic_cluster", "standalone"):
                 offload_policy = raw_policy
             elif cid.startswith("ai_") or is_geo:
                 offload_policy = "never"
@@ -211,11 +362,16 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                 offload_policy = "atomic_cluster"
             else:
                 offload_policy = "standalone"
+
+            offload_threshold_mb = _parse_optional_positive_float(merged.get("offload_threshold_mb"))
+            default_layer_vpn_first = _parse_default_layer(merged.get("default_layer_vpn_first"))
+            strategy_family = str(merged.get("strategy_family") or "general").strip().lower() or "general"
+
             process_names = tuple(
-                dict.fromkeys(str(p).strip() for p in (item.get("process_names") or ()) if str(p).strip())
+                dict.fromkeys(str(p_val).strip() for p_val in (merged.get("process_names") or ()) if str(p_val).strip())
             )
             raw_tcp_ports_list: list[int] = []
-            for p_raw in item.get("raw_tcp_ports") or ():
+            for p_raw in merged.get("raw_tcp_ports") or ():
                 try:
                     p_int = int(p_raw)
                 except (TypeError, ValueError):
@@ -225,46 +381,52 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             clusters.append(
                 {
                     "id": cid,
-                    "title": str(item.get("title") or cid).strip(),
-                    "preset_group": (str(item.get("preset_group")).strip().lower() if item.get("preset_group") else None),
-                    "enable_game_filter": bool(item.get("enable_game_filter", False)),
-                    "recommended_dns": (str(item.get("recommended_dns")).strip() if item.get("recommended_dns") else None),
+                    "title": str(merged.get("title") or cid).strip(),
+                    "archetype": arch_name,
+                    "preset_group": (str(merged.get("preset_group")).strip().lower() if merged.get("preset_group") else None),
+                    "enable_game_filter": bool(merged.get("enable_game_filter", False)),
+                    "recommended_dns": (str(merged.get("recommended_dns")).strip() if merged.get("recommended_dns") else None),
                     "geo_sensitive": is_geo,
-                    "quic_reject": bool(item.get("quic_reject", False)),
+                    "quic_reject": bool(merged.get("quic_reject", False)),
                     "atomic_cluster": is_atomic_flag or offload_policy == "atomic_cluster",
                     "offload_policy": offload_policy,
                     "offload_eligible": offload_policy != "never",
+                    "offload_threshold_mb": offload_threshold_mb,
+                    "default_layer_vpn_first": default_layer_vpn_first,
+                    "strategy_family": strategy_family,
                     "process_names": process_names,
                     "raw_tcp_ports": tuple(raw_tcp_ports_list),
                     "domains": domains,
                     "companion_domains": companions,
                     "default_probe_hosts": probe_map,
                     "stream_probe": stream_probe,
-                    "payload_probe_host": _clean_dom(item.get("payload_probe_host")) or None,
+                    "payload_probe_host": _clean_dom(merged.get("payload_probe_host")) or None,
                     "payload_probe_path": (
-                        (lambda p: p if p.startswith("/") else f"/{p}")(
-                            str(item.get("payload_probe_path") or "/").strip() or "/"
+                        (lambda pp: pp if pp.startswith("/") else f"/{pp}")(
+                            str(merged.get("payload_probe_path") or "/").strip() or "/"
                         )
                     ),
                     "secondary_probe_hosts": tuple(
-                        dict.fromkeys(_clean_dom(h) for h in (item.get("secondary_probe_hosts") or ()) if _clean_dom(h))
+                        dict.fromkeys(_clean_dom(h) for h in (merged.get("secondary_probe_hosts") or ()) if _clean_dom(h))
                     ),
-                    "canary_idle_probe_confirm": bool(item.get("canary_idle_probe_confirm", False)),
+                    "canary_idle_probe_confirm": bool(merged.get("canary_idle_probe_confirm", False)),
                     "stream_discovery_url": (
-                        str(item.get("stream_discovery_url") or (stream_probe.get("discovery_url") if stream_probe else "") or "").strip()
+                        str(merged.get("stream_discovery_url") or (stream_probe.get("discovery_url") if stream_probe else "") or "").strip()
                         or None
                     ),
                     "stream_host_regex": (
-                        str(item.get("stream_host_regex") or (stream_probe.get("shard_regex") if stream_probe else "") or "").strip()
+                        str(merged.get("stream_host_regex") or (stream_probe.get("shard_regex") if stream_probe else "") or "").strip()
                         or None
                     ),
                     "stream_probe_path": (
-                        str(item.get("stream_probe_path") or (stream_probe.get("probe_path") if stream_probe else "") or "").strip()
+                        str(merged.get("stream_probe_path") or (stream_probe.get("probe_path") if stream_probe else "") or "").strip()
                         or None
                     ),
                 }
             )
         data = {
+            "catalog_version": catalog_version,
+            "archetypes": archetypes,
             "shared_cdn_roots": shared_cdn_roots,
             "multi_tenant_cdn_suffixes": cdn_suffixes,
             "shared_cloud_hosts": cdn_suffixes,
@@ -306,7 +468,7 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
     etld1 = _extract_etld1(low)
     clusters = cat.get("clusters") or ()
 
-    # 1. Explicit `never` clusters (AI, geo-restricted, etc.) always win.
+    # 1. Explicit `never` clusters (AI, geo-restricted, direct_cdn, etc.) always win.
     never_domains: set[str] = set()
     for cl in clusters:
         if cl.get("offload_policy") != "never":
@@ -314,11 +476,18 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
         never_domains.update(d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots)
         members = [d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots]
         if any(low == d or low.endswith("." + d) for d in members):
-            return OffloadTarget("never", f"cluster:{cl['id']}", ())
+            return OffloadTarget(
+                "never",
+                f"cluster:{cl['id']}",
+                (),
+                offload_threshold_mb=cl.get("offload_threshold_mb"),
+                default_layer_vpn_first=cl.get("default_layer_vpn_first"),
+                strategy_family=str(cl.get("strategy_family") or "general"),
+            )
 
-    # 2. Declared `atomic_cluster` services move all non-`never` member domains together.
+    # 2. Declared `atomic_cluster` / `eligible` services move all non-`never` member domains together.
     for cl in clusters:
-        if cl.get("offload_policy") != "atomic_cluster":
+        if cl.get("offload_policy") not in ("atomic_cluster", "eligible"):
             continue
         members = [d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots]
         if any(low == d or low.endswith("." + d) for d in members):
@@ -338,6 +507,9 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
                 payload_probe_path=cl.get("payload_probe_path") or "/",
                 secondary_probe_hosts=tuple(cl.get("secondary_probe_hosts") or ()),
                 canary_idle_probe_confirm=bool(cl.get("canary_idle_probe_confirm", False)),
+                offload_threshold_mb=cl.get("offload_threshold_mb"),
+                default_layer_vpn_first=cl.get("default_layer_vpn_first"),
+                strategy_family=str(cl.get("strategy_family") or "general"),
             )
 
     # 3. Bare or subdomain hits on shared multi-tenant CDN roots are forbidden.
@@ -362,6 +534,51 @@ def is_multi_tenant_cdn_host(domain: str, path: str | Path | None = None) -> boo
         if low.endswith("." + sfx) and low != sfx:
             return True
     return False
+
+
+def get_service_specs(path: str | Path | None = None) -> tuple[ServiceSpec, ...]:
+    """Return normalized ServiceSpec tuples for all clusters in the service catalog."""
+    specs: list[ServiceSpec] = []
+    for cl in load_service_catalog(path).get("clusters") or ():
+        specs.append(
+            ServiceSpec(
+                id=str(cl["id"]),
+                title=str(cl.get("title") or cl["id"]),
+                archetype=cl.get("archetype"),
+                preset_group=cl.get("preset_group"),
+                domains=tuple(cl.get("domains") or ()),
+                companion_domains=tuple(cl.get("companion_domains") or ()),
+                geo_sensitive=bool(cl.get("geo_sensitive", False)),
+                quic_reject=bool(cl.get("quic_reject", False)),
+                offload_policy=str(cl.get("offload_policy") or "standalone"),
+                atomic_cluster=bool(cl.get("atomic_cluster", False)),
+                offload_threshold_mb=cl.get("offload_threshold_mb"),
+                default_layer_vpn_first=cl.get("default_layer_vpn_first"),
+                strategy_family=str(cl.get("strategy_family") or "general"),
+                payload_probe_host=cl.get("payload_probe_host"),
+                payload_probe_path=str(cl.get("payload_probe_path") or "/"),
+                secondary_probe_hosts=tuple(cl.get("secondary_probe_hosts") or ()),
+                canary_idle_probe_confirm=bool(cl.get("canary_idle_probe_confirm", False)),
+                process_names=tuple(cl.get("process_names") or ()),
+                raw_tcp_ports=tuple(cl.get("raw_tcp_ports") or ()),
+            )
+        )
+    return tuple(specs)
+
+
+def get_direct_cdn_domains(path: str | Path | None = None) -> tuple[str, ...]:
+    """Return all primary and companion domains for clusters with `default_layer_vpn_first == 'direct'`."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for cl in load_service_catalog(path).get("clusters") or ():
+        if cl.get("default_layer_vpn_first") != "direct":
+            continue
+        for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
+            clean = _clean_dom(dom)
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+    return tuple(out)
 
 
 def get_ru_direct_domains(path: str | Path | None = None) -> tuple[str, ...]:

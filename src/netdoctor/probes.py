@@ -927,7 +927,7 @@ def resolve_connectivity_probe_url(domain: str) -> tuple[str, str]:
         if default_host:
             return f"https://{default_host}/", default_host.lower()
         for cl in load_service_catalog().get("clusters") or ():
-            if cl.get("offload_policy") != "atomic_cluster":
+            if not cl.get("atomic_cluster"):
                 continue
             primary = cl.get("domains") or ()
             companions = cl.get("companion_domains") or ()
@@ -1627,7 +1627,7 @@ def resolve_connectivity_probe_url(domain: str) -> tuple[str, str]:
         if default_host:
             return f"https://{default_host}/", default_host.lower()
         for cl in load_service_catalog().get("clusters") or ():
-            if cl.get("offload_policy") != "atomic_cluster":
+            if not cl.get("atomic_cluster"):
                 continue
             primary = cl.get("domains") or ()
             companions = cl.get("companion_domains") or ()

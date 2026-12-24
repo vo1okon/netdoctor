@@ -4882,16 +4882,21 @@ class VpnToDpiOffloadManager:
                 if key in self._active_canaries or key in self._confirmed_keys:
                     continue
                 window_bytes = sum(b for _, b in dq)
-                if window_bytes >= self.traffic_threshold_bytes:
-                    tgt = self._targets_by_key.get(key)
-                    if tgt is not None:
-                        logger.info(
-                            "VPN->DPI offload threshold hit: key=%s mb=%.2f threshold_mb=%.2f",
-                            key,
-                            window_bytes / (1024 * 1024),
-                            self.traffic_threshold_bytes / (1024 * 1024),
-                        )
-                        ready.append(tgt)
+                tgt = self._targets_by_key.get(key)
+                if tgt is None:
+                    continue
+                if tgt.offload_threshold_mb is not None and float(tgt.offload_threshold_mb) > 0:
+                    eff_threshold_bytes = int(round(float(tgt.offload_threshold_mb) * 1024 * 1024))
+                else:
+                    eff_threshold_bytes = self.traffic_threshold_bytes
+                if window_bytes >= eff_threshold_bytes:
+                    logger.info(
+                        "VPN->DPI offload threshold hit: key=%s mb=%.2f threshold_mb=%.2f",
+                        key,
+                        window_bytes / (1024 * 1024),
+                        eff_threshold_bytes / (1024 * 1024),
+                    )
+                    ready.append(tgt)
         return ready
 
     def collect_candidate_strategies(
@@ -4958,16 +4963,15 @@ class VpnToDpiOffloadManager:
             "tls_fakedsplit_vk_kyber",
             "tls_simple_fake_badseq",
         )
-        has_stream_disc = bool(getattr(target, "stream_discovery_url", None))
-        has_secondary_hosts = bool(getattr(target, "secondary_probe_hosts", ()))
-        if has_stream_disc:
+        strategy_family = str(getattr(target, "strategy_family", None) or "general").strip().lower()
+        if strategy_family == "video":
             present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
-            # 0) For stream-discovery clusters (e.g. YouTube), rank proven video strategies first (positions 0..3).
+            # 0) For video-archetype clusters, rank proven video strategies first (positions 0..3).
             for sid in present_proven:
                 _add(sid, allow_unknown=(sid in palette_idx))
-        elif has_secondary_hosts:
+        elif strategy_family == "cloudflare":
             present_proven = [sid for sid in proven_cloudflare_sids if sid in available_palette_sids]
-            # 0) For secondary-probe clusters (e.g. Cloudflare/Discord), rank proven TLS strategies first.
+            # 0) For cloudflare-archetype clusters, rank proven TLS strategies first.
             for sid in present_proven:
                 _add(sid, allow_unknown=(sid in palette_idx))
         else:

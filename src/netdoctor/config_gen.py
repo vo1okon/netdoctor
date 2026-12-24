@@ -29,6 +29,7 @@ from netdoctor.core.services import (
     get_cdn_domain_expansions,
     get_cluster_raw_tcp_rules,
     get_companion_domains,
+    get_direct_cdn_domains,
     get_quic_reject_domains,
     get_ru_direct_domains,
     resolve_offload_target,
@@ -2275,6 +2276,11 @@ def _collect_singbox_domain_buckets(
         and _norm_domain(d.domain)
         and (not is_vpn_first or bool(getattr(d, "pinned", False)))
     }
+    if is_vpn_first:
+        for raw_cdn_dom in get_direct_cdn_domains():
+            cdn_dom = _norm_domain(raw_cdn_dom)
+            if cdn_dom and not _is_bypassed(cdn_dom):
+                direct_domains_set.add(cdn_dom)
     direct_domains_set -= pinned_vpn_only
     vpn_select_set -= pinned_direct_domains
     byedpi_set -= pinned_direct_domains

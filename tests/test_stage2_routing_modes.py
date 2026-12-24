@@ -69,7 +69,7 @@ def _sample_decisions() -> list[Decision]:
         ),
         Decision(
             network_key="AS1:home:",
-            domain="steamcontent.com",
+            domain="unpinned-direct.example",
             protocol=Protocol.TLS,
             layer="direct",
             status="active",
@@ -138,11 +138,11 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     assert route_rules[i_sniff]["port"] == [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443]
     assert cfg["route"]["final"] == "direct"
 
-    # Only pinned DPI/direct_dpi decisions (and bundle direct_domains) sit in rs-direct in vpn_first.
+    # Only pinned DPI/direct_dpi decisions, direct_cdn clusters, and bundle direct_domains sit in rs-direct in vpn_first.
     rs_direct = json.loads((rs_dir / "rs-direct.json").read_text(encoding="utf-8"))
     rs_direct_doms = set(rs_direct["rules"][0]["domain_suffix"])
-    assert {"discord.com", "mycdn.example"}.issubset(rs_direct_doms)
-    assert "steamcontent.com" not in rs_direct_doms
+    assert {"discord.com", "mycdn.example", "steamcontent.com"}.issubset(rs_direct_doms)
+    assert "unpinned-direct.example" not in rs_direct_doms
 
 
 def test_geosite_ru_offline_fallback_and_singbox_check_both_modes(tmp_path: Path) -> None:

@@ -1,0 +1,565 @@
+# Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
+catalog_version: 2
+
+archetypes:
+  direct_cdn:
+    default_layer_vpn_first: "direct"
+    offload_policy: "never"
+    geo_sensitive: false
+    quic_reject: false
+    strategy_family: "general"
+  dpi_media:
+    offload_policy: "eligible"
+    atomic_cluster: true
+    offload_threshold_mb: 12.0
+    canary_idle_probe_confirm: false
+    strategy_family: "video"
+    geo_sensitive: false
+    quic_reject: true
+  dpi_realtime:
+    offload_policy: "eligible"
+    atomic_cluster: true
+    offload_threshold_mb: 0.75
+    canary_idle_probe_confirm: true
+    strategy_family: "cloudflare"
+    geo_sensitive: false
+    quic_reject: true
+  dpi_web:
+    offload_policy: "eligible"
+    atomic_cluster: true
+    offload_threshold_mb: 3.0
+    canary_idle_probe_confirm: true
+    strategy_family: "general"
+    geo_sensitive: false
+    quic_reject: false
+  geo_vpn:
+    offload_policy: "never"
+    default_layer_vpn_first: "vpn"
+    geo_sensitive: true
+    strategy_family: "general"
+
+shared_cdn_roots:
+  - akamaized.net
+  - cloudfront.net
+  - fastly.net
+  - cloudflare.net
+  - edgekey.net
+  - edgesuite.net
+
+multi_tenant_cdn_suffixes:
+  - storage.googleapis.com
+  - googleapis.com
+  - googleusercontent.com
+  - cloudfront.net
+  - amazonaws.com
+  - akamai.net
+  - akamaiedge.net
+  - akamaized.net
+  - akamaihd.net
+  - akamaitechnologies.com
+  - fastly.net
+  - fastlylb.net
+  - azureedge.net
+  - edgekey.net
+  - edgesuite.net
+  - cloudflare.net
+  - gstatic.com
+  - msedge.net
+  - trafficmanager.net
+  - 1e100.net
+  - jsdelivr.net
+  - unpkg.com
+  - cdnjs.com
+  - workers.dev
+  - pages.dev
+  - r2.dev
+  - github.io
+  - netlify.app
+  - vercel.app
+
+ru_direct_domains:
+  - ru
+  - su
+  - xn--p1ai
+  - vk.com
+  - vk.me
+  - userapi.com
+  - vkvideo.ru
+  - yandex.com
+  - yandex.net
+  - yastatic.net
+  - ya.ru
+  - ok.ru
+  - mycdn.me
+  - mail.ru
+  - imgsmail.ru
+  - gosuslugi.ru
+  - esia.gosuslugi.ru
+  - sberbank.ru
+  - sber.ru
+  - tbank.ru
+  - tinkoff.ru
+  - vtb.ru
+  - alfabank.ru
+  - gazprombank.ru
+  - raiffeisen.ru
+  - ozon.ru
+  - wildberries.ru
+  - wb.ru
+  - avito.ru
+  - kinopoisk.ru
+  - rutube.ru
+  - 2gis.com
+  - kaspersky.com
+  - drweb.com
+  - nalog.gov.ru
+  - mos.ru
+  - pochta.ru
+  - rzd.ru
+  - hh.ru
+  - dzen.ru
+  - pikabu.ru
+  - habr.com
+  - selectel.org
+  - timeweb.com
+  - reg.ru
+  - beget.com
+  - mts.ru
+  - megafon.ru
+  - beeline.ru
+  - rt.ru
+  - tele2.ru
+  - rostelecom.ru
+  - max.ru
+  - sferum.ru
+
+clusters:
+  # ---- direct_cdn: unblocked game & OS download CDNs (direct even in vpn_first) ----
+  - id: steam_cdn
+    title: "Steam Download CDN"
+    archetype: direct_cdn
+    domains:
+      - steamcontent.com
+      - steamstatic.com
+      - steamcdn-a.akamaihd.net
+      - steamusercontent.com
+    companion_domains: []
+
+  - id: epic_cdn
+    title: "Epic Games Download CDN"
+    archetype: direct_cdn
+    domains:
+      - epicgamescdn.com
+      - fastly-download.epicgames.com
+      - cloudflare.epicgamescdn.com
+      - download.epicgames.com
+      - epicgames-download1.akamaized.net
+    companion_domains: []
+
+  - id: blizzard_cdn
+    title: "Blizzard Download CDN"
+    archetype: direct_cdn
+    domains:
+      - blzddist1-a.akamaihd.net
+      - level3.blizzard.com
+      - cdn.blz-contentstack.com
+    companion_domains: []
+
+  - id: riot_cdn
+    title: "Riot Games Download CDN"
+    archetype: direct_cdn
+    domains:
+      - riotcdn.net
+      - l3cdn.riotgames.com
+      - dyn.riotcdn.net
+    companion_domains: []
+
+  - id: gaijin_cdn
+    title: "Gaijin Download CDN"
+    archetype: direct_cdn
+    domains:
+      - gaijinent.com
+    companion_domains: []
+
+  - id: microsoft_cdn
+    title: "Microsoft Update & Download CDN"
+    archetype: direct_cdn
+    domains:
+      - windowsupdate.com
+      - update.microsoft.com
+      - download.microsoft.com
+      - delivery.mp.microsoft.com
+      - dl.delivery.mp.microsoft.com
+    companion_domains: []
+
+  - id: ea_cdn
+    title: "EA Download CDN"
+    archetype: direct_cdn
+    domains:
+      - origin-a.akamaihd.net
+      - lvlt.cdn.ea.com
+      - ssl-lvlt.cdn.ea.com
+    companion_domains: []
+
+  - id: ubisoft_cdn
+    title: "Ubisoft Download CDN"
+    archetype: direct_cdn
+    domains:
+      - ubistatic-a.akamaihd.net
+      - ubistatic3-a.akamaihd.net
+      - uplaypc-s-ubisoft.cdn.ubi.com
+    companion_domains: []
+
+  # ---- dpi_realtime: chats, voice, interactive clients (low offload threshold) ----
+  - id: discord
+    title: "🎮 Discord + Голос"
+    archetype: dpi_realtime
+    preset_group: discord
+    enable_game_filter: true
+    recommended_dns: null
+    domains:
+      - discord.com
+      - discord.gg
+    companion_domains:
+      - discordapp.com
+      - discord.media
+      - discordapp.net
+      - discordcdn.com
+      - discordstatus.com
+      - discord.co
+      - dis.gd
+      - discordsays.com
+      - discord-attachments-uploads-prd.storage.googleapis.com
+    default_probe_hosts:
+      discord.gg: gateway.discord.gg
+      discordapp.net: media.discordapp.net
+      discordapp.com: cdn.discordapp.com
+    payload_probe_host: "discord.com"
+    payload_probe_path: "/"
+    secondary_probe_hosts:
+      - gateway.discord.gg
+      - cdn.discordapp.com
+
+  - id: roblox
+    title: "Roblox"
+    archetype: dpi_realtime
+    domains:
+      - roblox.com
+    companion_domains:
+      - rbxcdn.com
+    payload_probe_host: "www.roblox.com"
+
+  # ---- dpi_media: video/streaming platforms (high offload threshold, video strategies) ----
+  - id: youtube
+    title: "▶ YouTube 4K"
+    archetype: dpi_media
+    preset_group: youtube
+    enable_game_filter: false
+    recommended_dns: null
+    domains:
+      - youtube.com
+    companion_domains:
+      - googlevideo.com
+      - ytimg.com
+      - i.ytimg.com
+      - youtu.be
+      - yt.be
+      - ggpht.com
+      - yt3.ggpht.com
+      - yt4.ggpht.com
+      - youtubei.googleapis.com
+      - youtube.googleapis.com
+      - youtube-nocookie.com
+      - yt3.googleusercontent.com
+      - jnn-pa.googleapis.com
+      - gvt1.com
+      - youtubekids.com
+      - wide-youtube.l.google.com
+    default_probe_hosts:
+      ytimg.com: i.ytimg.com
+      ggpht.com: yt3.ggpht.com
+    payload_probe_host: "www.youtube.com"
+    stream_discovery_url: "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    stream_host_regex: "rr\\d+---sn-[a-z0-9-]+\\.googlevideo\\.com"
+    stream_probe_path: "/generate_204"
+    stream_probe:
+      domains:
+        - googlevideo.com
+      discovery_url: "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+      shard_regex: 'https://(rr\d+---sn-[a-z0-9-]+\.googlevideo\.com)'
+      probe_path: "/generate_204"
+      require_throughput: true
+
+  - id: twitch
+    title: "🎵 Spotify & Twitch"
+    archetype: dpi_media
+    preset_group: music
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: false
+    payload_probe_host: "www.twitch.tv"
+    domains:
+      - twitch.tv
+    companion_domains:
+      - ttvnw.net
+      - jtvnw.net
+
+  - id: soundcloud
+    title: "SoundCloud"
+    archetype: dpi_media
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    payload_probe_host: "soundcloud.com"
+    domains:
+      - soundcloud.com
+    companion_domains:
+      - sndcdn.com
+
+  - id: vimeo
+    title: "Vimeo"
+    archetype: dpi_media
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    payload_probe_host: "vimeo.com"
+    domains:
+      - vimeo.com
+    companion_domains:
+      - vimeocdn.com
+
+  # ---- dpi_web: general DPI-blocked web/social clusters ----
+  - id: telegram
+    title: "✈ Telegram"
+    archetype: dpi_web
+    preset_group: telegram
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    payload_probe_host: "telegram.org"
+    domains:
+      - telegram.org
+    companion_domains:
+      - t.me
+      - telegram.me
+      - telegram.dog
+      - telesco.pe
+      - tdesktop.com
+      - telegram-cdn.org
+      - web.telegram.org
+      - api.telegram.org
+      - telegram.space
+      - tg.dev
+      - telegramusercontent.com
+
+  - id: instagram
+    title: "📸 Instagram & X"
+    archetype: dpi_web
+    preset_group: social
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: true
+    payload_probe_host: "www.instagram.com"
+    domains:
+      - instagram.com
+    companion_domains:
+      - cdninstagram.com
+      - ig.me
+
+  - id: facebook
+    title: "Facebook"
+    archetype: dpi_web
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: true
+    payload_probe_host: "www.facebook.com"
+    domains:
+      - facebook.com
+    companion_domains:
+      - fbcdn.net
+      - fb.com
+
+  - id: x
+    title: "📸 Instagram & X"
+    archetype: dpi_web
+    preset_group: social
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    payload_probe_host: "x.com"
+    domains:
+      - x.com
+    companion_domains:
+      - twimg.com
+      - twitter.com
+      - t.co
+
+  - id: rutracker
+    title: "RuTracker"
+    archetype: dpi_web
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    payload_probe_host: "rutracker.org"
+    domains:
+      - rutracker.org
+    companion_domains: []
+
+  # ---- geo_vpn: geo-restricted services (never offload to DPI) ----
+  - id: ai_openai
+    title: "🤖 ChatGPT / Claude / ИИ"
+    archetype: geo_vpn
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: true
+    domains:
+      - chatgpt.com
+      - openai.com
+    companion_domains:
+      - oaistatic.com
+      - oaiusercontent.com
+      - auth.openai.com
+      - ab.chatgpt.com
+      - sora.com
+      - chatgpt.livekit.cloud
+
+  - id: ai_anthropic
+    title: "🤖 ChatGPT / Claude / ИИ"
+    archetype: geo_vpn
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: true
+    domains:
+      - claude.ai
+      - claude.com
+      - anthropic.com
+    companion_domains:
+      - claudeusercontent.com
+
+  - id: ai_google
+    title: "🤖 ChatGPT / Claude / ИИ"
+    archetype: geo_vpn
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: true
+    domains:
+      - gemini.google.com
+      - aistudio.google.com
+      - generativelanguage.googleapis.com
+      - alkalimakersuite-pa.clients6.google.com
+    companion_domains:
+      - clients6.google.com
+      - gemini.gstatic.com
+      - ai.google.dev
+      - gemini.google
+      - deepmind.com
+      - deepmind.google
+      - labs.google
+      - labs.google.com
+      - notebook.google
+      - notebook.google.com
+      - notebooklm.google.com
+      - bard.google.com
+      - gemini.app.google
+      - proactivebackend-pa.googleapis.com
+      - content-push.googleapis.com
+      - geller-pa.googleapis.com
+      - makersuite.google.com
+      - jules.google.com
+      - opal.withgoogle.com
+      - signaler-pa.googleapis.com
+      - accounts.google.com
+      - myaccount.google.com
+      - consent.google.com
+      - ogs.google.com
+      - apis.google.com
+      - play.google.com
+      - play.googleapis.com
+      - www.googleapis.com
+      - lh3.googleusercontent.com
+      - www.gstatic.com
+      - fonts.gstatic.com
+
+  - id: ai_xai
+    title: "🤖 ChatGPT / Claude / ИИ"
+    archetype: geo_vpn
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: true
+    domains:
+      - grok.com
+      - x.ai
+    companion_domains: []
+
+  - id: ai_other
+    title: "🤖 ChatGPT / Claude / ИИ"
+    archetype: geo_vpn
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: true
+    domains:
+      - perplexity.ai
+      - copilot.microsoft.com
+      - deepl.com
+      - cursor.com
+      - cursor.sh
+      - midjourney.com
+    companion_domains: []
+
+  - id: spotify
+    title: "🎵 Spotify & Twitch"
+    archetype: geo_vpn
+    preset_group: music
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: false
+    process_names:
+      - Spotify.exe
+    raw_tcp_ports:
+      - 4070
+    domains:
+      - spotify.com
+    companion_domains:
+      - scdn.co
+      - spotifycdn.com
+      - spotilocal.com
+      - pscdn.co
+      - audio-ak-spotify-com.akamaized.net
+
+  - id: geo_productivity
+    title: "Productivity Geo"
+    archetype: geo_vpn
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    domains:
+      - notion.so
+      - canva.com
+      - figma.com
+      - linkedin.com
+      - patreon.com
+      - netflix.com
+    companion_domains: []
+
+  - id: geo_gaming_auth
+    title: "Microsoft / Mojang Auth"
+    archetype: geo_vpn
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    domains:
+      - login.live.com
+      - login.microsoftonline.com
+      - account.live.com
+      - xboxlive.com
+      - minecraftservices.com
+      - mojang.com
+    companion_domains: []
