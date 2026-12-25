@@ -27,6 +27,7 @@ from netdoctor.api.schemas import (
     MonitorLogLine,
     MonitorLogsDirResponse,
     MonitorLogsResponse,
+    MonitorSiteAutopickResponse,
     MonitorSiteItem,
     MonitorSiteProbeResponse,
     MonitorSitesMaintenanceRequest,
@@ -38,6 +39,7 @@ from netdoctor.api.schemas import (
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
+from netdoctor.selector import DEFAULT_STRATEGIES
 from netdoctor.storage import Storage
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -359,8 +361,18 @@ def _list_monitor_sites(
         avail_strats = [str(s["id"]) for s in catalog if isinstance(s, dict) and s.get("id")]
     except Exception:  # noqa: BLE001
         avail_strats = []
+    if not avail_strats:
+        avail_strats = [s.id for s in DEFAULT_STRATEGIES if s.protocol.value == "tls"]
 
     return MonitorSitesResponse(items=items, total=total, available_strategies=avail_strats)
+
+
+def _get_monitor_site(engine: Any, domain: str) -> MonitorSiteItem | None:
+    clean = _clean_domain_input(domain)
+    if not clean:
+        return None
+    res = _list_monitor_sites(engine, q=clean, layer="all", limit=50)
+    return next((it for it in res.items if it.domain == clean), None)
 
 
 def _probe_monitor_site(engine: Any, domain: str) -> MonitorSiteProbeResponse:
@@ -695,6 +707,7 @@ def create_expert_router() -> APIRouter:
             res = await asyncio.to_thread(_apply_routing_config, ctx.engine, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменены правила маршрутизации")
         await ctx.push_status_now()
         return res
 
@@ -748,6 +761,58 @@ def create_expert_router() -> APIRouter:
         await ctx.push_status_now()
         label = "Сброшены проблемные" if body.action == "reset_problematic" else "Очищены неподтверждённые"
         return ActionResult(ok=True, message=f"{label}: {deleted}", data={"action": body.action, "deleted": deleted})
+
+    @router.post("/monitor/sites/{domain:path}/autopick", response_model=MonitorSiteAutopickResponse)
+    async def autopick_monitor_site(domain: str, request: Request) -> MonitorSiteAutopickResponse:
+        ctx = request.app.state.ctx
+        clean = _clean_domain_input(domain)
+        if not clean:
+            raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+        layer_ru_map = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}
+
+        def _do() -> MonitorSiteAutopickResponse:
+            raw = ctx.engine.find_best_bypass_for_domain(clean, respect_pinned=False)
+            site = _get_monitor_site(ctx.engine, clean)
+            winner = raw.get("winner") if isinstance(raw, dict) else None
+            ok = bool(raw.get("ok")) if isinstance(raw, dict) else False
+            eff_layer = (
+                str(winner.get("layer")).strip().lower()
+                if isinstance(winner, dict) and winner.get("layer")
+                else (site.effective_layer if site else "direct")
+            )
+            strat_id = (
+                str(winner.get("strategy_id"))
+                if isinstance(winner, dict) and winner.get("strategy_id")
+                else (site.strategy_id if site else None)
+            )
+            lat_raw = winner.get("latency_ms") if isinstance(winner, dict) else None
+            latency_ms = float(lat_raw) if isinstance(lat_raw, (int, float)) else (site.ttfb_ms if site else None)
+            diag = site.diagnosis if site else ("ok" if ok else "unknown")
+            diag_label = site.diagnosis_label if site else ("OK" if ok else "Неизвестно")
+            if ok:
+                layer_ru = layer_ru_map.get(eff_layer, eff_layer)
+                message = f"Подобран слой: {layer_ru}" + (f" ({strat_id})" if strat_id else "")
+            else:
+                message = str((raw or {}).get("failure_reason") or "Не удалось подобрать рабочий обход")
+            return MonitorSiteAutopickResponse(
+                ok=ok,
+                domain=clean,
+                effective_layer=eff_layer,
+                strategy_id=strat_id,
+                diagnosis=diag,  # type: ignore[arg-type]
+                diagnosis_label=diag_label,
+                latency_ms=latency_ms,
+                message=message,
+                site=site,
+            )
+
+        try:
+            resp = await asyncio.to_thread(_do)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await ctx.push_status_now()
+        await ctx.broadcast_toast("info" if resp.ok else "warn", f"{clean}: {resp.message}")
+        return resp
 
     @router.post("/monitor/sites/{domain:path}/probe", response_model=MonitorSiteProbeResponse)
     async def probe_monitor_site(domain: str, request: Request) -> MonitorSiteProbeResponse:
@@ -815,12 +880,31 @@ def create_expert_router() -> APIRouter:
                 except Exception:  # noqa: BLE001
                     pass
                 try:
+                    clash_api = getattr(ctx.engine, "clash_api", None)
+                    close_targets = getattr(clash_api, "close_connections_for_targets_sync", None) if clash_api is not None else None
+                    if callable(close_targets):
+                        close_targets(domains=[clean])
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
                     ctx.engine.flush_windows_dns_cache()
                 except Exception:  # noqa: BLE001
                     pass
-                return {"domain": clean, "mode": "auto"}
+                site = _get_monitor_site(ctx.engine, clean)
+                return {
+                    "domain": clean,
+                    "mode": "auto",
+                    "site": site.model_dump(mode="json") if site else None,
+                }
             res = ctx.engine.pin_domain_strategy(clean, "tls", body.mode, body.strategy_id, True)
-            return {"domain": clean, "mode": body.mode, "strategy_id": body.strategy_id, "raw": res}
+            site = _get_monitor_site(ctx.engine, clean)
+            return {
+                "domain": clean,
+                "mode": body.mode,
+                "strategy_id": (site.strategy_id if site and site.strategy_id else body.strategy_id),
+                "raw": res,
+                "site": site.model_dump(mode="json") if site else None,
+            }
 
         try:
             data = await asyncio.to_thread(_do)
@@ -883,6 +967,7 @@ def create_expert_router() -> APIRouter:
         sel = res.get("selected") or {}
         ping_raw = sel.get("ping_ms")
         ping_ms = int(round(float(ping_raw))) if isinstance(ping_raw, (int, float)) else None
+        await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменён профиль DNS")
         await ctx.push_status_now()
         return DnsAutoPickResponse(
             ok=bool(res.get("ok", True)),
@@ -900,6 +985,7 @@ def create_expert_router() -> APIRouter:
             res = await asyncio.to_thread(_apply_dns_config, ctx.engine, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменены настройки DNS")
         await ctx.push_status_now()
         return res
 

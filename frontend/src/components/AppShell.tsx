@@ -1,15 +1,21 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   Activity,
+  AlertTriangle,
   AppWindow,
   Globe,
   Home,
+  Loader2,
+  RotateCw,
   Route,
   Settings,
   Shield,
   SlidersHorizontal,
 } from "lucide-react";
+import { api } from "../api/client";
+import { useAppState } from "../context/AppStateContext";
 import type { NavTab, StatusResponse } from "../types";
+import { formatNodeDisplayName } from "../utils/vpnFormat";
 
 interface AppShellProps {
   activeTab: NavTab;
@@ -32,12 +38,36 @@ const EXPERT_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Route }> = [
 ];
 
 export function AppShell({ activeTab, onSelectTab, status, children }: AppShellProps) {
+  const { pushToast, refreshStatus } = useAppState();
+  const [restarting, setRestarting] = useState(false);
   const isRunning = Boolean(status?.running);
   const expertMode = Boolean(status?.expert_mode);
   const activeNode = status?.active_main_node;
+  const showRestartBanner = Boolean(status?.running && status?.restart_required);
+  const formattedNode = activeNode
+    ? formatNodeDisplayName(activeNode.display_name, activeNode.tag, activeNode.region)
+    : null;
+
+  const handleRestartStack = async () => {
+    if (restarting) return;
+    setRestarting(true);
+    try {
+      const res = await api.restartStack();
+      if (res.ok) {
+        pushToast("info", res.message || "Защита перезапущена");
+      } else {
+        pushToast("error", res.message || "Не удалось перезапустить защиту");
+      }
+      await refreshStatus();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка перезапуска защиты");
+    } finally {
+      setRestarting(false);
+    }
+  };
 
   return (
-    <div className="flex h-full w-full bg-[#09090B] text-zinc-100 select-none">
+    <div className="flex h-screen w-full overflow-hidden bg-[#09090B] text-zinc-100 select-none">
       <aside className="flex w-[220px] shrink-0 flex-col border-r border-[#27272A] bg-[#0D0D10]">
         <div className="flex items-center gap-2.5 px-4 py-4 border-b border-[#27272A]">
           <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#18181B] border border-[#27272A]">
@@ -117,11 +147,16 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
               {isRunning ? "Защита активна" : "Остановлена"}
             </span>
           </div>
-          {status?.stack_mode === "hybrid" && activeNode ? (
+          {status?.stack_mode === "hybrid" && activeNode && formattedNode ? (
             <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-              <span className="truncate font-mono text-[#3B82F6]">
-                {activeNode.display_name || activeNode.tag}
-              </span>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="shrink-0 rounded border border-[#3B82F6]/30 bg-[#3B82F6]/15 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase leading-none text-[#60A5FA]">
+                  {formattedNode.code}
+                </span>
+                <span className="truncate font-mono text-[#60A5FA]" title={formattedNode.name}>
+                  {formattedNode.name}
+                </span>
+              </div>
               {activeNode.ping_ms !== null && (
                 <span className="shrink-0 font-mono text-zinc-500 tabular-nums">
                   {Math.round(activeNode.ping_ms)} ms
@@ -136,7 +171,35 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
         </div>
       </aside>
 
-      <main className="flex-1 overflow-y-auto px-6 py-5 select-text">{children}</main>
+      <div className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">
+        {showRestartBanner && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2.5 text-xs text-amber-100">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span className="leading-snug">
+                Изменения сохранены. Перезапустите защиту, чтобы применить их (после этого при
+                необходимости обновите вкладку или перезапустите браузер/приложение)
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={restarting}
+              onClick={() => void handleRestartStack()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-medium text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
+            >
+              {restarting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RotateCw className="h-3.5 w-3.5" />
+              )}
+              <span>Перезапустить защиту</span>
+            </button>
+          </div>
+        )}
+        <main className="flex min-h-0 flex-1 flex-col overflow-hidden select-text">
+          {children}
+        </main>
+      </div>
     </div>
   );
 }

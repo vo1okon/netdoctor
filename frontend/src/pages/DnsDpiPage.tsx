@@ -32,7 +32,7 @@ function formatPing(ping: number | null | undefined): string {
 }
 
 export function DnsDpiPage() {
-  const { pushToast, runCoalescedMutation, overlayLocks } = useAppState();
+  const { pushToast, runCoalescedMutation, overlayLocks, refreshStatus } = useAppState();
 
   const [dns, setDns] = useState<DnsOverviewResponse | null>(null);
   const [dnsLoading, setDnsLoading] = useState(true);
@@ -54,8 +54,9 @@ export function DnsDpiPage() {
       setDns(
         overlayLocks("dns:", ov as unknown as Record<string, unknown>) as unknown as DnsOverviewResponse
       );
+      void refreshStatus();
     },
-    [overlayLocks]
+    [overlayLocks, refreshStatus]
   );
 
   const loadDns = useCallback(
@@ -234,7 +235,8 @@ export function DnsDpiPage() {
   const udpRunning = Boolean(dpi?.processes?.["winws2-udp"]?.running);
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5">
+    <div className="h-full overflow-y-auto px-6 py-5">
+      <div className="mx-auto w-full max-w-[1520px] space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">DNS и DPI</h1>
         <p className="text-sm text-zinc-500">
@@ -242,8 +244,9 @@ export function DnsDpiPage() {
         </p>
       </div>
 
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
       {/* Block 1: Protected DNS */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-4">
+      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-4 xl:col-span-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-zinc-100">Защищённый DNS</h2>
           <div className="flex flex-wrap items-center gap-2">
@@ -477,7 +480,7 @@ export function DnsDpiPage() {
       </section>
 
       {/* Block 2: DPI Engine (StrategyRanker) */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-3">
+      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-3 xl:col-span-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <h2 className="text-sm font-medium text-zinc-100">Движок DPI (StrategyRanker)</h2>
@@ -617,6 +620,8 @@ export function DnsDpiPage() {
           </div>
         )}
       </section>
+      </div>
+      </div>
     </div>
   );
 }

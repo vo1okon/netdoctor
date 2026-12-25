@@ -57,6 +57,23 @@ class ApiContext:
         self._status_event: asyncio.Event | None = None
         self._ws_lock = threading.Lock()
         self.last_diagnostics_check: Any | None = None
+        self.restart_required: bool = False
+        self.restart_reason: str | None = None
+
+    def mark_restart_required_if_running(self, reason: str) -> bool:
+        try:
+            running = bool(self.engine.get_status_snapshot().get("running"))
+        except Exception:  # noqa: BLE001
+            running = False
+        if running:
+            self.restart_required = True
+            self.restart_reason = reason
+            return True
+        return False
+
+    def clear_restart_required(self) -> None:
+        self.restart_required = False
+        self.restart_reason = None
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -79,7 +96,7 @@ class ApiContext:
             has_clients = bool(self._ws_clients)
         if not has_clients:
             return
-        status = await asyncio.to_thread(build_status_response, self.engine)
+        status = await asyncio.to_thread(build_status_response, self.engine, ctx=self)
         await self.broadcast_json({"type": "status", "data": status.model_dump(mode="json")})
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
@@ -168,7 +185,7 @@ def create_app(
         ctx._status_event = ev
 
         async def _send_status() -> None:
-            status = await asyncio.to_thread(build_status_response, ctx.engine)
+            status = await asyncio.to_thread(build_status_response, ctx.engine, ctx=ctx)
             await websocket.send_json({"type": "status", "data": status.model_dump(mode="json")})
 
         async def _reader() -> None:

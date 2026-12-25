@@ -222,7 +222,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
   }, [lastCheckedAt]);
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5">
+    <div className="h-full overflow-y-auto px-6 py-5">
+      <div className="mx-auto w-full max-w-[1440px] space-y-5">
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Главная</h1>
@@ -366,8 +367,10 @@ export function HomePage({ onNavigate }: HomePageProps) {
         </div>
       </section>
 
+      {/* Bottom grid: Connectivity check (7) + Domain fixer (5) on xl+ */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
       {/* Domain fixer */}
-      <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114]">
+      <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114] xl:col-span-5 xl:order-2">
         <ProgressBar active={fixBusy} color="emerald" />
         <div className="p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -470,7 +473,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       </section>
 
       {/* Quick connectivity check */}
-      <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114]">
+      <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114] xl:col-span-7 xl:order-1">
         <ProgressBar active={isChecking} color="blue" />
         <div className="p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -521,7 +524,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           {checkResult ? (
             <div className="space-y-3">
               {/* Full-width responsive service cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 gap-2.5">
                 {serviceGroups.map((group) => {
                   const layer = LAYER_META[group.layer] ?? {
                     label: group.layer || "—",
@@ -619,6 +622,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
           )}
         </div>
       </section>
+      </div>
+      </div>
     </div>
   );
 }

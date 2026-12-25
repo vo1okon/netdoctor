@@ -48,7 +48,7 @@ function AppContent() {
   return (
     <>
       <AppShell activeTab={activeTab} onSelectTab={setActiveTab} status={status}>
-        <div key={activeTab} className="animate-fade-slide-in">
+        <div key={activeTab} className="animate-fade-slide-in flex min-h-0 flex-1 flex-col overflow-hidden">
           {renderContent()}
         </div>
       </AppShell>

@@ -24,6 +24,7 @@ from netdoctor.api.schemas import (
     StackModeRequest,
     StatusCounts,
     StatusResponse,
+    UpdateApplyRequest,
     UserDomainRuleItem,
     VpnNodeBrief,
 )
@@ -88,7 +89,7 @@ def _extract_vpn_brief(
     )
 
 
-def build_status_response(engine: Any) -> StatusResponse:
+def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusResponse:
     snap = engine.get_status_snapshot()
     net_key = str(snap.get("network_key") or "")
     st = Storage(engine.db_path)
@@ -129,10 +130,13 @@ def build_status_response(engine: Any) -> StatusResponse:
         stack_mode = "hybrid"
 
     pending = snap.get("pending_changes") or {}
+    running = bool(snap.get("running"))
+    restart_req = bool(running and getattr(ctx, "restart_required", False))
+    restart_reason = getattr(ctx, "restart_reason", None) if restart_req else None
     return StatusResponse(
         version=__version__,
         admin=bool(snap.get("is_admin")),
-        running=bool(snap.get("running")),
+        running=running,
         stack_mode=stack_mode,  # type: ignore[arg-type]
         default_policy=DefaultPolicyInfo(
             action="direct" if def_pol.action == "direct" else "vpn",
@@ -159,6 +163,8 @@ def build_status_response(engine: Any) -> StatusResponse:
         vpn_refresh_phase=str(snap.get("vpn_refresh_phase") or "idle"),
         dns_alert=snap.get("dns_alert"),
         pending_changes_count=int(pending.get("count") or 0),
+        restart_required=restart_req,
+        restart_reason=restart_reason,
     )
 
 
@@ -168,12 +174,13 @@ def create_core_router() -> APIRouter:
     @router.get("/status", response_model=StatusResponse)
     async def get_status(request: Request) -> StatusResponse:
         ctx = request.app.state.ctx
-        return await asyncio.to_thread(build_status_response, ctx.engine)
+        return await asyncio.to_thread(build_status_response, ctx.engine, ctx=ctx)
 
     @router.post("/stack/start", response_model=ActionResult)
     async def start_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         res = await asyncio.to_thread(ctx.engine.start_autopilot, force=True)
+        ctx.clear_restart_required()
         await ctx.push_status_now()
         ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
         msg = "Защита запущена" if ok else str((res or {}).get("error") or "Не удалось запустить защиту")
@@ -184,10 +191,30 @@ def create_core_router() -> APIRouter:
     async def stop_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         stopped = await asyncio.to_thread(ctx.engine.stop_services)
+        ctx.clear_restart_required()
         await ctx.push_status_now()
         msg = "Защита остановлена"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=True, message=msg, data={"stopped": list(stopped or [])})
+
+    @router.post("/stack/restart", response_model=ActionResult)
+    async def restart_stack(request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+
+        def _do_restart() -> dict[str, Any]:
+            stopped = ctx.engine.stop_services()
+            res = ctx.engine.start_autopilot(force=True)
+            out = dict(res) if isinstance(res, dict) else {}
+            out["stopped"] = list(stopped or [])
+            return out
+
+        res = await asyncio.to_thread(_do_restart)
+        ctx.clear_restart_required()
+        await ctx.push_status_now()
+        ok = bool(res.get("ok", True))
+        msg = "Защита перезапущена" if ok else str(res.get("error") or "Не удалось перезапустить защиту")
+        await ctx.broadcast_toast("info" if ok else "error", msg)
+        return ActionResult(ok=ok, message=msg, data=res)
 
     @router.post("/stack/mode", response_model=ActionResult)
     async def set_stack_mode(body: StackModeRequest, request: Request) -> ActionResult:
@@ -378,6 +405,33 @@ def create_core_router() -> APIRouter:
     async def check_updates(request: Request, force: bool = Query(default=False)) -> dict[str, Any]:
         ctx = request.app.state.ctx
         return await asyncio.to_thread(ctx.engine.check_updates, force=force)
+
+    @router.post("/updates/apply", response_model=ActionResult)
+    async def apply_update(
+        request: Request,
+        body: UpdateApplyRequest | None = None,
+    ) -> ActionResult:
+        ctx = request.app.state.ctx
+        req = body or UpdateApplyRequest()
+        try:
+            res = await asyncio.to_thread(
+                ctx.engine.apply_update,
+                download_url=req.download_url,
+                expected_sha256=req.expected_sha256,
+                target_version=req.target_version,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+        msg = (
+            str(res.get("message") or "Обновление установлено. Перезапустите приложение.")
+            if ok and isinstance(res, dict)
+            else str((res or {}).get("error") or "Не удалось установить обновление")
+            if isinstance(res, dict)
+            else "Не удалось установить обновление"
+        )
+        await ctx.broadcast_toast("info" if ok else "error", msg)
+        return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
 
     @router.post("/dns/flush", response_model=ActionResult)
     async def flush_dns(request: Request) -> ActionResult:

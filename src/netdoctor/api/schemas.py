@@ -58,6 +58,8 @@ class StatusResponse(BaseModel):
     vpn_refresh_phase: str = "idle"
     dns_alert: str | None = None
     pending_changes_count: int = 0
+    restart_required: bool = False
+    restart_reason: str | None = None
 
 
 class ActionResult(BaseModel):
@@ -236,6 +238,9 @@ class SettingsResponse(BaseModel):
     expert_mode: bool = False
     auto_start_protection: bool = False
     autostart_enabled: bool = False
+    windows_autostart: bool = False
+    start_minimized: bool = False
+    minimize_to_tray: bool = True
     local_country: str = "auto"
     direct_country: str | None = None
     vpn_sub_auto_update_enabled: bool = True
@@ -243,17 +248,40 @@ class SettingsResponse(BaseModel):
     auto_heal_enabled: bool = True
     adblock_dns_enabled: bool = False
     stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
+    tun_stack: Literal["mixed", "gvisor", "system"] = "mixed"
+    game_filter: bool = False
+    winws2_debug_log: bool = False
+    unlocker_guard: bool = True
+    unlocker_exclusions: str = ""
+    tg_ws_port: int = 10808
+    configs_dir: str = ""
+    logs_dir: str = ""
 
 
 class SettingsPatchRequest(BaseModel):
     expert_mode: bool | None = None
     auto_start_protection: bool | None = None
     autostart_enabled: bool | None = None
+    windows_autostart: bool | None = None
+    start_minimized: bool | None = None
+    minimize_to_tray: bool | None = None
     local_country: str | None = None
     vpn_sub_auto_update_enabled: bool | None = None
     vpn_sub_auto_update_hours: float | None = None
     auto_heal_enabled: bool | None = None
     adblock_dns_enabled: bool | None = None
+    tun_stack: Literal["mixed", "gvisor", "system"] | None = None
+    game_filter: bool | None = None
+    winws2_debug_log: bool | None = None
+    unlocker_guard: bool | None = None
+    unlocker_exclusions: str | None = None
+    tg_ws_port: int | None = None
+
+
+class UpdateApplyRequest(BaseModel):
+    download_url: str | None = None
+    expected_sha256: str | None = None
+    target_version: str | None = None
 
 
 class PolicyItem(BaseModel):
@@ -377,6 +405,18 @@ class MonitorSiteProbeResponse(BaseModel):
     diagnosis: SiteDiagnosis = "unknown"
     diagnosis_label: str = "Неизвестно"
     error: str = ""
+
+
+class MonitorSiteAutopickResponse(BaseModel):
+    ok: bool = False
+    domain: str
+    effective_layer: str = "direct"
+    strategy_id: str | None = None
+    diagnosis: SiteDiagnosis = "unknown"
+    diagnosis_label: str = "Неизвестно"
+    latency_ms: float | None = None
+    message: str = ""
+    site: MonitorSiteItem | None = None
 
 
 class MonitorSitesMaintenanceRequest(BaseModel):

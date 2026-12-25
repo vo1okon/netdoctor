@@ -36,3 +36,14 @@ export function cleanNodeName(displayName: string, fallbackTag: string): string 
   const stripped = stripFlagEmojis(displayName || fallbackTag);
   return stripped || fallbackTag;
 }
+
+export function formatNodeDisplayName(
+  displayName: string,
+  fallbackTag: string,
+  region?: string
+): { code: string; name: string } {
+  const source = displayName || fallbackTag;
+  const code = extractCountryCode(source, region);
+  const name = cleanNodeName(source, fallbackTag);
+  return { code, name };
+}

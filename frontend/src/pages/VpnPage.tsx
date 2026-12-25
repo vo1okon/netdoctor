@@ -263,7 +263,8 @@ export function VpnPage() {
   const busyAny = autoPickBusy !== null;
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="h-full overflow-y-auto px-6 py-5">
+      <div className="mx-auto w-full max-w-[1600px] space-y-4">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">VPN</h1>
         <p className="text-sm text-zinc-500">Выбор серверов для основного трафика и AI-сервисов</p>
@@ -530,7 +531,7 @@ export function VpnPage() {
       </section>
 
       {/* Clean server list */}
-      <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114]">
+      <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114] xl:min-h-[360px]">
         <ProgressBar active={vpnTesting || resettingQuarantine} color="blue" />
         <div className="space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -725,6 +726,7 @@ export function VpnPage() {
           )}
         </div>
       </section>
+      </div>
     </div>
   );
 }

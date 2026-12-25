@@ -13,6 +13,7 @@ import type {
   MonitorConnectionsResponse,
   MonitorLogsDirResponse,
   MonitorLogsResponse,
+  MonitorSiteAutopickResponse,
   MonitorSiteProbeResponse,
   MonitorSitesResponse,
   PolicyItem,
@@ -85,6 +86,7 @@ export const api = {
   getStatus: () => request<StatusResponse>("/api/v1/status"),
   startStack: () => request<ActionResult>("/api/v1/stack/start", { method: "POST" }),
   stopStack: () => request<ActionResult>("/api/v1/stack/stop", { method: "POST" }),
+  restartStack: () => request<ActionResult>("/api/v1/stack/restart", { method: "POST" }),
   setStackMode: (mode: StackMode) =>
     request<ActionResult>("/api/v1/stack/mode", {
       method: "POST",
@@ -162,6 +164,11 @@ export const api = {
     }),
   checkUpdates: (force = true) =>
     request<UpdatesInfo>(`/api/v1/updates/check?force=${force ? "true" : "false"}`),
+  applyUpdate: (opts?: { download_url?: string; expected_sha256?: string; target_version?: string }) =>
+    request<ActionResult>("/api/v1/updates/apply", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }),
   flushDns: () => request<ActionResult>("/api/v1/dns/flush", { method: "POST" }),
 
   // Expert mode: Routing & Policies
@@ -210,6 +217,10 @@ export const api = {
     }),
   probeMonitorSite: (domain: string) =>
     request<MonitorSiteProbeResponse>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}/probe`, {
+      method: "POST",
+    }),
+  autopickMonitorSite: (domain: string) =>
+    request<MonitorSiteAutopickResponse>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}/autopick`, {
       method: "POST",
     }),
   deleteMonitorSite: (domain: string) =>

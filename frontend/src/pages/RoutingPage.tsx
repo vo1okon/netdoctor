@@ -243,7 +243,8 @@ export function RoutingPage() {
   const isDpiOnly = config?.stack_mode === "dpi_only";
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5">
+    <div className="h-full overflow-y-auto px-6 py-5">
+      <div className="mx-auto w-full max-w-[1520px] space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Маршрутизация</h1>
         <p className="text-sm text-zinc-500">
@@ -251,6 +252,8 @@ export function RoutingPage() {
         </p>
       </div>
 
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
+      <div className="xl:col-span-7 space-y-4">
       {loadingConfig && !config ? (
         <SkeletonRows count={5} heightClass="h-14" />
       ) : (
@@ -436,9 +439,10 @@ export function RoutingPage() {
           </div>
         )
       )}
+      </div>
 
       {/* Rules and exceptions */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114]">
+      <section className="rounded-lg border border-[#27272A] bg-[#111114] xl:col-span-5">
         <button
           type="button"
           onClick={() => setRulesOpen((v) => !v)}
@@ -573,6 +577,8 @@ export function RoutingPage() {
           </div>
         )}
       </section>
+      </div>
+      </div>
     </div>
   );
 }

@@ -17,6 +17,7 @@ from typing import Any
 from netdoctor.api.server import ApiServerThread, DEFAULT_DIST_DIR
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.paths import hidden_subprocess_kwargs
+from netdoctor.storage import Storage
 from netdoctor.tray import NetdoctorTrayIcon, write_app_icon
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,20 @@ def launch_ui_v2(
     if headless_check:
         return engine.get_status_snapshot()
 
+    stored_start_minimized = False
+    stored_auto_start_prot = False
+    try:
+        _st = Storage(engine.db_path)
+        try:
+            stored_start_minimized = _st.get_setting("start_minimized", "0") == "1"
+            stored_auto_start_prot = _st.get_setting("auto_start_protection", "0") == "1"
+        finally:
+            _st.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Failed to read startup preferences: %s", exc)
+    effective_minimized = bool(minimized or stored_start_minimized)
+    effective_auto_start = bool(auto_start_stack or stored_auto_start_prot)
+
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vo1okon.Netdoctor.UI")
@@ -353,7 +368,7 @@ def launch_ui_v2(
         height=700,
         min_size=(900, 580),
         background_color="#09090B",
-        hidden=bool(minimized),
+        hidden=effective_minimized,
     )
     window_ref["win"] = window
     js_api.attach_window(window)
@@ -361,8 +376,17 @@ def launch_ui_v2(
     def _on_closing() -> bool:
         if exiting["flag"]:
             return True
+        minimize_to_tray = True
+        try:
+            _st = Storage(engine.db_path)
+            try:
+                minimize_to_tray = _st.get_setting("minimize_to_tray", "1") != "0"
+            finally:
+                _st.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to read minimize_to_tray: %s", exc)
         tray = tray_ref["tray"]
-        if tray is not None and tray.icon_added:
+        if minimize_to_tray and tray is not None and tray.icon_added:
             try:
                 window.hide()
                 return False
@@ -413,7 +437,7 @@ def launch_ui_v2(
         logger.warning("Tray icon disabled for UI v2: %s", exc, exc_info=True)
         tray_ref["tray"] = None
 
-    if auto_start_stack:
+    if effective_auto_start:
         threading.Thread(
             target=lambda: (engine.start_autopilot(force=True), server.ctx.notify_status_changed()),
             daemon=True,

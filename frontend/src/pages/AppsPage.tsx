@@ -164,7 +164,8 @@ export function AppsPage() {
   );
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="h-full overflow-y-auto px-6 py-5">
+      <div className="mx-auto w-full max-w-[1600px] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Программы</h1>
@@ -219,7 +220,7 @@ export function AppsPage() {
           Приложения не найдены. Нажмите «Добавить программу», чтобы выбрать `.exe` вручную.
         </div>
       ) : (
-        <div className="space-y-2">
+        <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
           {filtered.map((app) => {
             const isExpanded = Boolean(expanded[app.app_key]);
             const displayName = app.display_name || app.name || app.root_name;
@@ -327,6 +328,7 @@ export function AppsPage() {
           </form>
         </div>
       )}
+      </div>
     </div>
   );
 }

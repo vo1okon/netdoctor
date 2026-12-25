@@ -49,6 +49,8 @@ export interface StatusResponse {
   vpn_refresh_phase: string;
   dns_alert: string | null;
   pending_changes_count: number;
+  restart_required: boolean;
+  restart_reason: string | null;
 }
 
 export interface ActionResult {
@@ -174,6 +176,9 @@ export interface SettingsResponse {
   expert_mode: boolean;
   auto_start_protection: boolean;
   autostart_enabled: boolean;
+  windows_autostart: boolean;
+  start_minimized: boolean;
+  minimize_to_tray: boolean;
   local_country: string;
   direct_country: string | null;
   vpn_sub_auto_update_enabled: boolean;
@@ -181,6 +186,14 @@ export interface SettingsResponse {
   auto_heal_enabled: boolean;
   adblock_dns_enabled: boolean;
   stack_mode: StackMode;
+  tun_stack: "mixed" | "gvisor" | "system";
+  game_filter: boolean;
+  winws2_debug_log: boolean;
+  unlocker_guard: boolean;
+  unlocker_exclusions: string;
+  tg_ws_port: number;
+  configs_dir: string;
+  logs_dir: string;
 }
 
 export interface UpdatesInfo {
@@ -276,6 +289,18 @@ export interface MonitorSiteProbeResponse {
   diagnosis: SiteDiagnosis;
   diagnosis_label: string;
   error: string;
+}
+
+export interface MonitorSiteAutopickResponse {
+  ok: boolean;
+  domain: string;
+  effective_layer: string;
+  strategy_id: string | null;
+  diagnosis: SiteDiagnosis;
+  diagnosis_label: string;
+  latency_ms: number | null;
+  message: string;
+  site: MonitorSiteItem | null;
 }
 
 export interface MonitorSitesResponse {

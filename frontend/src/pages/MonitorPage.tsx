@@ -12,8 +12,9 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -114,6 +115,7 @@ export function MonitorPage() {
   const [inspectorMode, setInspectorMode] = useState<SiteRouteMode>("auto");
   const [inspectorStrategy, setInspectorStrategy] = useState("");
   const [inspectorBusy, setInspectorBusy] = useState(false);
+  const [autopickHostBusy, setAutopickHostBusy] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<MonitorSiteProbeResponse | null>(null);
 
   // Connections state
@@ -228,33 +230,103 @@ export function MonitorPage() {
     }
   }, [tab, autoScroll, visibleLogs]);
 
-  const openInspector = (site: MonitorSiteItem) => {
-    setSelectedSite(site);
-    setProbeResult(null);
-    const rawLayer = site.effective_layer.toLowerCase();
-    if (!site.pinned) {
-      setInspectorMode("auto");
-    } else if (rawLayer === "dpi" || rawLayer === "vpn" || rawLayer === "ai" || rawLayer === "direct") {
-      setInspectorMode(rawLayer);
-    } else {
-      setInspectorMode("auto");
-    }
-    setInspectorStrategy(site.strategy_id ?? availableStrategies[0] ?? "");
-  };
+  const openInspector = useCallback(
+    (site: MonitorSiteItem) => {
+      setSelectedSite(site);
+      setProbeResult(null);
+      const rawLayer = site.effective_layer.toLowerCase();
+      if (!site.pinned) {
+        setInspectorMode("auto");
+      } else if (rawLayer === "dpi" || rawLayer === "vpn" || rawLayer === "ai" || rawLayer === "direct") {
+        setInspectorMode(rawLayer);
+      } else {
+        setInspectorMode("auto");
+      }
+      setInspectorStrategy(site.strategy_id ?? availableStrategies[0] ?? "");
+    },
+    [availableStrategies]
+  );
+
+  const openInspectorForHost = useCallback(
+    async (host: string, layerHint?: string, strategyHint?: string) => {
+      const clean = host.trim().toLowerCase();
+      if (!clean || clean === "—") return;
+      const existing = sites.find((s) => s.domain === clean);
+      let strats = availableStrategies;
+      if (strats.length === 0) {
+        try {
+          const res = await api.getMonitorSites({ q: clean, limit: 20 });
+          if (res.available_strategies.length > 0) {
+            strats = res.available_strategies;
+            setAvailableStrategies(res.available_strategies);
+          }
+          const matched = res.items.find((it) => it.domain === clean);
+          if (matched) {
+            setSelectedSite(matched);
+            setProbeResult(null);
+            const ml = matched.effective_layer.toLowerCase();
+            setInspectorMode(
+              matched.pinned && (ml === "dpi" || ml === "vpn" || ml === "ai" || ml === "direct")
+                ? ml
+                : "auto"
+            );
+            setInspectorStrategy(matched.strategy_id ?? strats[0] ?? "");
+            return;
+          }
+        } catch {
+          // fall back to synthetic site item from connection
+        }
+      }
+      if (existing) {
+        openInspector(existing);
+        return;
+      }
+      const fallbackLayer = (layerHint || "direct").toLowerCase();
+      const synthetic: MonitorSiteItem = {
+        domain: clean,
+        effective_layer: fallbackLayer,
+        strategy_id: strategyHint && strategyHint !== "—" ? strategyHint : null,
+        status: "active",
+        pinned: false,
+        ttfb_ms: null,
+        consecutive_fails: 0,
+        updated_at: "",
+        diagnosis: "unknown",
+        diagnosis_label: "Активное подключение",
+        has_problem: false,
+      };
+      setSelectedSite(synthetic);
+      setProbeResult(null);
+      setInspectorMode(
+        fallbackLayer === "dpi" || fallbackLayer === "vpn" || fallbackLayer === "ai" || fallbackLayer === "direct"
+          ? fallbackLayer
+          : "auto"
+      );
+      setInspectorStrategy(synthetic.strategy_id ?? strats[0] ?? "");
+    },
+    [availableStrategies, openInspector, sites]
+  );
 
   const applyInspector = async (modeOverride?: SiteRouteMode) => {
     if (!selectedSite) return;
     const mode = modeOverride ?? inspectorMode;
     setInspectorBusy(true);
     try {
-      await api.updateMonitorSite(selectedSite.domain, {
+      const res = await api.updateMonitorSite(selectedSite.domain, {
         mode,
         strategy_id: mode === "dpi" && inspectorStrategy ? inspectorStrategy : null,
       });
       pushToast("info", `${selectedSite.domain}: установлен режим ${mode.toUpperCase()}`);
       await loadSites(true);
+      if (tab === "connections") {
+        void loadConnections(true);
+      }
+      const updated = (res.data?.site as MonitorSiteItem | undefined) ?? undefined;
       if (mode === "auto") {
         setSelectedSite(null);
+      } else if (updated) {
+        setSelectedSite(updated);
+        if (updated.strategy_id) setInspectorStrategy(updated.strategy_id);
       } else {
         setSelectedSite((prev) =>
           prev
@@ -287,18 +359,60 @@ export function MonitorPage() {
     }
   };
 
-  const autoFixInspectorDomain = async () => {
-    if (!selectedSite) return;
-    setInspectorBusy(true);
+  const autopickDomain = async (domain: string, updateInspector = false) => {
+    const clean = domain.trim().toLowerCase();
+    if (!clean || clean === "—") return;
+    if (updateInspector) {
+      setInspectorBusy(true);
+    } else {
+      setAutopickHostBusy(clean);
+    }
     try {
-      const res = await api.fixDomain(selectedSite.domain, "auto");
-      pushToast(res.ok ? "info" : "warn", `${selectedSite.domain}: ${res.detail}`);
+      const res = await api.autopickMonitorSite(clean);
+      pushToast(res.ok ? "info" : "warn", `${res.domain}: ${res.message}`);
       await loadSites(true);
+      if (tab === "connections") {
+        void loadConnections(true);
+      }
+      if (updateInspector && selectedSite?.domain === clean) {
+        if (res.site) {
+          setSelectedSite(res.site);
+        } else {
+          setSelectedSite((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  effective_layer: res.effective_layer,
+                  strategy_id: res.strategy_id,
+                  diagnosis: res.diagnosis,
+                  diagnosis_label: res.diagnosis_label,
+                  ttfb_ms: res.latency_ms,
+                }
+              : prev
+          );
+        }
+        const eff = res.effective_layer.toLowerCase();
+        if (eff === "dpi" || eff === "vpn" || eff === "ai" || eff === "direct") {
+          setInspectorMode(eff);
+        }
+        if (res.strategy_id) {
+          setInspectorStrategy(res.strategy_id);
+        }
+      }
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Ошибка автоподбора");
     } finally {
-      setInspectorBusy(false);
+      if (updateInspector) {
+        setInspectorBusy(false);
+      } else {
+        setAutopickHostBusy(null);
+      }
     }
+  };
+
+  const autoFixInspectorDomain = async () => {
+    if (!selectedSite) return;
+    await autopickDomain(selectedSite.domain, true);
   };
 
   const forgetInspectorDomain = async () => {
@@ -336,7 +450,10 @@ export function MonitorPage() {
     try {
       await api.updateMonitorSite(clean, { mode });
       pushToast("info", `${clean} закреплён в ${mode.toUpperCase()}`);
-      void loadConnections(true);
+      void loadSites(true);
+      if (tab === "connections") {
+        void loadConnections(true);
+      }
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось закрепить хост");
     }
@@ -381,8 +498,8 @@ export function MonitorPage() {
   };
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="flex h-full min-h-0 w-full flex-col gap-4 px-6 py-5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Монитор сети</h1>
           <p className="text-sm text-zinc-500">Решения по доменам, живые подключения и журналы</p>
@@ -392,8 +509,8 @@ export function MonitorPage() {
 
       {/* Sub-tab 1: Sites */}
       {tab === "sites" && (
-        <section className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+        <section className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             <div className="relative min-w-[200px] flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
@@ -467,16 +584,17 @@ export function MonitorPage() {
               Домены не найдены
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-[#27272A] bg-[#111114]">
+            <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-[#27272A] bg-[#111114]">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
+                <thead className="sticky top-0 z-10 border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
                   <tr>
                     <th className="px-3.5 py-2 font-medium">Домен</th>
                     <th className="px-3 py-2 font-medium">Слой</th>
                     <th className="px-3 py-2 font-medium">Диагноз</th>
                     <th className="px-3 py-2 font-medium">Стратегия</th>
                     <th className="px-3 py-2 text-right font-medium">TTFB</th>
-                    <th className="px-3.5 py-2 text-right font-medium">Статус</th>
+                    <th className="px-3 py-2 text-right font-medium">Статус</th>
+                    <th className="px-3.5 py-2 text-right font-medium">Действия</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#27272A]">
@@ -486,11 +604,12 @@ export function MonitorPage() {
                       cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                     };
                     const diagCls = DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown;
+                    const isAutopicking = autopickHostBusy === site.domain;
                     return (
                       <tr
                         key={site.domain}
                         onClick={() => openInspector(site)}
-                        className="cursor-pointer transition-colors hover:bg-[#18181B]/70"
+                        className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
                       >
                         <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
                         <td className="px-3 py-2">
@@ -511,7 +630,7 @@ export function MonitorPage() {
                         <td className="px-3 py-2 text-right font-mono text-zinc-400 tabular-nums">
                           {site.ttfb_ms !== null ? `${Math.round(site.ttfb_ms)} ms` : "—"}
                         </td>
-                        <td className="px-3.5 py-2 text-right">
+                        <td className="px-3 py-2 text-right">
                           {site.pinned ? (
                             <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                               <Pin className="h-2.5 w-2.5" />
@@ -525,6 +644,56 @@ export function MonitorPage() {
                             <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
                           )}
                         </td>
+                        <td
+                          className="px-3.5 py-1.5 text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isAutopicking}
+                              onClick={() => void autopickDomain(site.domain)}
+                              title="Автоподбор стратегии"
+                              className="inline-flex items-center gap-1 rounded border border-[#A855F7]/30 bg-[#A855F7]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#C084FC] transition-colors hover:bg-[#A855F7]/20 disabled:opacity-50"
+                            >
+                              {isAutopicking ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-2.5 w-2.5" />
+                              )}
+                              <span>Автоподбор</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void quickPinHost(site.domain, "dpi")}
+                              className="rounded border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#34D399] hover:bg-[#10B981]/20"
+                            >
+                              DPI
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void quickPinHost(site.domain, "vpn")}
+                              className="rounded border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#60A5FA] hover:bg-[#3B82F6]/20"
+                            >
+                              VPN
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void quickPinHost(site.domain, "direct")}
+                              className="rounded border border-zinc-600/40 bg-zinc-700/30 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 hover:bg-zinc-700/50"
+                            >
+                              Direct
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openInspector(site)}
+                              title="Стратегия / Инспектор"
+                              className="inline-flex items-center justify-center rounded border border-[#27272A] bg-[#18181B] p-1 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                            >
+                              <SlidersHorizontal className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </td>
                       </tr>
                     );
                   })}
@@ -537,8 +706,8 @@ export function MonitorPage() {
 
       {/* Sub-tab 2: Active connections */}
       {tab === "connections" && (
-        <section className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+        <section className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             <div className="relative min-w-[180px] flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
@@ -581,13 +750,32 @@ export function MonitorPage() {
           </div>
 
           {connections.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[#27272A] bg-[#111114] py-10 text-center text-xs text-zinc-500">
-              {connLoading ? "Загрузка подключений..." : "Активных подключений не обнаружено"}
+            <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-[#27272A] bg-[#111114] px-4 py-8 text-center text-xs text-zinc-500">
+              <span>
+                {connLoading
+                  ? "Загрузка подключений..."
+                  : connLayer !== "all" || connProcess || connQuery.trim()
+                    ? `Нет активных подключений по текущему фильтру${connLayer !== "all" ? ` (слой: ${connLayer.toUpperCase()})` : ""}. Попробуйте переключить слой на «Все» или сбросить фильтры.`
+                    : "Активных подключений не обнаружено. Убедитесь, что защита запущена."}
+              </span>
+              {(connLayer !== "all" || connProcess || connQuery.trim()) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConnLayer("all");
+                    setConnProcess("");
+                    setConnQuery("");
+                  }}
+                  className="rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1 text-[11px] text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                >
+                  Сбросить фильтры
+                </button>
+              )}
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-[#27272A] bg-[#111114]">
+            <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-[#27272A] bg-[#111114]">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
+                <thead className="sticky top-0 z-10 border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
                   <tr>
                     <th className="px-3 py-2 font-medium">Процесс</th>
                     <th className="px-3 py-2 font-medium">Хост / IP:порт</th>
@@ -595,7 +783,7 @@ export function MonitorPage() {
                     <th className="px-3 py-2 font-medium">Правило</th>
                     <th className="px-3 py-2 font-medium">Стратегия / Нода</th>
                     <th className="px-3 py-2 text-right font-medium">Трафик</th>
-                    <th className="px-3 py-2 text-right font-medium"></th>
+                    <th className="px-3 py-2 text-right font-medium">Действия</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#27272A]">
@@ -605,6 +793,7 @@ export function MonitorPage() {
                       cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                     };
                     const endpoint = c.host || (c.dst_ip ? `${c.dst_ip}${c.dst_port ? `:${c.dst_port}` : ""}` : "—");
+                    const isAutopicking = Boolean(c.host && autopickHostBusy === c.host.trim().toLowerCase());
                     return (
                       <tr key={c.id} className="group transition-colors hover:bg-[#18181B]/70">
                         <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
@@ -621,7 +810,7 @@ export function MonitorPage() {
                             "—"
                           )}
                         </td>
-                        <td className="max-w-[210px] truncate px-3 py-2 font-mono text-zinc-100" title={endpoint}>
+                        <td className="max-w-[240px] truncate px-3 py-2 font-mono text-zinc-100" title={endpoint}>
                           {endpoint}
                         </td>
                         <td className="px-3 py-2">
@@ -632,20 +821,34 @@ export function MonitorPage() {
                           </span>
                         </td>
                         <td
-                          className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400"
+                          className="max-w-[180px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400"
                           title={c.rule || undefined}
                         >
                           {c.rule || "—"}
                         </td>
-                        <td className="max-w-[140px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
+                        <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
                           {c.strategy_id || "—"}
                         </td>
                         <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                           ↑ {formatBytes(c.upload_bytes)} / ↓ {formatBytes(c.download_bytes)}
                         </td>
-                        <td className="px-3 py-2 text-right">
+                        <td className="px-3 py-1.5 text-right whitespace-nowrap">
                           {c.host && c.host !== "—" && (
-                            <div className="inline-flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                            <div className="inline-flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
+                              <button
+                                type="button"
+                                disabled={isAutopicking}
+                                onClick={() => void autopickDomain(c.host)}
+                                title="Автоподбор стратегии"
+                                className="inline-flex items-center gap-1 rounded border border-[#A855F7]/30 bg-[#A855F7]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#C084FC] hover:bg-[#A855F7]/20 disabled:opacity-50"
+                              >
+                                {isAutopicking ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                )}
+                                <span>Автоподбор</span>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => void quickPinHost(c.host, "dpi")}
@@ -667,6 +870,15 @@ export function MonitorPage() {
                               >
                                 Direct
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => void openInspectorForHost(c.host, c.effective_layer, c.strategy_id)}
+                                title="Инспектор и выбор стратегии DPI"
+                                className="inline-flex items-center gap-1 rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                              >
+                                <SlidersHorizontal className="h-2.5 w-2.5" />
+                                <span>Инспектор</span>
+                              </button>
                             </div>
                           )}
                         </td>
@@ -682,13 +894,13 @@ export function MonitorPage() {
 
       {/* Sub-tab 3: Logs */}
       {tab === "logs" && (
-        <section className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+        <section className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             <SegmentedControl value={logSource} options={LOG_SOURCE_OPTS} onChange={setLogSource} />
             <SegmentedControl value={logLevel} options={LOG_LEVEL_OPTS} onChange={setLogLevel} />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             <div className="relative min-w-[200px] flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
@@ -745,7 +957,7 @@ export function MonitorPage() {
 
           <div
             ref={logBoxRef}
-            className="h-[460px] overflow-auto rounded-lg border border-[#27272A] bg-[#09090B] p-3 font-mono text-[11px] leading-relaxed select-text"
+            className="min-h-0 flex-1 overflow-auto rounded-lg border border-[#27272A] bg-[#09090B] p-3 font-mono text-[11px] leading-relaxed select-text"
           >
             {logData && !logData.exists ? (
               <div className="py-6 text-center text-zinc-500">
@@ -813,19 +1025,34 @@ export function MonitorPage() {
 
               {inspectorMode === "dpi" && (
                 <div className="space-y-1.5">
-                  <div className="text-xs font-medium text-zinc-300">Стратегия DPI (TLS)</div>
-                  <select
-                    value={inspectorStrategy}
-                    onChange={(e) => setInspectorStrategy(e.target.value)}
-                    className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-[#10B981] focus:outline-none"
-                  >
-                    <option value="">По умолчанию</option>
-                    {availableStrategies.map((sid) => (
-                      <option key={sid} value={sid}>
-                        {sid}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-300">Стратегия DPI (TLS)</span>
+                    <span className="font-mono text-[10px] text-zinc-500">
+                      {availableStrategies.length} шт.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={inspectorStrategy}
+                      onChange={(e) => setInspectorStrategy(e.target.value)}
+                      className="min-w-0 flex-1 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-[#10B981] focus:outline-none"
+                    >
+                      <option value="">По умолчанию</option>
+                      {availableStrategies.map((sid) => (
+                        <option key={sid} value={sid}>
+                          {sid}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={inspectorBusy}
+                      onClick={() => void applyInspector("dpi")}
+                      className="shrink-0 rounded-md border border-[#10B981]/40 bg-[#10B981]/15 px-3 py-2 text-xs font-medium text-[#34D399] transition-colors hover:bg-[#10B981]/25 disabled:opacity-50"
+                    >
+                      Применить
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -903,10 +1130,10 @@ export function MonitorPage() {
                   type="button"
                   disabled={inspectorBusy}
                   onClick={() => void autoFixInspectorDomain()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#A855F7]/30 bg-[#A855F7]/10 px-3 py-1.5 text-xs font-medium text-[#C084FC] hover:bg-[#A855F7]/20 disabled:opacity-50"
                 >
-                  <Wrench className="h-3.5 w-3.5" />
-                  <span>Автоподбор</span>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Автоподбор стратегии</span>
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-2">

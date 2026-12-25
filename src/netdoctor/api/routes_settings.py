@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -30,6 +31,8 @@ def _read_settings(engine) -> SettingsResponse:
         net_key, _, _, _ = engine._resolve_network_info(st)
         expert = engine.get_expert_mode(st)
         auto_start_prot = st.get_setting("auto_start_protection", "0") == "1"
+        start_minimized = st.get_setting("start_minimized", "0") == "1"
+        minimize_to_tray = st.get_setting("minimize_to_tray", "1") != "0"
         auto_heal = engine.get_auto_heal_enabled(st)
         local_cc = engine.geo_region.get_local_country_setting(st)
         direct_cc = engine.geo_region.get_effective_country(net_key, storage=st)
@@ -37,16 +40,33 @@ def _read_settings(engine) -> SettingsResponse:
         stack_mode = st.get_setting("stack_mode", "hybrid").strip() or "hybrid"
         if stack_mode not in ("hybrid", "dpi_only"):
             stack_mode = "hybrid"
+        tun_stack = st.get_setting("tun_stack", "mixed").strip().lower() or "mixed"
+        if tun_stack not in ("mixed", "gvisor", "system"):
+            tun_stack = "mixed"
+        game_filter = st.get_setting("game_filter", "0") == "1"
+        winws2_debug_log = st.get_setting("winws2_debug_log", "0") == "1"
+        unlocker_guard = st.get_setting("unlocker_guard", "1") != "0"
+        unlocker_exclusions = st.get_setting("unlocker_exclusions", "") or ""
+        try:
+            tg_ws_port = int(st.get_setting("tg_ws_port", "10808") or 10808)
+        except ValueError:
+            tg_ws_port = 10808
+        if not (1024 <= tg_ws_port <= 65535):
+            tg_ws_port = 10808
         dns_mode = st.get_setting("dns_selection_mode", "auto_fast").strip().lower() or "auto_fast"
         active_dns = engine.orchestrator.dns.get_active_dns(st)
         adblock_dns_enabled = (dns_mode == "auto_adblock") or bool(is_filtered_dns_server(active_dns))
     finally:
         st.close()
     autostart_status = engine.get_autostart_status()
+    autostart_enabled = bool(autostart_status.get("enabled"))
     return SettingsResponse(
         expert_mode=bool(expert),
         auto_start_protection=bool(auto_start_prot),
-        autostart_enabled=bool(autostart_status.get("enabled")),
+        autostart_enabled=autostart_enabled,
+        windows_autostart=autostart_enabled,
+        start_minimized=bool(start_minimized),
+        minimize_to_tray=bool(minimize_to_tray),
         local_country=local_cc,
         direct_country=direct_cc.upper() if direct_cc else None,
         vpn_sub_auto_update_enabled=bool(sub_auto.get("enabled", True)),
@@ -54,19 +74,38 @@ def _read_settings(engine) -> SettingsResponse:
         auto_heal_enabled=bool(auto_heal),
         adblock_dns_enabled=adblock_dns_enabled,
         stack_mode=stack_mode,  # type: ignore[arg-type]
+        tun_stack=tun_stack,  # type: ignore[arg-type]
+        game_filter=bool(game_filter),
+        winws2_debug_log=bool(winws2_debug_log),
+        unlocker_guard=bool(unlocker_guard),
+        unlocker_exclusions=str(unlocker_exclusions),
+        tg_ws_port=tg_ws_port,
+        configs_dir=str(Path(engine.configs_dir).resolve()),
+        logs_dir=str(Path(engine.logs_dir).resolve()),
     )
 
 
-def _apply_settings_patch(engine, body: SettingsPatchRequest) -> SettingsResponse:
+def _apply_settings_patch(engine, body: SettingsPatchRequest) -> tuple[SettingsResponse, bool]:
+    needs_restart = False
     if body.expert_mode is not None:
         engine.set_expert_mode(body.expert_mode)
     if body.auto_start_protection is not None:
         engine.set_auto_start_protection(body.auto_start_protection)
-    if body.autostart_enabled is not None:
+    win_autostart = body.windows_autostart if body.windows_autostart is not None else body.autostart_enabled
+    if win_autostart is not None:
         engine.set_autostart(
-            body.autostart_enabled,
+            win_autostart,
             auto_start_protection=body.auto_start_protection,
         )
+    if body.start_minimized is not None or body.minimize_to_tray is not None:
+        st = Storage(engine.db_path)
+        try:
+            if body.start_minimized is not None:
+                st.set_setting("start_minimized", "1" if body.start_minimized else "0")
+            if body.minimize_to_tray is not None:
+                st.set_setting("minimize_to_tray", "1" if body.minimize_to_tray else "0")
+        finally:
+            st.close()
     if body.auto_heal_enabled is not None:
         engine.set_auto_heal_enabled(body.auto_heal_enabled)
     if body.local_country is not None:
@@ -84,14 +123,47 @@ def _apply_settings_patch(engine, body: SettingsPatchRequest) -> SettingsRespons
         finally:
             st.close()
         engine.trigger_apply_configs()
+        needs_restart = True
     if body.adblock_dns_enabled is not None:
         engine.auto_pick_dns_profile("adblock" if body.adblock_dns_enabled else "fast")
+        needs_restart = True
+    if body.tun_stack is not None:
+        engine.set_tun_stack(body.tun_stack)
+        needs_restart = True
+    if body.game_filter is not None:
+        engine.set_game_filter(body.game_filter)
+        needs_restart = True
+    if body.winws2_debug_log is not None:
+        engine.set_winws2_debug_log(body.winws2_debug_log)
+        needs_restart = True
+    if body.unlocker_guard is not None or body.unlocker_exclusions is not None:
+        st = Storage(engine.db_path)
+        try:
+            cur_guard = st.get_setting("unlocker_guard", "1") != "0"
+            cur_excl = st.get_setting("unlocker_exclusions", "") or ""
+        finally:
+            st.close()
+        eff_guard = cur_guard if body.unlocker_guard is None else bool(body.unlocker_guard)
+        eff_excl = cur_excl if body.unlocker_exclusions is None else body.unlocker_exclusions
+        engine.set_unlocker_exclusions(eff_excl, enabled=eff_guard)
+        needs_restart = True
+    if body.tg_ws_port is not None:
+        port = int(body.tg_ws_port)
+        if not (1024 <= port <= 65535):
+            raise ValueError("Порт MTProto-прокси должен быть в диапазоне 1024..65535")
+        st = Storage(engine.db_path)
+        try:
+            st.set_setting("tg_ws_port", str(port))
+        finally:
+            st.close()
+        engine.trigger_apply_configs()
+        needs_restart = True
     if body.vpn_sub_auto_update_enabled is not None or body.vpn_sub_auto_update_hours is not None:
         cur = engine.get_vpn_sub_auto_update_settings()
         eff_en = bool(cur.get("enabled", True)) if body.vpn_sub_auto_update_enabled is None else body.vpn_sub_auto_update_enabled
         eff_h = float(cur.get("interval_hours") or 6.0) if body.vpn_sub_auto_update_hours is None else max(0.5, float(body.vpn_sub_auto_update_hours))
         engine.set_vpn_sub_auto_update_settings(eff_en, eff_h)
-    return _read_settings(engine)
+    return _read_settings(engine), needs_restart
 
 
 def _list_policies(engine, scope: str | None, source: str | None, enabled_only: bool) -> list[PolicyItem]:
@@ -200,9 +272,11 @@ def create_settings_router() -> APIRouter:
     async def patch_settings(body: SettingsPatchRequest, request: Request) -> SettingsResponse:
         ctx = request.app.state.ctx
         try:
-            res = await asyncio.to_thread(_apply_settings_patch, ctx.engine, body)
+            res, needs_restart = await asyncio.to_thread(_apply_settings_patch, ctx.engine, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if needs_restart:
+            await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменены сетевые настройки")
         await ctx.push_status_now()
         return res
 

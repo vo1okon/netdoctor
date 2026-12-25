@@ -907,3 +907,155 @@ def test_routing_constructor_real_singbox_diff_and_check(tmp_path: Path) -> None
     finally:
         st_off.close()
     assert json.dumps(cfg_custom)
+
+
+def test_monitor_site_strategy_pin_and_autopick(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # 1. GET /monitor/sites returns real non-empty TLS strategy catalog
+    res_list = client.get("/api/v1/monitor/sites", headers=headers)
+    assert res_list.status_code == 200
+    body_list = res_list.json()
+    strats = body_list["available_strategies"]
+    assert isinstance(strats, list) and len(strats) > 0
+    chosen_strat = strats[0]
+
+    # 2. PUT /monitor/sites/{domain} with mode=dpi and strategy_id calls pin_domain_strategy and returns updated site
+    with patch.object(engine, "pin_domain_strategy", wraps=engine.pin_domain_strategy) as spy_pin, \
+         patch.object(engine, "flush_windows_dns_cache", return_value=True):
+        res_put = client.put(
+            "/api/v1/monitor/sites/example.com",
+            headers=headers,
+            json={"mode": "dpi", "strategy_id": chosen_strat},
+        )
+    assert res_put.status_code == 200
+    spy_pin.assert_called_once_with("example.com", "tls", "dpi", chosen_strat, True)
+    put_data = res_put.json()["data"]
+    assert put_data["domain"] == "example.com"
+    assert put_data["mode"] == "dpi"
+    assert put_data["strategy_id"] == chosen_strat
+    assert put_data["site"]["domain"] == "example.com"
+    assert put_data["site"]["effective_layer"] == "dpi"
+    assert put_data["site"]["strategy_id"] == chosen_strat
+    assert put_data["site"]["pinned"] is True
+
+    # 3. POST /monitor/sites/{domain}/autopick runs find_best_bypass_for_domain and returns normalized payload
+    fake_bypass = {
+        "ok": True,
+        "domain": "example.com",
+        "winner": {"layer": "dpi", "strategy_id": chosen_strat, "latency_ms": 37.5},
+        "failure_reason": "",
+    }
+    with patch.object(engine, "find_best_bypass_for_domain", return_value=fake_bypass) as spy_auto:
+        res_auto = client.post("/api/v1/monitor/sites/example.com/autopick", headers=headers)
+    assert res_auto.status_code == 200
+    spy_auto.assert_called_once_with("example.com", respect_pinned=False)
+    auto_body = res_auto.json()
+    assert auto_body["ok"] is True
+    assert auto_body["domain"] == "example.com"
+    assert auto_body["effective_layer"] == "dpi"
+    assert auto_body["strategy_id"] == chosen_strat
+    assert auto_body["latency_ms"] == 37.5
+    assert "DPI" in auto_body["message"]
+
+
+def test_restart_required_flag_and_stack_restart(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    running_state = {"running": True}
+    orig_snapshot = engine.get_status_snapshot
+
+    def fake_snapshot():
+        snap = orig_snapshot()
+        snap["running"] = running_state["running"]
+        return snap
+
+    with patch.object(engine, "get_status_snapshot", side_effect=fake_snapshot), \
+         patch.object(engine, "trigger_apply_configs", return_value={}), \
+         patch.object(engine, "flush_windows_dns_cache", return_value=True), \
+         patch.object(engine, "stop_services", return_value=["sing-box"]) as spy_stop, \
+         patch.object(engine, "start_autopilot", return_value={"ok": True}) as spy_start:
+        # Initially not required
+        st0 = client.get("/api/v1/status", headers=headers)
+        assert st0.status_code == 200
+        assert st0.json()["restart_required"] is False
+
+        # Changing routing config while running sets restart_required=True
+        patch_res = client.patch(
+            "/api/v1/routing/config",
+            headers=headers,
+            json={"quic_policy": "allow"},
+        )
+        assert patch_res.status_code == 200
+        st1 = client.get("/api/v1/status", headers=headers)
+        assert st1.status_code == 200
+        assert st1.json()["restart_required"] is True
+        assert st1.json()["restart_reason"]
+
+        # POST /api/v1/stack/restart stops + starts stack and clears restart_required
+        rst = client.post("/api/v1/stack/restart", headers=headers)
+        assert rst.status_code == 200
+        assert rst.json()["ok"] is True
+        spy_stop.assert_called_once()
+        spy_start.assert_called_once_with(force=True)
+
+        st2 = client.get("/api/v1/status", headers=headers)
+        assert st2.status_code == 200
+        assert st2.json()["restart_required"] is False
+        assert st2.json()["restart_reason"] is None
+
+
+def test_settings_v1_ported_fields_and_validation(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    with patch.object(engine, "get_autostart_status", return_value={"enabled": False}), \
+         patch.object(engine, "set_autostart", return_value={"ok": True, "enabled": True}) as spy_autostart, \
+         patch.object(engine, "trigger_apply_configs", return_value={}), \
+         patch.object(engine, "_reload_running_services", return_value={"ok": True}):
+        r0 = client.get("/api/v1/settings", headers=headers)
+        assert r0.status_code == 200
+        s0 = r0.json()
+        assert s0["windows_autostart"] is False
+        assert s0["start_minimized"] is False
+        assert s0["minimize_to_tray"] is True
+        assert s0["tun_stack"] in ("mixed", "gvisor", "system")
+        assert s0["game_filter"] is False
+        assert s0["winws2_debug_log"] is False
+        assert s0["unlocker_guard"] is True
+        assert s0["tg_ws_port"] == 10808
+        assert s0["configs_dir"]
+        assert s0["logs_dir"]
+
+        r1 = client.patch(
+            "/api/v1/settings",
+            headers=headers,
+            json={
+                "windows_autostart": True,
+                "start_minimized": True,
+                "minimize_to_tray": False,
+                "tun_stack": "gvisor",
+                "game_filter": True,
+                "winws2_debug_log": True,
+                "unlocker_guard": False,
+                "unlocker_exclusions": "myapp.exe, example.org",
+                "tg_ws_port": 10819,
+            },
+        )
+        assert r1.status_code == 200
+        spy_autostart.assert_called_once()
+        s1 = r1.json()
+        assert s1["start_minimized"] is True
+        assert s1["minimize_to_tray"] is False
+        assert s1["tun_stack"] == "gvisor"
+        assert s1["game_filter"] is True
+        assert s1["winws2_debug_log"] is True
+        assert s1["unlocker_guard"] is False
+        assert s1["unlocker_exclusions"] == "myapp.exe, example.org"
+        assert s1["tg_ws_port"] == 10819
+
+        # Invalid port rejected with 400
+        r_bad = client.patch("/api/v1/settings", headers=headers, json={"tg_ws_port": 80})
+        assert r_bad.status_code == 400
