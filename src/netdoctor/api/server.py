@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from netdoctor.api.routes_apps import create_apps_router
 from netdoctor.api.routes_core import build_status_response, create_core_router
+from netdoctor.api.routes_expert import create_expert_router
 from netdoctor.api.routes_settings import create_settings_router
 from netdoctor.api.routes_vpn import create_vpn_router
 
@@ -151,6 +152,7 @@ def create_app(
     app.include_router(create_apps_router())
     app.include_router(create_vpn_router())
     app.include_router(create_settings_router())
+    app.include_router(create_expert_router())
 
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:

@@ -1906,7 +1906,7 @@ async def probe_domain_connectivity(
             "error": str(exc)[:120],
         }
     finally:
-        if owns_client and active_client is not None:
+        if owns_client and active_client is not None and hasattr(active_client, "aclose"):
             await active_client.aclose()
 
 

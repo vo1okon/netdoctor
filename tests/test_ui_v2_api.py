@@ -160,10 +160,15 @@ def test_apps_settings_policies_and_dpi_stats(tmp_path: Path) -> None:
     # GET /api/v1/dpi/stats
     stats = client.get("/api/v1/dpi/stats", headers=headers)
     assert stats.status_code == 200
-    rows = stats.json()
+    body = stats.json()
+    assert "network_key" in body
+    assert "processes" in body
+    rows = body["items"]
     assert len(rows) == 1
     assert rows[0]["strategy_id"] == "fake_sni_v1"
     assert rows[0]["win_rate"] == pytest.approx(80.0, rel=1e-2)
+    assert rows[0]["in_cooldown"] is False
+    assert rows[0]["cooldown_remaining_sec"] == 0
 
 
 def test_websocket_auth_and_status_event(tmp_path: Path) -> None:
@@ -439,3 +444,231 @@ def test_immediate_ws_status_push_on_mutation(tmp_path: Path) -> None:
         pushed = ws.receive_json()
         assert pushed["type"] == "status"
         assert "stack_mode" in pushed["data"]
+
+
+def test_expert_routing_config_and_dpi_only_guard(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    r_get = client.get("/api/v1/routing/config", headers=headers)
+    assert r_get.status_code == 200
+    cfg = r_get.json()
+    assert cfg["default_route"] in ("vpn", "direct")
+    assert cfg["stack_mode"] in ("hybrid", "dpi_only")
+    assert cfg["auto_escalate"] in ("full", "dpi_only", "off")
+    assert cfg["offload_mode"] in ("auto", "video_only", "off")
+    assert cfg["ai_route"] in ("vpn_ai", "vpn_main", "smartdns", "direct")
+    assert cfg["quic_policy"] in ("reject", "allow")
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "flush_windows_dns_cache", return_value={"ok": True}
+    ), patch.object(engine, "set_telegram_mode", return_value={"ok": True}):
+        r_patch = client.patch(
+            "/api/v1/routing/config",
+            json={
+                "auto_escalate": "dpi_only",
+                "offload_mode": "video_only",
+                "ai_route": "smartdns",
+                "cdn_games_direct": False,
+                "geo_services_mode": "always_vpn",
+                "telegram_route": "dpi",
+                "quic_policy": "allow",
+            },
+            headers=headers,
+        )
+        assert r_patch.status_code == 200
+        upd = r_patch.json()
+        assert upd["auto_escalate"] == "dpi_only"
+        assert upd["offload_mode"] == "video_only"
+        assert upd["ai_route"] == "smartdns"
+        assert upd["cdn_games_direct"] is False
+        assert upd["geo_services_mode"] == "always_vpn"
+        assert upd["telegram_route"] == "dpi"
+        assert upd["quic_policy"] == "allow"
+
+    # Guard: cannot set default_route="vpn" when stack_mode is dpi_only
+    st = Storage(engine.db_path)
+    try:
+        st.set_setting("stack_mode", "dpi_only")
+    finally:
+        st.close()
+    bad = client.patch("/api/v1/routing/config", json={"default_route": "vpn"}, headers=headers)
+    assert bad.status_code == 400
+
+
+def test_expert_monitor_sites_connections_and_logs(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # Seed sample sing-box log with ANSI codes and levels
+    sb_log = Path(engine.logs_dir) / "sing-box.log"
+    sb_log.write_text(
+        "\x1b[32mINFO\x1b[0m starting core\n"
+        "\x1b[33mWARN\x1b[0m slow handshake\n"
+        "\x1b[31mERROR\x1b[0m connection reset by peer\n",
+        encoding="utf-8",
+    )
+
+    with patch.object(engine, "pin_domain_strategy", return_value={"ok": True}) as m_pin, patch.object(
+        engine, "trigger_apply_configs", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}), patch.object(
+        engine, "set_domain_pinned", return_value={"ok": True}
+    ):
+        u_pin = client.put(
+            "/api/v1/monitor/sites/youtube.com",
+            json={"mode": "dpi", "strategy_id": "fake_sni_v1"},
+            headers=headers,
+        )
+        assert u_pin.status_code == 200
+        m_pin.assert_called_once_with("youtube.com", "tls", "dpi", "fake_sni_v1", True)
+
+        u_auto = client.put(
+            "/api/v1/monitor/sites/youtube.com",
+            json={"mode": "auto"},
+            headers=headers,
+        )
+        assert u_auto.status_code == 200
+        assert u_auto.json()["data"]["mode"] == "auto"
+
+    sites_resp = client.get("/api/v1/monitor/sites", params={"layer": "all", "limit": 50}, headers=headers)
+    assert sites_resp.status_code == 200
+    assert "items" in sites_resp.json()
+    assert "available_strategies" in sites_resp.json()
+
+    fake_conns = {
+        "network_key": "AS12389:home:default",
+        "active_connections": [
+            {
+                "id": "c1",
+                "process": "chrome.exe",
+                "domain": "youtube.com",
+                "dst_ip": "142.250.1.1",
+                "dst_port": 443,
+                "network": "tcp",
+                "effective_layer": "dpi",
+                "strategy_id": "tls_split_1",
+                "rule": "dpi_routes_slot",
+                "upload_bytes": 1024,
+                "download_bytes": 4096,
+                "health": "protected",
+            },
+            {
+                "id": "c2",
+                "process": "telegram.exe",
+                "domain": "t.me",
+                "dst_ip": "149.154.167.99",
+                "dst_port": 443,
+                "network": "tcp",
+                "effective_layer": "vpn",
+                "strategy_id": "vpn-select",
+                "rule": "user:domain",
+                "upload_bytes": 512,
+                "download_bytes": 2048,
+                "health": "protected",
+            },
+        ],
+        "all_connections": [],
+        "events": [],
+    }
+    with patch.object(engine, "get_connections_snapshot", return_value=fake_conns):
+        all_c = client.get("/api/v1/monitor/connections", headers=headers)
+        assert all_c.status_code == 200
+        assert len(all_c.json()) == 2
+        dpi_c = client.get("/api/v1/monitor/connections", params={"layer": "dpi"}, headers=headers)
+        assert dpi_c.status_code == 200
+        assert len(dpi_c.json()) == 1
+        assert dpi_c.json()[0]["host"] == "youtube.com"
+
+    # Logs: ANSI stripped and level filter works
+    l_all = client.get("/api/v1/monitor/logs", params={"source": "sing-box", "tail": 50}, headers=headers)
+    assert l_all.status_code == 200
+    lines = l_all.json()["lines"]
+    assert len(lines) == 3
+    assert all("\x1b[" not in ln["text"] for ln in lines)
+    assert [ln["level"] for ln in lines] == ["info", "warn", "error"]
+
+    l_warn = client.get(
+        "/api/v1/monitor/logs",
+        params={"source": "sing-box", "level": "warn"},
+        headers=headers,
+    )
+    assert l_warn.status_code == 200
+    assert len(l_warn.json()["lines"]) == 2
+
+    # Path traversal blocked
+    for bad_src in ("../../etc/passwd", "../netdoctor", "unknown_log"):
+        resp = client.get("/api/v1/monitor/logs", params={"source": bad_src}, headers=headers)
+        assert resp.status_code == 400
+
+
+def test_expert_dns_overview_config_and_dpi_reset(tmp_path: Path) -> None:
+    import time
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    ov = client.get("/api/v1/dns/overview", headers=headers)
+    assert ov.status_code == 200
+    ov_data = ov.json()
+    assert len(ov_data["top_providers"]) == 5
+    assert "smartdns_providers" in ov_data
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "_reload_running_services", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}), patch.object(
+        engine, "roll_base_dns_sync", return_value={"ok": True}
+    ):
+        p_dns = client.patch("/api/v1/dns/config", json={"dns_id": "quad9", "mode": "manual"}, headers=headers)
+        assert p_dns.status_code == 200
+        assert p_dns.json()["active_dns_id"] == "quad9"
+        assert p_dns.json()["mode"] == "manual"
+
+        p_ad = client.patch("/api/v1/dns/config", json={"adblock": True}, headers=headers)
+        assert p_ad.status_code == 200
+        assert p_ad.json()["adblock_enabled"] is True
+
+        p_doh = client.patch(
+            "/api/v1/dns/config",
+            json={"custom_doh_url": "https://dns.example.org/dns-query"},
+            headers=headers,
+        )
+        assert p_doh.status_code == 200
+        assert p_doh.json()["custom_doh_url"] == "https://dns.example.org/dns-query"
+
+        bad_doh = client.patch(
+            "/api/v1/dns/config",
+            json={"custom_doh_url": "http://insecure.example.org/dns-query"},
+            headers=headers,
+        )
+        assert bad_doh.status_code == 400
+
+    # Seed strategy_stats row with active cooldown and test reset
+    future = time.time() + 900.0
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        st.conn.execute(
+            """
+            INSERT INTO strategy_stats (
+                network_key, strategy_family, strategy_id,
+                ewma_wins, ewma_fails, consecutive_fails,
+                ewma_ttfb_ms, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (nk, "video", "fake_cd_v1", 1.0, 3.0, 2, 120.0, future, "2026-01-01T00:00:00+00:00"),
+        )
+        st.conn.commit()
+    finally:
+        st.close()
+
+    stats_before = client.get("/api/v1/dpi/stats", headers=headers).json()
+    assert len(stats_before["items"]) == 1
+    assert stats_before["items"][0]["in_cooldown"] is True
+    assert stats_before["items"][0]["cooldown_remaining_sec"] > 0
+
+    reset = client.post("/api/v1/dpi/stats/reset", headers=headers)
+    assert reset.status_code == 200
+    assert reset.json()["data"]["deleted"] == 1
+
+    stats_after = client.get("/api/v1/dpi/stats", headers=headers).json()
+    assert len(stats_after["items"]) == 0

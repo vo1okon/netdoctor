@@ -35,12 +35,12 @@ export function Switch({
       disabled={disabled}
       title={disabled && disabledReason ? disabledReason : undefined}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
+      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
         checked ? ACCENT_BG[accent] : "bg-zinc-700"
       }`}
     >
       <span
-        className={`pointer-events-none inline-block rounded-full bg-white shadow will-change-transform transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${thumbSize} ${
+        className={`pointer-events-none inline-block rounded-full bg-white shadow will-change-transform transition-transform duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)] ${thumbSize} ${
           checked ? thumbShift : "translate-x-0.5"
         }`}
       />

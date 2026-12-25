@@ -25,13 +25,10 @@ export function SettingsPage() {
     refreshSettings,
     refreshStatus,
     pushToast,
-    lockField,
-    releaseLock,
-    clearLock,
+    runCoalescedMutation,
   } = useAppState();
   const isRunning = Boolean(status?.running);
 
-  const [saving, setSaving] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdatesInfo | null>(null);
   const [flushingDns, setFlushingDns] = useState(false);
@@ -45,39 +42,32 @@ export function SettingsPage() {
     void refreshSettings({ silent: settings !== null });
   }, [settings, refreshSettings]);
 
-  const patch = async (updates: Partial<SettingsResponse>) => {
+  const patch = (updates: Partial<SettingsResponse>) => {
     if (!settings) return;
-    const prevSettings = settings;
-    const prevStatus = status;
     const keys = Object.keys(updates) as Array<keyof SettingsResponse>;
-    setSaving(true);
     for (const k of keys) {
-      lockField(`setting:${k}`, updates[k]);
-    }
-    setSettings({ ...settings, ...updates });
-    if (status) {
-      setStatus({
-        ...status,
-        ...(updates.expert_mode !== undefined ? { expert_mode: updates.expert_mode } : {}),
-        ...(updates.local_country !== undefined ? { local_country_setting: updates.local_country } : {}),
+      const nextVal = updates[k];
+      const baseVal = settings[k];
+      runCoalescedMutation({
+        key: `setting:${k}`,
+        value: nextVal,
+        baseline: baseVal,
+        applyLocal: (val) => {
+          setSettings((prev) => (prev ? { ...prev, [k]: val } : prev));
+          if (k === "expert_mode" && typeof val === "boolean") {
+            setStatus((prev) => (prev ? { ...prev, expert_mode: val } : prev));
+          }
+          if (k === "local_country" && typeof val === "string") {
+            setStatus((prev) => (prev ? { ...prev, local_country_setting: val } : prev));
+          }
+        },
+        commit: (val) => api.patchSettings({ [k]: val } as Partial<SettingsResponse>),
+        onSuccess: (next) => {
+          setSettings((prev) => (prev ? { ...prev, [k]: next[k] } : next));
+          void refreshStatus();
+        },
+        errorMessage: "Ошибка сохранения настройки",
       });
-    }
-    try {
-      const next = await api.patchSettings(updates);
-      setSettings(next);
-      for (const k of keys) {
-        releaseLock(`setting:${k}`, 1200);
-      }
-      await refreshStatus();
-    } catch (err) {
-      for (const k of keys) {
-        clearLock(`setting:${k}`);
-      }
-      setSettings(prevSettings);
-      if (prevStatus) setStatus(prevStatus);
-      pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения настройки");
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -163,8 +153,7 @@ export function SettingsPage() {
           </div>
           <Switch
             checked={settings.auto_start_protection}
-            disabled={saving}
-            onChange={(checked) => void patch({ auto_start_protection: checked })}
+            onChange={(checked) => patch({ auto_start_protection: checked })}
             accent="emerald"
           />
         </div>
@@ -224,8 +213,7 @@ export function SettingsPage() {
           </div>
           <Switch
             checked={settings.expert_mode}
-            disabled={saving}
-            onChange={(checked) => void patch({ expert_mode: checked })}
+            onChange={(checked) => patch({ expert_mode: checked })}
             accent="purple"
           />
         </div>
@@ -249,9 +237,9 @@ export function SettingsPage() {
                 value={settings.local_country}
                 options={COUNTRY_OPTIONS}
                 onChange={(val) => {
-                  if (!isRunning) void patch({ local_country: val });
+                  if (!isRunning) patch({ local_country: val });
                 }}
-                disabled={saving || isRunning}
+                disabled={isRunning}
                 disabledReason="Остановите защиту, чтобы сменить локальный регион"
               />
             </div>

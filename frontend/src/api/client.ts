@@ -4,8 +4,18 @@ import type {
   AppRouteMode,
   DiagnosticBundleResponse,
   DiagnosticCheckResponse,
+  DnsConfigPatch,
+  DnsOverviewResponse,
   DomainFixMode,
   DomainFixResponse,
+  DpiStatsResponse,
+  MonitorConnectionItem,
+  MonitorLogsResponse,
+  MonitorSitesResponse,
+  PolicyItem,
+  PolicyUpsertRequest,
+  RoutingConfigPatch,
+  RoutingConfigResponse,
   SettingsResponse,
   StackMode,
   StatusResponse,
@@ -150,4 +160,78 @@ export const api = {
   checkUpdates: (force = true) =>
     request<UpdatesInfo>(`/api/v1/updates/check?force=${force ? "true" : "false"}`),
   flushDns: () => request<ActionResult>("/api/v1/dns/flush", { method: "POST" }),
+
+  // Expert mode: Routing & Policies
+  getRoutingConfig: () => request<RoutingConfigResponse>("/api/v1/routing/config"),
+  patchRoutingConfig: (patch: RoutingConfigPatch) =>
+    request<RoutingConfigResponse>("/api/v1/routing/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  getPolicies: (params?: { scope?: string; source?: string; enabled_only?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.scope && params.scope !== "all") qs.set("scope", params.scope);
+    if (params?.source) qs.set("source", params.source);
+    if (params?.enabled_only !== undefined) qs.set("enabled_only", String(params.enabled_only));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<PolicyItem[]>(`/api/v1/policies${suffix}`);
+  },
+  upsertPolicy: (policy: PolicyUpsertRequest) =>
+    request<PolicyItem>("/api/v1/policies", {
+      method: "PUT",
+      body: JSON.stringify(policy),
+    }),
+  deletePolicy: (scope: string, target: string, source = "user") =>
+    request<ActionResult>("/api/v1/policies", {
+      method: "DELETE",
+      body: JSON.stringify({ scope, target, source }),
+    }),
+
+  // Expert mode: Monitor
+  getMonitorSites: (params?: { q?: string; layer?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set("q", params.q);
+    if (params?.layer) qs.set("layer", params.layer);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<MonitorSitesResponse>(`/api/v1/monitor/sites${suffix}`);
+  },
+  updateMonitorSite: (
+    domain: string,
+    payload: { mode: "auto" | "direct" | "dpi" | "vpn" | "ai"; strategy_id?: string | null }
+  ) =>
+    request<ActionResult>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  getMonitorConnections: (params?: { q?: string; layer?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set("q", params.q);
+    if (params?.layer) qs.set("layer", params.layer);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<MonitorConnectionItem[]>(`/api/v1/monitor/connections${suffix}`);
+  },
+  getMonitorLogs: (params: { source: string; tail?: number; level?: string }) => {
+    const qs = new URLSearchParams();
+    qs.set("source", params.source);
+    if (params.tail) qs.set("tail", String(params.tail));
+    if (params.level) qs.set("level", params.level);
+    return request<MonitorLogsResponse>(`/api/v1/monitor/logs?${qs.toString()}`);
+  },
+
+  // Expert mode: DNS & DPI
+  getDnsOverview: () => request<DnsOverviewResponse>("/api/v1/dns/overview"),
+  patchDnsConfig: (patch: DnsConfigPatch) =>
+    request<DnsOverviewResponse>("/api/v1/dns/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  getDpiStats: (networkKey?: string) => {
+    const suffix = networkKey ? `?network_key=${encodeURIComponent(networkKey)}` : "";
+    return request<DpiStatsResponse>(`/api/v1/dpi/stats${suffix}`);
+  },
+  resetDpiStats: (networkKey?: string) => {
+    const suffix = networkKey ? `?network_key=${encodeURIComponent(networkKey)}` : "";
+    return request<ActionResult>(`/api/v1/dpi/stats/reset${suffix}`, { method: "POST" });
+  },
 };

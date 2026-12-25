@@ -26,6 +26,9 @@ _ICON_SMALL = 0
 _ICON_BIG = 1
 _IMAGE_ICON = 1
 _LR_LOADFROMFILE = 0x0010
+_GCLP_HICON = -14
+_GCLP_HICONSM = -34
+_GW_OWNER = 4
 
 
 def _resolve_win32_hwnd(window: Any, title: str) -> int:
@@ -72,6 +75,18 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
         if not ico_path.is_file():
             write_app_icon(ico_path)
         if ico_path.is_file():
+            native = getattr(window, "native", None)
+            if native is not None:
+                try:
+                    import System.Drawing  # type: ignore[import-not-found]
+
+                    native.Icon = System.Drawing.Icon(str(ico_path))
+                    if hasattr(native, "ShowIcon"):
+                        native.ShowIcon = True
+                    applied = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("WinForms native.Icon assignment skipped: %s", exc)
+
             user32 = ctypes.windll.user32
             user32.LoadImageW.argtypes = [
                 wintypes.HINSTANCE,
@@ -85,14 +100,34 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
             user32.SendMessageW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
             user32.SendMessageW.restype = ctypes.c_void_p
             user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+            user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetWindow.restype = wintypes.HWND
+            set_class_long = getattr(user32, "SetClassLongPtrW", None) or user32.SetClassLongW
+            set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            set_class_long.restype = ctypes.c_void_p
 
             h_small = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
-            h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 32, 32, _LR_LOADFROMFILE)
+            h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 48, 48, _LR_LOADFROMFILE)
+            if not h_big:
+                h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 32, 32, _LR_LOADFROMFILE)
             new_handles = [int(h) for h in (h_small, h_big) if h]
-            if h_small:
-                user32.SendMessageW(hwnd, _WM_SETICON, _ICON_SMALL, h_small)
-            if h_big:
-                user32.SendMessageW(hwnd, _WM_SETICON, _ICON_BIG, h_big)
+
+            targets = [hwnd]
+            try:
+                owner = int(user32.GetWindow(hwnd, _GW_OWNER) or 0)
+                if owner and owner not in targets:
+                    targets.append(owner)
+            except Exception:  # noqa: BLE001
+                pass
+
+            for target_hwnd in targets:
+                if h_small:
+                    user32.SendMessageW(target_hwnd, _WM_SETICON, _ICON_SMALL, h_small)
+                    set_class_long(target_hwnd, _GCLP_HICONSM, h_small)
+                if h_big:
+                    user32.SendMessageW(target_hwnd, _WM_SETICON, _ICON_BIG, h_big)
+                    set_class_long(target_hwnd, _GCLP_HICON, h_big)
+
             if new_handles:
                 old = list(icon_holders)
                 icon_holders[:] = new_handles
@@ -198,6 +233,12 @@ def launch_ui_v2(
     )
     if headless_check:
         return engine.get_status_snapshot()
+
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vo1okon.Netdoctor.UI")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("SetCurrentProcessExplicitAppUserModelID failed: %s", exc)
 
     import webview
 

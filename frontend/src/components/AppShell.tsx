@@ -90,19 +90,14 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
                       key={item.id}
                       type="button"
                       onClick={() => onSelectTab(item.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-sm transition-colors ${
+                      className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
                         active
                           ? "bg-[#18181B] text-zinc-100 font-medium"
                           : "text-zinc-400 hover:bg-[#18181B]/60 hover:text-zinc-200"
                       }`}
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <Icon className={`h-4 w-4 shrink-0 ${active ? "text-[#A855F7]" : "text-zinc-500"}`} />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      <span className="shrink-0 rounded border border-[#27272A] bg-[#111114] px-1.5 py-0.5 font-mono text-[9px] text-zinc-500">
-                        B.2
-                      </span>
+                      <Icon className={`h-4 w-4 shrink-0 ${active ? "text-[#A855F7]" : "text-zinc-500"}`} />
+                      <span className="truncate">{item.label}</span>
                     </button>
                   );
                 })}

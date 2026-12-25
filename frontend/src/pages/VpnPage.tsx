@@ -64,13 +64,13 @@ export function VpnPage() {
     lockField,
     releaseLock,
     clearLock,
+    runCoalescedMutation,
   } = useAppState();
 
   const [subUrl, setSubUrl] = useState("");
   const [subName, setSubName] = useState("");
   const [adding, setAdding] = useState(false);
   const [busySubId, setBusySubId] = useState<string | null>(null);
-  const [selectingKey, setSelectingKey] = useState<string | null>(null);
   const [autoPickBusy, setAutoPickBusy] = useState<"main" | "ai" | null>(null);
   const [resettingQuarantine, setResettingQuarantine] = useState(false);
 
@@ -127,52 +127,55 @@ export function VpnPage() {
     }
   };
 
-  const handleSelect = async (target: "main" | "ai", tag: string | null) => {
+  const handleSelect = (target: "main" | "ai", tag: string | null) => {
+    if (!data) return;
     const cleanTag = tag ?? "vpn-auto";
     const isAuto = !cleanTag || cleanTag === "auto" || cleanTag === "vpn-auto";
     const lockKey = target === "main" ? "vpn_select:main" : "vpn_select:ai";
-    const prev = data;
-    setSelectingKey(`${target}:${cleanTag}`);
 
-    if (data) {
-      if (target === "main") {
-        const nextVal = {
-          main_is_auto: isAuto,
-          priority_node: isAuto ? "" : cleanTag,
-          ...(isAuto ? {} : { active_main: cleanTag }),
-        };
-        lockField(lockKey, nextVal);
-        setVpnOverview({
-          ...data,
-          ...nextVal,
-          ...(isAuto ? {} : { effective_main_node: cleanTag }),
-        });
-      } else {
-        const nextVal = {
-          ai_is_auto: isAuto,
-          ai_node: isAuto ? "" : cleanTag,
-          ...(isAuto ? {} : { active_ai: cleanTag }),
-        };
-        lockField(lockKey, nextVal);
-        setVpnOverview({
-          ...data,
-          ...nextVal,
-          ...(isAuto ? {} : { effective_ai_node: cleanTag }),
-        });
-      }
-    }
+    const baseline =
+      target === "main"
+        ? {
+            main_is_auto: data.main_is_auto,
+            priority_node: data.priority_node,
+            active_main: data.active_main,
+            effective_main_node: data.effective_main_node,
+          }
+        : {
+            ai_is_auto: data.ai_is_auto,
+            ai_node: data.ai_node,
+            active_ai: data.active_ai,
+            effective_ai_node: data.effective_ai_node,
+          };
 
-    try {
-      await api.selectVpnNode(target, cleanTag);
-      releaseLock(lockKey, 1200);
-      await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
-    } catch (err) {
-      clearLock(lockKey);
-      if (prev) setVpnOverview(prev);
-      pushToast("error", err instanceof Error ? err.message : "Не удалось выбрать ноду");
-    } finally {
-      setSelectingKey(null);
-    }
+    const nextVal =
+      target === "main"
+        ? {
+            main_is_auto: isAuto,
+            priority_node: isAuto ? "" : cleanTag,
+            active_main: isAuto ? data.active_main : cleanTag,
+            effective_main_node: isAuto ? data.effective_main_node : cleanTag,
+          }
+        : {
+            ai_is_auto: isAuto,
+            ai_node: isAuto ? "" : cleanTag,
+            active_ai: isAuto ? data.active_ai : cleanTag,
+            effective_ai_node: isAuto ? data.effective_ai_node : cleanTag,
+          };
+
+    runCoalescedMutation({
+      key: lockKey,
+      value: nextVal,
+      baseline,
+      applyLocal: (val) => {
+        setVpnOverview((prev) => (prev ? { ...prev, ...val } : prev));
+      },
+      commit: () => api.selectVpnNode(target, cleanTag),
+      onSuccess: () => {
+        void Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
+      },
+      errorMessage: "Не удалось выбрать ноду",
+    });
   };
 
   const handleAutoPick = async (target: "main" | "ai") => {
@@ -257,7 +260,7 @@ export function VpnPage() {
       (!data.effective_ai_node || data.effective_ai_node === data.effective_main_node)
   );
 
-  const busyAny = selectingKey !== null || autoPickBusy !== null;
+  const busyAny = autoPickBusy !== null;
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
@@ -333,9 +336,8 @@ export function VpnPage() {
               {!data.main_is_auto && (
                 <button
                   type="button"
-                  disabled={busyAny}
-                  onClick={() => void handleSelect("main", "vpn-auto")}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+                  onClick={() => handleSelect("main", "vpn-auto")}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
                 >
                   Включить автовыбор
                 </button>
@@ -412,9 +414,8 @@ export function VpnPage() {
               {!data.ai_is_auto && (
                 <button
                   type="button"
-                  disabled={busyAny}
-                  onClick={() => void handleSelect("ai", "vpn-auto")}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+                  onClick={() => handleSelect("ai", "vpn-auto")}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
                 >
                   Как основной
                 </button>
@@ -604,28 +605,13 @@ export function VpnPage() {
                 return (
                   <div
                     key={node.tag}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      if (!busyAny && !isMainPinned) {
-                        void handleSelect("main", node.tag);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        if (!busyAny && !isMainPinned) {
-                          void handleSelect("main", node.tag);
-                        }
-                      }
-                    }}
                     className={`group flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-left transition-colors duration-150 ${
                       isMainActive
                         ? "border-[#3B82F6]/50 bg-[#3B82F6]/10"
                         : isBad
                           ? "border-[#27272A]/60 bg-[#09090B]/60 opacity-75 hover:border-zinc-700"
                           : "border-transparent bg-[#09090B]/70 hover:border-[#27272A] hover:bg-[#18181B]/70"
-                    } ${busyAny ? "cursor-wait" : "cursor-pointer"}`}
+                    }`}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <CountryBadge code={cc} muted={isBad} />
@@ -658,41 +644,51 @@ export function VpnPage() {
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2">
-                      {/* Hover-only secondary actions */}
-                      <div
-                        className={`flex items-center gap-1.5 transition-opacity duration-150 ${
-                          isAiPinned
-                            ? "opacity-100"
-                            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
-                        }`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {isBad && (
+                      {/* Hover-only explicit symmetrical actions */}
+                      <div className="flex items-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
+                        {isBad ? (
                           <button
                             type="button"
                             disabled={vpnTesting}
                             onClick={() =>
                               void testVpnNodes({ node_tag: node.tag, reset_quarantine: true })
                             }
-                            className="rounded px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-50"
+                            className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
                           >
-                            Повторить тест
+                            Повторить
                           </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSelect("main", isMainPinned ? "vpn-auto" : node.tag)
+                              }
+                              className={`inline-flex items-center gap-1 rounded border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                                isMainPinned
+                                  ? "border-[#3B82F6]/50 bg-[#3B82F6]/20 text-[#60A5FA] hover:bg-[#3B82F6]/30"
+                                  : "border-[#27272A] bg-[#18181B] text-zinc-300 hover:border-[#3B82F6]/40 hover:text-zinc-100"
+                              }`}
+                            >
+                              {isMainPinned && <Check className="h-3 w-3" />}
+                              <span>Основной</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSelect("ai", isAiPinned ? "vpn-auto" : node.tag)
+                              }
+                              className={`inline-flex items-center gap-1 rounded border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                                isAiPinned
+                                  ? "border-[#A855F7]/50 bg-[#A855F7]/20 text-[#C084FC] hover:bg-[#A855F7]/30"
+                                  : "border-[#27272A] bg-[#18181B] text-zinc-300 hover:border-[#A855F7]/40 hover:text-zinc-100"
+                              }`}
+                            >
+                              {isAiPinned && <Check className="h-3 w-3" />}
+                              <span>{isAiPinned ? "AI" : "Для AI"}</span>
+                            </button>
+                          </>
                         )}
-                        <button
-                          type="button"
-                          disabled={busyAny}
-                          onClick={() =>
-                            void handleSelect("ai", isAiPinned ? "vpn-auto" : node.tag)
-                          }
-                          className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                            isAiPinned
-                              ? "text-[#C084FC] hover:bg-[#A855F7]/20"
-                              : "text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
-                          }`}
-                        >
-                          {isAiPinned ? "Снять AI" : "Назначить AI"}
-                        </button>
                       </div>
 
                       {/* Always-visible quiet role badges */}

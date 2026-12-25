@@ -27,6 +27,20 @@ interface LockEntry {
   expiresAt: number;
 }
 
+interface CoalescedMutationOptions<T, R = unknown> {
+  key: string;
+  value: T;
+  baseline: T;
+  delayMs?: number;
+  lockValue?: unknown;
+  skipLock?: boolean;
+  isEqual?: (a: T, b: T) => boolean;
+  applyLocal: (val: T) => void;
+  commit: (val: T) => Promise<R>;
+  onSuccess?: (res: R, val: T) => void;
+  errorMessage?: string;
+}
+
 interface AppStateContextValue {
   status: StatusResponse | null;
   setStatus: React.Dispatch<React.SetStateAction<StatusResponse | null>>;
@@ -38,6 +52,7 @@ interface AppStateContextValue {
   lockField: (key: string, value: unknown, ttlMs?: number) => void;
   releaseLock: (key: string, graceMs?: number) => void;
   clearLock: (key: string) => void;
+  runCoalescedMutation: <T, R = unknown>(opts: CoalescedMutationOptions<T, R>) => void;
 
   checkResult: DiagnosticCheckResponse | null;
   isChecking: boolean;
@@ -76,6 +91,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const nextToastId = useRef(1);
   const pendingLocksRef = useRef<Map<string, LockEntry>>(new Map());
+  const seqRef = useRef<Map<string, number>>(new Map());
+  const timerRef = useRef<Map<string, number>>(new Map());
+  const baselineRef = useRef<Map<string, unknown>>(new Map());
 
   const [checkResult, setCheckResult] = useState<DiagnosticCheckResponse | null>(null);
   const [isChecking, setIsChecking] = useState(false);
@@ -129,6 +147,102 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     pendingLocksRef.current.delete(key);
   }, []);
 
+  const pushToast = useCallback((level: ToastMessage["level"], message: string) => {
+    const id = nextToastId.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, level, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const runCoalescedMutation = useCallback(
+    <T, R = unknown>(opts: CoalescedMutationOptions<T, R>) => {
+      const {
+        key,
+        value,
+        baseline,
+        delayMs = 180,
+        lockValue,
+        skipLock = false,
+        isEqual,
+        applyLocal,
+        commit,
+        onSuccess,
+        errorMessage = "Не удалось сохранить изменение",
+      } = opts;
+
+      const prevSeq = seqRef.current.get(key) ?? 0;
+      const mySeq = prevSeq + 1;
+      seqRef.current.set(key, mySeq);
+
+      const existingTimer = timerRef.current.get(key);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+        timerRef.current.delete(key);
+      }
+
+      if (!baselineRef.current.has(key)) {
+        baselineRef.current.set(key, baseline);
+      }
+
+      if (!skipLock) {
+        lockField(key, lockValue !== undefined ? lockValue : value);
+      }
+      applyLocal(value);
+
+      const eqFn =
+        isEqual ??
+        ((a: T, b: T) => {
+          if (Object.is(a, b)) return true;
+          try {
+            return JSON.stringify(a) === JSON.stringify(b);
+          } catch {
+            return false;
+          }
+        });
+
+      const tid = window.setTimeout(() => {
+        timerRef.current.delete(key);
+        if (seqRef.current.get(key) !== mySeq) return;
+
+        const baseVal = baselineRef.current.get(key) as T;
+        if (eqFn(value, baseVal)) {
+          baselineRef.current.delete(key);
+          if (!skipLock) clearLock(key);
+          return;
+        }
+
+        void commit(value)
+          .then((res) => {
+            if (seqRef.current.get(key) !== mySeq) return;
+            baselineRef.current.delete(key);
+            if (!skipLock) releaseLock(key, 1200);
+            onSuccess?.(res, value);
+          })
+          .catch((err: unknown) => {
+            if (seqRef.current.get(key) !== mySeq) return;
+            baselineRef.current.delete(key);
+            if (!skipLock) clearLock(key);
+            applyLocal(baseVal);
+            pushToast("error", err instanceof Error ? err.message : errorMessage);
+          });
+      }, delayMs);
+
+      timerRef.current.set(key, tid);
+    },
+    [clearLock, lockField, pushToast, releaseLock]
+  );
+
+  useEffect(() => {
+    const timers = timerRef.current;
+    return () => {
+      for (const tid of timers.values()) {
+        window.clearTimeout(tid);
+      }
+      timers.clear();
+    };
+  }, []);
+
   const applyStatusLocks = useCallback(
     (incoming: StatusResponse): StatusResponse => {
       pruneExpiredLocks();
@@ -149,14 +263,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     },
     [getActiveLock, pruneExpiredLocks]
   );
-
-  const pushToast = useCallback((level: ToastMessage["level"], message: string) => {
-    const id = nextToastId.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, level, message }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
-  }, []);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -349,6 +455,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         lockField,
         releaseLock,
         clearLock,
+        runCoalescedMutation,
         checkResult,
         isChecking,
         lastCheckedAt,

@@ -292,4 +292,136 @@ class DpiStatItem(BaseModel):
     consecutive_fails: int = 0
     ewma_ttfb_ms: float | None = None
     cooldown_until: float = 0.0
+    in_cooldown: bool = False
+    cooldown_remaining_sec: int = 0
     updated_at: str = ""
+
+
+class DpiStatsResponse(BaseModel):
+    network_key: str = ""
+    processes: dict[str, ProcessState] = Field(default_factory=dict)
+    items: list[DpiStatItem] = Field(default_factory=list)
+
+
+DefaultRoute = Literal["vpn", "direct"]
+AutoEscalateMode = Literal["full", "dpi_only", "off"]
+OffloadMode = Literal["auto", "video_only", "off"]
+AiRouteMode = Literal["vpn_ai", "vpn_main", "smartdns", "direct"]
+GeoServicesMode = Literal["auto_region", "always_vpn", "direct"]
+TelegramRouteMode = Literal["ws_proxy", "vpn", "dpi", "direct"]
+QuicPolicyMode = Literal["reject", "allow"]
+
+
+class RoutingConfigResponse(BaseModel):
+    default_route: DefaultRoute = "vpn"
+    stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
+    auto_escalate: AutoEscalateMode = "full"
+    offload_mode: OffloadMode = "auto"
+    ai_route: AiRouteMode = "vpn_ai"
+    local_country: str = "auto"
+    detected_country: str | None = None
+    cdn_games_direct: bool = True
+    geo_services_mode: GeoServicesMode = "auto_region"
+    telegram_route: TelegramRouteMode = "ws_proxy"
+    quic_policy: QuicPolicyMode = "reject"
+
+
+class RoutingConfigPatchRequest(BaseModel):
+    default_route: DefaultRoute | None = None
+    auto_escalate: AutoEscalateMode | None = None
+    offload_mode: OffloadMode | None = None
+    ai_route: AiRouteMode | None = None
+    local_country: str | None = None
+    cdn_games_direct: bool | None = None
+    geo_services_mode: GeoServicesMode | None = None
+    telegram_route: TelegramRouteMode | None = None
+    quic_policy: QuicPolicyMode | None = None
+
+
+class MonitorSiteItem(BaseModel):
+    domain: str
+    effective_layer: str = "direct"
+    strategy_id: str | None = None
+    status: str = "active"
+    pinned: bool = False
+    ttfb_ms: float | None = None
+    consecutive_fails: int = 0
+    updated_at: str = ""
+
+
+class MonitorSitesResponse(BaseModel):
+    items: list[MonitorSiteItem] = Field(default_factory=list)
+    total: int = 0
+    available_strategies: list[str] = Field(default_factory=list)
+
+
+class MonitorSiteUpdateRequest(BaseModel):
+    mode: Literal["auto", "direct", "dpi", "vpn", "ai"]
+    strategy_id: str | None = None
+
+
+class MonitorConnectionItem(BaseModel):
+    id: str = ""
+    process: str = ""
+    host: str = ""
+    dst_ip: str = ""
+    dst_port: int = 0
+    network: str = "tcp"
+    effective_layer: str = "direct"
+    strategy_id: str = ""
+    rule: str = ""
+    upload_bytes: int = 0
+    download_bytes: int = 0
+    health: str = ""
+
+
+class MonitorLogLine(BaseModel):
+    text: str
+    level: Literal["info", "warn", "error"] = "info"
+
+
+class MonitorLogsResponse(BaseModel):
+    source: str
+    filename: str
+    exists: bool = False
+    lines: list[MonitorLogLine] = Field(default_factory=list)
+
+
+class DnsProviderItem(BaseModel):
+    id: str
+    name: str
+    ip: str = ""
+    doh_url: str = ""
+    description: str = ""
+    category: str = ""
+    filtered: bool = False
+    ping_ms: float | None = None
+    alive: bool | None = None
+    pool_enabled: bool = True
+    builtin: bool = True
+
+
+class DnsOverviewResponse(BaseModel):
+    active_dns_id: str = ""
+    active_dns_name: str = ""
+    active_dns_ping_ms: float | None = None
+    mode: Literal["auto", "manual"] = "auto"
+    adblock_enabled: bool = False
+    dns_vpn_status: Literal["ok", "inactive"] = "inactive"
+    dns_local_status: Literal["ok", "inactive"] = "inactive"
+    top_providers: list[DnsProviderItem] = Field(default_factory=list)
+    other_providers: list[DnsProviderItem] = Field(default_factory=list)
+    custom_doh_url: str = ""
+    smartdns_enabled: bool = True
+    active_smartdns_id: str = ""
+    smartdns_providers: list[DnsProviderItem] = Field(default_factory=list)
+    stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
+
+
+class DnsConfigPatchRequest(BaseModel):
+    mode: Literal["auto", "manual"] | None = None
+    dns_id: str | None = None
+    adblock: bool | None = None
+    custom_doh_url: str | None = None
+    smartdns_id: str | None = None
+    smartdns_enabled: bool | None = None

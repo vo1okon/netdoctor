@@ -96,9 +96,9 @@ export function SegmentedControl<T extends string>({
             transform: `translateX(${indicator.left}px)`,
             width: `${indicator.width}px`,
           }}
-          className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded ${
+          className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded will-change-transform ${
             indicator.ready
-              ? "transition-[transform,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+              ? "transition-[transform,width] duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)]"
               : ""
           } ${pillClass}`}
         />
@@ -117,7 +117,7 @@ export function SegmentedControl<T extends string>({
             onClick={() => {
               if (!active) onChange(opt.value);
             }}
-            className={`relative z-10 rounded font-medium transition-colors duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] disabled:cursor-not-allowed ${pad} ${
+            className={`relative z-10 rounded font-medium transition-colors duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)] disabled:cursor-not-allowed ${pad} ${
               active ? textClass : "text-zinc-400 hover:text-zinc-200"
             } ${!disabled && opt.disabled ? "opacity-50" : ""}`}
           >

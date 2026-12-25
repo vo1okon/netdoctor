@@ -82,16 +82,13 @@ export function AppsPage() {
     setApps,
     refreshApps,
     pushToast,
-    lockField,
-    releaseLock,
-    clearLock,
+    runCoalescedMutation,
   } = useAppState();
   const expertMode = Boolean(status?.expert_mode);
 
   const [query, setQuery] = useState("");
   const [onlyRunning, setOnlyRunning] = useState(false);
   const [hideSystem, setHideSystem] = useState(true);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showAddModal, setShowAddModal] = useState(false);
   const [manualExe, setManualExe] = useState("");
@@ -115,27 +112,20 @@ export function AppsPage() {
     });
   }, [apps, query, onlyRunning, hideSystem]);
 
-  const handleSetMode = async (app: AppGroupItem, mode: AppRouteMode) => {
+  const handleSetMode = (app: AppGroupItem, mode: AppRouteMode) => {
     if (app.route_mode === mode) return;
-    const prevMode = app.route_mode;
-    const lockKey = `app:${app.app_key}`;
-    setBusyKey(app.app_key);
-    lockField(lockKey, mode);
-    setApps((prev) =>
-      prev.map((item) => (item.app_key === app.app_key ? { ...item, route_mode: mode } : item))
-    );
-    try {
-      await api.setAppRoute(app.app_key, mode);
-      releaseLock(lockKey, 1200);
-    } catch (err) {
-      clearLock(lockKey);
-      setApps((prev) =>
-        prev.map((item) => (item.app_key === app.app_key ? { ...item, route_mode: prevMode } : item))
-      );
-      pushToast("error", err instanceof Error ? err.message : "Ошибка изменения маршрута");
-    } finally {
-      setBusyKey(null);
-    }
+    runCoalescedMutation<AppRouteMode>({
+      key: `app:${app.app_key}`,
+      value: mode,
+      baseline: app.route_mode,
+      applyLocal: (nextMode) => {
+        setApps((prev) =>
+          prev.map((item) => (item.app_key === app.app_key ? { ...item, route_mode: nextMode } : item))
+        );
+      },
+      commit: (nextMode) => api.setAppRoute(app.app_key, nextMode),
+      errorMessage: "Ошибка изменения маршрута",
+    });
   };
 
   const handleAddApp = async () => {
@@ -283,8 +273,7 @@ export function AppsPage() {
                   <SegmentedControl
                     value={selectedMode}
                     options={modeButtons}
-                    onChange={(mode) => void handleSetMode(app, mode)}
-                    disabled={busyKey === app.app_key}
+                    onChange={(mode) => handleSetMode(app, mode)}
                   />
                 </div>
 

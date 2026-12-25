@@ -197,6 +197,157 @@ export interface ToastMessage {
   message: string;
 }
 
+export type DefaultRoute = "vpn" | "direct";
+export type AutoEscalateMode = "full" | "dpi_only" | "off";
+export type OffloadMode = "auto" | "video_only" | "off";
+export type AiRouteMode = "vpn_ai" | "vpn_main" | "smartdns" | "direct";
+export type GeoServicesMode = "auto_region" | "always_vpn" | "direct";
+export type TelegramRouteMode = "ws_proxy" | "vpn" | "dpi" | "direct";
+export type QuicPolicyMode = "reject" | "allow";
+
+export interface RoutingConfigResponse {
+  default_route: DefaultRoute;
+  stack_mode: StackMode;
+  auto_escalate: AutoEscalateMode;
+  offload_mode: OffloadMode;
+  ai_route: AiRouteMode;
+  local_country: string;
+  detected_country: string | null;
+  cdn_games_direct: boolean;
+  geo_services_mode: GeoServicesMode;
+  telegram_route: TelegramRouteMode;
+  quic_policy: QuicPolicyMode;
+}
+
+export type RoutingConfigPatch = Partial<Omit<RoutingConfigResponse, "stack_mode" | "detected_country">>;
+
+export interface PolicyItem {
+  id?: number | null;
+  scope: string;
+  target: string;
+  action: string;
+  source: string;
+  priority: number;
+  enabled: boolean;
+  meta: Record<string, unknown>;
+  updated_at: string;
+}
+
+export interface PolicyUpsertRequest {
+  scope: string;
+  target: string;
+  action: string;
+  source?: string;
+  priority?: number;
+  enabled?: boolean;
+  meta?: Record<string, unknown>;
+}
+
+export interface MonitorSiteItem {
+  domain: string;
+  effective_layer: string;
+  strategy_id: string | null;
+  status: string;
+  pinned: boolean;
+  ttfb_ms: number | null;
+  consecutive_fails: number;
+  updated_at: string;
+}
+
+export interface MonitorSitesResponse {
+  items: MonitorSiteItem[];
+  total: number;
+  available_strategies: string[];
+}
+
+export interface MonitorConnectionItem {
+  id: string;
+  process: string;
+  host: string;
+  dst_ip: string;
+  dst_port: number;
+  network: string;
+  effective_layer: string;
+  strategy_id: string;
+  rule: string;
+  upload_bytes: number;
+  download_bytes: number;
+  health: string;
+}
+
+export interface MonitorLogLine {
+  text: string;
+  level: "info" | "warn" | "error";
+}
+
+export interface MonitorLogsResponse {
+  source: string;
+  filename: string;
+  exists: boolean;
+  lines: MonitorLogLine[];
+}
+
+export interface DnsProviderItem {
+  id: string;
+  name: string;
+  ip: string;
+  doh_url: string;
+  description: string;
+  category: string;
+  filtered: boolean;
+  ping_ms: number | null;
+  alive: boolean | null;
+  pool_enabled: boolean;
+  builtin: boolean;
+}
+
+export interface DnsOverviewResponse {
+  active_dns_id: string;
+  active_dns_name: string;
+  active_dns_ping_ms: number | null;
+  mode: "auto" | "manual";
+  adblock_enabled: boolean;
+  dns_vpn_status: "ok" | "inactive";
+  dns_local_status: "ok" | "inactive";
+  top_providers: DnsProviderItem[];
+  other_providers: DnsProviderItem[];
+  custom_doh_url: string;
+  smartdns_enabled: boolean;
+  active_smartdns_id: string;
+  smartdns_providers: DnsProviderItem[];
+  stack_mode: StackMode;
+}
+
+export interface DnsConfigPatch {
+  mode?: "auto" | "manual";
+  dns_id?: string;
+  adblock?: boolean;
+  custom_doh_url?: string;
+  smartdns_id?: string;
+  smartdns_enabled?: boolean;
+}
+
+export interface DpiStatItem {
+  network_key: string;
+  strategy_family: string;
+  strategy_id: string;
+  ewma_wins: number;
+  ewma_fails: number;
+  win_rate: number;
+  consecutive_fails: number;
+  ewma_ttfb_ms: number | null;
+  cooldown_until: number;
+  in_cooldown: boolean;
+  cooldown_remaining_sec: number;
+  updated_at: string;
+}
+
+export interface DpiStatsResponse {
+  network_key: string;
+  processes: Record<string, ProcessState>;
+  items: DpiStatItem[];
+}
+
 export type NavTab =
   | "home"
   | "apps"

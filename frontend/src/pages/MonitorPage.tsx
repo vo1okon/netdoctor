@@ -1,0 +1,677 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Copy,
+  Loader2,
+  Pause,
+  Pin,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Wrench,
+  X,
+} from "lucide-react";
+import { api } from "../api/client";
+import { SegmentedControl } from "../components/ui/SegmentedControl";
+import { SkeletonRows } from "../components/ui/Skeleton";
+import { Switch } from "../components/ui/Switch";
+import { useAppState } from "../context/AppStateContext";
+import type {
+  MonitorConnectionItem,
+  MonitorLogsResponse,
+  MonitorSiteItem,
+} from "../types";
+
+type MonitorTab = "sites" | "connections" | "logs";
+type LayerFilter = "all" | "dpi" | "vpn" | "ai" | "direct";
+type LogSource = "netdoctor" | "sing-box" | "xray" | "winws2-tcp" | "winws2-udp";
+type LogLevelFilter = "all" | "warn";
+type SiteRouteMode = "auto" | "dpi" | "vpn" | "ai" | "direct";
+
+const TAB_OPTS: Array<{ value: MonitorTab; label: string; activeClass: string }> = [
+  { value: "sites", label: "Сайты", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "connections", label: "Активные подключения", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "logs", label: "Логи", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+];
+
+const LAYER_OPTS: Array<{ value: LayerFilter; label: string; activeClass: string }> = [
+  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "ai", label: "AI", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "direct", label: "Direct", activeClass: "bg-zinc-700/60 text-zinc-200" },
+];
+
+const LOG_SOURCE_OPTS: Array<{ value: LogSource; label: string; activeClass: string }> = [
+  { value: "netdoctor", label: "netdoctor", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "sing-box", label: "sing-box", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "xray", label: "xray", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "winws2-tcp", label: "winws2-tcp", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "winws2-udp", label: "winws2-udp", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+];
+
+const LOG_LEVEL_OPTS: Array<{ value: LogLevelFilter; label: string; activeClass: string }> = [
+  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "warn", label: "WARN/ERROR", activeClass: "bg-amber-500/20 text-amber-300" },
+];
+
+const INSPECTOR_MODE_OPTS: Array<{ value: SiteRouteMode; label: string; activeClass: string }> = [
+  { value: "auto", label: "Авто", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "ai", label: "AI", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "direct", label: "Напрямую", activeClass: "bg-zinc-700/60 text-zinc-200" },
+];
+
+const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
+  dpi: { label: "DPI", cls: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]" },
+  vpn: { label: "VPN", cls: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]" },
+  ai: { label: "AI", cls: "border-[#A855F7]/30 bg-[#A855F7]/15 text-[#C084FC]" },
+  dns: { label: "DNS", cls: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]" },
+  direct: { label: "Direct", cls: "border-zinc-600/40 bg-zinc-700/40 text-zinc-300" },
+  block: { label: "Block", cls: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]" },
+};
+
+function formatBytes(n: number): string {
+  if (!n || n < 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function MonitorPage() {
+  const { pushToast } = useAppState();
+  const [tab, setTab] = useState<MonitorTab>("sites");
+
+  // Sites state
+  const [sites, setSites] = useState<MonitorSiteItem[]>([]);
+  const [availableStrategies, setAvailableStrategies] = useState<string[]>([]);
+  const [sitesLoading, setSitesLoading] = useState(false);
+  const [siteQuery, setSiteQuery] = useState("");
+  const [siteLayer, setSiteLayer] = useState<LayerFilter>("all");
+  const [selectedSite, setSelectedSite] = useState<MonitorSiteItem | null>(null);
+  const [inspectorMode, setInspectorMode] = useState<SiteRouteMode>("auto");
+  const [inspectorStrategy, setInspectorStrategy] = useState("");
+  const [inspectorBusy, setInspectorBusy] = useState(false);
+
+  // Connections state
+  const [connections, setConnections] = useState<MonitorConnectionItem[]>([]);
+  const [connLoading, setConnLoading] = useState(false);
+  const [connPaused, setConnPaused] = useState(false);
+  const [connQuery, setConnQuery] = useState("");
+  const [connLayer, setConnLayer] = useState<LayerFilter>("all");
+
+  // Logs state
+  const [logSource, setLogSource] = useState<LogSource>("netdoctor");
+  const [logLevel, setLogLevel] = useState<LogLevelFilter>("all");
+  const [logQuery, setLogQuery] = useState("");
+  const [logData, setLogData] = useState<MonitorLogsResponse | null>(null);
+  const [logLoading, setLogLoading] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const loadSites = useCallback(async (silent = false) => {
+    if (!silent) setSitesLoading(true);
+    try {
+      const res = await api.getMonitorSites({ q: siteQuery.trim(), layer: siteLayer, limit: 300 });
+      setSites(res.items);
+      setAvailableStrategies(res.available_strategies);
+    } catch (err) {
+      if (!silent) {
+        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить домены");
+      }
+    } finally {
+      setSitesLoading(false);
+    }
+  }, [pushToast, siteLayer, siteQuery]);
+
+  const loadConnections = useCallback(async (silent = false) => {
+    if (!silent) setConnLoading(true);
+    try {
+      const res = await api.getMonitorConnections({ q: connQuery.trim(), layer: connLayer });
+      setConnections(res);
+    } catch (err) {
+      if (!silent) {
+        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить подключения");
+      }
+    } finally {
+      setConnLoading(false);
+    }
+  }, [connLayer, connQuery, pushToast]);
+
+  const loadLogs = useCallback(async (silent = false) => {
+    if (!silent) setLogLoading(true);
+    try {
+      const res = await api.getMonitorLogs({ source: logSource, tail: 250, level: logLevel });
+      setLogData(res);
+    } catch (err) {
+      if (!silent) {
+        pushToast("error", err instanceof Error ? err.message : "Не удалось прочитать лог");
+      }
+    } finally {
+      setLogLoading(false);
+    }
+  }, [logLevel, logSource, pushToast]);
+
+  useEffect(() => {
+    if (tab === "sites") void loadSites();
+  }, [tab, loadSites]);
+
+  useEffect(() => {
+    if (tab !== "connections") return;
+    void loadConnections();
+    if (connPaused) return;
+    const id = window.setInterval(() => {
+      void loadConnections(true);
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [tab, connPaused, loadConnections]);
+
+  useEffect(() => {
+    if (tab === "logs") void loadLogs();
+  }, [tab, loadLogs]);
+
+  const visibleLogs = useMemo(() => {
+    const lines = logData?.lines ?? [];
+    const q = logQuery.trim().toLowerCase();
+    if (!q) return lines;
+    return lines.filter((l) => l.text.toLowerCase().includes(q));
+  }, [logData, logQuery]);
+
+  useEffect(() => {
+    if (tab === "logs" && autoScroll && logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+    }
+  }, [tab, autoScroll, visibleLogs]);
+
+  const openInspector = (site: MonitorSiteItem) => {
+    setSelectedSite(site);
+    const rawLayer = site.effective_layer.toLowerCase();
+    if (!site.pinned) {
+      setInspectorMode("auto");
+    } else if (rawLayer === "dpi" || rawLayer === "vpn" || rawLayer === "ai" || rawLayer === "direct") {
+      setInspectorMode(rawLayer);
+    } else {
+      setInspectorMode("auto");
+    }
+    setInspectorStrategy(site.strategy_id ?? availableStrategies[0] ?? "");
+  };
+
+  const applyInspector = async (modeOverride?: SiteRouteMode) => {
+    if (!selectedSite) return;
+    const mode = modeOverride ?? inspectorMode;
+    setInspectorBusy(true);
+    try {
+      await api.updateMonitorSite(selectedSite.domain, {
+        mode,
+        strategy_id: mode === "dpi" && inspectorStrategy ? inspectorStrategy : null,
+      });
+      pushToast("info", `${selectedSite.domain}: установлен режим ${mode.toUpperCase()}`);
+      await loadSites(true);
+      if (mode === "auto") {
+        setSelectedSite(null);
+      } else {
+        setSelectedSite((prev) =>
+          prev
+            ? {
+                ...prev,
+                effective_layer: mode,
+                pinned: true,
+                strategy_id: mode === "dpi" ? inspectorStrategy || prev.strategy_id : prev.strategy_id,
+              }
+            : prev
+        );
+      }
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения маршрута");
+    } finally {
+      setInspectorBusy(false);
+    }
+  };
+
+  const probeInspectorDomain = async () => {
+    if (!selectedSite) return;
+    setInspectorBusy(true);
+    try {
+      const res = await api.fixDomain(selectedSite.domain, "auto");
+      pushToast(res.ok ? "info" : "warn", `${selectedSite.domain}: ${res.detail}`);
+      await loadSites(true);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка проверки домена");
+    } finally {
+      setInspectorBusy(false);
+    }
+  };
+
+  const quickPinHost = async (host: string, mode: "dpi" | "vpn" | "direct") => {
+    const clean = host.trim();
+    if (!clean || clean === "—") return;
+    try {
+      await api.updateMonitorSite(clean, { mode });
+      pushToast("info", `${clean} закреплён в ${mode.toUpperCase()}`);
+      void loadConnections(true);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось закрепить хост");
+    }
+  };
+
+  const copyLogs = async () => {
+    const text = visibleLogs.map((l) => l.text).join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast("info", "Логи скопированы");
+    } catch {
+      pushToast("error", "Не удалось скопировать в буфер обмена");
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Монитор сети</h1>
+          <p className="text-sm text-zinc-500">Решения по доменам, живые подключения и журналы</p>
+        </div>
+        <SegmentedControl value={tab} options={TAB_OPTS} onChange={setTab} size="md" />
+      </div>
+
+      {/* Sub-tab 1: Sites */}
+      {tab === "sites" && (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={siteQuery}
+                onChange={(e) => setSiteQuery(e.target.value)}
+                placeholder="Поиск по домену или стратегии..."
+                className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+              />
+            </div>
+            <SegmentedControl value={siteLayer} options={LAYER_OPTS} onChange={setSiteLayer} />
+            <button
+              type="button"
+              onClick={() => void loadSites()}
+              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+              title="Обновить"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${sitesLoading ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+
+          {sitesLoading && sites.length === 0 ? (
+            <SkeletonRows count={8} heightClass="h-10" />
+          ) : sites.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-[#27272A] bg-[#111114] py-10 text-center text-xs text-zinc-500">
+              Домены не найдены
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-lg border border-[#27272A] bg-[#111114]">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
+                  <tr>
+                    <th className="px-3.5 py-2 font-medium">Домен</th>
+                    <th className="px-3 py-2 font-medium">Слой</th>
+                    <th className="px-3 py-2 font-medium">Стратегия</th>
+                    <th className="px-3 py-2 text-right font-medium">TTFB</th>
+                    <th className="px-3.5 py-2 text-right font-medium">Статус</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#27272A]">
+                  {sites.map((site) => {
+                    const badge = LAYER_BADGE[site.effective_layer] ?? {
+                      label: site.effective_layer,
+                      cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                    };
+                    return (
+                      <tr
+                        key={site.domain}
+                        onClick={() => openInspector(site)}
+                        className="cursor-pointer transition-colors hover:bg-[#18181B]/70"
+                      >
+                        <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
+                          {site.strategy_id || "—"}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-zinc-400 tabular-nums">
+                          {site.ttfb_ms !== null ? `${Math.round(site.ttfb_ms)} ms` : "—"}
+                        </td>
+                        <td className="px-3.5 py-2 text-right">
+                          {site.pinned ? (
+                            <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                              <Pin className="h-2.5 w-2.5" />
+                              pin
+                            </span>
+                          ) : site.status === "offloaded" ? (
+                            <span className="rounded border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#34D399]">
+                              offloaded
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Sub-tab 2: Active connections */}
+      {tab === "connections" && (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={connQuery}
+                onChange={(e) => setConnQuery(e.target.value)}
+                placeholder="Фильтр по процессу, хосту или IP..."
+                className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+              />
+            </div>
+            <SegmentedControl value={connLayer} options={LAYER_OPTS} onChange={setConnLayer} />
+            <button
+              type="button"
+              onClick={() => setConnPaused((p) => !p)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
+            >
+              {connPaused ? <Play className="h-3.5 w-3.5 text-[#10B981]" /> : <Pause className="h-3.5 w-3.5 text-amber-300" />}
+              <span>{connPaused ? "Старт" : "Пауза"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadConnections()}
+              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+              title="Обновить"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${connLoading ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+
+          {connections.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-[#27272A] bg-[#111114] py-10 text-center text-xs text-zinc-500">
+              {connLoading ? "Загрузка подключений..." : "Активных подключений не обнаружено"}
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-lg border border-[#27272A] bg-[#111114]">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Процесс</th>
+                    <th className="px-3 py-2 font-medium">Хост / IP:порт</th>
+                    <th className="px-3 py-2 font-medium">Слой</th>
+                    <th className="px-3 py-2 font-medium">Стратегия / Нода</th>
+                    <th className="px-3 py-2 text-right font-medium">Трафик</th>
+                    <th className="px-3 py-2 text-right font-medium"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#27272A]">
+                  {connections.map((c) => {
+                    const badge = LAYER_BADGE[c.effective_layer] ?? {
+                      label: c.effective_layer,
+                      cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                    };
+                    const endpoint = c.host || (c.dst_ip ? `${c.dst_ip}${c.dst_port ? `:${c.dst_port}` : ""}` : "—");
+                    return (
+                      <tr key={c.id} className="group transition-colors hover:bg-[#18181B]/70">
+                        <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
+                          {c.process || "—"}
+                        </td>
+                        <td className="max-w-[240px] truncate px-3 py-2 font-mono text-zinc-100" title={endpoint}>
+                          {endpoint}
+                        </td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
+                          {c.strategy_id || "—"}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                          ↑ {formatBytes(c.upload_bytes)} / ↓ {formatBytes(c.download_bytes)}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {c.host && c.host !== "—" && (
+                            <div className="inline-flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                              <button
+                                type="button"
+                                onClick={() => void quickPinHost(c.host, "dpi")}
+                                className="rounded border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#34D399] hover:bg-[#10B981]/20"
+                              >
+                                DPI
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void quickPinHost(c.host, "vpn")}
+                                className="rounded border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#60A5FA] hover:bg-[#3B82F6]/20"
+                              >
+                                VPN
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void quickPinHost(c.host, "direct")}
+                                className="rounded border border-zinc-600/40 bg-zinc-700/30 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 hover:bg-zinc-700/50"
+                              >
+                                Direct
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Sub-tab 3: Logs */}
+      {tab === "logs" && (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <SegmentedControl value={logSource} options={LOG_SOURCE_OPTS} onChange={setLogSource} />
+            <SegmentedControl value={logLevel} options={LOG_LEVEL_OPTS} onChange={setLogLevel} />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={logQuery}
+                onChange={(e) => setLogQuery(e.target.value)}
+                placeholder="Поиск по тексту лога..."
+                className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center gap-3 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5">
+              <Switch
+                checked={autoScroll}
+                onChange={setAutoScroll}
+                label="Автопрокрутка"
+                accent="emerald"
+                size="sm"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => void copyLogs()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              <span>Копировать</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadLogs()}
+              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+              title="Обновить"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${logLoading ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+
+          <div
+            ref={logBoxRef}
+            className="h-[460px] overflow-auto rounded-lg border border-[#27272A] bg-[#09090B] p-3 font-mono text-[11px] leading-relaxed select-text"
+          >
+            {logData && !logData.exists ? (
+              <div className="py-6 text-center text-zinc-500">
+                Файл лога `{logData.filename}` ещё не создан
+              </div>
+            ) : visibleLogs.length === 0 ? (
+              <div className="py-6 text-center text-zinc-500">
+                {logLoading ? "Загрузка..." : "Записей не найдено"}
+              </div>
+            ) : (
+              visibleLogs.map((line, i) => (
+                <div
+                  key={i}
+                  className={`whitespace-pre-wrap break-all ${
+                    line.level === "error"
+                      ? "text-[#F87171]"
+                      : line.level === "warn"
+                        ? "text-amber-300"
+                        : "text-zinc-400"
+                  }`}
+                >
+                  {line.text}
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Domain Inspector Drawer */}
+      {selectedSite && (
+        <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={() => setSelectedSite(null)}>
+          <div
+            className="flex h-full w-full max-w-sm flex-col border-l border-[#27272A] bg-[#111114] p-5 space-y-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[#27272A] pb-3">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Инспектор домена
+                </div>
+                <div className="mt-0.5 truncate font-mono text-sm font-semibold text-zinc-100">
+                  {selectedSite.domain}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedSite(null)}
+                className="rounded p-1 text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 flex-1 overflow-y-auto">
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-zinc-300">Маршрут</div>
+                <SegmentedControl
+                  value={inspectorMode}
+                  options={INSPECTOR_MODE_OPTS}
+                  onChange={setInspectorMode}
+                  className="flex-wrap"
+                />
+              </div>
+
+              {inspectorMode === "dpi" && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-zinc-300">Стратегия DPI (TLS)</div>
+                  <select
+                    value={inspectorStrategy}
+                    onChange={(e) => setInspectorStrategy(e.target.value)}
+                    className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-[#10B981] focus:outline-none"
+                  >
+                    <option value="">По умолчанию</option>
+                    {availableStrategies.map((sid) => (
+                      <option key={sid} value={sid}>
+                        {sid}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1 font-mono">
+                <div className="flex justify-between text-zinc-400">
+                  <span>Текущий слой</span>
+                  <span className="text-zinc-100 uppercase">{selectedSite.effective_layer}</span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Стратегия</span>
+                  <span className="text-zinc-200">{selectedSite.strategy_id || "—"}</span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>TTFB</span>
+                  <span className="text-zinc-200 tabular-nums">
+                    {selectedSite.ttfb_ms !== null ? `${Math.round(selectedSite.ttfb_ms)} ms` : "—"}
+                  </span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Подряд сбоев</span>
+                  <span className="text-zinc-200 tabular-nums">{selectedSite.consecutive_fails}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 border-t border-[#27272A] pt-3">
+              <button
+                type="button"
+                disabled={inspectorBusy}
+                onClick={() => void applyInspector()}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-[#3B82F6] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
+              >
+                {inspectorBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Сохранить маршрут</span>
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={inspectorBusy}
+                  onClick={() => void probeInspectorDomain()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  <span>Проверить домен</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={inspectorBusy}
+                  onClick={() => void applyInspector("auto")}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Сбросить в Авто</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

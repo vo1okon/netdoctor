@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from netdoctor.api.schemas import (
     ActionResult,
     DpiStatItem,
+    DpiStatsResponse,
     PolicyDeleteRequest,
     PolicyItem,
     PolicyUpsertRequest,
+    ProcessState,
     SettingsPatchRequest,
     SettingsResponse,
 )
@@ -107,21 +110,23 @@ def _list_policies(engine, scope: str | None, source: str | None, enabled_only: 
     ]
 
 
-def _list_dpi_stats(engine, network_key: str | None) -> list[DpiStatItem]:
+def _list_dpi_stats(engine, network_key: str | None) -> DpiStatsResponse:
+    now = time.time()
     st = Storage(engine.db_path)
     try:
-        if network_key:
-            rows = st.conn.execute(
-                """
-                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
-                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
-                FROM strategy_stats
-                WHERE network_key = ?
-                ORDER BY (ewma_wins / MAX(ewma_wins + ewma_fails, 0.0001)) DESC, ewma_wins DESC
-                """,
-                (network_key,),
-            ).fetchall()
-        else:
+        resolved_key = engine._resolve_network_info(st)[0]
+        target_key = network_key.strip() if network_key and network_key.strip() else resolved_key
+        rows = st.conn.execute(
+            """
+            SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
+                   consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+            FROM strategy_stats
+            WHERE network_key = ?
+            ORDER BY (ewma_wins / MAX(ewma_wins + ewma_fails, 0.0001)) DESC, ewma_wins DESC
+            """,
+            (target_key,),
+        ).fetchall()
+        if not rows and not network_key:
             rows = st.conn.execute(
                 """
                 SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
@@ -138,6 +143,9 @@ def _list_dpi_stats(engine, network_key: str | None) -> list[DpiStatItem]:
         w = float(r["ewma_wins"] or 0.0)
         f = float(r["ewma_fails"] or 0.0)
         total = w + f
+        cd_until = float(r["cooldown_until"] or 0.0)
+        in_cd = cd_until > now
+        rem_sec = max(0, int(cd_until - now)) if in_cd else 0
         items.append(
             DpiStatItem(
                 network_key=str(r["network_key"]),
@@ -148,11 +156,29 @@ def _list_dpi_stats(engine, network_key: str | None) -> list[DpiStatItem]:
                 win_rate=round((w / total) * 100.0, 1) if total > 0 else 0.0,
                 consecutive_fails=int(r["consecutive_fails"] or 0),
                 ewma_ttfb_ms=round(float(r["ewma_ttfb_ms"]), 1) if r["ewma_ttfb_ms"] is not None else None,
-                cooldown_until=float(r["cooldown_until"] or 0.0),
+                cooldown_until=cd_until,
+                in_cooldown=in_cd,
+                cooldown_remaining_sec=rem_sec,
                 updated_at=str(r["updated_at"] or ""),
             )
         )
-    return items
+
+    raw_procs = engine._collect_processes_state() or {}
+    procs: dict[str, ProcessState] = {}
+    for pname in ("winws2-tcp", "winws2-udp"):
+        p = raw_procs.get(pname) or {}
+        if isinstance(p, dict):
+            procs[pname] = ProcessState(
+                running=bool(p.get("running")),
+                pid=int(p["pid"]) if isinstance(p.get("pid"), int) else None,
+                memory_mb=float(p["memory_mb"]) if isinstance(p.get("memory_mb"), (int, float)) else None,
+                uptime_sec=float(p["uptime_sec"]) if isinstance(p.get("uptime_sec"), (int, float)) else None,
+                detail=str(p.get("detail") or ""),
+            )
+        else:
+            procs[pname] = ProcessState(running=False)
+
+    return DpiStatsResponse(network_key=target_key, processes=procs, items=items)
 
 
 def create_settings_router() -> APIRouter:
@@ -241,11 +267,11 @@ def create_settings_router() -> APIRouter:
         await ctx.push_status_now()
         return ActionResult(ok=True, message="Удалено" if deleted else "Не найдено", data={"deleted": deleted})
 
-    @router.get("/dpi/stats", response_model=list[DpiStatItem])
+    @router.get("/dpi/stats", response_model=DpiStatsResponse)
     async def get_dpi_stats(
         request: Request,
         network_key: str | None = Query(default=None),
-    ) -> list[DpiStatItem]:
+    ) -> DpiStatsResponse:
         ctx = request.app.state.ctx
         return await asyncio.to_thread(_list_dpi_stats, ctx.engine, network_key)
 
