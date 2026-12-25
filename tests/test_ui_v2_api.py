@@ -1059,3 +1059,333 @@ def test_settings_v1_ported_fields_and_validation(tmp_path: Path) -> None:
         # Invalid port rejected with 400
         r_bad = client.patch("/api/v1/settings", headers=headers, json={"tg_ws_port": 80})
         assert r_bad.status_code == 400
+
+
+def test_monitor_connections_preserves_and_sums_clash_bytes(tmp_path: Path) -> None:
+    from netdoctor.orchestrators import RealtimeConnectionMonitor
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+    monitor = RealtimeConnectionMonitor()
+
+    clash_conns = [
+        {
+            "id": "c1",
+            "upload": 1200,
+            "download": 45000,
+            "chains": ["proxy-node"],
+            "rule": "domain_suffix",
+            "rulePayload": "discord.com",
+            "metadata": {
+                "network": "tcp",
+                "host": "discord.com",
+                "destinationIP": "162.159.136.232",
+                "destinationPort": 443,
+                "processPath": r"C:\Apps\Discord\Discord.exe",
+            },
+        },
+        {
+            "id": "c2",
+            "upload": 800,
+            "download": 5000,
+            "chains": ["proxy-node"],
+            "rule": "domain_suffix",
+            "rulePayload": "discord.com",
+            "metadata": {
+                "network": "tcp",
+                "host": "discord.com",
+                "destinationIP": "162.159.136.232",
+                "destinationPort": 443,
+                "processPath": r"C:\Apps\Discord\Discord.exe",
+            },
+        },
+    ]
+
+    class _FakeProc:
+        def __init__(self, pid: int, raddr_ip: str, raddr_port: int) -> None:
+            self.pid = pid
+            self.status = "ESTABLISHED"
+            self.type = 1
+            self.raddr = type("Addr", (), {"ip": raddr_ip, "port": raddr_port})()
+
+    from netdoctor.storage import Storage
+
+    st = Storage(engine.db_path)
+    try:
+        with patch.object(monitor, "_read_inet_connections", return_value=[_FakeProc(4242, "162.159.136.232", 443)]), \
+             patch.object(monitor, "_resolve_pid_name", return_value="Discord.exe"), \
+             patch("netdoctor.orchestrators.is_self_excluded_process", return_value=False), \
+             patch("netdoctor.orchestrators.is_self_excluded_host", return_value=False):
+            rows = monitor.scan_active_connections(
+                st,
+                engine.logs_dir,
+                net_key="AS123:test:home",
+                clash_connections=clash_conns,
+            )
+    finally:
+        st.close()
+
+    assert len(rows) >= 1
+    row = next(r for r in rows if r["remote_ip"] == "162.159.136.232")
+    assert row["upload_bytes"] == 2000
+    assert row["download_bytes"] == 50000
+
+    with patch.object(engine, "get_connections_snapshot", return_value={"active_connections": rows}):
+        resp = client.get("/api/v1/monitor/connections", headers=headers)
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert items[0]["upload_bytes"] == 2000
+        assert items[0]["download_bytes"] == 50000
+
+
+def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # Stopped -> zeros
+    with patch.object(engine, "get_status_snapshot", return_value={"running": False, "is_admin": True, "network_key": "AS1:test"}):
+        r0 = client.get("/api/v1/status", headers=headers)
+        assert r0.status_code == 200
+        t0 = r0.json()["traffic"]
+        assert t0["up_bps"] == 0
+        assert t0["down_bps"] == 0
+        assert t0["session_up_bytes"] == 0
+        assert t0["session_down_bytes"] == 0
+        assert t0["uptime_sec"] == 0
+        assert t0["layers"] == {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0}
+
+    # Running -> delta speed + layers + session totals + uptime
+    payloads = iter([
+        {
+            "uploadTotal": 1000,
+            "downloadTotal": 5000,
+            "connections": [
+                {"chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
+                {"chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
+                {"chains": ["dpi-direct"], "rule": "dpi", "rulePayload": "youtube.com"},
+                {"chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
+            ],
+        },
+        {
+            "uploadTotal": 3000,
+            "downloadTotal": 25000,
+            "connections": [
+                {"chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
+                {"chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
+                {"chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
+            ],
+        },
+    ])
+
+    class _FakeClash:
+        def get_connections_sync(self):
+            return next(payloads)
+
+    fake_snap = {
+        "running": True,
+        "is_admin": True,
+        "network_key": "AS1:test",
+        "processes": {"sing-box": {"running": True, "pid": None}},
+    }
+    clock = [100.0]
+    with patch.object(engine, "get_status_snapshot", return_value=fake_snap), \
+         patch.object(engine, "clash_api", _FakeClash()), \
+         patch("netdoctor.api.server.time.monotonic", side_effect=lambda: clock[0]):
+        r1 = client.get("/api/v1/status", headers=headers)
+        assert r1.status_code == 200
+        t1 = r1.json()["traffic"]
+        assert t1["session_up_bytes"] == 1000
+        assert t1["session_down_bytes"] == 5000
+        assert t1["layers"] == {"dpi": 1, "vpn": 1, "ai": 1, "direct": 1}
+        assert r1.json()["counts"]["live_sockets"] == 4
+
+        # Advance monotonic clock past cache TTL (0.8s)
+        clock[0] = 102.0
+        r2 = client.get("/api/v1/status", headers=headers)
+        assert r2.status_code == 200
+        t2 = r2.json()["traffic"]
+        assert t2["up_bps"] == 1000
+        assert t2["down_bps"] == 10000
+        assert t2["session_up_bytes"] == 3000
+        assert t2["session_down_bytes"] == 25000
+        assert t2["layers"] == {"dpi": 0, "vpn": 1, "ai": 1, "direct": 1}
+
+
+def test_monitor_site_details_and_probe_persistence(tmp_path: Path) -> None:
+    import time as _time
+    from netdoctor.models import Decision, Protocol
+    from netdoctor.storage import Storage
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="youtube.com",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="general-alt1",
+                status="active",
+                pinned=True,
+                ttfb_ms=85.0,
+            ),
+        )
+        st.conn.execute(
+            """
+            INSERT INTO strategy_stats (
+                network_key, strategy_family, strategy_id,
+                ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (nk, "video", "general-alt1", 9.0, 1.0, 0, 72.5, _time.time() + 120.0, "2026-12-25T10:00:00+03:00"),
+        )
+        st.conn.commit()
+    finally:
+        st.close()
+
+    fake_conns = {
+        "active_connections": [
+            {
+                "id": "sock-1",
+                "process": "chrome.exe",
+                "domain": "rr1.youtube.com",
+                "dst_ip": "142.250.1.1",
+                "dst_port": 443,
+                "network": "tcp",
+                "layer": "dpi",
+                "strategy_id": "general-alt1",
+                "rule": "domain_suffix=youtube.com",
+                "upload_bytes": 1024,
+                "download_bytes": 8192,
+            }
+        ]
+    }
+
+    class _FakeResp:
+        status_code = 200
+
+    class _FakeHttpClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def get(self, url: str, headers=None):
+            return _FakeResp()
+
+    with patch("netdoctor.api.routes_expert.httpx.Client", _FakeHttpClient), \
+         patch.object(engine, "get_connections_snapshot", return_value=fake_conns):
+        pr = client.post("/api/v1/monitor/sites/youtube.com/probe", headers=headers)
+        assert pr.status_code == 200
+        assert pr.json()["ok"] is True
+
+        det = client.get("/api/v1/monitor/sites/youtube.com/details", headers=headers)
+        assert det.status_code == 200
+        data = det.json()
+        assert data["rule_source"] == "manual"
+        assert data["rule_source_label"] == "Вручную"
+        assert data["strategy_stats"]["strategy_id"] == "general-alt1"
+        assert data["strategy_stats"]["win_rate"] == 90.0
+        assert data["strategy_stats"]["in_cooldown"] is True
+        assert data["active_sockets_count"] == 1
+        assert data["active_up_bytes"] == 1024
+        assert data["active_down_bytes"] == 8192
+        assert data["last_check"]["ok"] is True
+        assert data["last_check"]["status_code"] == 200
+
+
+def test_first_run_dns_auto_pick_runs_once_and_respects_manual(tmp_path: Path) -> None:
+    import threading
+    from netdoctor.storage import Storage
+
+    engine = _make_engine(tmp_path)
+    done_ev = threading.Event()
+    calls: list[str] = []
+
+    def _fake_pick(profile: str = "fast"):
+        calls.append(profile)
+        return {"ok": True, "profile": profile}
+
+    with patch.object(engine, "auto_pick_dns_profile", side_effect=_fake_pick):
+        started = engine.schedule_first_run_dns_pick(on_done=done_ev.set)
+        assert started is True
+        assert done_ev.wait(timeout=3.0)
+        assert calls == ["fast"]
+
+        # Subsequent calls do nothing
+        assert engine.schedule_first_run_dns_pick() is False
+        assert calls == ["fast"]
+
+    st = Storage(engine.db_path)
+    try:
+        assert st.get_setting("dns_first_run_picked", "") == "1"
+        # Reset flag on a fresh manual setup
+        st.set_setting("dns_first_run_picked", "0")
+        st.set_setting("dns_selection_mode", "manual")
+    finally:
+        st.close()
+
+    engine._first_run_dns_started = False
+    with patch.object(engine, "auto_pick_dns_profile", side_effect=_fake_pick):
+        assert engine.schedule_first_run_dns_pick() is False
+        assert calls == ["fast"]
+
+
+def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import netdoctor.cli as cli_mod
+    import netdoctor.gui as gui_mod
+    import netdoctor.ui_v2.launcher as launcher_mod
+
+    v2_calls: list[dict] = []
+    v1_calls: list[dict] = []
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(launcher_mod, "launch_ui_v2", lambda **kw: v2_calls.append(kw) or {"ok": True})
+    monkeypatch.setattr(cli_mod, "launch_gui", lambda **kw: v1_calls.append(kw) or {"ok": True})
+    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: v1_calls.append(kw) or {"ok": True})
+
+    # 1. `netdoctor gui` defaults to UI v2
+    cli_mod.cmd_gui(db_path=str(tmp_path / "a.db"), headless_check=False, no_elevate=True, foreground=True)
+    assert len(v2_calls) == 1 and len(v1_calls) == 0
+
+    # 2. `netdoctor gui --legacy` launches Tkinter v1
+    cli_mod.cmd_gui(db_path=str(tmp_path / "a.db"), headless_check=False, no_elevate=True, foreground=True, legacy=True)
+    assert len(v2_calls) == 1 and len(v1_calls) == 1
+
+    # 3. `netdoctor-gui` defaults to UI v2; `--v1` launches Tkinter
+    assert gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate"]) == 0
+    assert len(v2_calls) == 2
+    assert gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate", "--v1"]) == 0
+    assert len(v1_calls) == 2
+
+    # 4. Real launch_ui_v2 falls back to legacy Tkinter when pywebview import fails
+    monkeypatch.undo()
+    fallback_calls: list[dict] = []
+    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: fallback_calls.append(kw) or {"fallback": True})
+    real_import = __import__
+
+    def _broken_webview_import(name, *args, **kwargs):
+        if name == "webview":
+            raise ImportError("pywebview missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _broken_webview_import)
+    res = launcher_mod.launch_ui_v2(
+        db_path=str(tmp_path / "fb.db"),
+        logs_dir=str(tmp_path / "logs"),
+        configs_dir=str(tmp_path / "configs"),
+        lists_dir=str(tmp_path / "lists"),
+        bin_dir=str(tmp_path / "bin"),
+        allow_legacy_fallback=True,
+    )
+    assert res == {"fallback": True}
+    assert len(fallback_calls) == 1
+

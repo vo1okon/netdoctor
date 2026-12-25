@@ -1094,6 +1094,20 @@ async def apply_app_update(
                     continue
                 staged.append((rel, zf.read(info.filename)))
         _stop_services_before_update(bin_dir, logs_dir, pre_stop_fn=pre_stop_fn)
+        has_ui_dist = any(rel.as_posix() == "src/netdoctor/ui_v2/dist/index.html" for rel, _ in staged)
+        if has_ui_dist:
+            old_assets_dir = (root_resolved / "src" / "netdoctor" / "ui_v2" / "dist" / "assets").resolve()
+            if old_assets_dir.is_relative_to(root_resolved) and old_assets_dir.is_dir():
+                for old_file in list(old_assets_dir.iterdir()):
+                    if old_file.is_file():
+                        bak_path = backup_dir / old_file.relative_to(root_resolved).as_posix()
+                        bak_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(old_file, bak_path)
+                        backups[old_file] = bak_path
+                        try:
+                            old_file.unlink()
+                        except OSError:
+                            pass
         updated_files = 0
         for rel, data in staged:
             target = (root_resolved / rel.as_posix()).resolve()

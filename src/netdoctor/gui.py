@@ -6711,19 +6711,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--auto-start", action="store_true", help="Trigger protection autopilot right after GUI startup")
     parser.add_argument("--replace-pid", type=int, default=None, help="Gracefully stop an older GUI PID")
     parser.add_argument("--no-elevate", action="store_true", help="Skip automatic Administrator UAC prompt")
+    parser.add_argument("--v2", action="store_true", help="Deprecated: UI v2 (WebView2 + React) is now the default")
+    parser.add_argument("--legacy", "--v1", dest="legacy", action="store_true", help="Launch legacy Tkinter GUI instead of UI v2")
     args = parser.parse_args(argv)
+    use_v2 = not bool(args.legacy)
 
     if args.headless_check:
-        snap = launch_gui(
-            db_path=args.db,
-            logs_dir=args.logs_dir,
-            configs_dir=args.configs_dir,
-            lists_dir=args.lists_dir,
-            bin_dir=args.bin_dir,
-            headless_check=True,
-            minimized=args.minimized,
-            auto_start_stack=args.auto_start,
-        )
+        if use_v2:
+            from netdoctor.ui_v2.launcher import launch_ui_v2
+
+            snap = launch_ui_v2(
+                db_path=args.db,
+                logs_dir=args.logs_dir,
+                configs_dir=args.configs_dir,
+                lists_dir=args.lists_dir,
+                bin_dir=args.bin_dir,
+                headless_check=True,
+                minimized=args.minimized,
+                auto_start_stack=args.auto_start,
+            )
+        else:
+            snap = launch_gui(
+                db_path=args.db,
+                logs_dir=args.logs_dir,
+                configs_dir=args.configs_dir,
+                lists_dir=args.lists_dir,
+                bin_dir=args.bin_dir,
+                headless_check=True,
+                minimized=args.minimized,
+                auto_start_stack=args.auto_start,
+            )
         sys.stdout.write(json.dumps(snap, indent=2, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 0
@@ -6763,6 +6780,7 @@ def main(argv: list[str] | None = None) -> int:
             replace_pid=args.replace_pid,
             auto_start=args.auto_start,
             minimized=args.minimized,
+            legacy=bool(args.legacy),
         )
         if res.get("ok") or res.get("cancelled"):
             return 0
@@ -6776,16 +6794,30 @@ def main(argv: list[str] | None = None) -> int:
         terminate_pid_gracefully(args.replace_pid)
 
     try:
-        launch_gui(
-            db_path=str(db_resolved),
-            logs_dir=str(logs_resolved),
-            configs_dir=str(configs_resolved),
-            lists_dir=str(lists_resolved),
-            bin_dir=str(bin_resolved),
-            headless_check=False,
-            minimized=args.minimized,
-            auto_start_stack=args.auto_start,
-        )
+        if use_v2:
+            from netdoctor.ui_v2.launcher import launch_ui_v2
+
+            launch_ui_v2(
+                db_path=str(db_resolved),
+                logs_dir=str(logs_resolved),
+                configs_dir=str(configs_resolved),
+                lists_dir=str(lists_resolved),
+                bin_dir=str(bin_resolved),
+                headless_check=False,
+                minimized=args.minimized,
+                auto_start_stack=args.auto_start,
+            )
+        else:
+            launch_gui(
+                db_path=str(db_resolved),
+                logs_dir=str(logs_resolved),
+                configs_dir=str(configs_resolved),
+                lists_dir=str(lists_resolved),
+                bin_dir=str(bin_resolved),
+                headless_check=False,
+                minimized=args.minimized,
+                auto_start_stack=args.auto_start,
+            )
         return 0
     except Exception as exc:  # noqa: BLE001
         _show_startup_error(

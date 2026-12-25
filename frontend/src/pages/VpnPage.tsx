@@ -267,7 +267,7 @@ export function VpnPage() {
       <div className="mx-auto w-full max-w-[1600px] space-y-4">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">VPN</h1>
-        <p className="text-sm text-zinc-500">Выбор серверов для основного трафика и AI-сервисов</p>
+        <p className="text-sm text-zinc-500">Серверы для основного трафика и AI</p>
       </div>
 
       {/* Top 2 symmetrical role cards */}

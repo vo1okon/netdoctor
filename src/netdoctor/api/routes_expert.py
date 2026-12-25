@@ -22,12 +22,15 @@ from netdoctor.api.schemas import (
     DnsConfigPatchRequest,
     DnsOverviewResponse,
     DnsProviderItem,
+    DomainLastCheck,
+    DpiStatItem,
     MonitorConnectionItem,
     MonitorConnectionsResponse,
     MonitorLogLine,
     MonitorLogsDirResponse,
     MonitorLogsResponse,
     MonitorSiteAutopickResponse,
+    MonitorSiteDetailsResponse,
     MonitorSiteItem,
     MonitorSiteProbeResponse,
     MonitorSitesMaintenanceRequest,
@@ -336,6 +339,8 @@ def _list_monitor_sites(
                 update={
                     "effective_layer": str(p.action or existing.effective_layer).strip().lower(),
                     "pinned": True,
+                    "status": "pinned",
+                    "updated_at": str(p.updated_at or existing.updated_at or ""),
                     "strategy_id": (
                         str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else existing.strategy_id
                     ),
@@ -401,6 +406,25 @@ def _probe_monitor_site(engine: Any, domain: str) -> MonitorSiteProbeResponse:
         err = f"{type(exc).__name__}: {exc}"
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     ok, diag, diag_label = _classify_probe_error(err, status_code)
+    try:
+        st = Storage(engine.db_path)
+        try:
+            nk = engine._resolve_network_info(st)[0]
+            st.record_domain_test(
+                nk,
+                clean,
+                ok=ok,
+                layer=eff_layer,
+                strategy_id=strategy_id or "",
+                status_code=status_code,
+                latency_ms=latency_ms,
+                stage="https",
+                error=err,
+            )
+        finally:
+            st.close()
+    except Exception:  # noqa: BLE001
+        pass
     return MonitorSiteProbeResponse(
         ok=ok,
         domain=clean,
@@ -411,6 +435,173 @@ def _probe_monitor_site(engine: Any, domain: str) -> MonitorSiteProbeResponse:
         diagnosis=diag,  # type: ignore[arg-type]
         diagnosis_label=diag_label,
         error=err,
+    )
+
+
+_RULE_SOURCE_LABELS: dict[str, str] = {
+    "manual": "Вручную",
+    "autopick": "Автоподбор",
+    "offload": "Offload",
+    "catalog": "Каталог",
+    "default": "По умолчанию",
+}
+
+
+def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsResponse:
+    clean = _clean_domain_input(domain)
+    if not clean:
+        raise ValueError("Домен не может быть пустым")
+
+    site = _get_monitor_site(engine, clean)
+    if site is None:
+        site = MonitorSiteItem(
+            domain=clean,
+            effective_layer="direct",
+            status="active",
+            diagnosis="unknown",
+            diagnosis_label="Нет данных",
+        )
+
+    rows = engine.get_domain_rows()
+    raw_row = next((r for r in rows if str(r.get("domain") or "").strip().lower() == clean), None)
+
+    rule_source = "default"
+    updated_at = str(site.updated_at or "")
+    strat_stats_item: DpiStatItem | None = None
+    last_check: DomainLastCheck | None = None
+
+    now = time.time()
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        pe = PolicyEngine(st)
+        user_pol = next(
+            (
+                p
+                for p in pe.list_policies(scope="domain", enabled_only=True)
+                if str(p.target or "").strip().lower() == clean and p.source == "user"
+            ),
+            None,
+        )
+        if user_pol is not None or site.pinned:
+            rule_source = "manual"
+            if user_pol is not None and user_pol.updated_at:
+                updated_at = str(user_pol.updated_at)
+        elif raw_row is not None:
+            if str(raw_row.get("status") or "").lower() == "offloaded":
+                rule_source = "offload"
+            else:
+                rule_source = "autopick"
+        else:
+            try:
+                svc = pe._match_service_for_domain(clean)
+                if svc is not None:
+                    rule_source = "catalog"
+            except Exception:  # noqa: BLE001
+                pass
+
+        if site.effective_layer == "dpi" and site.strategy_id:
+            s_row = st.conn.execute(
+                """
+                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
+                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+                FROM strategy_stats
+                WHERE network_key = ? AND strategy_id = ?
+                ORDER BY (ewma_wins + ewma_fails) DESC
+                LIMIT 1
+                """,
+                (nk, site.strategy_id),
+            ).fetchone()
+            if s_row is not None:
+                w = float(s_row["ewma_wins"] or 0.0)
+                f = float(s_row["ewma_fails"] or 0.0)
+                total = w + f
+                cd_until = float(s_row["cooldown_until"] or 0.0)
+                in_cd = cd_until > now
+                strat_stats_item = DpiStatItem(
+                    network_key=str(s_row["network_key"]),
+                    strategy_family=str(s_row["strategy_family"]),
+                    strategy_id=str(s_row["strategy_id"]),
+                    ewma_wins=round(w, 3),
+                    ewma_fails=round(f, 3),
+                    win_rate=round((w / total) * 100.0, 1) if total > 0 else 0.0,
+                    consecutive_fails=int(s_row["consecutive_fails"] or 0),
+                    ewma_ttfb_ms=round(float(s_row["ewma_ttfb_ms"]), 1) if s_row["ewma_ttfb_ms"] is not None else None,
+                    cooldown_until=cd_until,
+                    in_cooldown=in_cd,
+                    cooldown_remaining_sec=max(0, int(cd_until - now)) if in_cd else 0,
+                    updated_at=str(s_row["updated_at"] or ""),
+                )
+
+        t_row = st.conn.execute(
+            """
+            SELECT ok, status_code, latency_ms, stage, error, tested_at
+            FROM domain_tests
+            WHERE network_key = ? AND domain = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (nk, clean),
+        ).fetchone()
+        if t_row is not None:
+            t_ok = bool(t_row["ok"])
+            t_code = int(t_row["status_code"]) if t_row["status_code"] is not None else None
+            t_err = str(t_row["error"] or "")
+            _, _, t_diag_label = _classify_probe_error(t_err, t_code) if (t_err or t_code is not None) else (t_ok, "ok" if t_ok else "unknown", "OK" if t_ok else "Ошибка")
+            last_check = DomainLastCheck(
+                ok=t_ok,
+                status_code=t_code,
+                latency_ms=round(float(t_row["latency_ms"]), 1) if t_row["latency_ms"] is not None else None,
+                stage=str(t_row["stage"] or ""),
+                error=t_err,
+                tested_at=str(t_row["tested_at"] or ""),
+                diagnosis_label=t_diag_label,
+            )
+    finally:
+        st.close()
+
+    if last_check is None and raw_row is not None and raw_row.get("last_tested_at"):
+        recent = raw_row.get("recent_tests") or []
+        r0 = recent[0] if recent and isinstance(recent[0], dict) else {}
+        t_code = int(r0["status_code"]) if isinstance(r0.get("status_code"), int) else None
+        t_err = str(raw_row.get("last_test_error") or "")
+        t_ok = bool(raw_row.get("last_test_ok")) if raw_row.get("last_test_ok") is not None else None
+        _, _, t_diag_label = _classify_probe_error(t_err, t_code) if (t_err or t_code is not None) else (bool(t_ok), "ok" if t_ok else "unknown", "OK" if t_ok else "Ошибка")
+        last_check = DomainLastCheck(
+            ok=t_ok,
+            status_code=t_code,
+            latency_ms=(
+                round(float(raw_row["last_test_latency_ms"]), 1)
+                if isinstance(raw_row.get("last_test_latency_ms"), (int, float))
+                else None
+            ),
+            stage=str(raw_row.get("last_test_stage") or ""),
+            error=t_err,
+            tested_at=str(raw_row.get("last_tested_at") or ""),
+            diagnosis_label=t_diag_label,
+        )
+
+    active_sockets: list[MonitorConnectionItem] = []
+    try:
+        conns_resp = _list_monitor_connections(engine, q="", layer="all", process="")
+        for c in conns_resp.items:
+            h = (c.host or "").strip().lower()
+            if h and h != "—" and (h == clean or h.endswith("." + clean)):
+                active_sockets.append(c)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return MonitorSiteDetailsResponse(
+        site=site,
+        rule_source=rule_source,  # type: ignore[arg-type]
+        rule_source_label=_RULE_SOURCE_LABELS.get(rule_source, "По умолчанию"),
+        updated_at=updated_at,
+        strategy_stats=strat_stats_item,
+        active_sockets=active_sockets,
+        active_sockets_count=len(active_sockets),
+        active_up_bytes=sum(int(c.upload_bytes or 0) for c in active_sockets),
+        active_down_bytes=sum(int(c.download_bytes or 0) for c in active_sockets),
+        last_check=last_check,
     )
 
 
@@ -761,6 +952,14 @@ def create_expert_router() -> APIRouter:
         await ctx.push_status_now()
         label = "Сброшены проблемные" if body.action == "reset_problematic" else "Очищены неподтверждённые"
         return ActionResult(ok=True, message=f"{label}: {deleted}", data={"action": body.action, "deleted": deleted})
+
+    @router.get("/monitor/sites/{domain:path}/details", response_model=MonitorSiteDetailsResponse)
+    async def get_monitor_site_details(domain: str, request: Request) -> MonitorSiteDetailsResponse:
+        ctx = request.app.state.ctx
+        try:
+            return await asyncio.to_thread(_get_monitor_site_details, ctx.engine, domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/monitor/sites/{domain:path}/autopick", response_model=MonitorSiteAutopickResponse)
     async def autopick_monitor_site(domain: str, request: Request) -> MonitorSiteAutopickResponse:

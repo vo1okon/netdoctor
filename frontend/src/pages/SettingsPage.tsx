@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
 import { Switch } from "../components/ui/Switch";
@@ -240,7 +241,6 @@ export function SettingsPage() {
         <div className="mx-auto w-full max-w-[1440px] space-y-5">
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Настройки</h1>
-            <p className="text-sm text-zinc-500">Автозапуск, обновления, диагностика и режим эксперта</p>
           </div>
           <SkeletonRows count={6} heightClass="h-16" />
         </div>
@@ -255,7 +255,6 @@ export function SettingsPage() {
       <div className="mx-auto w-full max-w-[1440px] space-y-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Настройки</h1>
-          <p className="text-sm text-zinc-500">Автозапуск, обновления, диагностика и режим эксперта</p>
         </div>
 
         <div
@@ -274,10 +273,8 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Автозапуск вместе с Windows</div>
-                  <div className="text-xs text-zinc-500">
-                    Создаёт задачу в планировщике Windows (Task Scheduler) для старта при входе
-                  </div>
+                  <div className="text-sm font-medium text-zinc-100">Автозапуск с Windows</div>
+                  <div className="text-xs text-zinc-500">Запускает Netdoctor при входе в систему</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.windows_autostart)}
@@ -290,10 +287,8 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Запускать свёрнутым в трей</div>
-                  <div className="text-xs text-zinc-500">
-                    При запуске приложения окно скрывается в системный трей
-                  </div>
+                  <div className="text-sm font-medium text-zinc-100">Запускать в трей</div>
+                  <div className="text-xs text-zinc-500">Скрывать окно при старте</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.start_minimized)}
@@ -305,9 +300,7 @@ export function SettingsPage() {
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div className="text-sm font-medium text-zinc-100">Сворачивать в трей при закрытии</div>
-                  <div className="text-xs text-zinc-500">
-                    Кнопка закрытия окна прячет Netdoctor в трей, не останавливая защиту
-                  </div>
+                  <div className="text-xs text-zinc-500">Крестик прячет окно, защита работает дальше</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.minimize_to_tray)}
@@ -318,10 +311,8 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Автозапуск защиты при старте</div>
-                  <div className="text-xs text-zinc-500">
-                    Автоматически запускать стек при открытии Netdoctor
-                  </div>
+                  <div className="text-sm font-medium text-zinc-100">Включать защиту при старте</div>
+                  <div className="text-xs text-zinc-500">Автоматически поднимать стек после открытия окна</div>
                 </div>
                 <Switch
                   checked={settings.auto_start_protection}
@@ -332,12 +323,11 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">
-                    Блокировать рекламу и трекеры (DNS)
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                    <span>Блокировка рекламы (DNS)</span>
+                    <InfoTip text="Использует фильтрующий DNS (AdGuard / Control D) для отсечения рекламных доменов и трекеров." />
                   </div>
-                  <div className="text-xs text-zinc-500">
-                    Использует фильтрующий DNS (AdGuard / Control D). Может скрывать отдельные счётчики
-                  </div>
+                  <div className="text-xs text-zinc-500">Отсекает рекламу и трекеры на уровне DNS</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.adblock_dns_enabled)}
@@ -431,7 +421,7 @@ export function SettingsPage() {
                 <div>
                   <div className="text-sm font-medium text-zinc-100">Режим эксперта</div>
                   <div className="text-xs text-zinc-500">
-                    Открывает разделы «Маршрутизация», «Монитор сети», «DNS и DPI», расширенные режимы программ и тонкие системные настройки.
+                    Открывает маршрутизацию, монитор, DNS/DPI и тонкие параметры
                   </div>
                 </div>
                 <Switch
@@ -491,7 +481,7 @@ export function SettingsPage() {
 
                 <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">Страна провайдера (local_country)</div>
+                    <div className="text-sm font-medium text-zinc-100">Регион провайдера</div>
                     <div className="text-xs text-zinc-500 font-mono">
                       Определён: {settings.direct_country ?? "не определён"}
                     </div>
@@ -513,7 +503,7 @@ export function SettingsPage() {
                   <div>
                     <div className="text-sm font-medium text-zinc-100">Автовосстановление доменов</div>
                     <div className="text-xs text-zinc-500">
-                      Автоматически переподбирать обход при деградации стратегии (`auto_heal`)
+                      Переподбирает обход, если текущая стратегия перестала работать
                     </div>
                   </div>
                   <Switch
@@ -525,10 +515,11 @@ export function SettingsPage() {
 
                 <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">TUN-стек sing-box</div>
-                    <div className="text-xs text-zinc-500">
-                      Сетевой стек виртуального адаптера (`mixed` рекомендуется)
+                    <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                      <span>TUN-стек sing-box</span>
+                      <InfoTip text="Системный драйвер перехвата трафика. mixed — лучший баланс скорости и стабильности; gvisor — безопаснее при конфликтах; system — минимальная нагрузка." />
                     </div>
+                    <div className="text-xs text-zinc-500">Режим виртуального адаптера (mixed — по умолчанию)</div>
                   </div>
                   <SegmentedControl
                     value={settings.tun_stack}
@@ -539,11 +530,12 @@ export function SettingsPage() {
 
                 <div className="flex items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">
-                      Расширенный Game UDP DPI-профиль
+                    <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                      <span>Game Filter (UDP DPI)</span>
+                      <InfoTip text="Расширяет перехват UDP-портов (1024–65535) для онлайн-игр и голосовых чатов Discord." />
                     </div>
                     <div className="text-xs text-zinc-500">
-                      Расширяет диапазон UDP-портов (1024–65535) для игр и голосовых чатов Discord
+                      Расширенный диапазон UDP-портов для игр и Discord
                     </div>
                   </div>
                   <Switch
@@ -556,10 +548,10 @@ export function SettingsPage() {
                 <div className="flex items-center justify-between gap-4 p-4">
                   <div>
                     <div className="text-sm font-medium text-zinc-100">
-                      Подробный журнал winws2 (--debug=1)
+                      Подробный лог winws2
                     </div>
                     <div className="text-xs text-zinc-500">
-                      Включает отладочный вывод в `winws2-tcp.log` / `winws2-udp.log`
+                      Пишет отладку в winws2-tcp.log и winws2-udp.log
                     </div>
                   </div>
                   <Switch
@@ -600,11 +592,12 @@ export function SettingsPage() {
                 <div className="space-y-3 p-4">
                   <div className="flex items-center justify-between gap-4">
                     <div>
-                      <div className="text-sm font-medium text-zinc-100">
-                        Защита сторонних программ и hosts
+                      <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                        <span>Защита от перехвата (Unlocker Guard)</span>
+                        <InfoTip text="Не даёт сторонним обходам и правкам hosts (Antigravity, Cursor, ag_dns, xray/happ) конфликтовать с программой." />
                       </div>
                       <div className="text-xs text-zinc-500">
-                        Не вмешиваться в Antigravity, Cursor, ag_dns, xray/happ и записи hosts
+                        Обходит сторонние обходы и правки hosts
                       </div>
                     </div>
                     <Switch

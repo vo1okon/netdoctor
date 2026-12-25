@@ -37,6 +37,22 @@ class StatusCounts(BaseModel):
     subscriptions: int = 0
 
 
+class TrafficLayers(BaseModel):
+    dpi: int = 0
+    vpn: int = 0
+    ai: int = 0
+    direct: int = 0
+
+
+class TrafficTelemetry(BaseModel):
+    up_bps: int = 0
+    down_bps: int = 0
+    session_up_bytes: int = 0
+    session_down_bytes: int = 0
+    uptime_sec: int = 0
+    layers: TrafficLayers = Field(default_factory=TrafficLayers)
+
+
 class StatusResponse(BaseModel):
     version: str
     admin: bool
@@ -53,6 +69,7 @@ class StatusResponse(BaseModel):
     active_main_node: VpnNodeBrief | None = None
     active_ai_node: VpnNodeBrief | None = None
     counts: StatusCounts = Field(default_factory=StatusCounts)
+    traffic: TrafficTelemetry = Field(default_factory=TrafficTelemetry)
     vpn_degraded: bool = False
     vpn_degraded_reason: str = ""
     vpn_refresh_phase: str = "idle"
@@ -441,6 +458,32 @@ class MonitorConnectionItem(BaseModel):
 class MonitorConnectionsResponse(BaseModel):
     items: list[MonitorConnectionItem] = Field(default_factory=list)
     processes: list[str] = Field(default_factory=list)
+
+
+RuleSource = Literal["manual", "autopick", "offload", "catalog", "default"]
+
+
+class DomainLastCheck(BaseModel):
+    ok: bool | None = None
+    status_code: int | None = None
+    latency_ms: float | None = None
+    stage: str = ""
+    error: str = ""
+    tested_at: str = ""
+    diagnosis_label: str = ""
+
+
+class MonitorSiteDetailsResponse(BaseModel):
+    site: MonitorSiteItem
+    rule_source: RuleSource = "default"
+    rule_source_label: str = "По умолчанию"
+    updated_at: str = ""
+    strategy_stats: DpiStatItem | None = None
+    active_sockets: list[MonitorConnectionItem] = Field(default_factory=list)
+    active_sockets_count: int = 0
+    active_up_bytes: int = 0
+    active_down_bytes: int = 0
+    last_check: DomainLastCheck | None = None
 
 
 class MonitorLogLine(BaseModel):

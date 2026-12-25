@@ -19,6 +19,22 @@ export interface VpnNodeBrief {
   alive: boolean;
 }
 
+export interface TrafficLayers {
+  dpi: number;
+  vpn: number;
+  ai: number;
+  direct: number;
+}
+
+export interface TrafficTelemetry {
+  up_bps: number;
+  down_bps: number;
+  session_up_bytes: number;
+  session_down_bytes: number;
+  uptime_sec: number;
+  layers: TrafficLayers;
+}
+
 export interface StatusResponse {
   version: string;
   admin: boolean;
@@ -44,6 +60,7 @@ export interface StatusResponse {
     vpn_nodes: number;
     subscriptions: number;
   };
+  traffic?: TrafficTelemetry;
   vpn_degraded: boolean;
   vpn_degraded_reason: string;
   vpn_refresh_phase: string;
@@ -327,6 +344,31 @@ export interface MonitorConnectionItem {
 export interface MonitorConnectionsResponse {
   items: MonitorConnectionItem[];
   processes: string[];
+}
+
+export type RuleSource = "manual" | "autopick" | "offload" | "catalog" | "default";
+
+export interface DomainLastCheck {
+  ok: boolean | null;
+  status_code: number | null;
+  latency_ms: number | null;
+  stage: string;
+  error: string;
+  tested_at: string;
+  diagnosis_label: string;
+}
+
+export interface MonitorSiteDetailsResponse {
+  site: MonitorSiteItem;
+  rule_source: RuleSource;
+  rule_source_label: string;
+  updated_at: string;
+  strategy_stats: DpiStatItem | null;
+  active_sockets: MonitorConnectionItem[];
+  active_sockets_count: number;
+  active_up_bytes: number;
+  active_down_bytes: number;
+  last_check: DomainLastCheck | null;
 }
 
 export interface MonitorLogLine {

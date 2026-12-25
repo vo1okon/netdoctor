@@ -13,6 +13,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify UI v2 frontend bundle
+        run: |
+          test -f src/netdoctor/ui_v2/dist/index.html
+          ls -1 src/netdoctor/ui_v2/dist/assets/ | grep -q '\.js$'
+          ls -1 src/netdoctor/ui_v2/dist/assets/ | grep -q '\.css$'
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

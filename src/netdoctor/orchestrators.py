@@ -6429,14 +6429,28 @@ class RealtimeConnectionMonitor:
                                 rec["healthy"] += 1
 
             route_display, rule_display, net_ip_display = format_clash_chain_and_rule(c)
-            clash_meta_by_ep[(rip, rport, t_proto)] = {
-                "clash_chains": list(c.get("chains") or []),
-                "clash_rule": str(c.get("rule") or ""),
-                "clash_rule_payload": str(c.get("rulePayload") or ""),
-                "route_display": route_display,
-                "rule_display": rule_display,
-                "net_ip_display": net_ip_display,
-            }
+            ep_key = (rip, rport, t_proto)
+            prev_meta = clash_meta_by_ep.get(ep_key)
+            if prev_meta is not None:
+                prev_meta["upload_bytes"] = int(prev_meta.get("upload_bytes") or 0) + upload_b
+                prev_meta["download_bytes"] = int(prev_meta.get("download_bytes") or 0) + download_b
+                prev_meta["clash_chains"] = list(c.get("chains") or []) or prev_meta.get("clash_chains") or []
+                prev_meta["clash_rule"] = str(c.get("rule") or "") or prev_meta.get("clash_rule") or ""
+                prev_meta["clash_rule_payload"] = str(c.get("rulePayload") or "") or prev_meta.get("clash_rule_payload") or ""
+                prev_meta["route_display"] = route_display or prev_meta.get("route_display") or ""
+                prev_meta["rule_display"] = rule_display or prev_meta.get("rule_display") or ""
+                prev_meta["net_ip_display"] = net_ip_display or prev_meta.get("net_ip_display") or ""
+            else:
+                clash_meta_by_ep[ep_key] = {
+                    "clash_chains": list(c.get("chains") or []),
+                    "clash_rule": str(c.get("rule") or ""),
+                    "clash_rule_payload": str(c.get("rulePayload") or ""),
+                    "route_display": route_display,
+                    "rule_display": rule_display,
+                    "net_ip_display": net_ip_display,
+                    "upload_bytes": upload_b,
+                    "download_bytes": download_b,
+                }
             clash_flows.append(
                 {
                     "process": proc_name,
@@ -6448,7 +6462,14 @@ class RealtimeConnectionMonitor:
                     "is_healthy": is_healthy,
                     "is_stalled": is_stalled,
                     "is_16kb_stall": is_16kb_stall,
-                    **clash_meta_by_ep[(rip, rport, t_proto)],
+                    "clash_chains": list(c.get("chains") or []),
+                    "clash_rule": str(c.get("rule") or ""),
+                    "clash_rule_payload": str(c.get("rulePayload") or ""),
+                    "route_display": route_display,
+                    "rule_display": rule_display,
+                    "net_ip_display": net_ip_display,
+                    "upload_bytes": upload_b,
+                    "download_bytes": download_b,
                 }
             )
 
@@ -6462,6 +6483,8 @@ class RealtimeConnectionMonitor:
             sock_status: str,
             observed_host: str | None,
             active_healthy: bool = False,
+            upload_bytes: int | None = None,
+            download_bytes: int | None = None,
         ) -> dict[str, Any]:
             matched_domain, dec = _match_decision_domain(observed_host, decisions_map)
             display_domain = observed_host or matched_domain or "—"
@@ -6526,6 +6549,8 @@ class RealtimeConnectionMonitor:
             row_route_disp = str(cmeta.get("route_display") or layer)
             row_rule_disp = str(cmeta.get("rule_display") or "—")
             row_net_ip_disp = str(cmeta.get("net_ip_display") or f"{proto.upper()} {rip}:{rport}")
+            up_b = int(upload_bytes if upload_bytes is not None else (cmeta.get("upload_bytes") or 0))
+            dn_b = int(download_bytes if download_bytes is not None else (cmeta.get("download_bytes") or 0))
             return {
                 "process": proc_name,
                 "pid": pid,
@@ -6544,6 +6569,10 @@ class RealtimeConnectionMonitor:
                 "route_display": row_route_disp,
                 "rule_display": row_rule_disp,
                 "net_ip_display": row_net_ip_disp,
+                "upload_bytes": up_b,
+                "download_bytes": dn_b,
+                "upload": up_b,
+                "download": dn_b,
                 "health": health,
                 "active_healthy": is_healthy_conn,
                 "has_decision": dec is not None,
@@ -6686,6 +6715,8 @@ class RealtimeConnectionMonitor:
                     sock_status=sock_status,
                     observed_host=observed_host,
                     active_healthy=bool(flow.get("is_healthy")),
+                    upload_bytes=flow.get("upload_bytes"),
+                    download_bytes=flow.get("download_bytes"),
                 )
             )
 
@@ -6738,6 +6769,8 @@ class RealtimeConnectionMonitor:
                     "active_healthy": False,
                     "has_decision": m_dec is not None,
                     "decision_status": m_dec.status if m_dec is not None else "active",
+                    "upload_bytes": 0,
+                    "download_bytes": 0,
                     "source": "failed_socket_ring",
                 }
             )

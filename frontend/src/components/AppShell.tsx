@@ -177,8 +177,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
             <div className="flex min-w-0 items-center gap-2.5">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span className="leading-snug">
-                Изменения сохранены. Перезапустите защиту, чтобы применить их (после этого при
-                необходимости обновите вкладку или перезапустите браузер/приложение)
+                Настройки сохранены — перезапустите защиту, чтобы применить их.
               </span>
             </div>
             <button

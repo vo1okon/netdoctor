@@ -59,6 +59,143 @@ class ApiContext:
         self.last_diagnostics_check: Any | None = None
         self.restart_required: bool = False
         self.restart_reason: str | None = None
+        self._traffic_lock = threading.Lock()
+        self._traffic_last_ts: float | None = None
+        self._traffic_last_up: int | None = None
+        self._traffic_last_down: int | None = None
+        self._traffic_cache_ts: float = 0.0
+        self._traffic_cache: dict[str, Any] | None = None
+        self._session_started_ts: float | None = None
+
+    @staticmethod
+    def _classify_clash_layer(conn: dict[str, Any]) -> str:
+        chains_low = " ".join(str(x).lower() for x in (conn.get("chains") or []))
+        rule_low = str(conn.get("rule") or "").lower()
+        payload_low = str(conn.get("rulePayload") or "").lower()
+        if "ai-proxy" in chains_low or "ai-vpn" in chains_low or payload_low.startswith("ai"):
+            return "ai"
+        if any(tok in chains_low for tok in ("xray", "proxy", "vpn", "vless", "vmess", "trojan", "ss-", "shadowsocks", "selector")):
+            if "direct" not in chains_low.split(" ")[0]:
+                return "vpn"
+        if any(tok in chains_low for tok in ("dpi", "winws")) or "dpi" in rule_low:
+            return "dpi"
+        if "direct" in chains_low:
+            return "direct"
+        if rule_low and any(tok in chains_low for tok in ("proxy", "vpn", "xray")):
+            return "vpn"
+        return "direct"
+
+    def _resolve_session_started_ts(self, snap: dict[str, Any], now_wall: float) -> float:
+        sup = getattr(self.engine, "supervisor", None)
+        ct_map = getattr(sup, "_create_times", None) if sup is not None else None
+        if isinstance(ct_map, dict):
+            ct = ct_map.get("sing-box")
+            if isinstance(ct, (int, float)) and ct > 0:
+                return float(ct)
+        procs = snap.get("processes") or {}
+        sb = procs.get("sing-box") if isinstance(procs, dict) else None
+        pid = sb.get("pid") if isinstance(sb, dict) else None
+        if isinstance(pid, int) and pid > 0:
+            try:
+                import psutil
+
+                return float(psutil.Process(pid).create_time())
+            except Exception:  # noqa: BLE001
+                pass
+        return now_wall
+
+    def sample_traffic(self, *, running: bool, snap: dict[str, Any]) -> dict[str, Any]:
+        zero = {
+            "up_bps": 0,
+            "down_bps": 0,
+            "session_up_bytes": 0,
+            "session_down_bytes": 0,
+            "uptime_sec": 0,
+            "layers": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "live_sockets": 0,
+        }
+        if not running:
+            with self._traffic_lock:
+                self._traffic_last_ts = None
+                self._traffic_last_up = None
+                self._traffic_last_down = None
+                self._traffic_cache_ts = 0.0
+                self._traffic_cache = None
+                self._session_started_ts = None
+            return zero
+
+        now_mono = time.monotonic()
+        with self._traffic_lock:
+            if self._traffic_cache is not None and (now_mono - self._traffic_cache_ts) < 0.8:
+                cached = dict(self._traffic_cache)
+                cached["layers"] = dict(self._traffic_cache["layers"])
+                if self._session_started_ts is not None:
+                    cached["uptime_sec"] = max(0, int(time.time() - self._session_started_ts))
+                return cached
+
+        now_wall = time.time()
+        up_total = 0
+        down_total = 0
+        layers = {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0}
+        live_sockets = 0
+        clash_ok = False
+        clash_client = getattr(self.engine, "clash_api", None)
+        if clash_client is not None and callable(getattr(clash_client, "get_connections_sync", None)):
+            try:
+                payload = clash_client.get_connections_sync()
+                if isinstance(payload, dict):
+                    up_total = max(0, int(payload.get("uploadTotal") or 0))
+                    down_total = max(0, int(payload.get("downloadTotal") or 0))
+                    conns = payload.get("connections") or []
+                    if isinstance(conns, list):
+                        live_sockets = len(conns)
+                        for c in conns:
+                            if isinstance(c, dict):
+                                bucket = self._classify_clash_layer(c)
+                                layers[bucket] += 1
+                    clash_ok = True
+            except Exception:  # noqa: BLE001
+                clash_ok = False
+
+        with self._traffic_lock:
+            if self._session_started_ts is None:
+                self._session_started_ts = self._resolve_session_started_ts(snap, now_wall)
+            uptime_sec = max(0, int(now_wall - self._session_started_ts))
+
+            up_bps = 0
+            down_bps = 0
+            if clash_ok:
+                if (
+                    self._traffic_last_ts is not None
+                    and self._traffic_last_up is not None
+                    and self._traffic_last_down is not None
+                ):
+                    dt = now_mono - self._traffic_last_ts
+                    if dt >= 0.1 and up_total >= self._traffic_last_up and down_total >= self._traffic_last_down:
+                        up_bps = int((up_total - self._traffic_last_up) / dt)
+                        down_bps = int((down_total - self._traffic_last_down) / dt)
+                self._traffic_last_ts = now_mono
+                self._traffic_last_up = up_total
+                self._traffic_last_down = down_total
+            elif self._traffic_cache is not None:
+                up_total = int(self._traffic_cache.get("session_up_bytes") or 0)
+                down_total = int(self._traffic_cache.get("session_down_bytes") or 0)
+                live_sockets = int(self._traffic_cache.get("live_sockets") or 0)
+                layers = dict(self._traffic_cache.get("layers") or layers)
+
+            result = {
+                "up_bps": up_bps,
+                "down_bps": down_bps,
+                "session_up_bytes": up_total,
+                "session_down_bytes": down_total,
+                "uptime_sec": uptime_sec,
+                "layers": layers,
+                "live_sockets": live_sockets,
+            }
+            self._traffic_cache = dict(result)
+            self._traffic_cache["layers"] = dict(layers)
+            self._traffic_cache_ts = now_mono
+            return result
 
     def mark_restart_required_if_running(self, reason: str) -> bool:
         try:

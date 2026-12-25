@@ -14,6 +14,7 @@ import type {
   MonitorLogsDirResponse,
   MonitorLogsResponse,
   MonitorSiteAutopickResponse,
+  MonitorSiteDetailsResponse,
   MonitorSiteProbeResponse,
   MonitorSitesResponse,
   PolicyItem,
@@ -207,6 +208,8 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return request<MonitorSitesResponse>(`/api/v1/monitor/sites${suffix}`);
   },
+  getMonitorSiteDetails: (domain: string) =>
+    request<MonitorSiteDetailsResponse>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}/details`),
   updateMonitorSite: (
     domain: string,
     payload: { mode: "auto" | "direct" | "dpi" | "vpn" | "ai"; strategy_id?: string | null }

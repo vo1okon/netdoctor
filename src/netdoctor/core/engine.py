@@ -311,6 +311,7 @@ def _build_gui_cli_args(
     auto_start: bool = False,
     minimized: bool = False,
     no_elevate: bool = False,
+    legacy: bool = False,
 ) -> list[str]:
     """Build resolved CLI flags passed to the GUI entry point."""
     base = Path(working_dir).resolve() if working_dir is not None else Path.cwd().resolve()
@@ -339,6 +340,8 @@ def _build_gui_cli_args(
         args.append("--minimized")
     if no_elevate:
         args.append("--no-elevate")
+    if legacy:
+        args.append("--legacy")
     return args
 
 
@@ -410,6 +413,7 @@ def elevate_gui(
     replace_pid: int | None = None,
     auto_start: bool = False,
     minimized: bool = False,
+    legacy: bool = False,
 ) -> dict[str, Any]:
     """Launch an elevated GUI instance natively via Win32 ShellExecuteW('runas') without a console."""
     cwd = Path(working_dir).resolve() if working_dir is not None else resolve_workspace_root(db_path)
@@ -429,6 +433,7 @@ def elevate_gui(
                 replace_pid=replace_pid,
                 auto_start=auto_start,
                 minimized=minimized,
+                legacy=legacy,
             ),
         ]
         params = subprocess.list2cmdline(all_args)
@@ -527,6 +532,7 @@ def launch_gui_detached(
     auto_start: bool = False,
     minimized: bool = False,
     no_elevate: bool = False,
+    legacy: bool = False,
 ) -> dict[str, Any]:
     """Spawn the non-console GUI process detached from the caller's console."""
     cwd = Path(working_dir).resolve() if working_dir is not None else resolve_workspace_root(db_path)
@@ -547,6 +553,7 @@ def launch_gui_detached(
             auto_start=auto_start,
             minimized=minimized,
             no_elevate=no_elevate,
+            legacy=legacy,
         ),
     ]
     try:
@@ -821,6 +828,7 @@ class NetdoctorEngine:
         self._supervisor: ProcessSupervisor | None = None
         self._lock = threading.RLock()
         self._deps_lock = threading.Lock()
+        self._first_run_dns_started = False
         self.app_graph = AppGraphIndexer()
         from netdoctor.core.geo_region import GeoRegionManager
 
@@ -3401,6 +3409,44 @@ class NetdoctorEngine:
         reload_res = self._reload_running_services(singbox=True)
         self.flush_windows_dns_cache()
         return {"ok": True, "dns_selection_mode": clean_mode, "applied": applied, "reload": reload_res}
+
+    def schedule_first_run_dns_pick(self, *, on_done: Any | None = None) -> bool:
+        """Run one-shot background DNS auto-pick on fresh installs when auto_fast/auto_adblock is active."""
+        with self._lock:
+            if getattr(self, "_first_run_dns_started", False):
+                return False
+            storage = Storage(self.db_path)
+            try:
+                if storage.get_setting("dns_first_run_picked", "") == "1":
+                    return False
+                raw_mode = storage.get_setting("dns_selection_mode", "auto_fast").strip().lower()
+                if raw_mode == "auto":
+                    adblock_on = storage.get_setting("dns_adblock_enabled", "0") == "1"
+                    raw_mode = "auto_adblock" if adblock_on else "auto_fast"
+                if raw_mode not in ("auto_fast", "auto_adblock"):
+                    return False
+            finally:
+                storage.close()
+            self._first_run_dns_started = True
+
+        profile = "adblock" if raw_mode == "auto_adblock" else "fast"
+
+        def _worker() -> None:
+            try:
+                self.auto_pick_dns_profile(profile=profile)
+                st = Storage(self.db_path)
+                try:
+                    st.set_setting("dns_first_run_picked", "1")
+                finally:
+                    st.close()
+                logger.info("First-run DNS auto-pick completed (profile=%s)", profile)
+                if callable(on_done):
+                    on_done()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("First-run DNS auto-pick failed (profile=%s): %s", profile, exc)
+
+        threading.Thread(target=_worker, name="netdoctor-first-run-dns", daemon=True).start()
+        return True
 
     def set_smartdns_enabled(self, enabled: bool) -> dict[str, Any]:
         """Globally enable or disable using the SmartDNS pool before VPN fallback."""

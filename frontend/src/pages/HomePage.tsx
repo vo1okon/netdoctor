@@ -113,9 +113,34 @@ function groupDiagnosticResults(items: DiagnosticCheckItem[]): ServiceCardGroup[
   return groups;
 }
 
+function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i += 1;
+  }
+  return `${val >= 10 || i === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[i]}`;
+}
+
+function formatSpeed(bps: number): string {
+  return `${formatBytesCompact(bps)}/s`;
+}
+
+function formatUptime(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
+}
+
 export function HomePage({ onNavigate }: HomePageProps) {
   const {
     status,
+    trafficHistory,
     setStatus,
     refreshStatus,
     pushToast,
@@ -227,9 +252,6 @@ export function HomePage({ onNavigate }: HomePageProps) {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Главная</h1>
-          <p className="text-sm text-zinc-500">
-            Управление обходом блокировок и быстрая проверка доступности
-          </p>
         </div>
         {status && !status.admin && (
           <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-300">
@@ -308,7 +330,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
 
           {stackMode === "hybrid" && !hasSubs ? (
             <div className="flex items-center justify-between gap-3 rounded-md border border-[#3B82F6]/25 bg-[#3B82F6]/10 px-3.5 py-2.5 text-xs text-zinc-200">
-              <span>Подписка VPN не добавлена. Добавьте ссылку, чтобы включить гибридный режим.</span>
+              <span>Нет VPN-подписки — добавьте ссылку для гибридного режима.</span>
               <button
                 type="button"
                 onClick={() => onNavigate("vpn")}
@@ -366,6 +388,140 @@ export function HomePage({ onNavigate }: HomePageProps) {
           )}
         </div>
       </section>
+
+      {/* Live Traffic & Channels card */}
+      {(() => {
+        const traffic = status?.traffic;
+        const downBps = isRunning ? (traffic?.down_bps ?? 0) : 0;
+        const upBps = isRunning ? (traffic?.up_bps ?? 0) : 0;
+        const sessDown = isRunning ? (traffic?.session_down_bytes ?? 0) : 0;
+        const sessUp = isRunning ? (traffic?.session_up_bytes ?? 0) : 0;
+        const uptimeSec = isRunning ? (traffic?.uptime_sec ?? 0) : 0;
+        const layers = isRunning
+          ? (traffic?.layers ?? { dpi: 0, vpn: 0, ai: 0, direct: 0 })
+          : { dpi: 0, vpn: 0, ai: 0, direct: 0 };
+        const totalLayers = layers.dpi + layers.vpn + layers.ai + layers.direct;
+
+        const W = 420;
+        const H = 56;
+        const PAD = 3;
+        const samples =
+          isRunning && trafficHistory.length > 0
+            ? trafficHistory
+            : [{ up: 0, down: 0 }, { up: 0, down: 0 }];
+        const padded = samples.length === 1 ? [samples[0], samples[0]] : samples;
+        const peak = Math.max(
+          16 * 1024,
+          ...padded.map((s) => Math.max(s.down, s.up))
+        );
+        const toPts = (key: "down" | "up") =>
+          padded
+            .map((s, idx) => {
+              const x = (idx / Math.max(1, padded.length - 1)) * W;
+              const y = H - PAD - (Math.min(peak, s[key]) / peak) * (H - PAD * 2);
+              return `${x.toFixed(1)},${y.toFixed(1)}`;
+            })
+            .join(" ");
+        const downPts = toPts("down");
+        const upPts = toPts("up");
+        const downArea = `0,${H} ${downPts} ${W},${H}`;
+
+        const layerSegments = [
+          { key: "dpi", label: "DPI", count: layers.dpi, dot: "bg-[#10B981]", bar: "bg-[#10B981]" },
+          { key: "vpn", label: "VPN", count: layers.vpn, dot: "bg-[#3B82F6]", bar: "bg-[#3B82F6]" },
+          { key: "ai", label: "AI", count: layers.ai, dot: "bg-[#A855F7]", bar: "bg-[#A855F7]" },
+          { key: "direct", label: "Direct", count: layers.direct, dot: "bg-zinc-500", bar: "bg-zinc-500" },
+        ];
+
+        return (
+          <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm font-medium text-zinc-100">Трафик и каналы</h2>
+              <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+                <span className={isRunning ? "text-[#34D399]" : "text-zinc-500"}>
+                  ↓ {formatSpeed(downBps)}
+                </span>
+                <span className={isRunning ? "text-[#60A5FA]" : "text-zinc-500"}>
+                  ↑ {formatSpeed(upBps)}
+                </span>
+                <span className="text-zinc-500">{formatUptime(uptimeSec)}</span>
+              </div>
+            </div>
+
+            <div className="mt-3 h-14 w-full overflow-hidden rounded-md border border-[#27272A]/70 bg-[#09090B]">
+              <svg
+                viewBox={`0 0 ${W} ${H}`}
+                preserveAspectRatio="none"
+                className="h-full w-full"
+                aria-hidden="true"
+              >
+                {isRunning ? (
+                  <>
+                    <polygon points={downArea} fill="rgba(16, 185, 129, 0.14)" />
+                    <polyline
+                      points={upPts}
+                      fill="none"
+                      stroke="#3B82F6"
+                      strokeWidth="1.5"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <polyline
+                      points={downPts}
+                      fill="none"
+                      stroke="#10B981"
+                      strokeWidth="1.75"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </>
+                ) : (
+                  <line
+                    x1="0"
+                    y1={H - PAD}
+                    x2={W}
+                    y2={H - PAD}
+                    stroke="#27272A"
+                    strokeWidth="1.5"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
+              </svg>
+            </div>
+
+            <div className="mt-3 space-y-2">
+              <div className="flex h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+                {totalLayers > 0 &&
+                  layerSegments.map((seg) =>
+                    seg.count > 0 ? (
+                      <div
+                        key={seg.key}
+                        className={`h-full ${seg.bar} transition-all duration-300`}
+                        style={{ width: `${(seg.count / totalLayers) * 100}%` }}
+                      />
+                    ) : null
+                  )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+                  {layerSegments.map((seg) => (
+                    <span key={seg.key} className="inline-flex items-center gap-1.5 text-zinc-400">
+                      <span className={`h-1.5 w-1.5 rounded-full ${isRunning ? seg.dot : "bg-zinc-600"}`} />
+                      <span>{seg.label}</span>
+                      <span className={isRunning ? "text-zinc-200" : "text-zinc-500"}>{seg.count}</span>
+                    </span>
+                  ))}
+                </div>
+                <span className="text-zinc-500">
+                  За сессию: ↓ {formatBytesCompact(sessDown)} · ↑ {formatBytesCompact(sessUp)}
+                </span>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Bottom grid: Connectivity check (7) + Domain fixer (5) on xl+ */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
@@ -617,7 +773,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
             </div>
           ) : (
             <p className="text-xs text-zinc-500">
-              Нажмите «Проверить связь», чтобы протестировать ключевые сервисы (YouTube, Discord, Telegram, Spotify, ChatGPT, Twitch, Instagram, X).
+              Нажмите «Проверить связь», чтобы проверить YouTube, Discord, Telegram, AI и соцсети.
             </p>
           )}
         </div>

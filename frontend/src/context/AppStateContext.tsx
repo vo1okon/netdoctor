@@ -31,8 +31,16 @@ interface CoalescedMutationOptions<T, R = unknown>
   errorMessage?: string;
 }
 
+export interface TrafficSample {
+  up: number;
+  down: number;
+}
+
+const MAX_TRAFFIC_SAMPLES = 30;
+
 interface AppStateContextValue {
   status: StatusResponse | null;
+  trafficHistory: TrafficSample[];
   setStatus: React.Dispatch<React.SetStateAction<StatusResponse | null>>;
   refreshStatus: () => Promise<void>;
   toasts: ToastMessage[];
@@ -79,6 +87,7 @@ const AppStateContext = createContext<AppStateContextValue | null>(null);
 
 export function AppStateProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<StatusResponse | null>(null);
+  const [trafficHistory, setTrafficHistory] = useState<TrafficSample[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const nextToastId = useRef(1);
   const managerRef = useRef<CoalescedMutationManager | null>(null);
@@ -345,7 +354,23 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, [refreshStatus, refreshUserDomainRules]);
 
   useEventStream({
-    onStatus: (next) => setStatus(applyStatusLocks(next)),
+    onStatus: (next) => {
+      const merged = applyStatusLocks(next);
+      setStatus(merged);
+      setTrafficHistory((prev) => {
+        if (!merged.running) {
+          return prev.length === 0 ? prev : [];
+        }
+        const sample: TrafficSample = {
+          up: Math.max(0, merged.traffic?.up_bps ?? 0),
+          down: Math.max(0, merged.traffic?.down_bps ?? 0),
+        };
+        const updated = [...prev, sample];
+        return updated.length > MAX_TRAFFIC_SAMPLES
+          ? updated.slice(updated.length - MAX_TRAFFIC_SAMPLES)
+          : updated;
+      });
+    },
     onToast: pushToast,
   });
 
@@ -353,6 +378,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     <AppStateContext.Provider
       value={{
         status,
+        trafficHistory,
         setStatus,
         refreshStatus,
         toasts,

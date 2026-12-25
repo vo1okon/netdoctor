@@ -24,6 +24,8 @@ from netdoctor.api.schemas import (
     StackModeRequest,
     StatusCounts,
     StatusResponse,
+    TrafficLayers,
+    TrafficTelemetry,
     UpdateApplyRequest,
     UserDomainRuleItem,
     VpnNodeBrief,
@@ -133,6 +135,22 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
     running = bool(snap.get("running"))
     restart_req = bool(running and getattr(ctx, "restart_required", False))
     restart_reason = getattr(ctx, "restart_reason", None) if restart_req else None
+    t_sample = (
+        ctx.sample_traffic(running=running, snap=snap)
+        if ctx is not None and callable(getattr(ctx, "sample_traffic", None))
+        else {
+            "up_bps": 0,
+            "down_bps": 0,
+            "session_up_bytes": 0,
+            "session_down_bytes": 0,
+            "uptime_sec": 0,
+            "layers": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "live_sockets": 0,
+        }
+    )
+    snap_sockets = int(snap.get("live_connections_count") or 0)
+    live_sockets = snap_sockets if snap_sockets > 0 else int(t_sample.get("live_sockets") or 0)
+    t_layers = t_sample.get("layers") or {}
     return StatusResponse(
         version=__version__,
         admin=bool(snap.get("is_admin")),
@@ -154,9 +172,22 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         counts=StatusCounts(
             domains=len(snap.get("domain_rows") or []),
             apps=len(snap.get("app_groups") or []),
-            live_sockets=int(snap.get("live_connections_count") or 0),
+            live_sockets=live_sockets,
             vpn_nodes=int(snap.get("vpn_nodes_count") or len(nodes)),
             subscriptions=len(snap.get("subscriptions_meta") or []),
+        ),
+        traffic=TrafficTelemetry(
+            up_bps=int(t_sample.get("up_bps") or 0),
+            down_bps=int(t_sample.get("down_bps") or 0),
+            session_up_bytes=int(t_sample.get("session_up_bytes") or 0),
+            session_down_bytes=int(t_sample.get("session_down_bytes") or 0),
+            uptime_sec=int(t_sample.get("uptime_sec") or 0),
+            layers=TrafficLayers(
+                dpi=int(t_layers.get("dpi") or 0),
+                vpn=int(t_layers.get("vpn") or 0),
+                ai=int(t_layers.get("ai") or 0),
+                direct=int(t_layers.get("direct") or 0),
+            ),
         ),
         vpn_degraded=bool(snap.get("vpn_degraded")),
         vpn_degraded_reason=str(snap.get("vpn_degraded_reason") or ""),

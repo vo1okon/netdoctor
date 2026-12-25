@@ -223,6 +223,7 @@ def launch_ui_v2(
     minimized: bool = False,
     auto_start_stack: bool = False,
     dist_dir: Path | None = None,
+    allow_legacy_fallback: bool = True,
 ) -> dict[str, Any] | None:
     """Start NetdoctorEngine, local FastAPI/WS server, tray icon, and pywebview WebView2 window."""
     engine = NetdoctorEngine(
@@ -234,6 +235,24 @@ def launch_ui_v2(
     )
     if headless_check:
         return engine.get_status_snapshot()
+
+    def _fallback_to_legacy(exc: Exception) -> dict[str, Any] | None:
+        logger.warning(
+            "UI v2 (pywebview/WebView2) unavailable (%s); falling back to legacy Tkinter GUI.",
+            exc,
+        )
+        from netdoctor.gui import launch_gui
+
+        return launch_gui(
+            db_path=db_path,
+            logs_dir=logs_dir,
+            configs_dir=configs_dir,
+            lists_dir=lists_dir,
+            bin_dir=bin_dir,
+            headless_check=False,
+            minimized=minimized,
+            auto_start_stack=auto_start_stack,
+        )
 
     stored_start_minimized = False
     stored_auto_start_prot = False
@@ -255,7 +274,12 @@ def launch_ui_v2(
         except Exception as exc:  # noqa: BLE001
             logger.debug("SetCurrentProcessExplicitAppUserModelID failed: %s", exc)
 
-    import webview
+    try:
+        import webview
+    except Exception as exc:  # noqa: BLE001
+        if allow_legacy_fallback:
+            return _fallback_to_legacy(exc)
+        raise
 
     dev_url = os.environ.get("NETDOCTOR_UI_DEV_URL", "").strip()
     server = ApiServerThread(
@@ -444,7 +468,17 @@ def launch_ui_v2(
         ).start()
 
     try:
+        engine.schedule_first_run_dns_pick(on_done=server.ctx.notify_status_changed)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Failed to schedule first-run DNS auto-pick: %s", exc)
+
+    fallback_exc: Exception | None = None
+    try:
         webview.start(gui="edgechromium", debug=bool(dev_url))
+    except Exception as exc:  # noqa: BLE001
+        if not allow_legacy_fallback:
+            raise
+        fallback_exc = exc
     finally:
         exiting["flag"] = True
         tray = tray_ref["tray"]
@@ -455,4 +489,6 @@ def launch_ui_v2(
                 pass
         server.stop()
         _destroy_icons()
+    if fallback_exc is not None:
+        return _fallback_to_legacy(fallback_exc)
     return None

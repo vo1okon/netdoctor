@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Lock, Plus, Search, Trash2 } from "lucide-react";
 import { api } from "../api/client";
+import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
 import { Switch } from "../components/ui/Switch";
@@ -247,9 +248,7 @@ export function RoutingPage() {
       <div className="mx-auto w-full max-w-[1520px] space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Маршрутизация</h1>
-        <p className="text-sm text-zinc-500">
-          Поведение трафика по категориям и ручные исключения
-        </p>
+        <p className="text-sm text-zinc-500">Правила трафика по категориям</p>
       </div>
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
@@ -276,7 +275,7 @@ export function RoutingPage() {
                   {isDpiOnly && (
                     <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-amber-300/90">
                       <Lock className="h-3 w-3 shrink-0" />
-                      <span>Недоступно в режиме «Без VPN» (dpi_only)</span>
+                      <span>Недоступно в режиме «Без VPN»</span>
                     </div>
                   )}
                 </div>
@@ -305,9 +304,12 @@ export function RoutingPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Разгрузка VPN → DPI</div>
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                    <span>Разгрузка VPN → DPI</span>
+                    <InfoTip text="Переносит тяжёлые сервисы вроде YouTube и Discord с VPN на прямой DPI, чтобы не забивать канал VPN." />
+                  </div>
                   <div className="text-xs text-zinc-500">
-                    Автоматически переносить тяжёлый трафик (YouTube, Discord) с VPN на прямой DPI
+                    Переносит YouTube и Discord с VPN на прямой DPI
                   </div>
                 </div>
                 <Switch
@@ -424,9 +426,12 @@ export function RoutingPage() {
 
               <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">QUIC (UDP/443)</div>
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                    <span>QUIC (UDP/443)</span>
+                    <InfoTip text="Лучше блокировать: браузеры перестают ждать таймаут UDP на ТСПУ и сразу открывают быстрый TCP." />
+                  </div>
                   <div className="text-xs text-zinc-500">
-                    Блокировка заставляет браузеры откатываться на TCP/TLS для стабильного DPI
+                    Откат браузеров на быстрый TCP/TLS без зависаний
                   </div>
                 </div>
                 <SegmentedControl

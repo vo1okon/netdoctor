@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Search } from "lucide-react";
 import { api, getAppIconUrl } from "../api/client";
+import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
 import { Switch } from "../components/ui/Switch";
@@ -169,9 +170,7 @@ export function AppsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Программы</h1>
-          <p className="text-sm text-zinc-500">
-            Выберите, какие приложения пускать напрямую или через VPN
-          </p>
+          <p className="text-sm text-zinc-500">Отдельные маршруты для приложений</p>
         </div>
         <button
           type="button"
@@ -210,6 +209,15 @@ export function AppsPage() {
             accent="blue"
             size="sm"
           />
+          {expertMode && (
+            <>
+              <span className="h-3.5 w-px bg-[#27272A]" />
+              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+                TCP→VPN
+                <InfoTip text="Сайт и авторизация игры идут через VPN, а игровой UDP-трафик летит напрямую для низкого пинга." />
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -217,7 +225,7 @@ export function AppsPage() {
         <SkeletonRows count={6} heightClass="h-16" />
       ) : filtered.length === 0 ? (
         <div className="rounded-lg border border-[#27272A] bg-[#111114] p-8 text-center text-sm text-zinc-500">
-          Приложения не найдены. Нажмите «Добавить программу», чтобы выбрать `.exe` вручную.
+          Ничего не найдено. Нажмите «Добавить программу», чтобы выбрать .exe.
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">

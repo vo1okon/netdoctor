@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Gauge, RefreshCw, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../api/client";
+import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
 import { useAppState } from "../context/AppStateContext";
@@ -239,9 +240,7 @@ export function DnsDpiPage() {
       <div className="mx-auto w-full max-w-[1520px] space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">DNS и DPI</h1>
-        <p className="text-sm text-zinc-500">
-          Защищённые DoH-резолверы, автоподбор по пингу, SmartDNS и статистика стратегий
-        </p>
+        <p className="text-sm text-zinc-500">DoH-серверы, SmartDNS и стратегии</p>
       </div>
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
@@ -436,7 +435,10 @@ export function DnsDpiPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-medium text-zinc-100">SmartDNS</span>
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+                        <span>SmartDNS</span>
+                        <InfoTip text="Подменяет DNS для сервисов с гео-блоком (AI). Нужен в режиме «Без VPN» или если выбран SmartDNS для нейросетей." />
+                      </span>
                       {dns.smartdns_active_in_routing ? (
                         <span className="rounded border border-[#A855F7]/30 bg-[#A855F7]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C084FC]">
                           Активен в маршрутизации
@@ -565,7 +567,12 @@ export function DnsDpiPage() {
                 <tr>
                   <th className="px-3 py-2 font-medium">Стратегия</th>
                   <th className="px-3 py-2 font-medium">Семейство</th>
-                  <th className="px-3 py-2 font-medium">EWMA Win-rate</th>
+                  <th className="px-3 py-2 font-medium">
+                    <span className="inline-flex items-center gap-1">
+                      <span>EWMA Win-rate</span>
+                      <InfoTip text="Скользящая оценка успешности стратегии на твоём провайдере: свежие результаты весят больше старых." />
+                    </span>
+                  </th>
                   <th className="px-3 py-2 text-right font-medium">W / F</th>
                   <th className="px-3 py-2 text-right font-medium">TTFB</th>
                   <th className="px-3 py-2 text-right font-medium">Статус</th>
