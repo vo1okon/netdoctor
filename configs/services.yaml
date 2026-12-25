@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 2
+catalog_version: 3
 
 archetypes:
   direct_cdn:
@@ -8,6 +8,7 @@ archetypes:
     geo_sensitive: false
     quic_reject: false
     strategy_family: "general"
+    regions: ["*"]
   dpi_media:
     offload_policy: "eligible"
     atomic_cluster: true
@@ -16,6 +17,7 @@ archetypes:
     strategy_family: "video"
     geo_sensitive: false
     quic_reject: true
+    regions: ["RU"]
   dpi_realtime:
     offload_policy: "eligible"
     atomic_cluster: true
@@ -24,6 +26,7 @@ archetypes:
     strategy_family: "cloudflare"
     geo_sensitive: false
     quic_reject: true
+    regions: ["RU"]
   dpi_web:
     offload_policy: "eligible"
     atomic_cluster: true
@@ -32,11 +35,13 @@ archetypes:
     strategy_family: "general"
     geo_sensitive: false
     quic_reject: false
+    regions: ["RU"]
   geo_vpn:
     offload_policy: "never"
     default_layer_vpn_first: "vpn"
     geo_sensitive: true
     strategy_family: "general"
+    regions: ["RU"]
 
 shared_cdn_roots:
   - akamaized.net

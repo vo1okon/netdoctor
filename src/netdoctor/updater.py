@@ -69,6 +69,7 @@ _ALLOWED_PORTABLE_CONFIG_FILES: frozenset[str] = frozenset(
         "configs/targets.yaml",
         "configs/bundles.yaml",
         "configs/services.yaml",
+        "configs/rules/geoip-ru.srs",
     }
 )
 

@@ -24,12 +24,14 @@ from typing import Any, Iterable, NamedTuple
 import dns.resolver
 import psutil
 
+from netdoctor.core.geo_region import is_valid_geoip_srs, normalize_country_code
 from netdoctor.core.services import (
     get_ai_cluster_domains,
     get_cdn_domain_expansions,
     get_cluster_raw_tcp_rules,
     get_companion_domains,
     get_direct_cdn_domains,
+    get_geo_vpn_domains,
     get_quic_reject_domains,
     get_ru_direct_domains,
     resolve_offload_target,
@@ -2130,6 +2132,7 @@ def _collect_singbox_domain_buckets(
     catalog_map: dict[str, dict[str, Any]] | None = None,
     bundle_rules: dict[str, Any] | None = None,
     is_vpn_first: bool = False,
+    country_cc: str | None = None,
 ) -> dict[str, Any]:
     """Compute consistent domain buckets for both ruleset payloads and sing-box config."""
     def _is_bypassed(dom: str) -> bool:
@@ -2277,10 +2280,14 @@ def _collect_singbox_domain_buckets(
         and (not is_vpn_first or bool(getattr(d, "pinned", False)))
     }
     if is_vpn_first:
-        for raw_cdn_dom in get_direct_cdn_domains():
+        for raw_cdn_dom in get_direct_cdn_domains(country_cc=country_cc):
             cdn_dom = _norm_domain(raw_cdn_dom)
             if cdn_dom and not _is_bypassed(cdn_dom):
                 direct_domains_set.add(cdn_dom)
+        for raw_geo_vpn_dom in get_geo_vpn_domains(country_cc=country_cc):
+            gv_dom = _norm_domain(raw_geo_vpn_dom)
+            if gv_dom and not _is_bypassed(gv_dom) and gv_dom not in non_vpn_decided_domains:
+                vpn_select_set.add(gv_dom)
     direct_domains_set -= pinned_vpn_only
     vpn_select_set -= pinned_direct_domains
     byedpi_set -= pinned_direct_domains
@@ -2373,7 +2380,7 @@ def _collect_singbox_domain_buckets(
                 if clean_c and not _is_bypassed(clean_c):
                     quic_reject_set.add(clean_c)
     for qd in [
-        *get_quic_reject_domains(),
+        *get_quic_reject_domains(country_cc=country_cc),
         *(quic_blocked_domains or []),
         *effective_smartdns_hosts,
         *provider_assigned_hosts,
@@ -2397,7 +2404,7 @@ def _collect_singbox_domain_buckets(
                 or (
                     d.status == "offloaded"
                     and bool(d.strategy_id)
-                    and resolve_offload_target(norm_dom).policy != "never"
+                    and resolve_offload_target(norm_dom, country_cc=country_cc).policy != "never"
                 )
             )
         ):
@@ -2561,6 +2568,7 @@ def build_singbox_rulesets_payload(
     smartdns_available: bool = True,
     has_usable_vpn: bool = True,
     routing_mode: str | None = None,
+    country_cc: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Build JSON rule lists for sing-box local source rule_set files (fsnotify zero-downtime updates)."""
     bypass_list = sorted({_norm_domain(d) for d in (bypass_domains or []) if _norm_domain(d)})
@@ -2576,6 +2584,7 @@ def build_singbox_rulesets_payload(
         catalog_map=dns_catalog,
         bundle_rules=bundle_rules,
         is_vpn_first=is_vpn_first,
+        country_cc=country_cc,
     )
     vpn_select_set: set[str] = buckets["vpn_select_set"]
     byedpi_set: set[str] = buckets["byedpi_set"]
@@ -2647,7 +2656,7 @@ def build_singbox_rulesets_payload(
         apps_vpn_rules.append({"process_path_regex": vpn_regexes})
 
     ai_doms = sorted(
-        d for d in (_norm_domain(x) for x in get_ai_cluster_domains())
+        d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=country_cc))
         if d and not any(d == b or d.endswith("." + b) for b in bypass_list)
     )
     ai_doms_set = set(ai_doms)
@@ -2760,8 +2769,27 @@ def generate_singbox_config(
     xray_config_path: str | Path | None = None,
     geo_ru_tainted_tags: set[str] | tuple[str, ...] | list[str] | None = None,
     routing_mode: str | None = None,
+    country_cc: str | None = None,
+    geoip_local_srs_path: str | Path | None = None,
+    local_country_action: str = "direct",
+    default_policy: str | None = None,
 ) -> dict[str, Any]:
     """Generate sing-box 1.12+/1.14+ JSON configuration with 2-mode routing (VPN-first vs No-VPN DPI) and local rule_sets."""
+    eff_country_cc = normalize_country_code(country_cc)
+    eff_local_action = str(local_country_action or "direct").strip().lower()
+    if eff_local_action not in ("direct", "vpn", "off"):
+        eff_local_action = "direct"
+    eff_default_policy = (
+        str(default_policy).strip().lower()
+        if default_policy is not None and str(default_policy).strip()
+        else None
+    )
+    use_geoip_local = (
+        eff_local_action != "off"
+        and geoip_local_srs_path is not None
+        and is_valid_geoip_srs(geoip_local_srs_path)
+    )
+    use_geosite_ru = eff_country_cc in (None, "ru")
     vpn_nodes = vpn_nodes or []
     vpn_node_hosts, vpn_node_ips = extract_vpn_node_targets(vpn_nodes)
     eff_xray_path = (
@@ -2828,6 +2856,7 @@ def generate_singbox_config(
         catalog_map=catalog_map,
         bundle_rules=bundle_rules,
         is_vpn_first=is_vpn_first,
+        country_cc=eff_country_cc,
     )
     per_dns_domains: dict[str, list[str]] = buckets["per_dns_domains"]
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]
@@ -3134,14 +3163,17 @@ def generate_singbox_config(
             ]
         )
     )
-    ru_direct_list = list(get_ru_direct_domains())
-    ai_doms_inline = sorted(d for d in (_norm_domain(x) for x in get_ai_cluster_domains()) if d and not _is_bypassed(d))
+    ru_direct_list = list(get_ru_direct_domains()) if use_geosite_ru else []
+    ai_doms_inline = sorted(
+        d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=eff_country_cc)) if d and not _is_bypassed(d)
+    )
     if is_vpn_first:
         # Mode «С VPN»: SmartDNS off; RU/direct -> dns-local (no rs-apps-direct in dns.rules); AI -> dns-ai; explicit pinned DPI -> dns-doh; final -> dns-vpn.
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
             dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh", "strategy": "ipv4_only"})
-            dns_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"})
+            direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
+            dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
             if has_usable_vpn:
                 dns_rules.append(_with_vpn_dns_strategy({"rule_set": ["rs-ai"], "server": "dns-ai"}))
             dns_rules.append(
@@ -3149,6 +3181,8 @@ def generate_singbox_config(
             )
             # Standard SagerNet game category list -> local ISP GeoDNS (zero game-specific hardcode).
             dns_rules.append({"rule_set": ["geosite-category-games"], "server": "dns-local"})
+            if eff_country_cc and eff_local_action != "off":
+                dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
         else:
             if dpi_doh_only:
                 dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh", "strategy": "ipv4_only"})
@@ -3163,11 +3197,14 @@ def generate_singbox_config(
                 dns_rules.append(_with_vpn_dns_strategy({"process_path_regex": br_vpn_dns_regexes, "server": vpn_dns_tag}))
             if br_vpn_dns_doms:
                 dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": br_vpn_dns_doms, "server": vpn_dns_tag}))
-        dns_final = "dns-local" if vpn_first_degraded else vpn_dns_tag
+            if eff_country_cc and eff_local_action != "off":
+                dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
+        dns_final = "dns-local" if (vpn_first_degraded or eff_default_policy == "direct") else vpn_dns_tag
     else:
         # Mode «Без VPN»: dns.final == dns-local; optional SmartDNS + DoH for DPI/blocked domains.
         if use_local_rulesets:
-            dns_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"})
+            direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
+            dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
         else:
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
             if ru_and_direct:
@@ -3306,6 +3343,8 @@ def generate_singbox_config(
             non_smart_doh = [d for d in doh_domains if d not in smart_inline_set]
             if non_smart_doh:
                 dns_rules.append({"domain_suffix": non_smart_doh, "server": "dns-doh"})
+        if eff_country_cc and eff_local_action != "off":
+            dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
         dns_final = "dns-local"
 
     dns_config: dict[str, Any] = {
@@ -3776,7 +3815,7 @@ def generate_singbox_config(
     def _append_cluster_raw_tcp_rules() -> None:
         if not (is_vpn_first and not vpn_first_degraded):
             return
-        for cl_rule in get_cluster_raw_tcp_rules():
+        for cl_rule in get_cluster_raw_tcp_rules(country_cc=eff_country_cc):
             cl_roots = [str(d).strip().lower().rstrip(".") for d in cl_rule["domains"] if str(d).strip()]
             if cl_roots and any(
                 any(root == rd or root.endswith("." + rd) for rd in rs_direct_check_set)
@@ -3795,15 +3834,25 @@ def generate_singbox_config(
 
     route_rule_sets: list[dict[str, Any]] = []
     if use_local_rulesets and rs_dir is not None:
-        geo_fmt, geo_path = ensure_geosite_ru_ruleset(rs_dir)
-        route_rule_sets.append(
-            {
-                "tag": "geosite-ru",
-                "type": "local",
-                "format": geo_fmt,
-                "path": str(geo_path),
-            }
-        )
+        if use_geosite_ru:
+            geo_fmt, geo_path = ensure_geosite_ru_ruleset(rs_dir)
+            route_rule_sets.append(
+                {
+                    "tag": "geosite-ru",
+                    "type": "local",
+                    "format": geo_fmt,
+                    "path": str(geo_path),
+                }
+            )
+        if use_geoip_local and geoip_local_srs_path is not None:
+            route_rule_sets.append(
+                {
+                    "tag": "geoip-local",
+                    "type": "local",
+                    "format": "binary",
+                    "path": str(Path(geoip_local_srs_path).resolve()),
+                }
+            )
         if is_vpn_first:
             games_fmt, games_path = ensure_geosite_games_ruleset(rs_dir)
             route_rule_sets.append(
@@ -3850,6 +3899,7 @@ def generate_singbox_config(
                 smartdns_available=effective_smartdns_available,
                 has_usable_vpn=has_usable_vpn,
                 routing_mode=routing_mode,
+                country_cc=eff_country_cc,
             )
             write_singbox_rulesets_atomic(rs_dir, payload_local)
         else:
@@ -3884,18 +3934,22 @@ def generate_singbox_config(
             }
         )
 
+        direct_route_rs = ["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"]
+        geoip_local_outbound = "vpn-select" if eff_local_action == "vpn" else "direct"
         if is_vpn_first:
             rs_apps_vpn_rule: dict[str, Any] = {"rule_set": ["rs-apps-vpn"], "outbound": "vpn-select"}
             if enable_tun:
                 rs_apps_vpn_rule["inbound"] = ["tun-in"]
             route_rules.append(rs_apps_vpn_rule)
             _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
-            route_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "outbound": "direct"})
+            route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             route_rules.append({"protocol": "quic", "action": "reject"})
             route_rules.append({"network": "udp", "port": 443, "action": "reject"})
             route_rules.append({"rule_set": ["rs-ai"], "outbound": "vpn-ai"})
             route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
-            if not vpn_first_degraded:
+            if use_geoip_local:
+                route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
+            if not vpn_first_degraded and eff_default_policy != "direct":
                 route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
             if has_usable_vpn:
                 tg_dc_fallback: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
@@ -3903,7 +3957,9 @@ def generate_singbox_config(
                     tg_dc_fallback["inbound"] = ["tun-in"]
                 route_rules.append(tg_dc_fallback)
         else:
-            route_rules.append({"rule_set": ["geosite-ru", "rs-direct"], "outbound": "direct"})
+            route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
+            if use_geoip_local:
+                route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
 
         if enable_byedpi:
             route_rules.append({"rule_set": ["rs-byedpi"], "outbound": "byedpi-out"})

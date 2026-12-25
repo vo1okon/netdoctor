@@ -822,6 +822,12 @@ class NetdoctorEngine:
         self._lock = threading.RLock()
         self._deps_lock = threading.Lock()
         self.app_graph = AppGraphIndexer()
+        from netdoctor.core.geo_region import GeoRegionManager
+
+        self.geo_region = GeoRegionManager(
+            rules_dir=(self.configs_dir / "rules").resolve(),
+            on_srs_updated=lambda _cc, _p: self.trigger_apply_configs(),
+        )
         self.orchestrator = MasterRoutingOrchestrator()
         self.orchestrator.monitor.app_graph = self.app_graph
 
@@ -1784,6 +1790,33 @@ class NetdoctorEngine:
                 if include_live
                 else []
             )
+            if active_connections and self._dpi_routes_cache:
+                try:
+                    from netdoctor.core.policy_engine import PolicyEngine
+
+                    pe = PolicyEngine(storage)
+                    slot_to_sid = {int(v): str(k) for k, v in (self._dpi_palette_index or {}).items()}
+                    country_cc = self.geo_region.get_effective_country(resolved_key, storage=storage)
+                    for conn in active_connections:
+                        cur_layer = str(conn.get("layer") or "").strip().lower()
+                        dom = str(conn.get("domain") or conn.get("matched_domain") or "").strip()
+                        if cur_layer == "direct" and dom and dom != "—":
+                            eff = pe.resolve_effective_route(
+                                dom,
+                                process_name=conn.get("process"),
+                                active_dpi_routes=self._dpi_routes_cache,
+                                country_cc=country_cc,
+                                network_key=resolved_key,
+                                singbox_outbound="direct",
+                                strategy_palette=slot_to_sid,
+                            )
+                            if eff.layer == "dpi":
+                                conn["layer"] = "dpi"
+                                conn["effective_layer"] = "dpi"
+                                if eff.strategy_id and not conn.get("strategy_id"):
+                                    conn["strategy_id"] = eff.strategy_id
+                except Exception:  # noqa: BLE001
+                    pass
         finally:
             storage.close()
         all_connections = merge_domain_and_live_rows(decision_rows, active_connections)
@@ -2339,6 +2372,7 @@ class NetdoctorEngine:
             )
         except Exception:  # noqa: BLE001
             pass
+        self.flush_windows_dns_cache()
         need_winws = (
             self._last_pass_domains_sig != prev_pass
             or self._last_game_udp_dpi != prev_game_udp
@@ -2675,6 +2709,29 @@ class NetdoctorEngine:
         st = Storage(self.db_path)
         try:
             updated = self.app_graph.set_route_mode(st, exe_path, clean_mode, include_group=include_group)
+            try:
+                from netdoctor.core.policy_engine import PolicyEngine
+
+                pe = PolicyEngine(st)
+                mode_to_action = {
+                    "vpn": "vpn",
+                    "tcp_vpn_udp_direct": "tcp_vpn",
+                    "direct_dpi": "dpi",
+                    "direct": "direct",
+                }
+                for u_exe in (updated or [exe_path]):
+                    if clean_mode == "auto":
+                        pe.delete_policy("app", u_exe, source="user")
+                    else:
+                        pe.upsert_policy(
+                            "app",
+                            u_exe,
+                            mode_to_action.get(clean_mode, "auto"),
+                            source="user",
+                            meta={"exe_path": str(u_exe)},
+                        )
+            except Exception:  # noqa: BLE001
+                pass
         finally:
             st.close()
         applied = self.trigger_apply_configs()
@@ -2683,6 +2740,7 @@ class NetdoctorEngine:
             self.clash_api.close_connections_for_targets_sync(processes=updated)
         except Exception:  # noqa: BLE001
             pass
+        self.flush_windows_dns_cache()
         if _is_admin() and bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
             self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
         return {"ok": True, "route_mode": clean_mode, "updated_exes": updated, "applied": applied}
@@ -2740,6 +2798,7 @@ class NetdoctorEngine:
             smartdns_eligible = list(get_geo_sensitive_domains() or AI_GEOBLOCK_DOMAINS)
             routing_mode = "vpn_first" if has_real_vpn else "no_vpn"
             effective_smartdns_avail = False if has_real_vpn else smartdns_state["available"]
+            eff_country_cc = self.geo_region.get_effective_country(net_key, storage=st)
             payload = build_singbox_rulesets_payload(
                 sb_decs,
                 bypass_domains=bypass_domains,
@@ -2753,6 +2812,7 @@ class NetdoctorEngine:
                 smartdns_available=effective_smartdns_avail,
                 has_usable_vpn=has_real_vpn,
                 routing_mode=routing_mode,
+                country_cc=eff_country_cc,
             )
         finally:
             if own_st:
@@ -3532,20 +3592,11 @@ class NetdoctorEngine:
         return {"auto_heal_enabled": bool(enabled)}
 
     def flush_windows_dns_cache(self) -> dict[str, Any]:
-        """Clear OS DNS resolver cache (`ipconfig /flushdns`) so DNS changes take effect immediately."""
-        try:
-            res = subprocess.run(
-                ["ipconfig", "/flushdns"],
-                capture_output=True,
-                timeout=8,
-                check=False,
-                **hidden_subprocess_kwargs(),
-            )
-            raw_out = res.stdout or res.stderr or ""
-            out = _decode_process_output(raw_out) if isinstance(raw_out, bytes) else str(raw_out).strip()
-            return {"ok": res.returncode == 0, "output": out or "DNS cache flushed"}
-        except OSError as exc:
-            return {"ok": False, "output": str(exc)}
+        """Best-effort OS DNS resolver cache flush via dnsapi.DnsFlushResolverCache."""
+        from netdoctor.core.policy_engine import flush_windows_dns_cache as _flush_dns
+
+        ok = bool(_flush_dns())
+        return {"ok": ok, "output": "DNS cache flushed" if ok else "DNS cache flush unavailable"}
 
     def cleanup_stale_db_rules(self) -> dict[str, Any]:
         """Remove stale unpinned direct/rDNS decisions for the active network and rebuild configs."""
@@ -3785,6 +3836,31 @@ class NetdoctorEngine:
                     bool(pinned),
                     fallback_strategies=decision.fallback_strategies,
                 )
+            try:
+                from netdoctor.core.policy_engine import PolicyEngine
+
+                pe = PolicyEngine(storage)
+                if pinned:
+                    layer_to_action = {
+                        "direct": "direct",
+                        "dpi": "dpi",
+                        "vpn": "vpn",
+                        "ai": "ai",
+                        "vpn-ai": "ai",
+                        "block": "block",
+                        "dns": "direct",
+                    }
+                    pe.upsert_policy(
+                        "domain",
+                        clean_domain,
+                        layer_to_action.get(clean_layer, "auto"),
+                        source="user",
+                        meta={"strategy_id": clean_strategy_id, "protocol": proto.value},
+                    )
+                else:
+                    pe.delete_policy("domain", clean_domain, source="user")
+            except Exception:  # noqa: BLE001
+                pass
         finally:
             storage.close()
 
@@ -3796,6 +3872,7 @@ class NetdoctorEngine:
             )
         except Exception:  # noqa: BLE001
             pass
+        self.flush_windows_dns_cache()
         out = decision.model_dump(mode="json")
         out["reload"] = reload_res
         if reload_res.get("requires_admin"):
@@ -6536,6 +6613,28 @@ class NetdoctorEngine:
             primary_is_smartdns = is_smartdns_server(active_dns)
             routing_mode = "vpn_first" if has_real_vpn else "no_vpn"
             smartdns_available = False if has_real_vpn else smartdns_state["available"]
+            eff_country_cc = None
+            eff_local_country_action = "direct"
+            eff_default_policy_action = None
+            eff_geoip_srs_path = None
+            try:
+                _st_pol = Storage(self.db_path)
+                try:
+                    from netdoctor.core.policy_engine import PolicyEngine
+
+                    _pe = PolicyEngine(_st_pol)
+                    eff_country_cc = self.geo_region.get_effective_country(net_key, storage=_st_pol)
+                    eff_local_country_action = _pe.get_country_local_action()
+                    eff_default_policy_action = _pe.get_default_policy().action
+                finally:
+                    _st_pol.close()
+                if eff_country_cc and eff_local_country_action != "off":
+                    eff_geoip_srs_path = self.geo_region.get_valid_geoip_srs_path(eff_country_cc)
+                    if eff_geoip_srs_path is None:
+                        _proxy = f"http://127.0.0.1:{self._mixed_port}" if has_real_vpn else None
+                        self.geo_region.schedule_ensure_geoip_srs(eff_country_cc, proxy_url=_proxy)
+            except Exception:  # noqa: BLE001
+                pass
             rulesets_payload = build_singbox_rulesets_payload(
                 singbox_decisions,
                 bypass_domains=exclude_domains,
@@ -6549,6 +6648,7 @@ class NetdoctorEngine:
                 smartdns_available=smartdns_available,
                 has_usable_vpn=has_real_vpn,
                 routing_mode=routing_mode,
+                country_cc=eff_country_cc,
             )
             rules_dir = (self.configs_dir / "rules").resolve()
             _, rs_hashes, _ = write_singbox_rulesets_atomic(
@@ -6617,6 +6717,10 @@ class NetdoctorEngine:
                 resolved_vpn_ips=resolved_vpn_only_ips,
                 xray_config_path=active_xray_path,
                 geo_ru_tainted_tags=geo_ru_tainted_tags,
+                country_cc=eff_country_cc,
+                geoip_local_srs_path=eff_geoip_srs_path,
+                local_country_action=eff_local_country_action,
+                default_policy=eff_default_policy_action,
             )
             self._xray_bridge_ports = dict(xray_bridge_ports)
             sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()
@@ -6843,6 +6947,15 @@ class NetdoctorEngine:
             storage = Storage(self.db_path)
             try:
                 storage.set_setting("stack_mode", clean)
+                try:
+                    from netdoctor.core.policy_engine import PolicyEngine
+
+                    PolicyEngine(storage).set_default_policy(
+                        "direct" if clean == "dpi_only" else "vpn",
+                        auto_escalate=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             finally:
                 storage.close()
             applied = self.trigger_apply_configs()

@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple
+from typing import Any, Iterable, Mapping, NamedTuple
 
 import yaml
 
@@ -22,7 +22,7 @@ DEFAULT_SERVICES_PATH = (
     else (Path("configs") / "services.yaml")
 )
 BUILTIN_SERVICES_PATH = Path(__file__).resolve().parent / "default_services.yaml"
-BUILTIN_CATALOG_VERSION = 2
+BUILTIN_CATALOG_VERSION = 3
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
@@ -97,10 +97,11 @@ class OffloadTarget(NamedTuple):
     offload_threshold_mb: float | None = None
     default_layer_vpn_first: str | None = None
     strategy_family: str = "general"
+    regions: tuple[str, ...] = ("*",)
 
 
 class ServiceSpec(NamedTuple):
-    """Normalized declarative service entry loaded from services.yaml v2."""
+    """Normalized declarative service entry loaded from services.yaml v3."""
 
     id: str
     title: str
@@ -121,6 +122,40 @@ class ServiceSpec(NamedTuple):
     canary_idle_probe_confirm: bool = False
     process_names: tuple[str, ...] = ()
     raw_tcp_ports: tuple[int, ...] = ()
+    regions: tuple[str, ...] = ("*",)
+
+
+def _normalize_regions(raw_regions: Any) -> tuple[str, ...]:
+    if raw_regions is None:
+        return ("*",)
+    if isinstance(raw_regions, str):
+        items: Iterable[Any] = [raw_regions]
+    elif isinstance(raw_regions, Iterable):
+        items = raw_regions
+    else:
+        return ("*",)
+    out: list[str] = []
+    for r in items:
+        s = str(r or "").strip().upper()
+        if s and s not in out:
+            out.append(s)
+    return tuple(out) if out else ("*",)
+
+
+def is_service_active_for_country(
+    spec: ServiceSpec | OffloadTarget | Mapping[str, Any],
+    country_cc: str | None,
+) -> bool:
+    """Return True if a service/cluster applies in `country_cc` (conservative RU fallback when unknown)."""
+    if isinstance(spec, Mapping):
+        regions = _normalize_regions(spec.get("regions"))
+    else:
+        regions = _normalize_regions(getattr(spec, "regions", ("*",)))
+    if "*" in regions:
+        return True
+    if not country_cc or not str(country_cc).strip():
+        return "RU" in regions
+    return str(country_cc).strip().upper() in regions
 
 
 def _extract_etld1(host: str) -> str:
@@ -366,6 +401,7 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
             offload_threshold_mb = _parse_optional_positive_float(merged.get("offload_threshold_mb"))
             default_layer_vpn_first = _parse_default_layer(merged.get("default_layer_vpn_first"))
             strategy_family = str(merged.get("strategy_family") or "general").strip().lower() or "general"
+            regions = _normalize_regions(merged.get("regions"))
 
             process_names = tuple(
                 dict.fromkeys(str(p_val).strip() for p_val in (merged.get("process_names") or ()) if str(p_val).strip())
@@ -394,6 +430,7 @@ def load_service_catalog(path: str | Path | None = None) -> dict[str, Any]:
                     "offload_threshold_mb": offload_threshold_mb,
                     "default_layer_vpn_first": default_layer_vpn_first,
                     "strategy_family": strategy_family,
+                    "regions": regions,
                     "process_names": process_names,
                     "raw_tcp_ports": tuple(raw_tcp_ports_list),
                     "domains": domains,
@@ -446,7 +483,12 @@ def get_shared_cdn_roots(path: str | Path | None = None) -> frozenset[str]:
     return frozenset(load_service_catalog(path).get("shared_cdn_roots") or DEFAULT_SHARED_CDN_ROOTS)
 
 
-def resolve_offload_target(domain: str, path: str | Path | None = None) -> OffloadTarget:
+def resolve_offload_target(
+    domain: str,
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> OffloadTarget:
     """Resolve `domain` to a declarative OffloadTarget(policy, key, domains)."""
     low = _clean_dom(domain)
     if not low or "." not in low:
@@ -459,8 +501,9 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
 
     cat = load_service_catalog(path)
     ru_direct = cat.get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS
-    if any(low == d or low.endswith("." + d) for d in ru_direct):
-        return OffloadTarget("never", low, ())
+    if country_cc in (None, "") or str(country_cc).strip().lower() == "ru":
+        if any(low == d or low.endswith("." + d) for d in ru_direct):
+            return OffloadTarget("never", low, ())
 
     shared_roots = frozenset(cat.get("shared_cdn_roots") or DEFAULT_SHARED_CDN_ROOTS)
     multi_tenant = frozenset(cat.get("multi_tenant_cdn_suffixes") or ())
@@ -473,6 +516,8 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
     for cl in clusters:
         if cl.get("offload_policy") != "never":
             continue
+        if not is_service_active_for_country(cl, country_cc):
+            continue
         never_domains.update(d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots)
         members = [d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots]
         if any(low == d or low.endswith("." + d) for d in members):
@@ -483,11 +528,14 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
                 offload_threshold_mb=cl.get("offload_threshold_mb"),
                 default_layer_vpn_first=cl.get("default_layer_vpn_first"),
                 strategy_family=str(cl.get("strategy_family") or "general"),
+                regions=tuple(cl.get("regions") or ("*",)),
             )
 
     # 2. Declared `atomic_cluster` / `eligible` services move all non-`never` member domains together.
     for cl in clusters:
         if cl.get("offload_policy") not in ("atomic_cluster", "eligible"):
+            continue
+        if not is_service_active_for_country(cl, country_cc):
             continue
         members = [d for d in (*cl.get("domains", ()), *cl.get("companion_domains", ())) if d and d not in shared_roots]
         if any(low == d or low.endswith("." + d) for d in members):
@@ -510,6 +558,7 @@ def resolve_offload_target(domain: str, path: str | Path | None = None) -> Offlo
                 offload_threshold_mb=cl.get("offload_threshold_mb"),
                 default_layer_vpn_first=cl.get("default_layer_vpn_first"),
                 strategy_family=str(cl.get("strategy_family") or "general"),
+                regions=tuple(cl.get("regions") or ("*",)),
             )
 
     # 3. Bare or subdomain hits on shared multi-tenant CDN roots are forbidden.
@@ -561,17 +610,48 @@ def get_service_specs(path: str | Path | None = None) -> tuple[ServiceSpec, ...]
                 canary_idle_probe_confirm=bool(cl.get("canary_idle_probe_confirm", False)),
                 process_names=tuple(cl.get("process_names") or ()),
                 raw_tcp_ports=tuple(cl.get("raw_tcp_ports") or ()),
+                regions=tuple(cl.get("regions") or ("*",)),
             )
         )
     return tuple(specs)
 
 
-def get_direct_cdn_domains(path: str | Path | None = None) -> tuple[str, ...]:
+def get_direct_cdn_domains(
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> tuple[str, ...]:
     """Return all primary and companion domains for clusters with `default_layer_vpn_first == 'direct'`."""
     out: list[str] = []
     seen: set[str] = set()
     for cl in load_service_catalog(path).get("clusters") or ():
         if cl.get("default_layer_vpn_first") != "direct":
+            continue
+        if not is_service_active_for_country(cl, country_cc):
+            continue
+        for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
+            clean = _clean_dom(dom)
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+    return tuple(out)
+
+
+def get_geo_vpn_domains(
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> tuple[str, ...]:
+    """Return primary and companion domains for non-AI `geo_vpn` clusters active in `country_cc`."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for cl in load_service_catalog(path).get("clusters") or ():
+        cid = str(cl.get("id") or "").lower()
+        if cid.startswith("ai_"):
+            continue
+        if cl.get("archetype") != "geo_vpn" and cl.get("default_layer_vpn_first") != "vpn":
+            continue
+        if not is_service_active_for_country(cl, country_cc):
             continue
         for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
             clean = _clean_dom(dom)
@@ -586,13 +666,19 @@ def get_ru_direct_domains(path: str | Path | None = None) -> tuple[str, ...]:
     return tuple(load_service_catalog(path).get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS)
 
 
-def get_ai_cluster_domains(path: str | Path | None = None) -> tuple[str, ...]:
-    """Return domains and companion domains for all `ai_*` clusters from configs/services.yaml."""
+def get_ai_cluster_domains(
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> tuple[str, ...]:
+    """Return domains and companion domains for all `ai_*` clusters active in `country_cc`."""
     out: list[str] = []
     seen: set[str] = set()
     for cl in load_service_catalog(path).get("clusters") or ():
         cid = str(cl.get("id") or "").lower()
         if not cid.startswith("ai_"):
+            continue
+        if not is_service_active_for_country(cl, country_cc):
             continue
         for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
             clean = _clean_dom(dom)
@@ -641,12 +727,18 @@ def get_cdn_domain_expansions(path: str | Path | None = None) -> dict[str, tuple
     return mapping
 
 
-def get_geo_sensitive_domains(path: str | Path | None = None) -> tuple[str, ...]:
-    """Return all primary and companion domains belonging to geo_sensitive clusters."""
+def get_geo_sensitive_domains(
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> tuple[str, ...]:
+    """Return all primary and companion domains belonging to active geo_sensitive clusters."""
     out: list[str] = []
     seen: set[str] = set()
     for cl in load_service_catalog(path).get("clusters") or ():
         if not cl["geo_sensitive"]:
+            continue
+        if not is_service_active_for_country(cl, country_cc):
             continue
         for dom in (*cl["domains"], *cl["companion_domains"]):
             if dom and dom not in seen:
@@ -683,12 +775,18 @@ def get_geo_seed_domains(path: str | Path | None = None) -> tuple[str, ...]:
     return tuple(out)
 
 
-def get_quic_reject_domains(path: str | Path | None = None) -> tuple[str, ...]:
-    """Return domains belonging to quic_reject clusters (primary + companion)."""
+def get_quic_reject_domains(
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> tuple[str, ...]:
+    """Return domains belonging to active quic_reject clusters (primary + companion)."""
     out: list[str] = []
     seen: set[str] = set()
     for cl in load_service_catalog(path).get("clusters") or ():
         if not cl["quic_reject"]:
+            continue
+        if not is_service_active_for_country(cl, country_cc):
             continue
         for dom in (*cl["domains"], *cl["companion_domains"]):
             if dom and dom not in seen:
@@ -803,10 +901,16 @@ def is_stream_domain(domain: str, path: str | Path | None = None) -> bool:
     return any(low == sd or low.endswith("." + sd) for sd in sp["domains"])
 
 
-def get_cluster_raw_tcp_rules(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Return declarative raw-TCP process/port rules for clusters defining both `process_names` and `raw_tcp_ports`."""
+def get_cluster_raw_tcp_rules(
+    path: str | Path | None = None,
+    *,
+    country_cc: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return declarative raw-TCP process/port rules for active clusters defining `process_names` and `raw_tcp_ports`."""
     rules: list[dict[str, Any]] = []
     for cl in load_service_catalog(path).get("clusters") or ():
+        if not is_service_active_for_country(cl, country_cc):
+            continue
         procs = tuple(cl.get("process_names") or ())
         ports = tuple(cl.get("raw_tcp_ports") or ())
         if not procs or not ports:

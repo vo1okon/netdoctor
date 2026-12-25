@@ -349,13 +349,14 @@ def parse_windows_hosts_file(
         return {"domains": [], "proxy_ips": [], "domain_to_ips": {}, "path": str(path)}
 
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
     except OSError:
         return {"domains": [], "proxy_ips": [], "domain_to_ips": {}, "path": str(path)}
 
     def _matches_core(host: str) -> bool:
         return any(host == t or host.endswith("." + t) for t in core_targets)
 
+    _sinkhole_literals = frozenset({"0.0.0.0", "127.0.0.1", "::", "::1"})
     for line in raw.splitlines():
         body = line.split("#", 1)[0].strip()
         if not body:
@@ -364,11 +365,18 @@ def parse_windows_hosts_file(
         if len(parts) < 2:
             continue
         ip_tok = parts[0].strip()
+        if ip_tok in _sinkhole_literals:
+            continue
         try:
             ip_obj = ipaddress.ip_address(ip_tok)
         except ValueError:
             continue
-        if ip_obj.is_unspecified or ip_obj.is_loopback:
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if (
+            ip_obj.is_unspecified
+            or ip_obj.is_loopback
+            or (mapped is not None and (mapped.is_unspecified or mapped.is_loopback))
+        ):
             continue
 
         ext_ip = _is_external_ip(ip_tok) and not _is_telegram_ip(ip_tok)
@@ -5070,24 +5078,21 @@ class VpnToDpiOffloadManager:
         for default_sid in ("tls_syndata_multisplit_seqovl", "tls_fake_split_md5", "tls_multisplit_sni"):
             _add(default_sid)
 
+        from netdoctor.core.strategy_ranker import StrategyRanker
+
+        prior_order = list(out)
+        try:
+            ranked = StrategyRanker(storage).rank_candidates(
+                net_key,
+                strategy_family,
+                out,
+                prior_order,
+            )
+        except Exception:  # noqa: BLE001
+            ranked = prior_order
+
         limit = max(1, int(max_candidates))
-        if len(out) <= limit:
-            return out
-        result = out[:limit]
-        missing_proven = [sid for sid in present_proven if sid in out and sid not in result]
-        if missing_proven:
-            # Replace trailing non-proven items so all present proven video strategies fit in `limit`.
-            protected = set(present_proven)
-            replace_idx = len(result) - 1
-            for sid in missing_proven:
-                while replace_idx >= 0 and result[replace_idx] in protected:
-                    replace_idx -= 1
-                if replace_idx < 0:
-                    break
-                result[replace_idx] = sid
-                protected.add(sid)
-                replace_idx -= 1
-        return result
+        return ranked[:limit]
 
     @staticmethod
     def _stage_fallback_tsv(
@@ -5266,9 +5271,39 @@ class VpnToDpiOffloadManager:
 
             if isinstance(probe_res, dict) and probe_res.get("ok"):
                 chosen_strategy = cand
+                try:
+                    from netdoctor.core.strategy_ranker import StrategyRanker
+
+                    raw_ttfb = probe_res.get("ttfb_ms")
+                    if raw_ttfb is None:
+                        raw_ttfb = probe_res.get("phase1_ms")
+                    StrategyRanker(storage).record_outcome(
+                        net_key,
+                        str(getattr(target, "strategy_family", None) or "general"),
+                        cand,
+                        True,
+                        ttfb_ms=(float(raw_ttfb) if raw_ttfb is not None else None),
+                        now=t,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 break
             stage_str = str((probe_res or {}).get("stage") or "").strip().lower() if isinstance(probe_res, dict) else "invalid"
             err_str = str((probe_res or {}).get("error") or "").strip() if isinstance(probe_res, dict) else repr(probe_res)
+            try:
+                from netdoctor.core.strategy_ranker import StrategyRanker
+
+                StrategyRanker(storage).record_outcome(
+                    net_key,
+                    str(getattr(target, "strategy_family", None) or "general"),
+                    cand,
+                    False,
+                    stage=stage_str,
+                    error=err_str,
+                    now=t,
+                )
+            except Exception:  # noqa: BLE001
+                pass
             disc_sh_log = (probe_res or {}).get("discovered_stream_host") if isinstance(probe_res, dict) else None
             p1_ms = (probe_res or {}).get("phase1_ms") if isinstance(probe_res, dict) else None
             p2_ms = (probe_res or {}).get("phase2_ms") if isinstance(probe_res, dict) else None
@@ -5381,6 +5416,12 @@ class VpnToDpiOffloadManager:
                 closed_vpn = int(clash_api.close_vpn_connections_for_domains_sync(target.domains) or 0)
             except Exception:  # noqa: BLE001
                 closed_vpn = 0
+        try:
+            from netdoctor.core.policy_engine import flush_windows_dns_cache
+
+            flush_windows_dns_cache()
+        except Exception:  # noqa: BLE001
+            pass
 
         # 7. Start passive canary window.
         with self._lock:
@@ -5469,13 +5510,35 @@ class VpnToDpiOffloadManager:
                 closed_direct = int(clash_api.close_direct_connections_for_domains_sync(target.domains) or 0)
             except Exception:  # noqa: BLE001
                 closed_direct = 0
+        try:
+            from netdoctor.core.policy_engine import flush_windows_dns_cache
+
+            flush_windows_dns_cache()
+        except Exception:  # noqa: BLE001
+            pass
 
         cooldown_until = t + self.rollback_cooldown_sec
         with self._lock:
-            self._active_canaries.pop(target.key, None)
+            canary_state = self._active_canaries.pop(target.key, None)
             self._confirmed_keys.discard(target.key)
             self._traffic_events.pop(target.key, None)
             self._cooldown_until[target.key] = cooldown_until
+        rb_sid = str((canary_state or {}).get("strategy_id") or "").strip()
+        if rb_sid:
+            try:
+                from netdoctor.core.strategy_ranker import StrategyRanker
+
+                StrategyRanker(storage).record_outcome(
+                    net_key,
+                    str(getattr(target, "strategy_family", None) or "general"),
+                    rb_sid,
+                    False,
+                    stage="canary_rollback",
+                    error=reason,
+                    now=t,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         logger.warning(
             "VPN->DPI canary rollback: key=%s reason=%s cooldown_sec=%.0f closed_direct=%d",
@@ -5548,10 +5611,19 @@ class VpnToDpiOffloadManager:
                     else:
                         to_rollback.append((target, f"insufficient_bytes:{total_direct}"))
                 elif total_direct >= self.canary_confirm_bytes:
-                    self._active_canaries.pop(key, None)
+                    popped_state = self._active_canaries.pop(key, None)
                     self._confirmed_keys.add(key)
                     logger.info("VPN->DPI canary confirmed: key=%s bytes=%d", key, total_direct)
-                    results.append({"ok": True, "stage": "confirmed", "key": key, "bytes": total_direct})
+                    results.append(
+                        {
+                            "ok": True,
+                            "stage": "confirmed",
+                            "key": key,
+                            "bytes": total_direct,
+                            "strategy_id": (popped_state or {}).get("strategy_id"),
+                            "strategy_family": str(getattr(target, "strategy_family", None) or "general"),
+                        }
+                    )
 
         return results, to_rollback, to_idle_probe
 
@@ -5602,6 +5674,20 @@ class VpnToDpiOffloadManager:
             else:
                 to_rollback.append((target, f"insufficient_bytes_idle_probe_failed:{total_direct}"))
 
+        for res in results:
+            if res.get("stage") == "confirmed" and res.get("strategy_id"):
+                try:
+                    from netdoctor.core.strategy_ranker import StrategyRanker
+
+                    StrategyRanker(storage).record_outcome(
+                        net_key,
+                        str(res.get("strategy_family") or "general"),
+                        str(res["strategy_id"]),
+                        True,
+                        now=t,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         for target, reason in to_rollback:
             rb = self.rollback_atomic_offload(target, backend, storage, net_key, reason=reason, now=t)
             results.append(rb)
@@ -6914,6 +7000,24 @@ class RealtimeConnectionMonitor:
                 pass
             is_dpi_only = storage.get_setting("stack_mode", "hybrid").strip().lower() == "dpi_only"
             has_real_vpn = (not is_dpi_only) and storage.has_usable_vpn()
+            default_policy_action = "direct" if is_dpi_only else "vpn"
+            default_auto_escalate = True
+            try:
+                from netdoctor.core.policy_engine import PolicyEngine
+
+                _dp = PolicyEngine(storage).get_default_policy()
+                default_policy_action = _dp.action
+                default_auto_escalate = _dp.auto_escalate
+            except Exception:  # noqa: BLE001
+                pass
+            if default_policy_action == "direct" and not default_auto_escalate:
+                return {
+                    "ok": True,
+                    "fixed": [],
+                    "candidates": 0,
+                    "auto_escalate_disabled": True,
+                    "offload_events": [],
+                }
             can_dns_bypass = True
             offload_events: list[dict[str, Any]] = []
             if has_real_vpn and shared_clash_conns:
@@ -7437,15 +7541,31 @@ class RealtimeConnectionMonitor:
                                         return False
                                     return True
 
-                                is_vpn_first_heal = bool(effective_vpn_avail and not is_dpi_only)
+                                is_vpn_first_heal = bool(
+                                    effective_vpn_avail and not is_dpi_only and default_policy_action != "direct"
+                                )
                                 dpi_ip = ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else "")
                                 blocked_dpi_verdicts = (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK, *(tuple() if is_transport_stall else (VerdictClass.DNS_POISON,)))
                                 can_try_dpi = (not is_vpn_first_heal) and bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))
                                 custom_eval = live_winws2_strategy_evaluator if (can_try_dpi and winws_running_pre and _is_admin() and live_winws2_strategy_evaluator is not _ORIG_LIVE_WINWS2_EVAL) else None
                                 pipe_layers = ("vpn",) if is_vpn_first_heal else (("dns", "vpn") if (allow_dns_step and not is_transport_stall) else ((("dns", "dpi", "vpn") if allow_dns_step else ("dpi", "vpn")) if can_try_dpi else (("dns", "vpn") if allow_dns_step else ("vpn",))))
 
+                                ranked_strategy_pool = strategy_pool
+                                if can_try_dpi and strategy_pool:
+                                    try:
+                                        from netdoctor.core.strategy_ranker import StrategyRanker
+
+                                        pool_ids = [s.id for s in strategy_pool]
+                                        ranked_ids = StrategyRanker(st_local).rank_candidates(
+                                            net_key, "general", pool_ids, pool_ids
+                                        )
+                                        by_id = {s.id: s for s in strategy_pool}
+                                        ranked_strategy_pool = [by_id[sid] for sid in ranked_ids if sid in by_id]
+                                    except Exception:  # noqa: BLE001
+                                        ranked_strategy_pool = strategy_pool
+
                                 pipe_res = await run_strategy_pipeline(
-                                    network_key=net_key, domain=dom, ip=dpi_ip, verdicts=report.verdicts, candidates=strategy_pool,
+                                    network_key=net_key, domain=dom, ip=dpi_ip, verdicts=report.verdicts, candidates=ranked_strategy_pool,
                                     protocol=Protocol.TLS, budget="background", storage=st_local,
                                     bin_dir=getattr(backend, "bin_dir", "bin"), configs_dir=getattr(backend, "configs_dir", "configs"),
                                     vpn_available=effective_vpn_avail, can_dns=allow_dns_step, layers=pipe_layers, timeout=timeout, probe_host=probe_host,
@@ -7455,6 +7575,19 @@ class RealtimeConnectionMonitor:
                                     allow_live_dpi=bool(can_try_dpi and winws_running_pre and _is_admin()), skip_dpi=not can_try_dpi, fallback_to_degraded=False,
                                 )
                                 new_dec = pipe_res.get("decision")
+                                if new_dec is not None and new_dec.layer == "dpi" and new_dec.strategy_id:
+                                    try:
+                                        from netdoctor.core.strategy_ranker import StrategyRanker
+
+                                        StrategyRanker(st_local).record_outcome(
+                                            net_key,
+                                            "general",
+                                            new_dec.strategy_id,
+                                            True,
+                                            ttfb_ms=new_dec.ttfb_ms,
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        pass
                                 if vpn_dead:
                                     self._record_dead_host_backoff(dom)
                                     with self._lock:

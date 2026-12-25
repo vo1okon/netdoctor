@@ -27,7 +27,7 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 14
+CURRENT_DB_VERSION = 15
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -690,15 +690,75 @@ class Storage:
                     if "nodes_hash" not in sub_cols:
                         self.conn.execute("ALTER TABLE subscriptions ADD COLUMN nodes_hash TEXT NOT NULL DEFAULT ''")
 
+            # Migrate legacy v14 strategy_stats (wins/attempts) to EWMA/Bayes schema if needed.
+            ss_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(strategy_stats)").fetchall()
+            }
+            if ss_cols and "strategy_family" not in ss_cols:
+                with self.conn:
+                    self.conn.execute("ALTER TABLE strategy_stats RENAME TO _strategy_stats_v14")
+                    self.conn.execute(
+                        """
+                        CREATE TABLE strategy_stats (
+                            network_key TEXT NOT NULL,
+                            strategy_family TEXT NOT NULL,
+                            strategy_id TEXT NOT NULL,
+                            ewma_wins REAL NOT NULL DEFAULT 0.0,
+                            ewma_fails REAL NOT NULL DEFAULT 0.0,
+                            consecutive_fails INTEGER NOT NULL DEFAULT 0,
+                            ewma_ttfb_ms REAL,
+                            cooldown_until REAL NOT NULL DEFAULT 0.0,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (network_key, strategy_family, strategy_id)
+                        )
+                        """
+                    )
+                    self.conn.execute(
+                        """
+                        INSERT INTO strategy_stats (
+                            network_key, strategy_family, strategy_id,
+                            ewma_wins, ewma_fails, consecutive_fails,
+                            ewma_ttfb_ms, cooldown_until, updated_at
+                        )
+                        SELECT
+                            network_key, 'general', strategy_id,
+                            CAST(wins AS REAL), CAST(MAX(0, attempts - wins) AS REAL), 0,
+                            NULL, 0.0, updated_at
+                        FROM _strategy_stats_v14
+                        """
+                    )
+                    self.conn.execute("DROP TABLE _strategy_stats_v14")
+            else:
+                self.conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS strategy_stats (
+                        network_key TEXT NOT NULL,
+                        strategy_family TEXT NOT NULL,
+                        strategy_id TEXT NOT NULL,
+                        ewma_wins REAL NOT NULL DEFAULT 0.0,
+                        ewma_fails REAL NOT NULL DEFAULT 0.0,
+                        consecutive_fails INTEGER NOT NULL DEFAULT 0,
+                        ewma_ttfb_ms REAL,
+                        cooldown_until REAL NOT NULL DEFAULT 0.0,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (network_key, strategy_family, strategy_id)
+                    );
+                    """
+                )
             self.conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS strategy_stats (
-                    network_key TEXT NOT NULL,
-                    strategy_id TEXT NOT NULL,
-                    wins INTEGER NOT NULL DEFAULT 0,
-                    attempts INTEGER NOT NULL DEFAULT 0,
+                CREATE TABLE IF NOT EXISTS routing_policies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'user',
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (network_key, strategy_id)
+                    UNIQUE(scope, target, source)
                 );
                 """
             )
@@ -737,6 +797,10 @@ class Storage:
             if dt_cols_guard and "layer" not in dt_cols_guard:
                 with self.conn:
                     self.conn.execute("ALTER TABLE domain_tests ADD COLUMN layer TEXT NOT NULL DEFAULT ''")
+            if ver < 15:
+                with self.conn:
+                    self.conn.execute("PRAGMA user_version = 15")
+            self.migrate_legacy_policies_if_empty()
 
     def upsert_network(self, net: NetworkFingerprint) -> str:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -2661,29 +2725,82 @@ class Storage:
                         )
         return removed
 
-    def record_strategy_outcome(self, network_key: str, strategy_id: str, won: bool) -> None:
-        """Record a win or attempt for a DPI strategy under a given network_key."""
+    def record_strategy_outcome(
+        self,
+        network_key: str,
+        strategy_id: str,
+        won: bool,
+        *,
+        strategy_family: str = "general",
+        ttfb_ms: float | None = None,
+    ) -> None:
+        """Record a win or failure for a DPI strategy under a given network_key using EWMA."""
         nk = (network_key or "").strip()
         sid = (strategy_id or "").strip()
+        fam = (strategy_family or "general").strip().lower() or "general"
         if not nk or not sid:
             return
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        win_inc = 1 if won else 0
+        win_add = 1.0 if won else 0.0
+        fail_add = 0.0 if won else 1.0
+        decay = 0.85
         with self._lock, self.conn:
+            row = self.conn.execute(
+                """
+                SELECT ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms
+                FROM strategy_stats
+                WHERE network_key = ? AND strategy_family = ? AND strategy_id = ?
+                """,
+                (nk, fam, sid),
+            ).fetchone()
+            if row is None:
+                new_wins = win_add
+                new_fails = fail_add
+                new_streak = 0 if won else 1
+                new_ttfb = float(ttfb_ms) if (won and ttfb_ms is not None and ttfb_ms >= 0) else None
+            else:
+                new_wins = float(row["ewma_wins"] or 0.0) * decay + win_add
+                new_fails = float(row["ewma_fails"] or 0.0) * decay + fail_add
+                new_streak = 0 if won else int(row["consecutive_fails"] or 0) + 1
+                prev_ttfb = row["ewma_ttfb_ms"]
+                if won and ttfb_ms is not None and ttfb_ms >= 0:
+                    new_ttfb = (
+                        float(ttfb_ms)
+                        if prev_ttfb is None
+                        else float(prev_ttfb) * 0.7 + float(ttfb_ms) * 0.3
+                    )
+                else:
+                    new_ttfb = float(prev_ttfb) if prev_ttfb is not None else None
+            cooldown_until = (
+                (datetime.now(timezone.utc).timestamp() + 1800.0) if (not won and new_streak >= 2) else 0.0
+            )
             self.conn.execute(
                 """
-                INSERT INTO strategy_stats (network_key, strategy_id, wins, attempts, updated_at)
-                VALUES (?, ?, ?, 1, ?)
-                ON CONFLICT(network_key, strategy_id) DO UPDATE SET
-                    wins = strategy_stats.wins + excluded.wins,
-                    attempts = strategy_stats.attempts + 1,
+                INSERT INTO strategy_stats (
+                    network_key, strategy_family, strategy_id,
+                    ewma_wins, ewma_fails, consecutive_fails,
+                    ewma_ttfb_ms, cooldown_until, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(network_key, strategy_family, strategy_id) DO UPDATE SET
+                    ewma_wins = excluded.ewma_wins,
+                    ewma_fails = excluded.ewma_fails,
+                    consecutive_fails = excluded.consecutive_fails,
+                    ewma_ttfb_ms = excluded.ewma_ttfb_ms,
+                    cooldown_until = excluded.cooldown_until,
                     updated_at = excluded.updated_at
                 """,
-                (nk, sid, win_inc, now),
+                (nk, fam, sid, new_wins, new_fails, new_streak, new_ttfb, cooldown_until, now),
             )
 
-    def get_top_strategies_for_network(self, network_key: str, limit: int = 2) -> list[str]:
-        """Return top strategy_ids by win-rate in strategy_stats, padded from active DPI decisions."""
+    def get_top_strategies_for_network(
+        self,
+        network_key: str,
+        limit: int = 2,
+        *,
+        strategy_family: str | None = None,
+    ) -> list[str]:
+        """Return top strategy_ids by EWMA win-rate in strategy_stats, padded from active DPI decisions."""
         nk = (network_key or "").strip()
         lim = max(1, int(limit))
         if not nk:
@@ -2691,16 +2808,28 @@ class Storage:
         result: list[str] = []
         seen: set[str] = set()
         with self._lock:
-            rows = self.conn.execute(
-                """
-                SELECT strategy_id
-                FROM strategy_stats
-                WHERE network_key = ? AND attempts > 0
-                ORDER BY CAST(wins AS REAL) / MAX(attempts, 1) DESC, wins DESC, updated_at DESC
-                LIMIT ?
-                """,
-                (nk, lim),
-            ).fetchall()
+            if strategy_family:
+                rows = self.conn.execute(
+                    """
+                    SELECT strategy_id
+                    FROM strategy_stats
+                    WHERE network_key = ? AND strategy_family = ? AND (ewma_wins + ewma_fails) > 0
+                    ORDER BY ewma_wins / MAX(ewma_wins + ewma_fails, 1e-6) DESC, ewma_wins DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (nk, strategy_family.strip().lower(), lim),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """
+                    SELECT strategy_id
+                    FROM strategy_stats
+                    WHERE network_key = ? AND (ewma_wins + ewma_fails) > 0
+                    ORDER BY ewma_wins / MAX(ewma_wins + ewma_fails, 1e-6) DESC, ewma_wins DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (nk, lim),
+                ).fetchall()
             for r in rows:
                 sid = str(r["strategy_id"] or "").strip()
                 if sid and sid not in seen:
@@ -2727,6 +2856,251 @@ class Storage:
                         if len(result) >= lim:
                             break
         return result[:lim]
+
+    def migrate_legacy_policies_if_empty(self, network_key: str | None = None) -> int:
+        """Idempotently migrate stack_mode/routing_mode, pinned decisions, and apps.route_mode into routing_policies."""
+        browser_names = {
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "brave.exe",
+            "opera.exe",
+            "browser.exe",
+            "vivaldi.exe",
+        }
+        now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        inserted = 0
+        with self._lock, self.conn:
+            tables = {
+                str(r["name"])
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "routing_policies" not in tables:
+                return 0
+            count = int(self.conn.execute("SELECT COUNT(*) FROM routing_policies").fetchone()[0])
+            if count > 0:
+                return 0
+
+            # 1. routing_mode / stack_mode -> scope='default', target='*'
+            raw_mode = ""
+            if "settings" in tables:
+                rm_row = self.conn.execute("SELECT value FROM settings WHERE key = 'routing_mode'").fetchone()
+                sm_row = self.conn.execute("SELECT value FROM settings WHERE key = 'stack_mode'").fetchone()
+                raw_mode = str(
+                    (rm_row["value"] if rm_row else "") or (sm_row["value"] if sm_row else "hybrid")
+                ).strip().lower()
+            default_action = "direct" if raw_mode in ("dpi_only", "no_vpn", "direct") else "vpn"
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO routing_policies
+                    (scope, target, action, source, priority, enabled, meta_json, updated_at)
+                VALUES ('default', '*', ?, 'user', 100, 1, ?, ?)
+                """,
+                (default_action, json.dumps({"auto_escalate": True}, ensure_ascii=False), now),
+            )
+            inserted += max(0, cur.rowcount or 0)
+
+            # 2. pinned=1 decisions -> scope='domain', source='user'
+            if "decisions" in tables:
+                if network_key:
+                    dec_rows = self.conn.execute(
+                        """
+                        SELECT domain, protocol, layer, strategy_id
+                        FROM decisions
+                        WHERE pinned = 1 AND network_key = ?
+                        ORDER BY updated_at ASC
+                        """,
+                        (network_key,),
+                    ).fetchall()
+                else:
+                    dec_rows = self.conn.execute(
+                        """
+                        SELECT domain, protocol, layer, strategy_id
+                        FROM decisions
+                        WHERE pinned = 1
+                        ORDER BY updated_at ASC
+                        """
+                    ).fetchall()
+                layer_to_action = {
+                    "direct": "direct",
+                    "dpi": "dpi",
+                    "vpn": "vpn",
+                    "ai": "ai",
+                    "vpn-ai": "ai",
+                    "block": "block",
+                    "dns": "direct",
+                }
+                for r in dec_rows:
+                    dom = str(r["domain"] or "").strip().lower()
+                    if not dom:
+                        continue
+                    act = layer_to_action.get(str(r["layer"] or "").strip().lower(), "auto")
+                    meta = {
+                        "strategy_id": r["strategy_id"],
+                        "protocol": str(r["protocol"] or "tls"),
+                    }
+                    cur = self.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO routing_policies
+                            (scope, target, action, source, priority, enabled, meta_json, updated_at)
+                        VALUES ('domain', ?, ?, 'user', 100, 1, ?, ?)
+                        """,
+                        (dom, act, json.dumps(meta, ensure_ascii=False), now),
+                    )
+                    inserted += max(0, cur.rowcount or 0)
+
+            # 3. apps.route_mode != 'auto' -> scope='app', source='user'
+            if "apps" in tables:
+                app_rows = self.conn.execute(
+                    "SELECT exe_path, route_mode FROM apps WHERE route_mode != 'auto'"
+                ).fetchall()
+                mode_to_action = {
+                    "vpn": "vpn",
+                    "tcp_vpn_udp_direct": "tcp_vpn",
+                    "direct_dpi": "dpi",
+                    "direct": "direct",
+                }
+                for r in app_rows:
+                    exe_path = str(r["exe_path"] or "").strip()
+                    if not exe_path:
+                        continue
+                    exe_name = Path(exe_path.replace("\\", "/")).name.strip().lower()
+                    if not exe_name:
+                        continue
+                    act = mode_to_action.get(str(r["route_mode"] or "").strip().lower(), "auto")
+                    meta: dict[str, Any] = {"exe_path": exe_path}
+                    if exe_name in browser_names:
+                        meta["yield_to_domain"] = True
+                    cur = self.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO routing_policies
+                            (scope, target, action, source, priority, enabled, meta_json, updated_at)
+                        VALUES ('app', ?, ?, 'user', 100, 1, ?, ?)
+                        """,
+                        (exe_name, act, json.dumps(meta, ensure_ascii=False), now),
+                    )
+                    inserted += max(0, cur.rowcount or 0)
+        return inserted
+
+    def list_routing_policies(
+        self,
+        *,
+        scope: str | None = None,
+        source: str | None = None,
+        enabled_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(str(scope).strip().lower())
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(str(source).strip().lower())
+        if enabled_only:
+            clauses.append("enabled = 1")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT id, scope, target, action, source, priority, enabled, meta_json, updated_at
+                FROM routing_policies
+                {where_sql}
+                ORDER BY priority ASC, id ASC
+                """,
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                meta = json.loads(str(r["meta_json"] or "{}"))
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (ValueError, TypeError):
+                meta = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "scope": str(r["scope"]),
+                    "target": str(r["target"]),
+                    "action": str(r["action"]),
+                    "source": str(r["source"]),
+                    "priority": int(r["priority"]),
+                    "enabled": bool(r["enabled"]),
+                    "meta": meta,
+                    "updated_at": str(r["updated_at"]),
+                }
+            )
+        return out
+
+    def upsert_routing_policy(
+        self,
+        scope: str,
+        target: str,
+        action: str,
+        *,
+        source: str = "user",
+        priority: int = 100,
+        enabled: bool = True,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_scope = str(scope or "").strip().lower()
+        clean_target = str(target or "").strip().lower()
+        clean_action = str(action or "").strip().lower()
+        clean_source = str(source or "user").strip().lower()
+        now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        meta_json = json.dumps(meta if isinstance(meta, dict) else {}, ensure_ascii=False)
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO routing_policies
+                    (scope, target, action, source, priority, enabled, meta_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope, target, source) DO UPDATE SET
+                    action = excluded.action,
+                    priority = excluded.priority,
+                    enabled = excluded.enabled,
+                    meta_json = excluded.meta_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_scope,
+                    clean_target,
+                    clean_action,
+                    clean_source,
+                    int(priority),
+                    1 if enabled else 0,
+                    meta_json,
+                    now,
+                ),
+            )
+            row = self.conn.execute(
+                """
+                SELECT id, scope, target, action, source, priority, enabled, meta_json, updated_at
+                FROM routing_policies
+                WHERE scope = ? AND target = ? AND source = ?
+                """,
+                (clean_scope, clean_target, clean_source),
+            ).fetchone()
+        return {
+            "id": int(row["id"]),
+            "scope": str(row["scope"]),
+            "target": str(row["target"]),
+            "action": str(row["action"]),
+            "source": str(row["source"]),
+            "priority": int(row["priority"]),
+            "enabled": bool(row["enabled"]),
+            "meta": meta if isinstance(meta, dict) else {},
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def delete_routing_policy(self, scope: str, target: str, *, source: str = "user") -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM routing_policies WHERE scope = ? AND target = ? AND source = ?",
+                (str(scope).strip().lower(), str(target).strip().lower(), str(source).strip().lower()),
+            )
+            return (cur.rowcount or 0) > 0
 
     def get_strategy_args_map(self) -> dict[str, str]:
         """Return `{strategy_id: args_json}` map under Storage lock."""
