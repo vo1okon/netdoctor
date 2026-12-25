@@ -1,0 +1,1391 @@
+"""Tests for Netdoctor UI v2 local FastAPI/WS API server."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netdoctor.api.server import ApiServerThread, create_app
+from netdoctor.core.engine import NetdoctorEngine
+from netdoctor.storage import Storage
+
+TOKEN = "test-secret-token-123"
+
+
+def _make_engine(tmp_path: Path) -> NetdoctorEngine:
+    db_path = tmp_path / "netdoctor.db"
+    cfg_dir = tmp_path / "configs"
+    lists_dir = tmp_path / "lists"
+    logs_dir = tmp_path / "logs"
+    bin_dir = tmp_path / "bin"
+    for d in (cfg_dir, lists_dir, logs_dir, bin_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return NetdoctorEngine(
+        db_path=str(db_path),
+        configs_dir=str(cfg_dir),
+        lists_dir=str(lists_dir),
+        logs_dir=str(logs_dir),
+        bin_dir=str(bin_dir),
+    )
+
+
+def _make_client(tmp_path: Path) -> tuple[TestClient, NetdoctorEngine]:
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><head><title>Netdoctor</title></head><body>ok</body></html>",
+        encoding="utf-8",
+    )
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    engine = _make_engine(tmp_path)
+    app = create_app(engine, api_token=TOKEN, dist_dir=dist_dir)
+    return TestClient(app), engine
+
+
+def test_auth_required_and_static_token_injection(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+
+    # Static index gets injected meta token without auth header
+    resp_index = client.get("/")
+    assert resp_index.status_code == 200
+    assert f'<meta name="nd-token" content="{TOKEN}" />' in resp_index.text
+
+    # Assets served without auth header
+    resp_asset = client.get("/assets/app.js")
+    assert resp_asset.status_code == 200
+
+    # REST API rejects missing or wrong token
+    assert client.get("/api/v1/status").status_code == 401
+    assert client.get("/api/v1/status", headers={"X-Netdoctor-Token": "wrong"}).status_code == 401
+
+    # REST API allows valid token
+    ok = client.get("/api/v1/status", headers={"X-Netdoctor-Token": TOKEN})
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["stack_mode"] in ("hybrid", "dpi_only")
+    assert "processes" in body
+    assert "counts" in body
+
+
+def test_apps_settings_policies_and_dpi_stats(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # Seed one app row and one strategy_stats row directly in real Storage
+    st = Storage(engine.db_path)
+    try:
+        st.upsert_app(
+            exe_path=r"C:\Apps\DemoApp\demo.exe",
+            install_root=r"C:\Apps\DemoApp",
+            publisher="Demo Corp",
+            route_mode="auto",
+        )
+        st.conn.execute(
+            """
+            INSERT INTO strategy_stats (
+                network_key, strategy_family, strategy_id,
+                ewma_wins, ewma_fails, consecutive_fails,
+                ewma_ttfb_ms, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("AS12389:home:default", "tls", "fake_sni_v1", 4.0, 1.0, 0, 42.5, 0.0, "2026-01-01T00:00:00+00:00"),
+        )
+        st.conn.commit()
+    finally:
+        st.close()
+
+    # GET /api/v1/apps
+    apps_resp = client.get("/api/v1/apps", headers=headers)
+    assert apps_resp.status_code == 200
+    apps = apps_resp.json()
+    assert len(apps) >= 1
+    demo = next(a for a in apps if a["app_key"] == "demo.exe")
+    assert demo["route_mode"] == "auto"
+
+    # PUT /api/v1/apps/{key}/route (mock side-effectful apply/reload)
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "sync_rulesets_live", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}):
+        upd = client.put("/api/v1/apps/demo.exe/route", json={"mode": "vpn"}, headers=headers)
+        assert upd.status_code == 200
+        assert upd.json()["ok"] is True
+
+    apps_after = client.get("/api/v1/apps", headers=headers).json()
+    demo_after = next(a for a in apps_after if a["app_key"] == "demo.exe")
+    assert demo_after["route_mode"] == "vpn"
+
+    # GET / PATCH /api/v1/settings
+    s_get = client.get("/api/v1/settings", headers=headers)
+    assert s_get.status_code == 200
+    assert s_get.json()["expert_mode"] is False
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}):
+        s_patch = client.patch(
+            "/api/v1/settings",
+            json={"expert_mode": True, "local_country": "ru"},
+            headers=headers,
+        )
+        assert s_patch.status_code == 200
+        assert s_patch.json()["expert_mode"] is True
+        assert s_patch.json()["local_country"] == "ru"
+
+    # Policies CRUD
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}):
+        p_put = client.put(
+            "/api/v1/policies",
+            json={"scope": "domain", "target": "example.org", "action": "vpn"},
+            headers=headers,
+        )
+        assert p_put.status_code == 200
+        assert p_put.json()["target"] == "example.org"
+
+        p_list = client.get("/api/v1/policies", params={"scope": "domain"}, headers=headers)
+        assert p_list.status_code == 200
+        assert any(p["target"] == "example.org" for p in p_list.json())
+
+        p_del = client.request(
+            "DELETE",
+            "/api/v1/policies",
+            json={"scope": "domain", "target": "example.org"},
+            headers=headers,
+        )
+        assert p_del.status_code == 200
+        assert p_del.json()["data"]["deleted"] is True
+
+    # GET /api/v1/dpi/stats
+    stats = client.get("/api/v1/dpi/stats", headers=headers)
+    assert stats.status_code == 200
+    body = stats.json()
+    assert "network_key" in body
+    assert "processes" in body
+    rows = body["items"]
+    assert len(rows) == 1
+    assert rows[0]["strategy_id"] == "fake_sni_v1"
+    assert rows[0]["win_rate"] == pytest.approx(80.0, rel=1e-2)
+    assert rows[0]["in_cooldown"] is False
+    assert rows[0]["cooldown_remaining_sec"] == 0
+
+
+def test_websocket_auth_and_status_event(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+
+    # Without token -> rejected
+    with pytest.raises(Exception):
+        with client.websocket_connect("/ws/events"):
+            pass
+
+    # With token -> receives initial status payload
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "status"
+        assert "running" in msg["data"]
+        assert "stack_mode" in msg["data"]
+
+
+def test_api_server_thread_binds_localhost_ephemeral_port(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    server = ApiServerThread(engine, dist_dir=tmp_path / "dist")
+    server.start()
+    try:
+        assert server.url.startswith("http://127.0.0.1:")
+        assert server.port > 0
+        assert len(server.token) >= 32
+    finally:
+        server.stop()
+
+
+def test_domain_fix_modes_and_user_rules(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "_reload_running_services", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}):
+        r_vpn = client.post(
+            "/api/v1/domains/fix",
+            json={"domain": "https://Example.COM/path", "mode": "vpn"},
+            headers=headers,
+        )
+        assert r_vpn.status_code == 200
+        body_vpn = r_vpn.json()
+        assert body_vpn["ok"] is True
+        assert body_vpn["domain"] == "example.com"
+        assert body_vpn["layer"] == "vpn"
+
+        r_dpi = client.post(
+            "/api/v1/domains/fix",
+            json={"domain": "dpi-site.org", "mode": "dpi"},
+            headers=headers,
+        )
+        assert r_dpi.status_code == 200
+        assert r_dpi.json()["layer"] == "dpi"
+
+        rules = client.get("/api/v1/domains/user-rules", headers=headers)
+        assert rules.status_code == 200
+        by_dom = {r["domain"]: r["action"] for r in rules.json()}
+        assert by_dom["example.com"] == "vpn"
+        assert by_dom["dpi-site.org"] == "dpi"
+
+        deleted = client.delete("/api/v1/domains/user-rules/example.com", headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["data"]["deleted"] is True
+
+        rules_after = client.get("/api/v1/domains/user-rules", headers=headers).json()
+        assert all(r["domain"] != "example.com" for r in rules_after)
+
+        missing = client.delete("/api/v1/domains/user-rules/example.com", headers=headers)
+        assert missing.status_code == 404
+
+
+def test_diagnostics_last_persists_in_memory(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    empty = client.get("/api/v1/diagnostics/last", headers=headers)
+    assert empty.status_code == 200
+    assert empty.json() is None
+
+    fake_result = {
+        "ok": True,
+        "passed": 1,
+        "total": 2,
+        "success_rate": 50.0,
+        "results": [
+            {
+                "domain": "youtube.com",
+                "label": "YouTube",
+                "service_group": "youtube",
+                "ok": True,
+                "layer": "dpi",
+                "strategy_id": "s1",
+                "latency_ms": 85.4,
+                "status_code": 204,
+            },
+            {
+                "domain": "discord.com",
+                "label": "Discord",
+                "service_group": "discord",
+                "ok": False,
+                "layer": "dpi",
+                "error": "timeout",
+            },
+        ],
+    }
+    with patch.object(engine, "run_connectivity_tests", return_value=fake_result):
+        ran = client.post("/api/v1/diagnostics/check", headers=headers)
+        assert ran.status_code == 200
+        assert ran.json()["passed"] == 1
+        assert ran.json()["checked_at"]
+
+    last = client.get("/api/v1/diagnostics/last", headers=headers)
+    assert last.status_code == 200
+    data = last.json()
+    assert data["passed"] == 1
+    assert data["results"][0]["service_group"] == "youtube"
+
+
+def test_vpn_overview_sorting_flags_and_auto_reset(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    fake_snap = {
+        "orchestrators": {"vpn": {"best_node": "n_fast", "ai_node": "n_slow", "best_ping_ms": 55.0}},
+        "vpn_policy": {"mode": "priority", "priority_node": "n_fast", "ai_node": "n_slow"},
+        "vpn_sub_auto_update": {"enabled": True, "interval_hours": 6.0},
+        "subscriptions_meta": [],
+        "vpn_nodes": [
+            {"tag": "n_quar", "display_name": "Quarantined", "protocol": "vless", "server": "1.1.1.1", "server_port": 443, "cb_state": "open", "alive": False, "last_error": "timeout"},
+            {"tag": "n_dead", "display_name": "Dead", "protocol": "vless", "server": "1.1.1.2", "server_port": 443, "cb_state": "closed", "alive": False, "consecutive_fails": 2},
+            {"tag": "n_unknown", "display_name": "Unknown", "protocol": "vless", "server": "1.1.1.3", "server_port": 443, "cb_state": "closed", "alive": None, "ping_ms": None},
+            {"tag": "n_alive_noping", "display_name": "Alive NoPing", "protocol": "vless", "server": "1.1.1.4", "server_port": 443, "cb_state": "closed", "alive": True, "ping_ms": None},
+            {"tag": "n_slow", "display_name": "Slow", "protocol": "vless", "server": "1.1.1.5", "server_port": 443, "cb_state": "closed", "alive": True, "ping_ms": 180.0, "clean_egress": True},
+            {"tag": "n_fast", "display_name": "Fast", "protocol": "vless", "server": "1.1.1.6", "server_port": 443, "cb_state": "closed", "alive": True, "ping_ms": 42.0, "clean_egress": False},
+        ],
+    }
+
+    with patch.object(engine, "get_status_snapshot", return_value=fake_snap):
+        ov = client.get("/api/v1/vpn/overview", headers=headers)
+        assert ov.status_code == 200
+        body = ov.json()
+        tags = [n["tag"] for n in body["nodes"]]
+        assert tags == ["n_fast", "n_slow", "n_alive_noping", "n_unknown", "n_dead", "n_quar"]
+        assert body["main_is_auto"] is False
+        assert body["ai_is_auto"] is False
+        assert body["effective_main_node"] == "n_fast"
+        assert body["effective_ai_node"] == "n_slow"
+        by_tag = {n["tag"]: n for n in body["nodes"]}
+        assert by_tag["n_fast"]["is_main_selected"] is True
+        assert by_tag["n_fast"]["clean_egress"] is False
+        assert by_tag["n_slow"]["is_ai_selected"] is True
+        assert by_tag["n_slow"]["clean_egress"] is True
+        assert by_tag["n_quar"]["quarantined"] is True
+
+    with patch.object(engine, "set_vpn_selection_mode", return_value={"ok": True}) as m_mode, patch.object(
+        engine, "set_vpn_ai_node", return_value={"ok": True}
+    ) as m_ai:
+        r_main = client.post("/api/v1/vpn/select", json={"target": "main", "node_tag": "vpn-auto"}, headers=headers)
+        assert r_main.status_code == 200
+        m_mode.assert_called_once_with("auto")
+
+        r_ai = client.post("/api/v1/vpn/select", json={"target": "ai", "node_tag": "vpn-auto"}, headers=headers)
+        assert r_ai.status_code == 200
+        m_ai.assert_called_once_with(None)
+
+
+def test_app_icon_security_and_display_name(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    st = Storage(engine.db_path)
+    try:
+        st.upsert_app(
+            exe_path=r"C:\Games\Ubisoft\upc.exe",
+            install_root=r"C:\Games\Ubisoft",
+            publisher="Ubisoft",
+            route_mode="auto",
+        )
+    finally:
+        st.close()
+
+    apps = client.get("/api/v1/apps", headers=headers)
+    assert apps.status_code == 200
+    upc = next(a for a in apps.json() if a["app_key"] == "upc.exe")
+    assert upc["display_name"] == "Ubisoft Connect"
+    assert isinstance(upc["has_icon"], bool)
+
+    # Auth required (either header or query token)
+    assert client.get("/api/v1/apps/icon", params={"app_key": "upc.exe"}).status_code == 401
+
+    # Unknown app_key -> 404
+    assert client.get("/api/v1/apps/icon", params={"app_key": "nonexistent.exe"}, headers=headers).status_code == 404
+
+    # Path traversal attempts -> 404
+    for bad in (r"..\..\Windows\System32\cmd.exe", "../cmd.exe", r"C:\Windows\System32\notepad.exe"):
+        resp = client.get("/api/v1/apps/icon", params={"app_key": bad, "token": TOKEN})
+        assert resp.status_code == 404
+
+
+def test_vpn_auto_pick_main_and_ai(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    fake_reconcile = {"ok": True, "reconcile": {"selected": "n_fast"}}
+    with patch.object(engine, "set_vpn_selection_mode", return_value=fake_reconcile) as m_mode:
+        r_main = client.post("/api/v1/vpn/auto-pick", json={"target": "main"}, headers=headers)
+        assert r_main.status_code == 200
+        body = r_main.json()
+        assert body["ok"] is True
+        assert body["data"]["target"] == "main"
+        assert body["data"]["selected_node"] == "n_fast"
+        assert body["data"]["mode"] == "auto"
+        m_mode.assert_called_once_with("auto")
+
+    with patch.object(engine, "set_vpn_ai_node", return_value={"ok": True}) as m_ai, patch(
+        "netdoctor.api.routes_vpn.select_best_ai_node",
+        return_value=("n_ai_clean", "clean_egress"),
+    ):
+        r_ai = client.post("/api/v1/vpn/auto-pick", json={"target": "ai"}, headers=headers)
+        assert r_ai.status_code == 200
+        body_ai = r_ai.json()
+        assert body_ai["ok"] is True
+        assert body_ai["data"]["target"] == "ai"
+        assert body_ai["data"]["selected_node"] == "n_ai_clean"
+        assert body_ai["data"]["mode"] == "auto"
+        m_ai.assert_called_once_with(None)
+
+    bad = client.post("/api/v1/vpn/auto-pick", json={"target": "invalid"}, headers=headers)
+    assert bad.status_code == 422
+
+
+def test_extended_service_test_targets_and_tray_icon(tmp_path: Path) -> None:
+    from netdoctor.probes import DEFAULT_SERVICE_TEST_TARGETS, infer_service_group
+    from netdoctor.tray import NetdoctorTrayIcon
+
+    domains = {t["domain"] for t in DEFAULT_SERVICE_TEST_TARGETS}
+    for required in ("youtube.com", "discord.com", "telegram.org", "open.spotify.com", "chatgpt.com", "twitch.tv", "instagram.com", "x.com"):
+        assert required in domains, f"Missing target domain: {required}"
+
+    assert infer_service_group("open.spotify.com") == "spotify"
+    assert infer_service_group("chatgpt.com") == "ai"
+    assert infer_service_group("www.twitch.tv") == "twitch"
+    assert infer_service_group("www.instagram.com") == "instagram"
+    assert infer_service_group("x.com") == "x"
+
+    ico_path = tmp_path / "test_tray.ico"
+    tray = NetdoctorTrayIcon(icon_path=ico_path)
+    tray.start()
+    try:
+        assert tray.is_running is True
+        assert tray.icon_added is True
+        assert ico_path.is_file()
+    finally:
+        tray.stop()
+    assert tray.is_running is False
+    assert tray.icon_added is False
+
+
+def test_immediate_ws_status_push_on_mutation(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+        initial = ws.receive_json()
+        assert initial["type"] == "status"
+
+        with patch.object(engine, "set_stack_mode", return_value={"ok": True}):
+            resp = client.post("/api/v1/stack/mode", json={"mode": "dpi_only"}, headers=headers)
+            assert resp.status_code == 200
+
+        pushed = ws.receive_json()
+        assert pushed["type"] == "status"
+        assert "stack_mode" in pushed["data"]
+
+
+def test_expert_routing_config_and_dpi_only_guard(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    r_get = client.get("/api/v1/routing/config", headers=headers)
+    assert r_get.status_code == 200
+    cfg = r_get.json()
+    assert cfg["default_route"] in ("vpn", "direct")
+    assert cfg["stack_mode"] in ("hybrid", "dpi_only")
+    assert cfg["auto_escalate"] in ("full", "dpi_only", "off")
+    assert isinstance(cfg["offload_enabled"], bool)
+    assert cfg["ai_route"] in ("vpn_ai", "vpn_main", "smartdns", "direct")
+    assert cfg["telegram_route"] in ("ws_proxy", "vpn", "direct")
+    assert cfg["quic_policy"] in ("reject", "allow")
+
+    # Soft migration check: legacy offload_mode="off" and telegram_route="dpi"
+    st_mig = Storage(engine.db_path)
+    try:
+        st_mig.set_setting("routing_offload_mode", "off")
+        st_mig.set_setting("routing_telegram_route", "dpi")
+    finally:
+        st_mig.close()
+    migrated = client.get("/api/v1/routing/config", headers=headers).json()
+    assert migrated["offload_enabled"] is False
+    assert migrated["telegram_route"] == "ws_proxy"
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "flush_windows_dns_cache", return_value={"ok": True}
+    ), patch.object(engine, "set_telegram_mode", return_value={"ok": True}):
+        r_patch = client.patch(
+            "/api/v1/routing/config",
+            json={
+                "auto_escalate": "dpi_only",
+                "offload_enabled": True,
+                "ai_route": "smartdns",
+                "cdn_games_direct": False,
+                "geo_services_mode": "always_vpn",
+                "telegram_route": "vpn",
+                "quic_policy": "allow",
+            },
+            headers=headers,
+        )
+        assert r_patch.status_code == 200
+        upd = r_patch.json()
+        assert upd["auto_escalate"] == "dpi_only"
+        assert upd["offload_enabled"] is True
+        assert upd["ai_route"] == "smartdns"
+        assert upd["cdn_games_direct"] is False
+        assert upd["geo_services_mode"] == "always_vpn"
+        assert upd["telegram_route"] == "vpn"
+        assert upd["quic_policy"] == "allow"
+
+    # Guard: cannot set default_route="vpn" when stack_mode is dpi_only
+    st = Storage(engine.db_path)
+    try:
+        st.set_setting("stack_mode", "dpi_only")
+    finally:
+        st.close()
+    bad = client.patch("/api/v1/routing/config", json={"default_route": "vpn"}, headers=headers)
+    assert bad.status_code == 400
+
+
+def test_expert_monitor_sites_connections_and_logs(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # Seed sample sing-box log with ANSI codes and levels
+    sb_log = Path(engine.logs_dir) / "sing-box.log"
+    sb_log.write_text(
+        "\x1b[32mINFO\x1b[0m starting core\n"
+        "\x1b[33mWARN\x1b[0m slow handshake\n"
+        "\x1b[31mERROR\x1b[0m connection reset by peer\n",
+        encoding="utf-8",
+    )
+
+    with patch.object(engine, "pin_domain_strategy", return_value={"ok": True}) as m_pin, patch.object(
+        engine, "trigger_apply_configs", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}), patch.object(
+        engine, "set_domain_pinned", return_value={"ok": True}
+    ):
+        u_pin = client.put(
+            "/api/v1/monitor/sites/youtube.com",
+            json={"mode": "dpi", "strategy_id": "fake_sni_v1"},
+            headers=headers,
+        )
+        assert u_pin.status_code == 200
+        m_pin.assert_called_once_with("youtube.com", "tls", "dpi", "fake_sni_v1", True)
+
+        u_auto = client.put(
+            "/api/v1/monitor/sites/youtube.com",
+            json={"mode": "auto"},
+            headers=headers,
+        )
+        assert u_auto.status_code == 200
+        assert u_auto.json()["data"]["mode"] == "auto"
+
+    sites_resp = client.get("/api/v1/monitor/sites", params={"layer": "all", "limit": 50}, headers=headers)
+    assert sites_resp.status_code == 200
+    assert "items" in sites_resp.json()
+    assert "available_strategies" in sites_resp.json()
+
+    # Seed decisions for diagnosis filter, forget, and maintenance
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        from netdoctor.models import Decision, Protocol
+
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="bad-site.example",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="s1",
+                consecutive_fails=3,
+                status="failed",
+                pinned=False,
+            )
+        )
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="good-site.example",
+                protocol=Protocol.TLS,
+                layer="direct",
+                strategy_id=None,
+                consecutive_fails=0,
+                status="active",
+                pinned=False,
+            )
+        )
+    finally:
+        st.close()
+
+    prob_resp = client.get("/api/v1/monitor/sites", params={"problems_only": "true"}, headers=headers)
+    assert prob_resp.status_code == 200
+    prob_domains = {it["domain"] for it in prob_resp.json()["items"]}
+    assert "bad-site.example" in prob_domains
+    assert "good-site.example" not in prob_domains
+
+    with patch("netdoctor.api.routes_expert.httpx.Client") as m_client:
+        mock_resp = m_client.return_value.__enter__.return_value.get.return_value
+        mock_resp.status_code = 200
+        probe = client.post("/api/v1/monitor/sites/good-site.example/probe", headers=headers)
+        assert probe.status_code == 200
+        assert probe.json()["ok"] is True
+        assert probe.json()["diagnosis"] == "ok"
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "flush_windows_dns_cache", return_value={"ok": True}
+    ):
+        maint = client.post(
+            "/api/v1/monitor/sites/maintenance",
+            json={"action": "reset_problematic"},
+            headers=headers,
+        )
+        assert maint.status_code == 200
+        assert maint.json()["data"]["deleted"] == 1
+
+        deleted = client.delete("/api/v1/monitor/sites/good-site.example", headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["data"]["deleted"] == 1
+
+    fake_conns = {
+        "network_key": "AS12389:home:default",
+        "active_connections": [
+            {
+                "id": "c1",
+                "process": "chrome.exe",
+                "domain": "youtube.com",
+                "dst_ip": "142.250.1.1",
+                "dst_port": 443,
+                "network": "tcp",
+                "effective_layer": "dpi",
+                "strategy_id": "tls_split_1",
+                "rule_display": "rule_set=rs-direct",
+                "upload_bytes": 1024,
+                "download_bytes": 4096,
+                "health": "protected",
+            },
+            {
+                "id": "c2",
+                "process": "telegram.exe",
+                "domain": "t.me",
+                "dst_ip": "149.154.167.99",
+                "dst_port": 443,
+                "network": "tcp",
+                "effective_layer": "vpn",
+                "strategy_id": "vpn-select",
+                "rule": "rs-vpn",
+                "upload_bytes": 512,
+                "download_bytes": 2048,
+                "health": "protected",
+            },
+        ],
+        "all_connections": [],
+        "events": [],
+    }
+    with patch.object(engine, "get_connections_snapshot", return_value=fake_conns):
+        all_c = client.get("/api/v1/monitor/connections", headers=headers)
+        assert all_c.status_code == 200
+        payload = all_c.json()
+        assert len(payload["items"]) == 2
+        assert payload["processes"] == ["chrome.exe", "telegram.exe"]
+        assert payload["items"][0]["rule"] == "rule_set=rs-direct"
+        dpi_c = client.get("/api/v1/monitor/connections", params={"layer": "dpi"}, headers=headers)
+        assert dpi_c.status_code == 200
+        assert len(dpi_c.json()["items"]) == 1
+        assert dpi_c.json()["items"][0]["host"] == "youtube.com"
+        proc_c = client.get("/api/v1/monitor/connections", params={"process": "telegram.exe"}, headers=headers)
+        assert proc_c.status_code == 200
+        assert [it["host"] for it in proc_c.json()["items"]] == ["t.me"]
+
+    logs_dir_resp = client.get("/api/v1/monitor/logs/dir", headers=headers)
+    assert logs_dir_resp.status_code == 200
+    assert Path(logs_dir_resp.json()["path"]).resolve() == Path(engine.logs_dir).resolve()
+
+    # Logs: ANSI stripped and level filter works
+    l_all = client.get("/api/v1/monitor/logs", params={"source": "sing-box", "tail": 50}, headers=headers)
+    assert l_all.status_code == 200
+    lines = l_all.json()["lines"]
+    assert len(lines) == 3
+    assert all("\x1b[" not in ln["text"] for ln in lines)
+    assert [ln["level"] for ln in lines] == ["info", "warn", "error"]
+
+    l_warn = client.get(
+        "/api/v1/monitor/logs",
+        params={"source": "sing-box", "level": "warn"},
+        headers=headers,
+    )
+    assert l_warn.status_code == 200
+    assert len(l_warn.json()["lines"]) == 2
+
+    # Path traversal blocked
+    for bad_src in ("../../etc/passwd", "../netdoctor", "unknown_log"):
+        resp = client.get("/api/v1/monitor/logs", params={"source": bad_src}, headers=headers)
+        assert resp.status_code == 400
+
+
+def test_expert_dns_overview_config_and_dpi_reset(tmp_path: Path) -> None:
+    import time
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    ov = client.get("/api/v1/dns/overview", headers=headers)
+    assert ov.status_code == 200
+    ov_data = ov.json()
+    assert len(ov_data["top_providers"]) == 5
+    assert "smartdns_providers" in ov_data
+    assert ov_data["smartdns_active_in_routing"] is False
+    for p in ov_data["top_providers"]:
+        assert p["ping_ms"] is None or isinstance(p["ping_ms"], int)
+        assert isinstance(p["tags"], list)
+
+    async def _fake_probe(servers, timeout=1.5):
+        out = []
+        for idx, s in enumerate(servers):
+            row = dict(s)
+            row["alive"] = True
+            row["ping_ms"] = 12 + idx * 5
+            out.append(row)
+        return out
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "_reload_running_services", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}), patch.object(
+        engine.orchestrator.dns, "probe_dns_catalog", side_effect=_fake_probe
+    ):
+        bench = client.post("/api/v1/dns/benchmark", json={}, headers=headers)
+        assert bench.status_code == 200
+        assert all(isinstance(p["ping_ms"], int) for p in bench.json()["top_providers"])
+
+        pick_fast = client.post("/api/v1/dns/auto-pick", json={"profile": "fast"}, headers=headers)
+        assert pick_fast.status_code == 200
+        assert pick_fast.json()["profile"] == "fast"
+        assert pick_fast.json()["overview"]["mode"] == "auto_fast"
+        assert isinstance(pick_fast.json()["selected_ping_ms"], int)
+
+        pick_ad = client.post("/api/v1/dns/auto-pick", json={"profile": "adblock"}, headers=headers)
+        assert pick_ad.status_code == 200
+        assert pick_ad.json()["profile"] == "adblock"
+        assert pick_ad.json()["overview"]["mode"] == "auto_adblock"
+        assert pick_ad.json()["overview"]["adblock_enabled"] is True
+
+        # Settings adblock_dns_enabled toggle
+        s_off = client.patch("/api/v1/settings", json={"adblock_dns_enabled": False}, headers=headers)
+        assert s_off.status_code == 200
+        assert s_off.json()["adblock_dns_enabled"] is False
+        s_on = client.patch("/api/v1/settings", json={"adblock_dns_enabled": True}, headers=headers)
+        assert s_on.status_code == 200
+        assert s_on.json()["adblock_dns_enabled"] is True
+
+        p_dns = client.patch("/api/v1/dns/config", json={"dns_id": "quad9", "mode": "manual"}, headers=headers)
+        assert p_dns.status_code == 200
+        assert p_dns.json()["active_dns_id"] == "quad9"
+        assert p_dns.json()["mode"] == "manual"
+
+        p_doh = client.patch(
+            "/api/v1/dns/config",
+            json={"custom_doh_url": "https://dns.example.org/dns-query"},
+            headers=headers,
+        )
+        assert p_doh.status_code == 200
+        assert p_doh.json()["custom_doh_url"] == "https://dns.example.org/dns-query"
+        assert p_doh.json()["active_dns_id"] == "custom"
+
+        bad_doh = client.patch(
+            "/api/v1/dns/config",
+            json={"custom_doh_url": "http://evil"},
+            headers=headers,
+        )
+        assert bad_doh.status_code == 400
+
+    # Seed strategy_stats row with active cooldown and test reset
+    future = time.time() + 900.0
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        st.conn.execute(
+            """
+            INSERT INTO strategy_stats (
+                network_key, strategy_family, strategy_id,
+                ewma_wins, ewma_fails, consecutive_fails,
+                ewma_ttfb_ms, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (nk, "video", "fake_cd_v1", 1.0, 3.0, 2, 120.0, future, "2026-01-01T00:00:00+00:00"),
+        )
+        st.conn.commit()
+    finally:
+        st.close()
+
+    stats_before = client.get("/api/v1/dpi/stats", headers=headers).json()
+    assert len(stats_before["items"]) == 1
+    assert stats_before["items"][0]["in_cooldown"] is True
+    assert stats_before["items"][0]["cooldown_remaining_sec"] > 0
+
+    reset = client.post("/api/v1/dpi/stats/reset", headers=headers)
+    assert reset.status_code == 200
+    assert reset.json()["data"]["deleted"] == 1
+
+    stats_after = client.get("/api/v1/dpi/stats", headers=headers).json()
+    assert len(stats_after["items"]) == 0
+
+
+def test_routing_constructor_real_singbox_diff_and_check(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    from netdoctor.config_gen import build_singbox_rulesets_payload, generate_singbox_config
+    from netdoctor.core.services import get_direct_cdn_domains, get_geo_vpn_domains
+    from netdoctor.models import VpnNode
+    from netdoctor.orchestrators import VpnToDpiOffloadManager
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sb_exe = repo_root / "bin" / "sing-box.exe"
+    rs_dir = tmp_path / "rules"
+    node = VpnNode(
+        tag="vless-de",
+        protocol="vless",
+        server="198.51.100.10",
+        server_port=443,
+        raw_outbound={
+            "type": "vless",
+            "tag": "vless-de",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "tls": {"enabled": True, "server_name": "example.com"},
+        },
+    )
+
+    def _gen(name: str, **kwargs):
+        out_path = tmp_path / f"{name}.json"
+        cfg = generate_singbox_config(
+            decisions=[],
+            vpn_nodes=[node],
+            output_path=out_path,
+            ruleset_dir=rs_dir / name,
+            write_rulesets=True,
+            routing_mode="vpn_first",
+            country_cc="ru",
+            **kwargs,
+        )
+        if sb_exe.is_file():
+            proc = subprocess.run([str(sb_exe), "check", "-c", str(out_path)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"{name}: sing-box check failed: {proc.stderr or proc.stdout}"
+        return cfg
+
+    # 1. quic_policy reject vs allow
+    cfg_rej = _gen("quic_reject", quic_policy="reject")
+    cfg_allow = _gen("quic_allow", quic_policy="allow")
+    assert any(r.get("protocol") == "quic" and r.get("action") == "reject" for r in cfg_rej["route"]["rules"])
+    assert not any(r.get("protocol") == "quic" and r.get("action") == "reject" for r in cfg_allow["route"]["rules"])
+    assert not any(r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in cfg_allow["route"]["rules"])
+
+    # 2. ai_route direct / vpn_main / smartdns / vpn_ai
+    for ai_mode, exp_out, exp_dns in (
+        ("vpn_ai", "vpn-ai", "dns-ai"),
+        ("vpn_main", "vpn-select", "dns-vpn"),
+        ("direct", "direct", "dns-doh"),
+        ("smartdns", "direct", "dns-smartdns"),
+    ):
+        cfg_ai = _gen(f"ai_{ai_mode}", ai_route=ai_mode)
+        rs_ai_route = [r for r in cfg_ai["route"]["rules"] if r.get("rule_set") == ["rs-ai"]]
+        rs_ai_dns = [r for r in cfg_ai["dns"]["rules"] if r.get("rule_set") == ["rs-ai"]]
+        assert rs_ai_route and rs_ai_route[0]["outbound"] == exp_out, ai_mode
+        assert rs_ai_dns and rs_ai_dns[0]["server"] in (exp_dns, "dns-doh"), ai_mode
+
+    # 3. cdn_games_direct True vs False
+    sample_cdn = get_direct_cdn_domains(country_cc="ru")
+    if sample_cdn:
+        p_cdn_on = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", cdn_games_direct=True)
+        p_cdn_off = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", cdn_games_direct=False)
+        doms_on = set(p_cdn_on["rs-direct"][0]["domain_suffix"]) if p_cdn_on["rs-direct"] else set()
+        doms_off = set(p_cdn_off["rs-direct"][0]["domain_suffix"]) if p_cdn_off["rs-direct"] else set()
+        assert set(sample_cdn) & doms_on
+        assert not (set(sample_cdn) & doms_off)
+
+    # 4. geo_services_mode direct vs always_vpn
+    sample_geo = get_geo_vpn_domains(country_cc="ru", ignore_country=True)
+    if sample_geo:
+        p_geo_vpn = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", geo_services_mode="always_vpn")
+        p_geo_dir = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", geo_services_mode="direct")
+        vpn_on = set(p_geo_vpn["rs-vpn"][0]["domain_suffix"]) if p_geo_vpn["rs-vpn"] else set()
+        dir_on = set(p_geo_dir["rs-direct"][0]["domain_suffix"]) if p_geo_dir["rs-direct"] else set()
+        assert set(sample_geo) & vpn_on
+        assert set(sample_geo) & dir_on
+
+    # 5. telegram_route vpn vs direct vs ws_proxy
+    cfg_tg_ws = _gen("tg_ws", telegram_route="ws_proxy")
+    cfg_tg_vpn = _gen("tg_vpn", telegram_route="vpn")
+    cfg_tg_dir = _gen("tg_dir", telegram_route="direct")
+    assert any("Telegram.exe" in (r.get("process_name") or []) and r.get("outbound") == "vpn-select" for r in cfg_tg_vpn["route"]["rules"])
+    assert any("Telegram.exe" in (r.get("process_name") or []) and r.get("outbound") == "direct" for r in cfg_tg_dir["route"]["rules"])
+    assert not any("Telegram.exe" in (r.get("process_name") or []) for r in cfg_tg_ws["route"]["rules"])
+
+    # 6. custom_doh_url real entry + sing-box check
+    cfg_custom = _gen(
+        "custom_doh",
+        doh_server="dns.example.com",
+        doh_path="/custom-query",
+        doh_port=8443,
+        doh_tls_sni="dns.example.com",
+    )
+    doh_srv = next(s for s in cfg_custom["dns"]["servers"] if s["tag"] == "dns-doh")
+    assert doh_srv["type"] == "https"
+    assert doh_srv["server_port"] == 8443
+    assert doh_srv["path"] == "/custom-query"
+    assert doh_srv["tls"]["server_name"] == "dns.example.com"
+
+    # 7. offload_enabled=False stops auto-offload manager
+    st_off = Storage(tmp_path / "offload.db")
+    try:
+        st_off.set_setting("routing_offload_enabled", "0")
+        assert VpnToDpiOffloadManager.is_enabled(st_off) is False
+        st_off.set_setting("routing_offload_enabled", "1")
+        assert VpnToDpiOffloadManager.is_enabled(st_off) is True
+    finally:
+        st_off.close()
+    assert json.dumps(cfg_custom)
+
+
+def test_monitor_site_strategy_pin_and_autopick(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # 1. GET /monitor/sites returns real non-empty TLS strategy catalog
+    res_list = client.get("/api/v1/monitor/sites", headers=headers)
+    assert res_list.status_code == 200
+    body_list = res_list.json()
+    strats = body_list["available_strategies"]
+    assert isinstance(strats, list) and len(strats) > 0
+    chosen_strat = strats[0]
+
+    # 2. PUT /monitor/sites/{domain} with mode=dpi and strategy_id calls pin_domain_strategy and returns updated site
+    with patch.object(engine, "pin_domain_strategy", wraps=engine.pin_domain_strategy) as spy_pin, \
+         patch.object(engine, "flush_windows_dns_cache", return_value=True):
+        res_put = client.put(
+            "/api/v1/monitor/sites/example.com",
+            headers=headers,
+            json={"mode": "dpi", "strategy_id": chosen_strat},
+        )
+    assert res_put.status_code == 200
+    spy_pin.assert_called_once_with("example.com", "tls", "dpi", chosen_strat, True)
+    put_data = res_put.json()["data"]
+    assert put_data["domain"] == "example.com"
+    assert put_data["mode"] == "dpi"
+    assert put_data["strategy_id"] == chosen_strat
+    assert put_data["site"]["domain"] == "example.com"
+    assert put_data["site"]["effective_layer"] == "dpi"
+    assert put_data["site"]["strategy_id"] == chosen_strat
+    assert put_data["site"]["pinned"] is True
+
+    # 3. POST /monitor/sites/{domain}/autopick runs find_best_bypass_for_domain and returns normalized payload
+    fake_bypass = {
+        "ok": True,
+        "domain": "example.com",
+        "winner": {"layer": "dpi", "strategy_id": chosen_strat, "latency_ms": 37.5},
+        "failure_reason": "",
+    }
+    with patch.object(engine, "find_best_bypass_for_domain", return_value=fake_bypass) as spy_auto:
+        res_auto = client.post("/api/v1/monitor/sites/example.com/autopick", headers=headers)
+    assert res_auto.status_code == 200
+    spy_auto.assert_called_once_with("example.com", respect_pinned=False)
+    auto_body = res_auto.json()
+    assert auto_body["ok"] is True
+    assert auto_body["domain"] == "example.com"
+    assert auto_body["effective_layer"] == "dpi"
+    assert auto_body["strategy_id"] == chosen_strat
+    assert auto_body["latency_ms"] == 37.5
+    assert "DPI" in auto_body["message"]
+
+
+def test_restart_required_flag_and_stack_restart(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    running_state = {"running": True}
+    orig_snapshot = engine.get_status_snapshot
+
+    def fake_snapshot():
+        snap = orig_snapshot()
+        snap["running"] = running_state["running"]
+        return snap
+
+    with patch.object(engine, "get_status_snapshot", side_effect=fake_snapshot), \
+         patch.object(engine, "trigger_apply_configs", return_value={}), \
+         patch.object(engine, "flush_windows_dns_cache", return_value=True), \
+         patch.object(engine, "stop_services", return_value=["sing-box"]) as spy_stop, \
+         patch.object(engine, "start_autopilot", return_value={"ok": True}) as spy_start:
+        # Initially not required
+        st0 = client.get("/api/v1/status", headers=headers)
+        assert st0.status_code == 200
+        assert st0.json()["restart_required"] is False
+
+        # Changing routing config while running sets restart_required=True
+        patch_res = client.patch(
+            "/api/v1/routing/config",
+            headers=headers,
+            json={"quic_policy": "allow"},
+        )
+        assert patch_res.status_code == 200
+        st1 = client.get("/api/v1/status", headers=headers)
+        assert st1.status_code == 200
+        assert st1.json()["restart_required"] is True
+        assert st1.json()["restart_reason"]
+
+        # POST /api/v1/stack/restart stops + starts stack and clears restart_required
+        rst = client.post("/api/v1/stack/restart", headers=headers)
+        assert rst.status_code == 200
+        assert rst.json()["ok"] is True
+        spy_stop.assert_called_once()
+        spy_start.assert_called_once_with(force=True)
+
+        st2 = client.get("/api/v1/status", headers=headers)
+        assert st2.status_code == 200
+        assert st2.json()["restart_required"] is False
+        assert st2.json()["restart_reason"] is None
+
+
+def test_settings_v1_ported_fields_and_validation(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    with patch.object(engine, "get_autostart_status", return_value={"enabled": False}), \
+         patch.object(engine, "set_autostart", return_value={"ok": True, "enabled": True}) as spy_autostart, \
+         patch.object(engine, "trigger_apply_configs", return_value={}), \
+         patch.object(engine, "_reload_running_services", return_value={"ok": True}):
+        r0 = client.get("/api/v1/settings", headers=headers)
+        assert r0.status_code == 200
+        s0 = r0.json()
+        assert s0["windows_autostart"] is False
+        assert s0["start_minimized"] is False
+        assert s0["minimize_to_tray"] is True
+        assert s0["tun_stack"] in ("mixed", "gvisor", "system")
+        assert s0["game_filter"] is False
+        assert s0["winws2_debug_log"] is False
+        assert s0["unlocker_guard"] is True
+        assert s0["tg_ws_port"] == 10808
+        assert s0["configs_dir"]
+        assert s0["logs_dir"]
+
+        r1 = client.patch(
+            "/api/v1/settings",
+            headers=headers,
+            json={
+                "windows_autostart": True,
+                "start_minimized": True,
+                "minimize_to_tray": False,
+                "tun_stack": "gvisor",
+                "game_filter": True,
+                "winws2_debug_log": True,
+                "unlocker_guard": False,
+                "unlocker_exclusions": "myapp.exe, example.org",
+                "tg_ws_port": 10819,
+            },
+        )
+        assert r1.status_code == 200
+        spy_autostart.assert_called_once()
+        s1 = r1.json()
+        assert s1["start_minimized"] is True
+        assert s1["minimize_to_tray"] is False
+        assert s1["tun_stack"] == "gvisor"
+        assert s1["game_filter"] is True
+        assert s1["winws2_debug_log"] is True
+        assert s1["unlocker_guard"] is False
+        assert s1["unlocker_exclusions"] == "myapp.exe, example.org"
+        assert s1["tg_ws_port"] == 10819
+
+        # Invalid port rejected with 400
+        r_bad = client.patch("/api/v1/settings", headers=headers, json={"tg_ws_port": 80})
+        assert r_bad.status_code == 400
+
+
+def test_monitor_connections_preserves_and_sums_clash_bytes(tmp_path: Path) -> None:
+    from netdoctor.orchestrators import RealtimeConnectionMonitor
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+    monitor = RealtimeConnectionMonitor()
+
+    clash_conns = [
+        {
+            "id": "c1",
+            "upload": 1200,
+            "download": 45000,
+            "chains": ["proxy-node"],
+            "rule": "domain_suffix",
+            "rulePayload": "discord.com",
+            "metadata": {
+                "network": "tcp",
+                "host": "discord.com",
+                "destinationIP": "162.159.136.232",
+                "destinationPort": 443,
+                "processPath": r"C:\Apps\Discord\Discord.exe",
+            },
+        },
+        {
+            "id": "c2",
+            "upload": 800,
+            "download": 5000,
+            "chains": ["proxy-node"],
+            "rule": "domain_suffix",
+            "rulePayload": "discord.com",
+            "metadata": {
+                "network": "tcp",
+                "host": "discord.com",
+                "destinationIP": "162.159.136.232",
+                "destinationPort": 443,
+                "processPath": r"C:\Apps\Discord\Discord.exe",
+            },
+        },
+    ]
+
+    class _FakeProc:
+        def __init__(self, pid: int, raddr_ip: str, raddr_port: int) -> None:
+            self.pid = pid
+            self.status = "ESTABLISHED"
+            self.type = 1
+            self.raddr = type("Addr", (), {"ip": raddr_ip, "port": raddr_port})()
+
+    from netdoctor.storage import Storage
+
+    st = Storage(engine.db_path)
+    try:
+        with patch.object(monitor, "_read_inet_connections", return_value=[_FakeProc(4242, "162.159.136.232", 443)]), \
+             patch.object(monitor, "_resolve_pid_name", return_value="Discord.exe"), \
+             patch("netdoctor.orchestrators.is_self_excluded_process", return_value=False), \
+             patch("netdoctor.orchestrators.is_self_excluded_host", return_value=False):
+            rows = monitor.scan_active_connections(
+                st,
+                engine.logs_dir,
+                net_key="AS123:test:home",
+                clash_connections=clash_conns,
+            )
+    finally:
+        st.close()
+
+    assert len(rows) >= 1
+    row = next(r for r in rows if r["remote_ip"] == "162.159.136.232")
+    assert row["upload_bytes"] == 2000
+    assert row["download_bytes"] == 50000
+
+    with patch.object(engine, "get_connections_snapshot", return_value={"active_connections": rows}):
+        resp = client.get("/api/v1/monitor/connections", headers=headers)
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert items[0]["upload_bytes"] == 2000
+        assert items[0]["download_bytes"] == 50000
+
+
+def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # Stopped -> zeros
+    with patch.object(engine, "get_status_snapshot", return_value={"running": False, "is_admin": True, "network_key": "AS1:test"}):
+        r0 = client.get("/api/v1/status", headers=headers)
+        assert r0.status_code == 200
+        t0 = r0.json()["traffic"]
+        assert t0["up_bps"] == 0
+        assert t0["down_bps"] == 0
+        assert t0["session_up_bytes"] == 0
+        assert t0["session_down_bytes"] == 0
+        assert t0["uptime_sec"] == 0
+        assert t0["layers"] == {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0}
+
+    # Running -> delta speed + layers + session totals + uptime
+    payloads = iter([
+        {
+            "uploadTotal": 1000,
+            "downloadTotal": 5000,
+            "connections": [
+                {"chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
+                {"chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
+                {"chains": ["dpi-direct"], "rule": "dpi", "rulePayload": "youtube.com"},
+                {"chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
+            ],
+        },
+        {
+            "uploadTotal": 3000,
+            "downloadTotal": 25000,
+            "connections": [
+                {"chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
+                {"chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
+                {"chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
+            ],
+        },
+    ])
+
+    class _FakeClash:
+        def get_connections_sync(self):
+            return next(payloads)
+
+    fake_snap = {
+        "running": True,
+        "is_admin": True,
+        "network_key": "AS1:test",
+        "processes": {"sing-box": {"running": True, "pid": None}},
+    }
+    clock = [100.0]
+    with patch.object(engine, "get_status_snapshot", return_value=fake_snap), \
+         patch.object(engine, "clash_api", _FakeClash()), \
+         patch("netdoctor.api.server.time.monotonic", side_effect=lambda: clock[0]):
+        r1 = client.get("/api/v1/status", headers=headers)
+        assert r1.status_code == 200
+        t1 = r1.json()["traffic"]
+        assert t1["session_up_bytes"] == 1000
+        assert t1["session_down_bytes"] == 5000
+        assert t1["layers"] == {"dpi": 1, "vpn": 1, "ai": 1, "direct": 1}
+        assert r1.json()["counts"]["live_sockets"] == 4
+
+        # Advance monotonic clock past cache TTL (0.8s)
+        clock[0] = 102.0
+        r2 = client.get("/api/v1/status", headers=headers)
+        assert r2.status_code == 200
+        t2 = r2.json()["traffic"]
+        assert t2["up_bps"] == 1000
+        assert t2["down_bps"] == 10000
+        assert t2["session_up_bytes"] == 3000
+        assert t2["session_down_bytes"] == 25000
+        assert t2["layers"] == {"dpi": 0, "vpn": 1, "ai": 1, "direct": 1}
+
+
+def test_monitor_site_details_and_probe_persistence(tmp_path: Path) -> None:
+    import time as _time
+    from netdoctor.models import Decision, Protocol
+    from netdoctor.storage import Storage
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="youtube.com",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="general-alt1",
+                status="active",
+                pinned=True,
+                ttfb_ms=85.0,
+            ),
+        )
+        st.conn.execute(
+            """
+            INSERT INTO strategy_stats (
+                network_key, strategy_family, strategy_id,
+                ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (nk, "video", "general-alt1", 9.0, 1.0, 0, 72.5, _time.time() + 120.0, "2026-12-25T10:00:00+03:00"),
+        )
+        st.conn.commit()
+    finally:
+        st.close()
+
+    fake_conns = {
+        "active_connections": [
+            {
+                "id": "sock-1",
+                "process": "chrome.exe",
+                "domain": "rr1.youtube.com",
+                "dst_ip": "142.250.1.1",
+                "dst_port": 443,
+                "network": "tcp",
+                "layer": "dpi",
+                "strategy_id": "general-alt1",
+                "rule": "domain_suffix=youtube.com",
+                "upload_bytes": 1024,
+                "download_bytes": 8192,
+            }
+        ]
+    }
+
+    class _FakeResp:
+        status_code = 200
+
+    class _FakeHttpClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def get(self, url: str, headers=None):
+            return _FakeResp()
+
+    with patch("netdoctor.api.routes_expert.httpx.Client", _FakeHttpClient), \
+         patch.object(engine, "get_connections_snapshot", return_value=fake_conns):
+        pr = client.post("/api/v1/monitor/sites/youtube.com/probe", headers=headers)
+        assert pr.status_code == 200
+        assert pr.json()["ok"] is True
+
+        det = client.get("/api/v1/monitor/sites/youtube.com/details", headers=headers)
+        assert det.status_code == 200
+        data = det.json()
+        assert data["rule_source"] == "manual"
+        assert data["rule_source_label"] == "Вручную"
+        assert data["strategy_stats"]["strategy_id"] == "general-alt1"
+        assert data["strategy_stats"]["win_rate"] == 90.0
+        assert data["strategy_stats"]["in_cooldown"] is True
+        assert data["active_sockets_count"] == 1
+        assert data["active_up_bytes"] == 1024
+        assert data["active_down_bytes"] == 8192
+        assert data["last_check"]["ok"] is True
+        assert data["last_check"]["status_code"] == 200
+
+
+def test_first_run_dns_auto_pick_runs_once_and_respects_manual(tmp_path: Path) -> None:
+    import threading
+    from netdoctor.storage import Storage
+
+    engine = _make_engine(tmp_path)
+    done_ev = threading.Event()
+    calls: list[str] = []
+
+    def _fake_pick(profile: str = "fast"):
+        calls.append(profile)
+        return {"ok": True, "profile": profile}
+
+    with patch.object(engine, "auto_pick_dns_profile", side_effect=_fake_pick):
+        started = engine.schedule_first_run_dns_pick(on_done=done_ev.set)
+        assert started is True
+        assert done_ev.wait(timeout=3.0)
+        assert calls == ["fast"]
+
+        # Subsequent calls do nothing
+        assert engine.schedule_first_run_dns_pick() is False
+        assert calls == ["fast"]
+
+    st = Storage(engine.db_path)
+    try:
+        assert st.get_setting("dns_first_run_picked", "") == "1"
+        # Reset flag on a fresh manual setup
+        st.set_setting("dns_first_run_picked", "0")
+        st.set_setting("dns_selection_mode", "manual")
+    finally:
+        st.close()
+
+    engine._first_run_dns_started = False
+    with patch.object(engine, "auto_pick_dns_profile", side_effect=_fake_pick):
+        assert engine.schedule_first_run_dns_pick() is False
+        assert calls == ["fast"]
+
+
+def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import netdoctor.cli as cli_mod
+    import netdoctor.gui as gui_mod
+    import netdoctor.ui_v2.launcher as launcher_mod
+
+    v2_calls: list[dict] = []
+    v1_calls: list[dict] = []
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(launcher_mod, "launch_ui_v2", lambda **kw: v2_calls.append(kw) or {"ok": True})
+    monkeypatch.setattr(cli_mod, "launch_gui", lambda **kw: v1_calls.append(kw) or {"ok": True})
+    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: v1_calls.append(kw) or {"ok": True})
+
+    # 1. `netdoctor gui` defaults to UI v2
+    cli_mod.cmd_gui(db_path=str(tmp_path / "a.db"), headless_check=False, no_elevate=True, foreground=True)
+    assert len(v2_calls) == 1 and len(v1_calls) == 0
+
+    # 2. `netdoctor gui --legacy` launches Tkinter v1
+    cli_mod.cmd_gui(db_path=str(tmp_path / "a.db"), headless_check=False, no_elevate=True, foreground=True, legacy=True)
+    assert len(v2_calls) == 1 and len(v1_calls) == 1
+
+    # 3. `netdoctor-gui` defaults to UI v2; `--v1` launches Tkinter
+    assert gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate"]) == 0
+    assert len(v2_calls) == 2
+    assert gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate", "--v1"]) == 0
+    assert len(v1_calls) == 2
+
+    # 4. Real launch_ui_v2 falls back to legacy Tkinter when pywebview import fails
+    monkeypatch.undo()
+    fallback_calls: list[dict] = []
+    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: fallback_calls.append(kw) or {"fallback": True})
+    real_import = __import__
+
+    def _broken_webview_import(name, *args, **kwargs):
+        if name == "webview":
+            raise ImportError("pywebview missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _broken_webview_import)
+    res = launcher_mod.launch_ui_v2(
+        db_path=str(tmp_path / "fb.db"),
+        logs_dir=str(tmp_path / "logs"),
+        configs_dir=str(tmp_path / "configs"),
+        lists_dir=str(tmp_path / "lists"),
+        bin_dir=str(tmp_path / "bin"),
+        allow_legacy_fallback=True,
+    )
+    assert res == {"fallback": True}
+    assert len(fallback_calls) == 1
+

@@ -641,6 +641,7 @@ def get_geo_vpn_domains(
     path: str | Path | None = None,
     *,
     country_cc: str | None = None,
+    ignore_country: bool = False,
 ) -> tuple[str, ...]:
     """Return primary and companion domains for non-AI `geo_vpn` clusters active in `country_cc`."""
     out: list[str] = []
@@ -651,7 +652,7 @@ def get_geo_vpn_domains(
             continue
         if cl.get("archetype") != "geo_vpn" and cl.get("default_layer_vpn_first") != "vpn":
             continue
-        if not is_service_active_for_country(cl, country_cc):
+        if not ignore_country and not is_service_active_for_country(cl, country_cc):
             continue
         for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
             clean = _clean_dom(dom)

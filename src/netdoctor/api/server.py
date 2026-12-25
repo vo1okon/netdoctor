@@ -1,0 +1,429 @@
+"""FastAPI + WebSocket server bound strictly to 127.0.0.1 with ephemeral port and per-run token."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import mimetypes
+import secrets
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
+from netdoctor.api.routes_apps import create_apps_router
+from netdoctor.api.routes_core import build_status_response, create_core_router
+from netdoctor.api.routes_expert import create_expert_router
+from netdoctor.api.routes_settings import create_settings_router
+from netdoctor.api.routes_vpn import create_vpn_router
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DIST_DIR = Path(__file__).resolve().parent.parent / "ui_v2" / "dist"
+WS_STATUS_INTERVAL_SEC = 1.5
+_DEV_CORS_ORIGINS = ["http://127.0.0.1:5173", "http://localhost:5173"]
+
+_FALLBACK_HTML = """<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Netdoctor</title>
+  </head>
+  <body style="background:#09090B;color:#FAFAFA;font-family:system-ui,sans-serif;padding:2rem;">
+    <h1>Netdoctor UI v2</h1>
+    <p>Фронтенд не собран. Запустите <code>npm run build</code> в папке <code>frontend/</code>.</p>
+  </body>
+</html>
+"""
+
+
+class ApiContext:
+    """Shared runtime state between HTTP routes and WebSocket event subscribers."""
+
+    def __init__(self, engine: Any, *, api_token: str | None = None, dist_dir: Path | None = None) -> None:
+        self.engine = engine
+        self.api_token = api_token or secrets.token_urlsafe(32)
+        self.dist_dir = (dist_dir or DEFAULT_DIST_DIR).resolve()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ws_clients: set[WebSocket] = set()
+        self._status_event: asyncio.Event | None = None
+        self._ws_lock = threading.Lock()
+        self.last_diagnostics_check: Any | None = None
+        self.restart_required: bool = False
+        self.restart_reason: str | None = None
+        self._traffic_lock = threading.Lock()
+        self._traffic_last_ts: float | None = None
+        self._traffic_last_up: int | None = None
+        self._traffic_last_down: int | None = None
+        self._traffic_cache_ts: float = 0.0
+        self._traffic_cache: dict[str, Any] | None = None
+        self._session_started_ts: float | None = None
+
+    @staticmethod
+    def _classify_clash_layer(conn: dict[str, Any]) -> str:
+        chains_low = " ".join(str(x).lower() for x in (conn.get("chains") or []))
+        rule_low = str(conn.get("rule") or "").lower()
+        payload_low = str(conn.get("rulePayload") or "").lower()
+        if "ai-proxy" in chains_low or "ai-vpn" in chains_low or payload_low.startswith("ai"):
+            return "ai"
+        if any(tok in chains_low for tok in ("xray", "proxy", "vpn", "vless", "vmess", "trojan", "ss-", "shadowsocks", "selector")):
+            if "direct" not in chains_low.split(" ")[0]:
+                return "vpn"
+        if any(tok in chains_low for tok in ("dpi", "winws")) or "dpi" in rule_low:
+            return "dpi"
+        if "direct" in chains_low:
+            return "direct"
+        if rule_low and any(tok in chains_low for tok in ("proxy", "vpn", "xray")):
+            return "vpn"
+        return "direct"
+
+    def _resolve_session_started_ts(self, snap: dict[str, Any], now_wall: float) -> float:
+        sup = getattr(self.engine, "supervisor", None)
+        ct_map = getattr(sup, "_create_times", None) if sup is not None else None
+        if isinstance(ct_map, dict):
+            ct = ct_map.get("sing-box")
+            if isinstance(ct, (int, float)) and ct > 0:
+                return float(ct)
+        procs = snap.get("processes") or {}
+        sb = procs.get("sing-box") if isinstance(procs, dict) else None
+        pid = sb.get("pid") if isinstance(sb, dict) else None
+        if isinstance(pid, int) and pid > 0:
+            try:
+                import psutil
+
+                return float(psutil.Process(pid).create_time())
+            except Exception:  # noqa: BLE001
+                pass
+        return now_wall
+
+    def sample_traffic(self, *, running: bool, snap: dict[str, Any]) -> dict[str, Any]:
+        zero = {
+            "up_bps": 0,
+            "down_bps": 0,
+            "session_up_bytes": 0,
+            "session_down_bytes": 0,
+            "uptime_sec": 0,
+            "layers": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "live_sockets": 0,
+        }
+        if not running:
+            with self._traffic_lock:
+                self._traffic_last_ts = None
+                self._traffic_last_up = None
+                self._traffic_last_down = None
+                self._traffic_cache_ts = 0.0
+                self._traffic_cache = None
+                self._session_started_ts = None
+            return zero
+
+        now_mono = time.monotonic()
+        with self._traffic_lock:
+            if self._traffic_cache is not None and (now_mono - self._traffic_cache_ts) < 0.8:
+                cached = dict(self._traffic_cache)
+                cached["layers"] = dict(self._traffic_cache["layers"])
+                if self._session_started_ts is not None:
+                    cached["uptime_sec"] = max(0, int(time.time() - self._session_started_ts))
+                return cached
+
+        now_wall = time.time()
+        up_total = 0
+        down_total = 0
+        layers = {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0}
+        live_sockets = 0
+        clash_ok = False
+        clash_client = getattr(self.engine, "clash_api", None)
+        if clash_client is not None and callable(getattr(clash_client, "get_connections_sync", None)):
+            try:
+                payload = clash_client.get_connections_sync()
+                if isinstance(payload, dict):
+                    up_total = max(0, int(payload.get("uploadTotal") or 0))
+                    down_total = max(0, int(payload.get("downloadTotal") or 0))
+                    conns = payload.get("connections") or []
+                    if isinstance(conns, list):
+                        live_sockets = len(conns)
+                        for c in conns:
+                            if isinstance(c, dict):
+                                bucket = self._classify_clash_layer(c)
+                                layers[bucket] += 1
+                    clash_ok = True
+            except Exception:  # noqa: BLE001
+                clash_ok = False
+
+        with self._traffic_lock:
+            if self._session_started_ts is None:
+                self._session_started_ts = self._resolve_session_started_ts(snap, now_wall)
+            uptime_sec = max(0, int(now_wall - self._session_started_ts))
+
+            up_bps = 0
+            down_bps = 0
+            if clash_ok:
+                if (
+                    self._traffic_last_ts is not None
+                    and self._traffic_last_up is not None
+                    and self._traffic_last_down is not None
+                ):
+                    dt = now_mono - self._traffic_last_ts
+                    if dt >= 0.1 and up_total >= self._traffic_last_up and down_total >= self._traffic_last_down:
+                        up_bps = int((up_total - self._traffic_last_up) / dt)
+                        down_bps = int((down_total - self._traffic_last_down) / dt)
+                self._traffic_last_ts = now_mono
+                self._traffic_last_up = up_total
+                self._traffic_last_down = down_total
+            elif self._traffic_cache is not None:
+                up_total = int(self._traffic_cache.get("session_up_bytes") or 0)
+                down_total = int(self._traffic_cache.get("session_down_bytes") or 0)
+                live_sockets = int(self._traffic_cache.get("live_sockets") or 0)
+                layers = dict(self._traffic_cache.get("layers") or layers)
+
+            result = {
+                "up_bps": up_bps,
+                "down_bps": down_bps,
+                "session_up_bytes": up_total,
+                "session_down_bytes": down_total,
+                "uptime_sec": uptime_sec,
+                "layers": layers,
+                "live_sockets": live_sockets,
+            }
+            self._traffic_cache = dict(result)
+            self._traffic_cache["layers"] = dict(layers)
+            self._traffic_cache_ts = now_mono
+            return result
+
+    def mark_restart_required_if_running(self, reason: str) -> bool:
+        try:
+            running = bool(self.engine.get_status_snapshot().get("running"))
+        except Exception:  # noqa: BLE001
+            running = False
+        if running:
+            self.restart_required = True
+            self.restart_reason = reason
+            return True
+        return False
+
+    def clear_restart_required(self) -> None:
+        self.restart_required = False
+        self.restart_reason = None
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        if self._status_event is None:
+            self._status_event = asyncio.Event()
+
+    def notify_status_changed(self) -> None:
+        loop = self._loop
+        ev = self._status_event
+        if loop is not None and not loop.is_closed():
+            if ev is not None:
+                loop.call_soon_threadsafe(ev.set)
+            with self._ws_lock:
+                has_clients = bool(self._ws_clients)
+            if has_clients:
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(self.push_status_now()))
+
+    async def push_status_now(self) -> None:
+        with self._ws_lock:
+            has_clients = bool(self._ws_clients)
+        if not has_clients:
+            return
+        status = await asyncio.to_thread(build_status_response, self.engine, ctx=self)
+        await self.broadcast_json({"type": "status", "data": status.model_dump(mode="json")})
+
+    async def broadcast_json(self, payload: dict[str, Any]) -> None:
+        with self._ws_lock:
+            clients = list(self._ws_clients)
+        stale: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_json(payload)
+            except Exception:  # noqa: BLE001
+                stale.append(ws)
+        if stale:
+            with self._ws_lock:
+                for ws in stale:
+                    self._ws_clients.discard(ws)
+
+    async def broadcast_toast(self, level: str, message: str) -> None:
+        eff_level = level if level in ("info", "warn", "error") else "info"
+        await self.broadcast_json({"type": "toast", "level": eff_level, "message": str(message)})
+
+    def register_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self._ws_clients.add(ws)
+
+    def unregister_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self._ws_clients.discard(ws)
+
+
+def _inject_meta_token(raw_html: str, token: str) -> str:
+    safe_token = html.escape(token, quote=True)
+    meta_tag = f'    <meta name="nd-token" content="{safe_token}" />\n'
+    if "</head>" in raw_html:
+        return raw_html.replace("</head>", meta_tag + "</head>", 1)
+    return meta_tag + raw_html
+
+
+def create_app(
+    engine: Any,
+    *,
+    api_token: str | None = None,
+    dist_dir: Path | None = None,
+    dev_cors: bool = False,
+) -> FastAPI:
+    ctx = ApiContext(engine, api_token=api_token, dist_dir=dist_dir)
+    app = FastAPI(title="Netdoctor Local API", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.ctx = ctx
+
+    if dev_cors:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=_DEV_CORS_ORIGINS,
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and request.method != "OPTIONS":
+            provided = request.headers.get("X-Netdoctor-Token", "")
+            if not provided and path == "/api/v1/apps/icon" and request.method == "GET":
+                provided = request.query_params.get("token", "")
+            if not provided or not secrets.compare_digest(provided, ctx.api_token):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    app.include_router(create_core_router())
+    app.include_router(create_apps_router())
+    app.include_router(create_vpn_router())
+    app.include_router(create_settings_router())
+    app.include_router(create_expert_router())
+
+    @app.websocket("/ws/events")
+    async def ws_events(websocket: WebSocket) -> None:
+        ctx.attach_loop(asyncio.get_running_loop())
+        token = websocket.query_params.get("token", "")
+        if not token or not secrets.compare_digest(token, ctx.api_token):
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        ctx.register_ws(websocket)
+        ev = ctx._status_event or asyncio.Event()
+        ctx._status_event = ev
+
+        async def _send_status() -> None:
+            status = await asyncio.to_thread(build_status_response, ctx.engine, ctx=ctx)
+            await websocket.send_json({"type": "status", "data": status.model_dump(mode="json")})
+
+        async def _reader() -> None:
+            while True:
+                await websocket.receive_text()
+
+        reader_task = asyncio.create_task(_reader())
+        try:
+            await _send_status()
+            while True:
+                ev.clear()
+                wait_ev = asyncio.create_task(ev.wait())
+                done, pending = await asyncio.wait(
+                    {wait_ev, reader_task},
+                    timeout=WS_STATUS_INTERVAL_SEC,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if reader_task in done:
+                    wait_ev.cancel()
+                    break
+                if wait_ev in pending:
+                    wait_ev.cancel()
+                await _send_status()
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            reader_task.cancel()
+            ctx.unregister_ws(websocket)
+
+    @app.get("/assets/{file_path:path}")
+    async def serve_asset(file_path: str):
+        assets_root = (ctx.dist_dir / "assets").resolve()
+        target = (assets_root / file_path).resolve()
+        if not str(target).startswith(str(assets_root)) or not target.is_file():
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        media_type, _ = mimetypes.guess_type(str(target))
+        return FileResponse(target, media_type=media_type or "application/octet-stream")
+
+    @app.get("/{full_path:path}", response_class=HTMLResponse)
+    async def serve_spa(full_path: str):
+        if full_path.startswith("api/") or full_path.startswith("ws/"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        # Serve root-level static files (e.g. favicon.ico, *.svg) if present inside dist_dir.
+        if full_path:
+            dist_root = ctx.dist_dir.resolve()
+            candidate = (dist_root / full_path).resolve()
+            if str(candidate).startswith(str(dist_root)) and candidate.is_file() and candidate.name != "index.html":
+                media_type, _ = mimetypes.guess_type(str(candidate))
+                return FileResponse(candidate, media_type=media_type or "application/octet-stream")
+
+        index_path = ctx.dist_dir / "index.html"
+        raw_html = index_path.read_text(encoding="utf-8") if index_path.is_file() else _FALLBACK_HTML
+        return HTMLResponse(content=_inject_meta_token(raw_html, ctx.api_token))
+
+    return app
+
+
+class ApiServerThread:
+    """Runs uvicorn serving the local API strictly on 127.0.0.1 with an OS-assigned ephemeral port."""
+
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        api_token: str | None = None,
+        dist_dir: Path | None = None,
+        dev_cors: bool = False,
+    ) -> None:
+        self.app = create_app(engine, api_token=api_token, dist_dir=dist_dir, dev_cors=dev_cors)
+        self.ctx: ApiContext = self.app.state.ctx
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(128)
+        self.port: int = int(self._sock.getsockname()[1])
+        self.token: str = self.ctx.api_token
+        self.url: str = f"http://127.0.0.1:{self.port}"
+        config = uvicorn.Config(self.app, log_level="warning", access_log=False)
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(target=self._run, name="netdoctor-api", daemon=True)
+
+    def _run(self) -> None:
+        try:
+            self._server.run(sockets=[self._sock])
+        finally:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def start(self, timeout: float = 5.0) -> None:
+        self._thread.start()
+        deadline = time.monotonic() + timeout
+        while not self._server.started and self._thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._server.should_exit = True
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        try:
+            self._sock.close()
+        except OSError:
+            pass

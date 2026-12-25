@@ -833,8 +833,11 @@ def test_elevate_gui_shellexecute_and_detached_launcher(
 def test_gui_main_auto_elevate_no_elevate_and_headless(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import netdoctor.ui_v2.launcher as launcher_mod
+
     elev_calls: list[dict[str, Any]] = []
     launch_calls: list[dict[str, Any]] = []
+    launch_v2_calls: list[dict[str, Any]] = []
     terminated: list[int] = []
 
     monkeypatch.setattr(sys, "platform", "win32")
@@ -844,28 +847,33 @@ def test_gui_main_auto_elevate_no_elevate_and_headless(
         "launch_gui",
         lambda **kw: launch_calls.append(kw) or {"network_key": "AS123:home:default", "running": False},
     )
+    monkeypatch.setattr(
+        launcher_mod,
+        "launch_ui_v2",
+        lambda **kw: launch_v2_calls.append(kw) or {"network_key": "AS123:home:default", "running": False},
+    )
     monkeypatch.setattr(gui_mod, "terminate_pid_gracefully", lambda pid: terminated.append(pid) or True)
 
-    # 1. Non-admin triggers elevate_gui automatically and does not start Tk loop in non-admin process
+    # 1. Non-admin triggers elevate_gui automatically and does not start GUI loop in non-admin process
     monkeypatch.setattr(gui_mod, "_is_admin", lambda: False)
     rc1 = gui_mod.main(["--db", str(tmp_path / "a.db"), "--minimized"])
     assert rc1 == 0
     assert len(elev_calls) == 1
     assert elev_calls[0]["minimized"] is True
-    assert len(launch_calls) == 0
+    assert len(launch_calls) == 0 and len(launch_v2_calls) == 0
 
-    # 2. --no-elevate skips elevation and launches directly
+    # 2. --no-elevate skips elevation and launches UI v2 by default
     rc2 = gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate"])
     assert rc2 == 0
     assert len(elev_calls) == 1
-    assert len(launch_calls) == 1 and launch_calls[0]["headless_check"] is False
+    assert len(launch_v2_calls) == 1 and launch_v2_calls[0]["headless_check"] is False
 
-    # 3. Admin + --replace-pid terminates old PID before launch_gui
+    # 3. Admin + --replace-pid terminates old PID before launch_ui_v2 (or --legacy for Tk)
     monkeypatch.setattr(gui_mod, "_is_admin", lambda: True)
-    rc3 = gui_mod.main(["--db", str(tmp_path / "a.db"), "--replace-pid", "777"])
+    rc3 = gui_mod.main(["--db", str(tmp_path / "a.db"), "--replace-pid", "777", "--legacy"])
     assert rc3 == 0
     assert terminated == [777]
-    assert len(launch_calls) == 2
+    assert len(launch_calls) == 1
 
     # 4. --headless-check prints JSON snapshot without elevation
     monkeypatch.setattr(gui_mod, "_is_admin", lambda: False)
@@ -879,10 +887,12 @@ def test_cli_cmd_gui_elevate_detach_and_headless(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import netdoctor.cli as cli_mod
+    import netdoctor.ui_v2.launcher as launcher_mod
 
     elev_calls: list[dict[str, Any]] = []
     det_calls: list[dict[str, Any]] = []
     launch_calls: list[dict[str, Any]] = []
+    launch_v2_calls: list[dict[str, Any]] = []
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(cli_mod, "elevate_gui", lambda **kw: elev_calls.append(kw) or {"ok": True, "launched": True})
@@ -892,23 +902,28 @@ def test_cli_cmd_gui_elevate_detach_and_headless(
         "launch_gui",
         lambda **kw: launch_calls.append(kw) or {"network_key": "AS123:home:default", "decisions_count": 0},
     )
+    monkeypatch.setattr(
+        launcher_mod,
+        "launch_ui_v2",
+        lambda **kw: launch_v2_calls.append(kw) or {"network_key": "AS123:home:default", "decisions_count": 0},
+    )
 
     # 1. Non-admin elevates without blocking console
     monkeypatch.setattr(cli_mod, "_is_admin", lambda: False)
     cli_mod.cmd_gui(db_path=str(tmp_path / "c.db"), headless_check=False, no_elevate=False, foreground=False)
     assert len(elev_calls) == 1
-    assert len(det_calls) == 0 and len(launch_calls) == 0
+    assert len(det_calls) == 0 and len(launch_calls) == 0 and len(launch_v2_calls) == 0
 
     # 2. Admin with console detaches cleanly
     monkeypatch.setattr(cli_mod, "_is_admin", lambda: True)
     monkeypatch.setattr(cli_mod, "_has_console_window", lambda: True)
     cli_mod.cmd_gui(db_path=str(tmp_path / "c.db"), headless_check=False, no_elevate=False, foreground=False)
     assert len(det_calls) == 1
-    assert len(launch_calls) == 0
+    assert len(launch_calls) == 0 and len(launch_v2_calls) == 0
 
-    # 3. --headless-check runs synchronously and prints JSON
+    # 3. --headless-check runs synchronously (UI v2 default) and prints JSON
     cli_mod.cmd_gui(db_path=str(tmp_path / "c.db"), headless_check=True)
-    assert len(launch_calls) == 1 and launch_calls[0]["headless_check"] is True
+    assert len(launch_v2_calls) == 1 and launch_v2_calls[0]["headless_check"] is True
     assert "network_key" in json.loads(capsys.readouterr().out)
 
 

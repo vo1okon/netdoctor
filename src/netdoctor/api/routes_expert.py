@@ -1,0 +1,1215 @@
+"""Expert mode API routes: routing config, monitor (sites/connections/logs), DNS overview, DPI reset."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+import urllib.parse
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from netdoctor.api.routes_core import _clean_domain_input
+from netdoctor.api.schemas import (
+    ActionResult,
+    DnsAutoPickRequest,
+    DnsAutoPickResponse,
+    DnsBenchmarkRequest,
+    DnsConfigPatchRequest,
+    DnsOverviewResponse,
+    DnsProviderItem,
+    DomainLastCheck,
+    DpiStatItem,
+    MonitorConnectionItem,
+    MonitorConnectionsResponse,
+    MonitorLogLine,
+    MonitorLogsDirResponse,
+    MonitorLogsResponse,
+    MonitorSiteAutopickResponse,
+    MonitorSiteDetailsResponse,
+    MonitorSiteItem,
+    MonitorSiteProbeResponse,
+    MonitorSitesMaintenanceRequest,
+    MonitorSitesResponse,
+    MonitorSiteUpdateRequest,
+    RoutingConfigPatchRequest,
+    RoutingConfigResponse,
+)
+from netdoctor.core.geo_region import normalize_country_code
+from netdoctor.core.policy_engine import PolicyEngine
+from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
+from netdoctor.selector import DEFAULT_STRATEGIES
+from netdoctor.storage import Storage
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ERROR_RE = re.compile(r"\b(error|err|fatal|panic|crit|critical|exception|traceback)\b", re.IGNORECASE)
+_WARN_RE = re.compile(r"\b(warn|warning)\b", re.IGNORECASE)
+
+_LOG_WHITELIST: dict[str, str] = {
+    "netdoctor": "netdoctor.log",
+    "sing-box": "sing-box.log",
+    "xray": "xray.log",
+    "winws2-tcp": "winws2-tcp.log",
+    "winws2-udp": "winws2-udp.log",
+}
+
+_TOP_DNS_IDS: tuple[str, ...] = ("cloudflare", "quad9", "google", "adguard", "controld_free")
+
+
+def _read_routing_config(engine: Any) -> RoutingConfigResponse:
+    st = Storage(engine.db_path)
+    try:
+        pe = PolicyEngine(st)
+        net_key, _, _, _ = engine._resolve_network_info(st)
+        def_pol = pe.get_default_policy()
+        stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+        if stack_mode not in ("hybrid", "dpi_only"):
+            stack_mode = "hybrid"
+
+        default_route = "direct" if def_pol.action == "direct" else "vpn"
+
+        auto_esc_raw = st.get_setting("routing_auto_escalate", "").strip().lower()
+        if auto_esc_raw in ("full", "dpi_only", "off"):
+            auto_escalate = auto_esc_raw
+        else:
+            auto_heal = engine.get_auto_heal_enabled(st)
+            if not auto_heal:
+                auto_escalate = "off"
+            elif def_pol.auto_escalate:
+                auto_escalate = "full"
+            else:
+                auto_escalate = "dpi_only"
+
+        offload_bool_raw = st.get_setting("routing_offload_enabled", "").strip().lower()
+        if offload_bool_raw:
+            offload_enabled = offload_bool_raw not in ("0", "false", "no", "off")
+        else:
+            offload_mode_raw = st.get_setting("routing_offload_mode", "auto").strip().lower()
+            offload_enabled = offload_mode_raw != "off"
+
+        ai_raw = st.get_setting("routing_ai_route", "vpn_ai").strip().lower()
+        if ai_raw in ("vpn_ai", "vpn_main", "smartdns", "direct"):
+            ai_route = ai_raw
+        else:
+            ai_route = "vpn_ai" if stack_mode == "hybrid" else "smartdns"
+
+        local_cc = engine.geo_region.get_local_country_setting(st)
+        detected_cc = engine.geo_region.get_effective_country(net_key, storage=st)
+
+        cdn_raw = st.get_setting("routing_cdn_games_direct", "1").strip().lower()
+        cdn_games_direct = cdn_raw not in ("0", "false", "no", "off")
+
+        geo_raw = st.get_setting("routing_geo_services_mode", "auto_region").strip().lower()
+        geo_services_mode = geo_raw if geo_raw in ("auto_region", "always_vpn", "direct") else "auto_region"
+
+        tg_raw = st.get_setting("routing_telegram_route", "").strip().lower()
+        if tg_raw == "dpi":
+            telegram_route = "ws_proxy"
+        elif tg_raw in ("ws_proxy", "vpn", "direct"):
+            telegram_route = tg_raw
+        else:
+            tg_mode = engine.get_telegram_mode(st)
+            telegram_route = "ws_proxy" if tg_mode == "mtproto" else "vpn"
+
+        quic_raw = st.get_setting("routing_quic_policy", "reject").strip().lower()
+        quic_policy = quic_raw if quic_raw in ("reject", "allow") else "reject"
+    finally:
+        st.close()
+
+    return RoutingConfigResponse(
+        default_route=default_route,  # type: ignore[arg-type]
+        stack_mode=stack_mode,  # type: ignore[arg-type]
+        auto_escalate=auto_escalate,  # type: ignore[arg-type]
+        offload_enabled=offload_enabled,
+        ai_route=ai_route,  # type: ignore[arg-type]
+        local_country=local_cc,
+        detected_country=detected_cc.upper() if detected_cc else None,
+        cdn_games_direct=cdn_games_direct,
+        geo_services_mode=geo_services_mode,  # type: ignore[arg-type]
+        telegram_route=telegram_route,  # type: ignore[arg-type]
+        quic_policy=quic_policy,  # type: ignore[arg-type]
+    )
+
+
+def _apply_routing_config(engine: Any, body: RoutingConfigPatchRequest) -> RoutingConfigResponse:
+    tg_mode_to_set: str | None = None
+    auto_heal_to_set: bool | None = None
+
+    st = Storage(engine.db_path)
+    try:
+        pe = PolicyEngine(st)
+        stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+        if stack_mode not in ("hybrid", "dpi_only"):
+            stack_mode = "hybrid"
+
+        if body.default_route == "vpn" and stack_mode == "dpi_only":
+            raise ValueError("Нельзя выбрать маршрут по умолчанию VPN в режиме Без VPN (dpi_only)")
+
+        cur_def = pe.get_default_policy()
+        new_def_action = body.default_route or cur_def.action
+        new_auto_esc_flag = cur_def.auto_escalate
+
+        if body.auto_escalate is not None:
+            st.set_setting("routing_auto_escalate", body.auto_escalate)
+            if body.auto_escalate == "full":
+                auto_heal_to_set = True
+                new_auto_esc_flag = True
+            elif body.auto_escalate == "dpi_only":
+                auto_heal_to_set = True
+                new_auto_esc_flag = False
+            else:
+                auto_heal_to_set = False
+                new_auto_esc_flag = False
+
+        if body.default_route is not None or body.auto_escalate is not None:
+            pe.set_default_policy(new_def_action, auto_escalate=new_auto_esc_flag)
+
+        if body.offload_enabled is not None:
+            st.set_setting("routing_offload_enabled", "1" if body.offload_enabled else "0")
+            st.set_setting("routing_offload_mode", "auto" if body.offload_enabled else "off")
+
+        if body.ai_route is not None:
+            st.set_setting("routing_ai_route", body.ai_route)
+
+        if body.local_country is not None:
+            raw_cc = body.local_country.strip().lower()
+            if raw_cc in ("auto", "off"):
+                val = raw_cc
+            else:
+                norm = normalize_country_code(raw_cc)
+                if not norm:
+                    raise ValueError(f"Некорректный код страны: {body.local_country!r}")
+                val = norm
+            st.set_setting("local_country", val)
+
+        if body.cdn_games_direct is not None:
+            st.set_setting("routing_cdn_games_direct", "1" if body.cdn_games_direct else "0")
+
+        if body.geo_services_mode is not None:
+            st.set_setting("routing_geo_services_mode", body.geo_services_mode)
+
+        if body.telegram_route is not None:
+            st.set_setting("routing_telegram_route", body.telegram_route)
+            tg_mode_to_set = "mtproto" if body.telegram_route == "ws_proxy" else "transparent"
+
+        if body.quic_policy is not None:
+            st.set_setting("routing_quic_policy", body.quic_policy)
+    finally:
+        st.close()
+
+    if auto_heal_to_set is not None:
+        try:
+            engine.set_auto_heal_enabled(auto_heal_to_set)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if tg_mode_to_set is not None:
+        try:
+            engine.set_telegram_mode(tg_mode_to_set)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        engine.trigger_apply_configs()
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        clash_api = getattr(engine, "clash_api", None)
+        close_all = getattr(clash_api, "close_all_connections_sync", None) if clash_api is not None else None
+        if callable(close_all):
+            close_all()
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        engine.flush_windows_dns_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+    return _read_routing_config(engine)
+
+
+def _classify_site_diagnosis(row: dict[str, Any]) -> tuple[str, str, bool]:
+    status = str(row.get("status") or "active").strip().lower()
+    fails = int(row.get("consecutive_fails") or 0)
+    last_ok = row.get("last_test_ok")
+    last_err = str(row.get("last_test_error") or "").lower()
+    verdicts_raw = row.get("verdicts") or []
+    verdicts_txt = " ".join(str(v).lower() for v in verdicts_raw)
+    combined = f"{last_err} {verdicts_txt}"
+    has_problem = (fails > 0) or (last_ok is False) or status in ("failed", "error", "stale", "degraded")
+
+    if status == "offloaded" and not has_problem:
+        return "offloaded", "DPI Offload", False
+    if has_problem:
+        if any(k in combined for k in ("rst", "reset", "connectionreset", "dpi", "tspu", "eof")):
+            return "dpi_rst", "ТСПУ / RST", True
+        if any(k in combined for k in ("403", "forbidden", "geo", "unavailable_for_legal", "451")):
+            return "geo_403", "Geo 403", True
+        if any(k in combined for k in ("dns", "nxdomain", "poison", "spoof", "resolve")):
+            return "dns_poison", "DNS сбой", True
+        if any(k in combined for k in ("timeout", "timed out", "deadline")):
+            return "timeout", "Timeout", True
+        return "timeout" if fails > 0 else "unknown", "Сбой" if fails > 0 else "Неизвестно", True
+    if any(k in verdicts_txt for k in ("geo", "403")) and str(row.get("effective_layer") or "") == "vpn":
+        return "geo_403", "Geo 403", False
+    return "ok", "OK", False
+
+
+def _classify_probe_error(err: str, status_code: int | None) -> tuple[bool, str, str]:
+    low = (err or "").lower()
+    if status_code is not None:
+        if status_code in (403, 451):
+            return False, "geo_403", "Geo 403"
+        if 200 <= status_code < 500:
+            return True, "ok", "OK"
+        return False, "unknown", f"HTTP {status_code}"
+    if any(k in low for k in ("rst", "reset", "eof", "ssl", "tls")):
+        return False, "dpi_rst", "ТСПУ / RST"
+    if any(k in low for k in ("timeout", "timed out")):
+        return False, "timeout", "Timeout"
+    if any(k in low for k in ("getaddrinfo", "name or service", "dns", "nodename")):
+        return False, "dns_poison", "DNS сбой"
+    return False, "unknown", "Ошибка"
+
+
+def _list_monitor_sites(
+    engine: Any,
+    q: str,
+    layer: str,
+    limit: int,
+    problems_only: bool = False,
+) -> MonitorSitesResponse:
+    rows = engine.get_domain_rows()
+    st = Storage(engine.db_path)
+    try:
+        pe = PolicyEngine(st)
+        pols = pe.list_policies(scope="domain", enabled_only=True)
+    finally:
+        st.close()
+
+    by_domain: dict[str, MonitorSiteItem] = {}
+    for r in rows:
+        dom = str(r.get("domain") or "").strip().lower()
+        if not dom:
+            continue
+        eff_layer = str(r.get("effective_layer") or r.get("layer") or "direct").strip().lower()
+        ttfb = r.get("ttfb_ms")
+        diag, diag_label, has_problem = _classify_site_diagnosis(r)
+        by_domain[dom] = MonitorSiteItem(
+            domain=dom,
+            effective_layer=eff_layer,
+            strategy_id=str(r["strategy_id"]) if r.get("strategy_id") else None,
+            status=str(r.get("status") or "active"),
+            pinned=bool(r.get("pinned")),
+            ttfb_ms=round(float(ttfb), 1) if isinstance(ttfb, (int, float)) else None,
+            consecutive_fails=int(r.get("consecutive_fails") or 0),
+            updated_at=str(r.get("updated_at") or ""),
+            diagnosis=diag,  # type: ignore[arg-type]
+            diagnosis_label=diag_label,
+            has_problem=has_problem,
+        )
+
+    for p in pols:
+        dom = str(p.target or "").strip().lower()
+        if not dom:
+            continue
+        existing = by_domain.get(dom)
+        if existing is None:
+            by_domain[dom] = MonitorSiteItem(
+                domain=dom,
+                effective_layer=str(p.action or "direct").strip().lower(),
+                strategy_id=str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else None,
+                status="pinned" if p.source == "user" else "active",
+                pinned=(p.source == "user"),
+                ttfb_ms=None,
+                consecutive_fails=0,
+                updated_at=str(p.updated_at or ""),
+                diagnosis="ok",
+                diagnosis_label="OK",
+                has_problem=False,
+            )
+        elif p.source == "user":
+            by_domain[dom] = existing.model_copy(
+                update={
+                    "effective_layer": str(p.action or existing.effective_layer).strip().lower(),
+                    "pinned": True,
+                    "status": "pinned",
+                    "updated_at": str(p.updated_at or existing.updated_at or ""),
+                    "strategy_id": (
+                        str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else existing.strategy_id
+                    ),
+                }
+            )
+
+    clean_q = q.strip().lower()
+    clean_layer = layer.strip().lower()
+    items = list(by_domain.values())
+    if clean_q:
+        items = [it for it in items if clean_q in it.domain or clean_q in (it.strategy_id or "").lower()]
+    if clean_layer and clean_layer != "all":
+        items = [it for it in items if it.effective_layer == clean_layer]
+    if problems_only:
+        items = [it for it in items if it.has_problem]
+
+    items.sort(key=lambda it: (0 if it.has_problem else 1, 0 if it.pinned else 1, it.domain))
+    total = len(items)
+    items = items[:limit]
+
+    try:
+        catalog = engine.get_strategies_catalog(protocol="tls")
+        avail_strats = [str(s["id"]) for s in catalog if isinstance(s, dict) and s.get("id")]
+    except Exception:  # noqa: BLE001
+        avail_strats = []
+    if not avail_strats:
+        avail_strats = [s.id for s in DEFAULT_STRATEGIES if s.protocol.value == "tls"]
+
+    return MonitorSitesResponse(items=items, total=total, available_strategies=avail_strats)
+
+
+def _get_monitor_site(engine: Any, domain: str) -> MonitorSiteItem | None:
+    clean = _clean_domain_input(domain)
+    if not clean:
+        return None
+    res = _list_monitor_sites(engine, q=clean, layer="all", limit=50)
+    return next((it for it in res.items if it.domain == clean), None)
+
+
+def _probe_monitor_site(engine: Any, domain: str) -> MonitorSiteProbeResponse:
+    clean = _clean_domain_input(domain)
+    if not clean:
+        raise ValueError("Домен не может быть пустым")
+    eff_layer = "direct"
+    strategy_id: str | None = None
+    try:
+        rows = engine.get_domain_rows()
+        match = next((r for r in rows if str(r.get("domain") or "").strip().lower() == clean), None)
+        if match:
+            eff_layer = str(match.get("effective_layer") or match.get("layer") or "direct").strip().lower()
+            strategy_id = str(match["strategy_id"]) if match.get("strategy_id") else None
+    except Exception:  # noqa: BLE001
+        pass
+
+    t0 = time.perf_counter()
+    status_code: int | None = None
+    err = ""
+    try:
+        with httpx.Client(timeout=5.0, follow_redirects=False, verify=True) as client:
+            resp = client.get(f"https://{clean}/", headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"})
+            status_code = int(resp.status_code)
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    ok, diag, diag_label = _classify_probe_error(err, status_code)
+    try:
+        st = Storage(engine.db_path)
+        try:
+            nk = engine._resolve_network_info(st)[0]
+            st.record_domain_test(
+                nk,
+                clean,
+                ok=ok,
+                layer=eff_layer,
+                strategy_id=strategy_id or "",
+                status_code=status_code,
+                latency_ms=latency_ms,
+                stage="https",
+                error=err,
+            )
+        finally:
+            st.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return MonitorSiteProbeResponse(
+        ok=ok,
+        domain=clean,
+        status_code=status_code,
+        latency_ms=latency_ms,
+        effective_layer=eff_layer,
+        strategy_id=strategy_id,
+        diagnosis=diag,  # type: ignore[arg-type]
+        diagnosis_label=diag_label,
+        error=err,
+    )
+
+
+_RULE_SOURCE_LABELS: dict[str, str] = {
+    "manual": "Вручную",
+    "autopick": "Автоподбор",
+    "offload": "Offload",
+    "catalog": "Каталог",
+    "default": "По умолчанию",
+}
+
+
+def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsResponse:
+    clean = _clean_domain_input(domain)
+    if not clean:
+        raise ValueError("Домен не может быть пустым")
+
+    site = _get_monitor_site(engine, clean)
+    if site is None:
+        site = MonitorSiteItem(
+            domain=clean,
+            effective_layer="direct",
+            status="active",
+            diagnosis="unknown",
+            diagnosis_label="Нет данных",
+        )
+
+    rows = engine.get_domain_rows()
+    raw_row = next((r for r in rows if str(r.get("domain") or "").strip().lower() == clean), None)
+
+    rule_source = "default"
+    updated_at = str(site.updated_at or "")
+    strat_stats_item: DpiStatItem | None = None
+    last_check: DomainLastCheck | None = None
+
+    now = time.time()
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        pe = PolicyEngine(st)
+        user_pol = next(
+            (
+                p
+                for p in pe.list_policies(scope="domain", enabled_only=True)
+                if str(p.target or "").strip().lower() == clean and p.source == "user"
+            ),
+            None,
+        )
+        if user_pol is not None or site.pinned:
+            rule_source = "manual"
+            if user_pol is not None and user_pol.updated_at:
+                updated_at = str(user_pol.updated_at)
+        elif raw_row is not None:
+            if str(raw_row.get("status") or "").lower() == "offloaded":
+                rule_source = "offload"
+            else:
+                rule_source = "autopick"
+        else:
+            try:
+                svc = pe._match_service_for_domain(clean)
+                if svc is not None:
+                    rule_source = "catalog"
+            except Exception:  # noqa: BLE001
+                pass
+
+        if site.effective_layer == "dpi" and site.strategy_id:
+            s_row = st.conn.execute(
+                """
+                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
+                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+                FROM strategy_stats
+                WHERE network_key = ? AND strategy_id = ?
+                ORDER BY (ewma_wins + ewma_fails) DESC
+                LIMIT 1
+                """,
+                (nk, site.strategy_id),
+            ).fetchone()
+            if s_row is not None:
+                w = float(s_row["ewma_wins"] or 0.0)
+                f = float(s_row["ewma_fails"] or 0.0)
+                total = w + f
+                cd_until = float(s_row["cooldown_until"] or 0.0)
+                in_cd = cd_until > now
+                strat_stats_item = DpiStatItem(
+                    network_key=str(s_row["network_key"]),
+                    strategy_family=str(s_row["strategy_family"]),
+                    strategy_id=str(s_row["strategy_id"]),
+                    ewma_wins=round(w, 3),
+                    ewma_fails=round(f, 3),
+                    win_rate=round((w / total) * 100.0, 1) if total > 0 else 0.0,
+                    consecutive_fails=int(s_row["consecutive_fails"] or 0),
+                    ewma_ttfb_ms=round(float(s_row["ewma_ttfb_ms"]), 1) if s_row["ewma_ttfb_ms"] is not None else None,
+                    cooldown_until=cd_until,
+                    in_cooldown=in_cd,
+                    cooldown_remaining_sec=max(0, int(cd_until - now)) if in_cd else 0,
+                    updated_at=str(s_row["updated_at"] or ""),
+                )
+
+        t_row = st.conn.execute(
+            """
+            SELECT ok, status_code, latency_ms, stage, error, tested_at
+            FROM domain_tests
+            WHERE network_key = ? AND domain = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (nk, clean),
+        ).fetchone()
+        if t_row is not None:
+            t_ok = bool(t_row["ok"])
+            t_code = int(t_row["status_code"]) if t_row["status_code"] is not None else None
+            t_err = str(t_row["error"] or "")
+            _, _, t_diag_label = _classify_probe_error(t_err, t_code) if (t_err or t_code is not None) else (t_ok, "ok" if t_ok else "unknown", "OK" if t_ok else "Ошибка")
+            last_check = DomainLastCheck(
+                ok=t_ok,
+                status_code=t_code,
+                latency_ms=round(float(t_row["latency_ms"]), 1) if t_row["latency_ms"] is not None else None,
+                stage=str(t_row["stage"] or ""),
+                error=t_err,
+                tested_at=str(t_row["tested_at"] or ""),
+                diagnosis_label=t_diag_label,
+            )
+    finally:
+        st.close()
+
+    if last_check is None and raw_row is not None and raw_row.get("last_tested_at"):
+        recent = raw_row.get("recent_tests") or []
+        r0 = recent[0] if recent and isinstance(recent[0], dict) else {}
+        t_code = int(r0["status_code"]) if isinstance(r0.get("status_code"), int) else None
+        t_err = str(raw_row.get("last_test_error") or "")
+        t_ok = bool(raw_row.get("last_test_ok")) if raw_row.get("last_test_ok") is not None else None
+        _, _, t_diag_label = _classify_probe_error(t_err, t_code) if (t_err or t_code is not None) else (bool(t_ok), "ok" if t_ok else "unknown", "OK" if t_ok else "Ошибка")
+        last_check = DomainLastCheck(
+            ok=t_ok,
+            status_code=t_code,
+            latency_ms=(
+                round(float(raw_row["last_test_latency_ms"]), 1)
+                if isinstance(raw_row.get("last_test_latency_ms"), (int, float))
+                else None
+            ),
+            stage=str(raw_row.get("last_test_stage") or ""),
+            error=t_err,
+            tested_at=str(raw_row.get("last_tested_at") or ""),
+            diagnosis_label=t_diag_label,
+        )
+
+    active_sockets: list[MonitorConnectionItem] = []
+    try:
+        conns_resp = _list_monitor_connections(engine, q="", layer="all", process="")
+        for c in conns_resp.items:
+            h = (c.host or "").strip().lower()
+            if h and h != "—" and (h == clean or h.endswith("." + clean)):
+                active_sockets.append(c)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return MonitorSiteDetailsResponse(
+        site=site,
+        rule_source=rule_source,  # type: ignore[arg-type]
+        rule_source_label=_RULE_SOURCE_LABELS.get(rule_source, "По умолчанию"),
+        updated_at=updated_at,
+        strategy_stats=strat_stats_item,
+        active_sockets=active_sockets,
+        active_sockets_count=len(active_sockets),
+        active_up_bytes=sum(int(c.upload_bytes or 0) for c in active_sockets),
+        active_down_bytes=sum(int(c.download_bytes or 0) for c in active_sockets),
+        last_check=last_check,
+    )
+
+
+def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = "") -> MonitorConnectionsResponse:
+    snap = engine.get_connections_snapshot(include_live=True)
+    raw_conns = snap.get("active_connections") or []
+    clean_q = q.strip().lower()
+    clean_layer = layer.strip().lower()
+    clean_proc = process.strip().lower()
+    out: list[MonitorConnectionItem] = []
+    procs_set: set[str] = set()
+    for idx, c in enumerate(raw_conns):
+        if not isinstance(c, dict):
+            continue
+        eff_layer = str(c.get("effective_layer") or c.get("layer") or "direct").strip().lower()
+        host = str(c.get("domain") or c.get("host") or c.get("matched_domain") or "").strip()
+        proc = str(c.get("process") or c.get("process_name") or "").strip()
+        if proc:
+            procs_set.add(proc)
+        dst_ip = str(c.get("dst_ip") or c.get("remote_ip") or c.get("ip") or "").strip()
+        raw_port = c.get("dst_port") if c.get("dst_port") is not None else c.get("remote_port")
+        try:
+            dst_port = int(raw_port or 0)
+        except (TypeError, ValueError):
+            dst_port = 0
+        strat = str(c.get("strategy_id") or c.get("node") or c.get("route_display") or "").strip()
+        raw_rule = str(c.get("rule") or c.get("rule_display") or c.get("clash_rule") or c.get("reason") or "").strip()
+        raw_payload = str(c.get("clash_rule_payload") or c.get("rulePayload") or "").strip()
+        if raw_rule and raw_payload and raw_payload not in raw_rule and "=" not in raw_rule:
+            rule = f"{raw_rule}={raw_payload}"
+        else:
+            rule = raw_rule
+
+        if clean_layer and clean_layer != "all" and eff_layer != clean_layer:
+            continue
+        if clean_proc and proc.lower() != clean_proc:
+            continue
+        if clean_q:
+            haystack = f"{proc} {host} {dst_ip} {strat} {rule}".lower()
+            if clean_q not in haystack:
+                continue
+
+        try:
+            up_b = int(c.get("upload_bytes") if c.get("upload_bytes") is not None else (c.get("upload") or 0))
+        except (TypeError, ValueError):
+            up_b = 0
+        try:
+            dn_b = int(c.get("download_bytes") if c.get("download_bytes") is not None else (c.get("download") or 0))
+        except (TypeError, ValueError):
+            dn_b = 0
+
+        out.append(
+            MonitorConnectionItem(
+                id=str(c.get("id") or f"conn-{idx}"),
+                process=proc,
+                host=host,
+                dst_ip=dst_ip,
+                dst_port=dst_port,
+                network=str(c.get("network") or c.get("proto") or "tcp").lower(),
+                effective_layer=eff_layer,
+                strategy_id=strat,
+                rule=rule,
+                upload_bytes=up_b,
+                download_bytes=dn_b,
+                health=str(c.get("health") or ""),
+            )
+        )
+    return MonitorConnectionsResponse(items=out, processes=sorted(procs_set, key=str.lower))
+
+
+def _read_monitor_logs(engine: Any, source: str, tail: int, level: str) -> MonitorLogsResponse:
+    clean_src = source.strip().lower()
+    filename = _LOG_WHITELIST.get(clean_src)
+    if not filename:
+        raise ValueError(f"Недопустимый источник логов: {source!r}")
+
+    logs_root = Path(engine.logs_dir).resolve()
+    target = (logs_root / filename).resolve()
+    if not str(target).startswith(str(logs_root)) or not target.is_file():
+        return MonitorLogsResponse(source=clean_src, filename=filename, exists=False, lines=[])
+
+    raw_lines: deque[str] = deque(maxlen=tail)
+    with target.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            raw_lines.append(line.rstrip("\r\n"))
+
+    clean_level = level.strip().lower()
+    parsed: list[MonitorLogLine] = []
+    for raw in raw_lines:
+        text = _ANSI_RE.sub("", raw)
+        if _ERROR_RE.search(text):
+            lvl = "error"
+        elif _WARN_RE.search(text):
+            lvl = "warn"
+        else:
+            lvl = "info"
+        if clean_level == "error" and lvl != "error":
+            continue
+        if clean_level == "warn" and lvl not in ("warn", "error"):
+            continue
+        parsed.append(MonitorLogLine(text=text, level=lvl))  # type: ignore[arg-type]
+
+    return MonitorLogsResponse(source=clean_src, filename=filename, exists=True, lines=parsed)
+
+
+def validate_custom_doh_url(raw_url: str) -> tuple[str, str, int | None, str]:
+    """Strictly validate https://<host>[:port][/path] DoH URL. Returns (url, host, port, path)."""
+    clean = str(raw_url or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        raise ValueError("DoH URL должен быть вида https://<host>[:port][/path]")
+    if not clean.lower().startswith("https://"):
+        raise ValueError("DoH URL должен начинаться с https://")
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("DoH URL должен начинаться с https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("DoH URL не должен содержать логин/пароль")
+    host = (parsed.hostname or "").strip()
+    if not host or "." not in host and not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", host) and ":" not in host:
+        raise ValueError("Укажите корректный хост в DoH URL")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Некорректный порт в DoH URL") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Порт в DoH URL должен быть в диапазоне 1..65535")
+    path = parsed.path or "/dns-query"
+    return clean, host, port, path
+
+
+def _dns_tags_for_server(srv: dict[str, Any]) -> list[str]:
+    sid = str(srv.get("id") or "").strip().lower()
+    desc = str(srv.get("description") or "").lower()
+    tags: list[str] = []
+    if sid in ("adguard", "controld_adblock", "adguard_family", "nextdns") or "без рекламы" in desc:
+        tags.append("Без рекламы")
+    if sid in ("cf_security", "dns4eu_protective", "bizone", "quad9") or "антивирус" in desc:
+        tags.append("Антивирус")
+    if sid in ("mullvad", "dns0", "dns4eu", "controld_free", "dnswatch", "quad9") or "без записи" in desc:
+        tags.append("Приватный")
+    if sid in ("cloudflare", "google", "gcore") or "быстрый" in desc:
+        tags.append("Быстрый")
+    return tags
+
+
+def _to_dns_provider(srv: dict[str, Any]) -> DnsProviderItem:
+    ping_raw = srv.get("ping_ms")
+    ping_ms = int(round(float(ping_raw))) if isinstance(ping_raw, (int, float)) else None
+    is_adblock = bool(is_filtered_dns_server(srv))
+    return DnsProviderItem(
+        id=str(srv.get("id") or ""),
+        name=str(srv.get("name") or srv.get("id") or ""),
+        ip=str(srv.get("ip") or ""),
+        doh_url=str(srv.get("doh_url") or ""),
+        description=str(srv.get("description") or ""),
+        category=str(srv.get("category") or ""),
+        filtered=is_adblock,
+        is_adblock=is_adblock,
+        tags=_dns_tags_for_server(srv),
+        ping_ms=ping_ms,
+        alive=bool(srv["alive"]) if isinstance(srv.get("alive"), bool) else None,
+        pool_enabled=bool(srv.get("pool_enabled", True)),
+        builtin=bool(srv.get("builtin", True)),
+    )
+
+
+def _read_dns_overview(engine: Any) -> DnsOverviewResponse:
+    cat = engine.get_dns_catalog()
+    procs = engine._collect_processes_state()
+    sb_running = bool((procs.get("sing-box") or {}).get("running"))
+
+    st = Storage(engine.db_path)
+    try:
+        stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+        if stack_mode not in ("hybrid", "dpi_only"):
+            stack_mode = "hybrid"
+        ai_route = st.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
+        active_smartdns_id = st.get_setting("active_smartdns_id", "").strip()
+        custom_doh_url = st.get_setting("custom_doh_url", "").strip()
+    finally:
+        st.close()
+
+    servers = list(cat.get("servers") or [])
+    standard_servers = [s for s in servers if not is_smartdns_server(s)]
+    smartdns_servers = [s for s in servers if is_smartdns_server(s)]
+
+    by_id = {str(s.get("id") or ""): s for s in standard_servers}
+    active_dns = cat.get("base_dns") or cat.get("active_dns") or {}
+    active_id = str(active_dns.get("id") or cat.get("active_dns_id") or "")
+    active_name = str(active_dns.get("name") or active_id)
+    active_ping_raw = active_dns.get("ping_ms")
+    active_ping = int(round(float(active_ping_raw))) if isinstance(active_ping_raw, (int, float)) else None
+
+    top_ids = list(_TOP_DNS_IDS)
+    if active_id == "controld_adblock" and "controld_free" in top_ids:
+        top_ids[top_ids.index("controld_free")] = "controld_adblock"
+
+    top_providers = [_to_dns_provider(by_id[tid]) for tid in top_ids if tid in by_id]
+    top_set = {p.id for p in top_providers}
+    other_providers = [_to_dns_provider(s) for s in standard_servers if str(s.get("id") or "") not in top_set]
+
+    if not custom_doh_url and str(active_dns.get("category") or "") == "custom":
+        custom_doh_url = str(active_dns.get("doh_url") or "")
+
+    mode_raw = str(cat.get("dns_selection_mode") or "auto_fast").strip().lower()
+    adblock_enabled = bool(is_filtered_dns_server(active_dns))
+    if mode_raw == "manual":
+        mode = "manual"
+    elif mode_raw == "auto_adblock":
+        mode = "auto_adblock"
+    elif mode_raw == "auto":
+        mode = "auto_adblock" if adblock_enabled else "auto_fast"
+    else:
+        mode = "auto_fast"
+
+    smartdns_active_in_routing = (ai_route == "smartdns") or (stack_mode == "dpi_only")
+
+    return DnsOverviewResponse(
+        active_dns_id=active_id,
+        active_dns_name=active_name,
+        active_dns_ping_ms=active_ping,
+        mode=mode,  # type: ignore[arg-type]
+        adblock_enabled=adblock_enabled or (mode == "auto_adblock"),
+        dns_vpn_status="ok" if (sb_running and stack_mode == "hybrid") else "inactive",
+        dns_local_status="ok" if sb_running else "inactive",
+        top_providers=top_providers,
+        other_providers=other_providers,
+        custom_doh_url=custom_doh_url,
+        smartdns_enabled=bool(cat.get("smartdns_enabled", True)),
+        smartdns_active_in_routing=smartdns_active_in_routing,
+        active_smartdns_id=active_smartdns_id or (str(smartdns_servers[0]["id"]) if smartdns_servers else ""),
+        smartdns_providers=[_to_dns_provider(s) for s in smartdns_servers],
+        stack_mode=stack_mode,  # type: ignore[arg-type]
+    )
+
+
+def _apply_dns_config(engine: Any, body: DnsConfigPatchRequest) -> DnsOverviewResponse:
+    if body.custom_doh_url is not None and body.custom_doh_url.strip():
+        raw_url, host, _port, _path = validate_custom_doh_url(body.custom_doh_url)
+        dns_id = "custom"
+        st = Storage(engine.db_path)
+        try:
+            st.save_custom_dns(
+                {
+                    "id": dns_id,
+                    "name": host,
+                    "ip": host,
+                    "doh_url": raw_url,
+                    "description": f"Custom DoH ({host})",
+                    "category": "custom",
+                    "badges": ["Свой", "DoH"],
+                }
+            )
+            st.set_setting("custom_doh_url", raw_url)
+            st.set_setting("active_dns_id", dns_id)
+            st.set_setting("dns_selection_mode", "manual")
+            net_key, _, _, _ = engine._resolve_network_info(st)
+            st.set_setting(f"base_dns_id:{net_key}", dns_id)
+        finally:
+            st.close()
+        engine.trigger_apply_configs()
+        engine._reload_running_services(singbox=True)
+        engine.flush_windows_dns_cache()
+
+    if body.adblock is not None:
+        engine.auto_pick_dns_profile("adblock" if body.adblock else "fast")
+
+    if body.dns_id is not None and body.dns_id.strip():
+        engine.select_dns_server(body.dns_id.strip(), _selection_mode=(body.mode or "manual"))
+    elif body.mode is not None:
+        engine.set_dns_selection_mode(body.mode)
+
+    if body.smartdns_enabled is not None:
+        engine.set_smartdns_enabled(body.smartdns_enabled)
+
+    if body.smartdns_id is not None and body.smartdns_id.strip():
+        engine.select_dns_server(body.smartdns_id.strip())
+
+    return _read_dns_overview(engine)
+
+
+def create_expert_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["expert"])
+
+    @router.get("/routing/config", response_model=RoutingConfigResponse)
+    async def get_routing_config(request: Request) -> RoutingConfigResponse:
+        ctx = request.app.state.ctx
+        return await asyncio.to_thread(_read_routing_config, ctx.engine)
+
+    @router.patch("/routing/config", response_model=RoutingConfigResponse)
+    async def patch_routing_config(body: RoutingConfigPatchRequest, request: Request) -> RoutingConfigResponse:
+        ctx = request.app.state.ctx
+        try:
+            res = await asyncio.to_thread(_apply_routing_config, ctx.engine, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменены правила маршрутизации")
+        await ctx.push_status_now()
+        return res
+
+    @router.get("/monitor/sites", response_model=MonitorSitesResponse)
+    async def get_monitor_sites(
+        request: Request,
+        q: str = Query(default=""),
+        layer: str = Query(default="all"),
+        limit: int = Query(default=200, ge=1, le=1000),
+        problems_only: bool = Query(default=False),
+    ) -> MonitorSitesResponse:
+        ctx = request.app.state.ctx
+        return await asyncio.to_thread(_list_monitor_sites, ctx.engine, q, layer, limit, problems_only)
+
+    @router.post("/monitor/sites/maintenance", response_model=ActionResult)
+    async def maintain_monitor_sites(
+        body: MonitorSitesMaintenanceRequest,
+        request: Request,
+    ) -> ActionResult:
+        ctx = request.app.state.ctx
+
+        def _do() -> int:
+            st = Storage(ctx.engine.db_path)
+            try:
+                nk = ctx.engine._resolve_network_info(st)[0]
+                with st._lock, st.conn:
+                    if body.action == "reset_problematic":
+                        cur = st.conn.execute(
+                            "DELETE FROM decisions WHERE network_key = ? AND pinned = 0 AND (consecutive_fails > 0 OR status != 'active')",
+                            (nk,),
+                        )
+                    else:
+                        cur = st.conn.execute(
+                            "DELETE FROM decisions WHERE network_key = ? AND pinned = 0",
+                            (nk,),
+                        )
+                    deleted = int(cur.rowcount or 0)
+            finally:
+                st.close()
+            try:
+                ctx.engine.trigger_apply_configs()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ctx.engine.flush_windows_dns_cache()
+            except Exception:  # noqa: BLE001
+                pass
+            return deleted
+
+        deleted = await asyncio.to_thread(_do)
+        await ctx.push_status_now()
+        label = "Сброшены проблемные" if body.action == "reset_problematic" else "Очищены неподтверждённые"
+        return ActionResult(ok=True, message=f"{label}: {deleted}", data={"action": body.action, "deleted": deleted})
+
+    @router.get("/monitor/sites/{domain:path}/details", response_model=MonitorSiteDetailsResponse)
+    async def get_monitor_site_details(domain: str, request: Request) -> MonitorSiteDetailsResponse:
+        ctx = request.app.state.ctx
+        try:
+            return await asyncio.to_thread(_get_monitor_site_details, ctx.engine, domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/monitor/sites/{domain:path}/autopick", response_model=MonitorSiteAutopickResponse)
+    async def autopick_monitor_site(domain: str, request: Request) -> MonitorSiteAutopickResponse:
+        ctx = request.app.state.ctx
+        clean = _clean_domain_input(domain)
+        if not clean:
+            raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+        layer_ru_map = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}
+
+        def _do() -> MonitorSiteAutopickResponse:
+            raw = ctx.engine.find_best_bypass_for_domain(clean, respect_pinned=False)
+            site = _get_monitor_site(ctx.engine, clean)
+            winner = raw.get("winner") if isinstance(raw, dict) else None
+            ok = bool(raw.get("ok")) if isinstance(raw, dict) else False
+            eff_layer = (
+                str(winner.get("layer")).strip().lower()
+                if isinstance(winner, dict) and winner.get("layer")
+                else (site.effective_layer if site else "direct")
+            )
+            strat_id = (
+                str(winner.get("strategy_id"))
+                if isinstance(winner, dict) and winner.get("strategy_id")
+                else (site.strategy_id if site else None)
+            )
+            lat_raw = winner.get("latency_ms") if isinstance(winner, dict) else None
+            latency_ms = float(lat_raw) if isinstance(lat_raw, (int, float)) else (site.ttfb_ms if site else None)
+            diag = site.diagnosis if site else ("ok" if ok else "unknown")
+            diag_label = site.diagnosis_label if site else ("OK" if ok else "Неизвестно")
+            if ok:
+                layer_ru = layer_ru_map.get(eff_layer, eff_layer)
+                message = f"Подобран слой: {layer_ru}" + (f" ({strat_id})" if strat_id else "")
+            else:
+                message = str((raw or {}).get("failure_reason") or "Не удалось подобрать рабочий обход")
+            return MonitorSiteAutopickResponse(
+                ok=ok,
+                domain=clean,
+                effective_layer=eff_layer,
+                strategy_id=strat_id,
+                diagnosis=diag,  # type: ignore[arg-type]
+                diagnosis_label=diag_label,
+                latency_ms=latency_ms,
+                message=message,
+                site=site,
+            )
+
+        try:
+            resp = await asyncio.to_thread(_do)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await ctx.push_status_now()
+        await ctx.broadcast_toast("info" if resp.ok else "warn", f"{clean}: {resp.message}")
+        return resp
+
+    @router.post("/monitor/sites/{domain:path}/probe", response_model=MonitorSiteProbeResponse)
+    async def probe_monitor_site(domain: str, request: Request) -> MonitorSiteProbeResponse:
+        ctx = request.app.state.ctx
+        try:
+            return await asyncio.to_thread(_probe_monitor_site, ctx.engine, domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/monitor/sites/{domain:path}", response_model=ActionResult)
+    async def delete_monitor_site(domain: str, request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        clean = _clean_domain_input(domain)
+        if not clean:
+            raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+
+        def _do() -> int:
+            st = Storage(ctx.engine.db_path)
+            try:
+                pe = PolicyEngine(st)
+                pe.delete_policy("domain", clean, source="user")
+                nk = ctx.engine._resolve_network_info(st)[0]
+                deleted = st.delete_decisions(nk, [(clean, "tls"), (clean, "quic")])
+            finally:
+                st.close()
+            try:
+                ctx.engine.trigger_apply_configs()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ctx.engine.flush_windows_dns_cache()
+            except Exception:  # noqa: BLE001
+                pass
+            return deleted
+
+        deleted = await asyncio.to_thread(_do)
+        await ctx.push_status_now()
+        return ActionResult(ok=True, message=f"Домен {clean} удалён из кэша", data={"domain": clean, "deleted": deleted})
+
+    @router.put("/monitor/sites/{domain:path}", response_model=ActionResult)
+    async def update_monitor_site(
+        domain: str,
+        body: MonitorSiteUpdateRequest,
+        request: Request,
+    ) -> ActionResult:
+        ctx = request.app.state.ctx
+        clean = _clean_domain_input(domain)
+        if not clean:
+            raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+
+        def _do() -> dict[str, Any]:
+            if body.mode == "auto":
+                st = Storage(ctx.engine.db_path)
+                try:
+                    pe = PolicyEngine(st)
+                    pe.delete_policy("domain", clean, source="user")
+                finally:
+                    st.close()
+                try:
+                    ctx.engine.set_domain_pinned(clean, "tls", False)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ctx.engine.trigger_apply_configs()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    clash_api = getattr(ctx.engine, "clash_api", None)
+                    close_targets = getattr(clash_api, "close_connections_for_targets_sync", None) if clash_api is not None else None
+                    if callable(close_targets):
+                        close_targets(domains=[clean])
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ctx.engine.flush_windows_dns_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+                site = _get_monitor_site(ctx.engine, clean)
+                return {
+                    "domain": clean,
+                    "mode": "auto",
+                    "site": site.model_dump(mode="json") if site else None,
+                }
+            res = ctx.engine.pin_domain_strategy(clean, "tls", body.mode, body.strategy_id, True)
+            site = _get_monitor_site(ctx.engine, clean)
+            return {
+                "domain": clean,
+                "mode": body.mode,
+                "strategy_id": (site.strategy_id if site and site.strategy_id else body.strategy_id),
+                "raw": res,
+                "site": site.model_dump(mode="json") if site else None,
+            }
+
+        try:
+            data = await asyncio.to_thread(_do)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await ctx.push_status_now()
+        return ActionResult(ok=True, message=f"Маршрут для {clean} обновлён", data=data)
+
+    @router.get("/monitor/connections", response_model=MonitorConnectionsResponse)
+    async def get_monitor_connections(
+        request: Request,
+        q: str = Query(default=""),
+        layer: str = Query(default="all"),
+        process: str = Query(default=""),
+    ) -> MonitorConnectionsResponse:
+        ctx = request.app.state.ctx
+        return await asyncio.to_thread(_list_monitor_connections, ctx.engine, q, layer, process)
+
+    @router.get("/monitor/logs/dir", response_model=MonitorLogsDirResponse)
+    async def get_monitor_logs_dir(request: Request) -> MonitorLogsDirResponse:
+        ctx = request.app.state.ctx
+        return MonitorLogsDirResponse(path=str(Path(ctx.engine.logs_dir).resolve()))
+
+    @router.get("/monitor/logs", response_model=MonitorLogsResponse)
+    async def get_monitor_logs(
+        request: Request,
+        source: str = Query(default="netdoctor"),
+        tail: int = Query(default=250, ge=1, le=2000),
+        level: str = Query(default="all"),
+    ) -> MonitorLogsResponse:
+        ctx = request.app.state.ctx
+        try:
+            return await asyncio.to_thread(_read_monitor_logs, ctx.engine, source, tail, level)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/dns/overview", response_model=DnsOverviewResponse)
+    async def get_dns_overview(request: Request) -> DnsOverviewResponse:
+        ctx = request.app.state.ctx
+        return await asyncio.to_thread(_read_dns_overview, ctx.engine)
+
+    @router.post("/dns/benchmark", response_model=DnsOverviewResponse)
+    async def benchmark_dns(
+        request: Request,
+        body: DnsBenchmarkRequest | None = None,
+    ) -> DnsOverviewResponse:
+        ctx = request.app.state.ctx
+        ids = body.ids if body is not None else None
+        await asyncio.to_thread(ctx.engine.benchmark_dns_servers, ids)
+        return await asyncio.to_thread(_read_dns_overview, ctx.engine)
+
+    @router.post("/dns/auto-pick", response_model=DnsAutoPickResponse)
+    async def auto_pick_dns(
+        body: DnsAutoPickRequest,
+        request: Request,
+    ) -> DnsAutoPickResponse:
+        ctx = request.app.state.ctx
+        res = await asyncio.to_thread(ctx.engine.auto_pick_dns_profile, body.profile)
+        overview = await asyncio.to_thread(_read_dns_overview, ctx.engine)
+        sel = res.get("selected") or {}
+        ping_raw = sel.get("ping_ms")
+        ping_ms = int(round(float(ping_raw))) if isinstance(ping_raw, (int, float)) else None
+        await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменён профиль DNS")
+        await ctx.push_status_now()
+        return DnsAutoPickResponse(
+            ok=bool(res.get("ok", True)),
+            profile=body.profile,
+            selected_dns_id=str(sel.get("id") or overview.active_dns_id),
+            selected_dns_name=str(sel.get("name") or overview.active_dns_name),
+            selected_ping_ms=ping_ms,
+            overview=overview,
+        )
+
+    @router.patch("/dns/config", response_model=DnsOverviewResponse)
+    async def patch_dns_config(body: DnsConfigPatchRequest, request: Request) -> DnsOverviewResponse:
+        ctx = request.app.state.ctx
+        try:
+            res = await asyncio.to_thread(_apply_dns_config, ctx.engine, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменены настройки DNS")
+        await ctx.push_status_now()
+        return res
+
+    @router.post("/dpi/stats/reset", response_model=ActionResult)
+    async def reset_dpi_stats(
+        request: Request,
+        network_key: str | None = Query(default=None),
+    ) -> ActionResult:
+        ctx = request.app.state.ctx
+
+        def _do() -> tuple[str, int]:
+            st = Storage(ctx.engine.db_path)
+            try:
+                nk = network_key.strip() if network_key and network_key.strip() else ctx.engine._resolve_network_info(st)[0]
+                with st._lock, st.conn:
+                    cur = st.conn.execute("DELETE FROM strategy_stats WHERE network_key = ?", (nk,))
+                    deleted = int(cur.rowcount or 0)
+            finally:
+                st.close()
+            return nk, deleted
+
+        nk, deleted = await asyncio.to_thread(_do)
+        await ctx.push_status_now()
+        msg = f"Статистика DPI сброшена ({deleted})"
+        await ctx.broadcast_toast("info", msg)
+        return ActionResult(ok=True, message=msg, data={"network_key": nk, "deleted": deleted})
+
+    return router

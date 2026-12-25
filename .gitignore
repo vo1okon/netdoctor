@@ -63,6 +63,12 @@ presets/zapret-discord-youtube/
 .DS_Store
 Thumbs.db
 
+# Frontend dev artifacts (keep built UI v2 bundle in src/netdoctor/ui_v2/dist/)
+frontend/node_modules/
+frontend/.vite/
+!src/netdoctor/ui_v2/dist/
+!src/netdoctor/ui_v2/dist/**
+
 # Root-level generated runtime artifacts (must not be tracked)
 /dpi_routes.tsv
 /dpi_routes.ver
