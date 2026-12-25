@@ -189,6 +189,13 @@ class ApiContext:
                                 except (TypeError, ValueError):
                                     c_dn = 0
                                 conn_totals[cid] = (bucket, c_up + c_dn)
+                        demotion_mgr = getattr(self.engine, "demotion", None)
+                        if demotion_mgr is not None:
+                            try:
+                                demotion_mgr.record_clash_connections(conns)
+                                demotion_mgr.flush_to_storage(force=False)
+                            except Exception:  # noqa: BLE001
+                                pass
                     clash_ok = True
             except Exception:  # noqa: BLE001
                 clash_ok = False

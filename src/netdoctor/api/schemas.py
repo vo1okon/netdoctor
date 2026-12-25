@@ -60,6 +60,7 @@ class TrafficTelemetry(BaseModel):
     uptime_sec: int = 0
     started_at: float | None = None
     bypass_vpn_percent: float | None = None
+    demoted_count: int = 0
     layers: TrafficLayers = Field(default_factory=TrafficLayers)
     layer_bytes: TrafficLayers = Field(default_factory=TrafficLayers)
 
@@ -411,6 +412,9 @@ class MonitorSiteItem(BaseModel):
     diagnosis: SiteDiagnosis = "ok"
     diagnosis_label: str = "OK"
     has_problem: bool = False
+    source: str | None = None
+    source_label: str | None = None
+    vpn_bytes_total: int | None = None
 
 
 class MonitorSitesResponse(BaseModel):
@@ -472,7 +476,7 @@ class MonitorConnectionsResponse(BaseModel):
     processes: list[str] = Field(default_factory=list)
 
 
-RuleSource = Literal["manual", "autopick", "offload", "catalog", "default"]
+RuleSource = Literal["manual", "autopick", "offload", "auto_demotion", "catalog", "default"]
 
 
 class DomainLastCheck(BaseModel):
@@ -495,6 +499,7 @@ class MonitorSiteDetailsResponse(BaseModel):
     active_sockets_count: int = 0
     active_up_bytes: int = 0
     active_down_bytes: int = 0
+    vpn_bytes_total: int | None = None
     last_check: DomainLastCheck | None = None
 
 

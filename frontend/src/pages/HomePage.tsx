@@ -465,6 +465,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
         const totalLayerBytes =
           layerBytes.direct + layerBytes.dpi + layerBytes.vpn + layerBytes.ai;
         const bypassPct = isRunning ? (traffic?.bypass_vpn_percent ?? null) : null;
+        const demotedCount = Number(traffic?.demoted_count ?? 0);
 
         const W = 420;
         const H = 56;
@@ -537,6 +538,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 {stackMode === "hybrid" && isRunning && totalLayerBytes > 0 && bypassPct !== null && (
                   <span className="rounded-full border border-[#10B981]/35 bg-[#10B981]/15 px-2 py-0.5 font-mono text-[10px] font-medium text-[#34D399] tabular-nums">
                     Мимо VPN: {Math.round(bypassPct)}%
+                  </span>
+                )}
+                {stackMode === "hybrid" && demotedCount > 0 && (
+                  <span className="rounded-full border border-[#3B82F6]/35 bg-[#3B82F6]/15 px-2 py-0.5 font-mono text-[10px] font-medium text-[#60A5FA] tabular-nums">
+                    Разгружено: {demotedCount}
                   </span>
                 )}
               </div>

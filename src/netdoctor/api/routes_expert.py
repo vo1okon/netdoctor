@@ -290,6 +290,7 @@ def _list_monitor_sites(
     try:
         pe = PolicyEngine(st)
         pols = pe.list_policies(scope="domain", enabled_only=True)
+        usage_map = st.get_vpn_usage_map()
     finally:
         st.close()
 
@@ -308,6 +309,13 @@ def _list_monitor_sites(
             eff_layer = "ai"
         ttfb = r.get("ttfb_ms")
         diag, diag_label, has_problem = _classify_site_diagnosis(r)
+        u_row = usage_map.get(dom)
+        is_demoted_row = bool(
+            u_row and str(u_row.get("status") or "") in ("demoted_direct", "demoted_dpi")
+        ) or r_strat_low == "auto_demotion"
+        item_source = "auto_demotion" if is_demoted_row else None
+        item_source_label = "Авто-разгрузка" if is_demoted_row else None
+        item_vpn_bytes = int(u_row.get("vpn_bytes_total") or 0) if u_row else None
         by_domain[dom] = MonitorSiteItem(
             domain=dom,
             effective_layer=eff_layer,
@@ -320,6 +328,9 @@ def _list_monitor_sites(
             diagnosis=diag,  # type: ignore[arg-type]
             diagnosis_label=diag_label,
             has_problem=has_problem,
+            source=item_source,
+            source_label=item_source_label,
+            vpn_bytes_total=item_vpn_bytes,
         )
 
     for p in pols:
@@ -449,6 +460,7 @@ _RULE_SOURCE_LABELS: dict[str, str] = {
     "manual": "Вручную",
     "autopick": "Автоподбор",
     "offload": "Offload",
+    "auto_demotion": "Авто-разгрузка",
     "catalog": "Каталог",
     "default": "По умолчанию",
 }
@@ -478,9 +490,13 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
     last_check: DomainLastCheck | None = None
 
     now = time.time()
+    vpn_bytes_total: int | None = None
     st = Storage(engine.db_path)
     try:
         nk = engine._resolve_network_info(st)[0]
+        usage_row = st.get_vpn_usage(clean)
+        if usage_row is not None:
+            vpn_bytes_total = int(usage_row.get("vpn_bytes_total") or 0)
         pe = PolicyEngine(st)
         user_pol = next(
             (
@@ -494,6 +510,11 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
             rule_source = "manual"
             if user_pol is not None and user_pol.updated_at:
                 updated_at = str(user_pol.updated_at)
+        elif (
+            usage_row is not None
+            and str(usage_row.get("status") or "") in ("demoted_direct", "demoted_dpi")
+        ) or (raw_row is not None and str(raw_row.get("strategy_id") or "").strip().lower() == "auto_demotion"):
+            rule_source = "auto_demotion"
         elif raw_row is not None:
             if str(raw_row.get("status") or "").lower() == "offloaded":
                 rule_source = "offload"
@@ -608,6 +629,7 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
         active_sockets_count=len(active_sockets),
         active_up_bytes=sum(int(c.upload_bytes or 0) for c in active_sockets),
         active_down_bytes=sum(int(c.download_bytes or 0) for c in active_sockets),
+        vpn_bytes_total=vpn_bytes_total,
         last_check=last_check,
     )
 

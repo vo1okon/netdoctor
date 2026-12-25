@@ -178,6 +178,16 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
     bypass_pct = t_sample.get("bypass_vpn_percent")
     started_at_val = t_sample.get("started_at")
 
+    demoted_count = 0
+    try:
+        _st_dm = Storage(engine.db_path)
+        try:
+            demoted_count = int(_st_dm.count_demoted_hosts())
+        finally:
+            _st_dm.close()
+    except Exception:  # noqa: BLE001
+        demoted_count = 0
+
     tg_proxy_info: TelegramProxyInfo | None = None
     get_tg_fn = getattr(engine, "get_telegram_proxy_info", None)
     if callable(get_tg_fn):
@@ -237,6 +247,7 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
             uptime_sec=int(t_sample.get("uptime_sec") or 0),
             started_at=float(started_at_val) if isinstance(started_at_val, (int, float)) else None,
             bypass_vpn_percent=float(bypass_pct) if isinstance(bypass_pct, (int, float)) else None,
+            demoted_count=demoted_count,
             layers=TrafficLayers(
                 dpi=int(t_layers.get("dpi") or 0),
                 vpn=int(t_layers.get("vpn") or 0),

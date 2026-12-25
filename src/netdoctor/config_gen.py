@@ -2487,6 +2487,7 @@ def _collect_singbox_domain_buckets(
 DEFAULT_RULESET_TAGS: tuple[str, ...] = (
     "rs-doh",
     "rs-smartdns",
+    "rs-ai",
     "rs-vpn",
     "rs-direct",
     "rs-apps-direct",
@@ -2709,9 +2710,14 @@ def build_singbox_rulesets_payload(
     if vpn_regexes:
         apps_vpn_rules.append({"process_path_regex": vpn_regexes})
 
+    pinned_direct_only = set(buckets.get("pinned_direct_domains") or ())
+    pinned_vpn_only = set(buckets.get("pinned_vpn_domains") or ()) - pinned_direct_only
+    pinned_override_ai = pinned_direct_only | pinned_vpn_only
     ai_doms = sorted(
         d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=country_cc))
-        if d and not any(d == b or d.endswith("." + b) for b in bypass_list)
+        if d
+        and not any(d == b or d.endswith("." + b) for b in bypass_list)
+        and d not in pinned_override_ai
     )
     ai_doms_set = set(ai_doms)
 
@@ -2735,16 +2741,20 @@ def build_singbox_rulesets_payload(
     if is_vpn_first:
         # Explicit DPI/direct_dpi domains bypass the VPN catch-all so winws2 handles them.
         rs_direct_doms |= (dpi_domains_set - vpn_select_set)
-    rs_direct_doms = {d for d in rs_direct_doms if not _conflicts_with_ai_domains(d, ai_doms_set)}
+    rs_direct_doms = {
+        d for d in rs_direct_doms
+        if (d in pinned_direct_only) or not _conflicts_with_ai_domains(d, ai_doms_set)
+    }
 
     eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or []))
     if eff_vpn_doms & _YOUTUBE_VPN_TRIGGERS:
         for yt_dom in _YOUTUBE_VPN_REQUIRED:
             if not any(yt_dom == b or yt_dom.endswith("." + b) for b in bypass_list):
                 eff_vpn_doms.add(yt_dom)
-    pinned_vpn_only = set(buckets.get("pinned_vpn_domains") or ()) - set(buckets.get("pinned_direct_domains") or ())
     rs_direct_doms -= pinned_vpn_only
     eff_vpn_doms -= rs_direct_doms
+    # Keep unpinned AI domains exclusively in rs-ai so they never get shadowed by rs-vpn.
+    eff_vpn_doms -= ai_doms_set
     rs_direct_rules: list[dict[str, Any]] = (
         [{"domain_suffix": sorted(rs_direct_doms)}] if rs_direct_doms else []
     )
@@ -3242,8 +3252,12 @@ def generate_singbox_config(
         )
     )
     ru_direct_list = list(get_ru_direct_domains()) if use_geosite_ru else []
+    pinned_direct_inline = set(buckets.get("pinned_direct_domains") or ())
+    pinned_vpn_inline = set(buckets.get("pinned_vpn_domains") or ()) - pinned_direct_inline
+    pinned_override_ai_inline = pinned_direct_inline | pinned_vpn_inline
     ai_doms_inline = sorted(
-        d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=eff_country_cc)) if d and not _is_bypassed(d)
+        d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=eff_country_cc))
+        if d and not _is_bypassed(d) and d not in pinned_override_ai_inline
     )
     def _select_smartdns_entry(cat_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
         def _is_smart_cand_ok(cand: Any) -> bool:
@@ -3305,10 +3319,10 @@ def generate_singbox_config(
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
             dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh", "strategy": "ipv4_only"})
-            direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
-            dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
             if ai_dns_tag != "dns-local":
                 dns_rules.append(_ai_dns_rule({"rule_set": ["rs-ai"], "server": ai_dns_tag}))
+            direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
+            dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
             dns_rules.append(
                 _with_vpn_dns_strategy({"rule_set": ["rs-vpn", "rs-apps-vpn"], "server": vpn_dns_tag})
             )
@@ -3320,11 +3334,11 @@ def generate_singbox_config(
         else:
             if dpi_doh_only:
                 dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh", "strategy": "ipv4_only"})
+            if ai_doms_inline and ai_dns_tag != "dns-local":
+                dns_rules.append(_ai_dns_rule({"domain_suffix": ai_doms_inline, "server": ai_dns_tag}))
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
             if ru_and_direct:
                 dns_rules.append({"domain_suffix": ru_and_direct, "server": "dns-local"})
-            if ai_doms_inline and ai_dns_tag != "dns-local":
-                dns_rules.append(_ai_dns_rule({"domain_suffix": ai_doms_inline, "server": ai_dns_tag}))
             if br_vpn_dns_procs:
                 dns_rules.append(_with_vpn_dns_strategy({"process_name": br_vpn_dns_procs, "server": vpn_dns_tag}))
             if br_vpn_dns_regexes:

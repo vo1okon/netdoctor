@@ -837,6 +837,9 @@ class NetdoctorEngine:
             on_srs_updated=lambda _cc, _p: (None if self._shutting_down else self.trigger_apply_configs()),
             on_country_detected=lambda _nk, _cc: (None if self._shutting_down else self.trigger_apply_configs()),
         )
+        from netdoctor.core.demotion import AdaptiveDemotionManager
+
+        self.demotion = AdaptiveDemotionManager(db_path=self.db_path)
         self.orchestrator = MasterRoutingOrchestrator()
         self.orchestrator.monitor.app_graph = self.app_graph
 
@@ -2123,6 +2126,7 @@ class NetdoctorEngine:
                 # Never mutate healthy live `vpn-select` from probe_all_vpn_nodes; unconditionally evacuate RU-tainted leaves.
                 self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
                 self._evacuate_ru_tainted_selectors(nodes, latest_health_map, vpn_policy_snap)
+            self._ensure_auto_ai_node(sync_clash=False)
             now_degraded = self._is_all_vpn_dead(nodes, latest_health_map)
             with self._lock:
                 prev_degraded = self._vpn_degraded_no_alive
@@ -2324,6 +2328,7 @@ class NetdoctorEngine:
         else:
             applied = self.trigger_apply_configs(iface=iface)
             srv_res = self.start_services(iface=iface, force=force)
+        self._ensure_auto_ai_node(sync_clash=bool(srv_res.get("started")))
         orchestrators = self.get_orchestrators_summary(probe_live=False, use_clash=False)
 
         storage = Storage(self.db_path)
@@ -4242,6 +4247,16 @@ class NetdoctorEngine:
                 pinned=bool(pinned),
             )
             storage.save_decision(decision)
+            if clean_layer == "vpn" and pinned:
+                try:
+                    self.demotion.rollback_host(
+                        clean_domain,
+                        storage=storage,
+                        network_key=net_key,
+                        reason="manual_vpn_override",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if proto == Protocol.TLS:
                 self._sync_atomic_cluster_decisions(
                     storage,
@@ -7185,6 +7200,18 @@ class NetdoctorEngine:
                 if is_custom_doh
                 else str(active_dns.get("ip") or doh_tls_sni or "1.1.1.1")
             )
+            eff_preferred_ai_node = str(vpn_policy.get("ai_node") or "").strip() or None
+            if has_real_vpn and not eff_preferred_ai_node:
+                try:
+                    auto_ai_tag, _ = select_best_ai_node(
+                        raw_vpn_nodes,
+                        health_map,
+                        quarantined=quarantined_tags,
+                    )
+                    if auto_ai_tag:
+                        eff_preferred_ai_node = auto_ai_tag
+                except Exception:  # noqa: BLE001
+                    pass
             generate_singbox_config(
                 decisions=singbox_decisions,
                 vpn_nodes=(vpn_nodes if has_real_vpn else []),
@@ -7205,7 +7232,7 @@ class NetdoctorEngine:
                 tun_stack=tun_stack,
                 vpn_selection_mode=vpn_policy["mode"],
                 preferred_vpn_node=vpn_policy["priority_node"] or None,
-                preferred_ai_node=str(vpn_policy.get("ai_node") or "").strip() or None,
+                preferred_ai_node=eff_preferred_ai_node,
                 clean_egress_tags={
                     tag
                     for tag, rec in health_map.items()
@@ -9191,6 +9218,25 @@ class NetdoctorEngine:
                         has_vpn_now = False
                     if not has_vpn_now or stack_mode == "dpi_only":
                         self._schedule_smartdns_failover_check()
+                if sb_running and stack_mode == "hybrid":
+                    try:
+                        _st_dm = Storage(self.db_path)
+                        try:
+                            from netdoctor.orchestrators import VpnToDpiOffloadManager
+
+                            _dm_nk = self._resolve_network_info(_st_dm)[0]
+                            _dm_offload = VpnToDpiOffloadManager.is_enabled(_st_dm)
+                        finally:
+                            _st_dm.close()
+                        self.demotion.schedule_tick_if_due(
+                            network_key=_dm_nk,
+                            stack_mode=stack_mode,
+                            offload_enabled=_dm_offload,
+                            running=True,
+                            apply_configs_cb=lambda: (None if self._shutting_down else self.trigger_apply_configs()),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 now_sub_chk = time.monotonic()
                 if (now_sub_chk - self._last_sub_auto_check_ts) >= 300.0:
                     self._last_sub_auto_check_ts = now_sub_chk
@@ -9841,6 +9887,38 @@ class NetdoctorEngine:
             "applied": applied,
             "reconcile": reconcile_res,
         }
+
+    def _ensure_auto_ai_node(
+        self,
+        storage: Storage | None = None,
+        *,
+        sync_clash: bool = True,
+    ) -> str | None:
+        """Auto-pick best AI-compatible node in auto mode when vpn_ai_node is unset."""
+        own_st = storage is None
+        st = storage if storage is not None else Storage(self.db_path)
+        try:
+            vpn_policy = st.get_vpn_selection_policy()
+            if str(vpn_policy.get("ai_node") or "").strip():
+                return str(vpn_policy["ai_node"]).strip()
+            nodes = st.get_all_subscription_nodes()
+            if not nodes:
+                return None
+            health_map = st.get_vpn_node_health_map()
+        finally:
+            if own_st:
+                st.close()
+
+        picked, _mode = select_best_ai_node(nodes, health_map)
+        if not picked:
+            return None
+        with self._lock:
+            cached = dict(self._cached_vpn_health or {})
+            cached["ai_node"] = picked
+            self._cached_vpn_health = cached
+        if sync_clash and bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
+            self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
+        return picked
 
     def set_vpn_ai_node(self, tag: str | None) -> dict[str, Any]:
         """Pin a real VPN node for the `vpn-ai` selector (used by `ai_*` clusters and `dns-ai`)."""
@@ -10504,6 +10582,7 @@ class NetdoctorEngine:
         clear_vpn_dns_cache()
         self.trigger_apply_configs()
         self._reload_running_services(winws2=True, singbox=True)
+        self._ensure_auto_ai_node(sync_clash=True)
         return len(nodes)
 
     def delete_vpn_subscription(self, sub_id: str) -> bool:
@@ -10554,6 +10633,7 @@ class NetdoctorEngine:
             clear_vpn_dns_cache()
             self.trigger_apply_configs()
             self._reload_running_services(winws2=True, singbox=True)
+        self._ensure_auto_ai_node(sync_clash=bool(res.get("changed")))
         return results
 
     def read_config_preview(self) -> dict[str, str]:

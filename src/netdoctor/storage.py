@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -768,6 +769,18 @@ class Storage:
                     meta_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL,
                     UNIQUE(scope, target, source)
+                );
+                CREATE TABLE IF NOT EXISTS domain_vpn_usage (
+                    host TEXT PRIMARY KEY,
+                    root_domain TEXT DEFAULT '',
+                    vpn_bytes_total INTEGER DEFAULT 0,
+                    vpn_visits INTEGER DEFAULT 0,
+                    last_visit_at REAL DEFAULT 0,
+                    status TEXT DEFAULT 'tracking',
+                    demoted_strategy_id TEXT DEFAULT '',
+                    last_probe_at REAL DEFAULT 0,
+                    cooldown_until REAL DEFAULT 0,
+                    updated_at REAL DEFAULT 0
                 );
                 """
             )
@@ -3276,6 +3289,157 @@ class Storage:
                 (network_key,),
             ).fetchall()
             return [str(r["verdicts_json"] or "[]") for r in rows]
+
+    def upsert_vpn_usage_batch(self, items: list[dict[str, Any]]) -> int:
+        """Upsert accumulated per-FQDN VPN traffic deltas into `domain_vpn_usage`."""
+        if not items:
+            return 0
+        now = time.time()
+        rows_to_write: list[tuple[Any, ...]] = []
+        for it in items:
+            host = str(it.get("host") or "").strip().lower().rstrip(".")
+            if not host:
+                continue
+            root_dom = str(it.get("root_domain") or normalize_domain_etld1(host)).strip().lower().rstrip(".")
+            bytes_delta = max(0, int(it.get("bytes_delta") or 0))
+            visits_delta = max(0, int(it.get("visits_delta") or 0))
+            last_visit_at = float(it.get("last_visit_at") or 0.0)
+            updated_at = float(it.get("updated_at") or now)
+            rows_to_write.append((host, root_dom, bytes_delta, visits_delta, last_visit_at, updated_at))
+        if not rows_to_write:
+            return 0
+        with self._lock, self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO domain_vpn_usage (
+                    host, root_domain, vpn_bytes_total, vpn_visits,
+                    last_visit_at, status, demoted_strategy_id,
+                    last_probe_at, cooldown_until, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'tracking', '', 0, 0, ?)
+                ON CONFLICT(host) DO UPDATE SET
+                    root_domain = COALESCE(NULLIF(excluded.root_domain, ''), domain_vpn_usage.root_domain),
+                    vpn_bytes_total = domain_vpn_usage.vpn_bytes_total + excluded.vpn_bytes_total,
+                    vpn_visits = domain_vpn_usage.vpn_visits + excluded.vpn_visits,
+                    last_visit_at = MAX(domain_vpn_usage.last_visit_at, excluded.last_visit_at),
+                    updated_at = MAX(domain_vpn_usage.updated_at, excluded.updated_at)
+                """,
+                rows_to_write,
+            )
+        return len(rows_to_write)
+
+    def get_vpn_usage(self, host: str) -> dict[str, Any] | None:
+        """Return a single `domain_vpn_usage` row for an exact normalized FQDN."""
+        clean = str(host or "").strip().lower().rstrip(".")
+        if not clean:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM domain_vpn_usage WHERE host = ?",
+                (clean,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_vpn_usage_map(self) -> dict[str, dict[str, Any]]:
+        """Return `{host: row_dict}` for all rows in `domain_vpn_usage`."""
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM domain_vpn_usage").fetchall()
+        return {str(r["host"]).strip().lower(): dict(r) for r in rows if r["host"]}
+
+    def update_vpn_usage_status(
+        self,
+        host: str,
+        status: str,
+        *,
+        demoted_strategy_id: str | None = None,
+        last_probe_at: float | None = None,
+        cooldown_until: float | None = None,
+        updated_at: float | None = None,
+    ) -> bool:
+        """Update status/cooldown metadata for a tracked FQDN."""
+        clean = str(host or "").strip().lower().rstrip(".")
+        if not clean:
+            return False
+        now = float(updated_at if updated_at is not None else time.time())
+        root_dom = normalize_domain_etld1(clean)
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "SELECT host, demoted_strategy_id, last_probe_at, cooldown_until FROM domain_vpn_usage WHERE host = ?",
+                (clean,),
+            ).fetchone()
+            if cur is None:
+                self.conn.execute(
+                    """
+                    INSERT INTO domain_vpn_usage (
+                        host, root_domain, vpn_bytes_total, vpn_visits,
+                        last_visit_at, status, demoted_strategy_id,
+                        last_probe_at, cooldown_until, updated_at
+                    )
+                    VALUES (?, ?, 0, 0, 0, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean,
+                        root_dom,
+                        status,
+                        str(demoted_strategy_id or ""),
+                        float(last_probe_at or 0.0),
+                        float(cooldown_until or 0.0),
+                        now,
+                    ),
+                )
+                return True
+            eff_strat = (
+                str(demoted_strategy_id or "")
+                if demoted_strategy_id is not None
+                else str(cur["demoted_strategy_id"] or "")
+            )
+            eff_probe = float(last_probe_at) if last_probe_at is not None else float(cur["last_probe_at"] or 0.0)
+            eff_cd = float(cooldown_until) if cooldown_until is not None else float(cur["cooldown_until"] or 0.0)
+            self.conn.execute(
+                """
+                UPDATE domain_vpn_usage
+                SET status = ?, demoted_strategy_id = ?, last_probe_at = ?, cooldown_until = ?, updated_at = ?
+                WHERE host = ?
+                """,
+                (status, eff_strat, eff_probe, eff_cd, now, clean),
+            )
+        return True
+
+    def list_demotion_candidates(
+        self,
+        *,
+        min_bytes: int = 5 * 1024 * 1024,
+        min_visits: int = 3,
+        min_visit_bytes: int = 256 * 1024,
+        now: float | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return candidate FQDNs meeting traffic/visit thresholds and not in active cooldown."""
+        eff_now = float(now if now is not None else time.time())
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM domain_vpn_usage
+                WHERE status NOT IN ('demoted_direct', 'demoted_dpi', 'vpn_verified')
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+                  AND (
+                      vpn_bytes_total >= ?
+                      OR (vpn_visits >= ? AND vpn_bytes_total >= ?)
+                  )
+                ORDER BY vpn_bytes_total DESC, vpn_visits DESC, last_probe_at ASC
+                LIMIT ?
+                """,
+                (eff_now, int(min_bytes), int(min_visits), int(min_visit_bytes), max(1, int(limit))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_demoted_hosts(self) -> int:
+        """Return number of hosts currently demoted from VPN to Direct or DPI."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM domain_vpn_usage WHERE status IN ('demoted_direct', 'demoted_dpi')"
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def close(self) -> None:
         with self._lock:

@@ -511,6 +511,7 @@ clusters:
     domains:
       - perplexity.ai
       - copilot.microsoft.com
+      - deepseek.com
       - deepl.com
       - cursor.com
       - cursor.sh

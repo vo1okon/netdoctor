@@ -1804,3 +1804,52 @@ async def test_parallel_vpn_node_probe_prefilter_fast() -> None:
     assert elapsed < 2.0, f"Parallel VPN probe took too long: {elapsed:.2f}s"
 
 
+def test_v072_api_demoted_count_and_monitor_source(tmp_path: Path) -> None:
+    from netdoctor.models import Decision, Protocol
+    from netdoctor.storage import Storage
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        st.upsert_vpn_usage_batch(
+            [{"host": "cdn.example.com", "bytes_delta": 8 * 1024 * 1024, "visits_delta": 4}]
+        )
+        st.update_vpn_usage_status("cdn.example.com", "demoted_direct", demoted_strategy_id="auto_demotion")
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="cdn.example.com",
+                protocol=Protocol.TLS,
+                layer="direct",
+                strategy_id="auto_demotion",
+                status="active",
+                pinned=False,
+            ),
+            preserve_subdomain=True,
+        )
+    finally:
+        st.close()
+
+    r_status = client.get("/api/v1/status", headers=headers)
+    assert r_status.status_code == 200
+    assert r_status.json()["traffic"]["demoted_count"] == 1
+
+    r_sites = client.get("/api/v1/monitor/sites", headers=headers)
+    assert r_sites.status_code == 200
+    item = next(it for it in r_sites.json()["items"] if it["domain"] == "cdn.example.com")
+    assert item["source"] == "auto_demotion"
+    assert item["source_label"] == "Авто-разгрузка"
+    assert item["vpn_bytes_total"] == 8 * 1024 * 1024
+
+    r_det = client.get("/api/v1/monitor/sites/cdn.example.com/details", headers=headers)
+    assert r_det.status_code == 200
+    det = r_det.json()
+    assert det["rule_source"] == "auto_demotion"
+    assert det["rule_source_label"] == "Авто-разгрузка"
+    assert det["vpn_bytes_total"] == 8 * 1024 * 1024
+
+
+

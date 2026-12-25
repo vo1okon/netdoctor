@@ -303,11 +303,11 @@ export function RoutingPage() {
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
-                    <span>Разгрузка VPN → DPI</span>
-                    <InfoTip text="Переносит тяжёлые сервисы вроде YouTube и Discord с VPN на прямой DPI, чтобы не забивать канал VPN." />
+                    <span>Умная разгрузка VPN</span>
+                    <InfoTip text="Частые и тяжёлые сайты (от 5 МБ или 3 визитов) тихо проверяются в фоне по точному хосту и переводятся с VPN на Напрямую или DPI. При сбое мгновенно возвращаются в VPN" />
                   </div>
                   <div className="text-xs text-zinc-500">
-                    Переносит YouTube и Discord с VPN на прямой DPI
+                    Автоматически переносит частые сайты с VPN на Напрямую или DPI
                   </div>
                 </div>
                 <Switch

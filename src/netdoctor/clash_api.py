@@ -69,6 +69,7 @@ class ClashApiClient:
                 base_url=self.base_url,
                 headers=self._headers,
                 timeout=self.timeout,
+                limits=httpx.Limits(max_connections=48, max_keepalive_connections=24),
                 trust_env=False,
                 verify=self._verify_ssl,
             )

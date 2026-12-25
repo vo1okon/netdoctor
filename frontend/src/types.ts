@@ -34,6 +34,7 @@ export interface TrafficTelemetry {
   uptime_sec: number;
   started_at?: number | null;
   bypass_vpn_percent?: number | null;
+  demoted_count?: number;
   layers: TrafficLayers;
   layer_bytes?: TrafficLayers;
 }
@@ -306,6 +307,9 @@ export interface MonitorSiteItem {
   diagnosis: SiteDiagnosis;
   diagnosis_label: string;
   has_problem: boolean;
+  source?: string | null;
+  source_label?: string | null;
+  vpn_bytes_total?: number | null;
 }
 
 export interface MonitorSiteProbeResponse {
@@ -358,7 +362,7 @@ export interface MonitorConnectionsResponse {
   processes: string[];
 }
 
-export type RuleSource = "manual" | "autopick" | "offload" | "catalog" | "default";
+export type RuleSource = "manual" | "autopick" | "offload" | "auto_demotion" | "catalog" | "default";
 
 export interface DomainLastCheck {
   ok: boolean | null;
@@ -380,6 +384,7 @@ export interface MonitorSiteDetailsResponse {
   active_sockets_count: number;
   active_up_bytes: number;
   active_down_bytes: number;
+  vpn_bytes_total?: number | null;
   last_check: DomainLastCheck | null;
 }
 

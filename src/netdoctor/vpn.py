@@ -132,59 +132,90 @@ async def probe_e2e_http_via_proxy(
     url: str = "https://www.gstatic.com/generate_204",
     fallback_url: str = "https://cp.cloudflare.com/generate_204",
     timeout: float = 3.0,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[bool, float | None, str]:
     """Measure real end-to-end HTTPS response latency through an active local proxy (Google/Gemini 204 + CF fallback)."""
-    if not proxy_url:
+    if not proxy_url and client is None:
         return False, None, "no_proxy"
     targets = [url]
     if fallback_url and fallback_url != url:
         targets.append(fallback_url)
     last_err = "e2e_failed"
-    for target in targets:
-        t0 = time.perf_counter()
-        try:
-            async with httpx.AsyncClient(
-                proxy=proxy_url,
-                timeout=timeout,
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                resp = await client.get(target, headers={"User-Agent": "netdoctor-probe/1.0"})
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            if 200 <= resp.status_code < 400:
-                return True, elapsed_ms, "ok"
-            last_err = f"http_{resp.status_code}"
-        except httpx.TimeoutException:
-            last_err = "timeout"
-        except Exception as exc:
-            last_err = str(exc).strip()[:120] or type(exc).__name__
-    return False, None, last_err
-
-
-async def probe_egress_country_via_proxy(proxy_url: str, *, timeout: float = 3.5) -> str | None:
-    """Detect real exit IP country code via Cloudflare trace, falling back to Google GeoIP."""
-    if not proxy_url:
-        return None
-    try:
-        async with httpx.AsyncClient(
+    own_client = client is None
+    eff_client = (
+        httpx.AsyncClient(
             proxy=proxy_url,
             timeout=timeout,
             follow_redirects=False,
             trust_env=False,
-        ) as client:
-            resp = await client.get(
+        )
+        if own_client
+        else client
+    )
+    try:
+        for target in targets:
+            t0 = time.perf_counter()
+            try:
+                resp = await eff_client.get(
+                    target,
+                    headers={"User-Agent": "netdoctor-probe/1.0"},
+                    timeout=timeout,
+                    follow_redirects=False,
+                )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if 200 <= resp.status_code < 400:
+                    return True, elapsed_ms, "ok"
+                last_err = f"http_{resp.status_code}"
+            except httpx.TimeoutException:
+                last_err = "timeout"
+            except Exception as exc:
+                last_err = str(exc).strip()[:120] or type(exc).__name__
+    finally:
+        if own_client:
+            await eff_client.aclose()
+    return False, None, last_err
+
+
+async def probe_egress_country_via_proxy(
+    proxy_url: str,
+    *,
+    timeout: float = 3.5,
+    client: httpx.AsyncClient | None = None,
+) -> str | None:
+    """Detect real exit IP country code via Cloudflare trace, falling back to Google GeoIP."""
+    if not proxy_url and client is None:
+        return None
+    own_client = client is None
+    eff_client = (
+        httpx.AsyncClient(
+            proxy=proxy_url,
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        if own_client
+        else client
+    )
+    try:
+        try:
+            resp = await eff_client.get(
                 "https://www.cloudflare.com/cdn-cgi/trace",
                 headers={"User-Agent": "netdoctor-probe/1.0"},
+                timeout=timeout,
+                follow_redirects=False,
             )
-        if 200 <= resp.status_code < 400:
-            for line in resp.text.splitlines():
-                if line.startswith("loc="):
-                    code = line[4:].strip().upper()
-                    if len(code) == 2 and code.isalpha():
-                        return code
-    except Exception:
-        pass
-    return await probe_google_geo_via_proxy(proxy_url, timeout=timeout)
+            if 200 <= resp.status_code < 400:
+                for line in resp.text.splitlines():
+                    if line.startswith("loc="):
+                        code = line[4:].strip().upper()
+                        if len(code) == 2 and code.isalpha():
+                            return code
+        except Exception:
+            pass
+        return await probe_google_geo_via_proxy(proxy_url, timeout=timeout, client=eff_client)
+    finally:
+        if own_client:
+            await eff_client.aclose()
 
 
 CLEAN_EGRESS_PROBE_VERSION: int = 2
@@ -202,22 +233,29 @@ async def probe_clean_egress_detailed_via_proxy(
     proxy_url: str,
     *,
     timeout: float = 4.0,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[str | None, bool | None, str]:
     """Return `(effective_geo, clean_egress, reason)` checking Cloudflare geo and Gemini Google GeoIP (`vXmutd`) fail-closed."""
-    geo = await probe_egress_country_via_proxy(proxy_url, timeout=timeout)
-    if not geo:
-        return None, None, "egress_geo_unknown"
-    if geo.upper() == "RU":
-        return "RU", False, "egress_geo=RU"
-    try:
-        async with httpx.AsyncClient(
+    own_client = client is None
+    eff_client = (
+        httpx.AsyncClient(
             proxy=proxy_url,
             timeout=timeout,
             follow_redirects=True,
             max_redirects=5,
             trust_env=False,
-        ) as client:
-            resp = await client.get(
+        )
+        if own_client
+        else client
+    )
+    try:
+        geo = await probe_egress_country_via_proxy(proxy_url, timeout=timeout, client=eff_client)
+        if not geo:
+            return None, None, "egress_geo_unknown"
+        if geo.upper() == "RU":
+            return "RU", False, "egress_geo=RU"
+        try:
+            resp = await eff_client.get(
                 "https://gemini.google.com/app",
                 headers={
                     "User-Agent": (
@@ -226,62 +264,81 @@ async def probe_clean_egress_detailed_via_proxy(
                     ),
                     "Accept-Language": "en-US,en;q=0.9",
                 },
+                timeout=timeout,
+                follow_redirects=True,
             )
-        urls_to_check: list[str] = [str(getattr(resp, "url", "") or "").lower()]
-        for hist in getattr(resp, "history", ()) or ():
-            urls_to_check.append(str(getattr(hist, "url", "") or "").lower())
-            h_loc = str((getattr(hist, "headers", None) or {}).get("location") or "").lower()
-            if h_loc:
-                urls_to_check.append(h_loc)
-        loc = str((getattr(resp, "headers", None) or {}).get("location") or "").lower()
-        if loc:
-            urls_to_check.append(loc)
-        if any("/sorry" in u for u in urls_to_check):
-            return geo, False, "gemini_sorry_captcha"
-        if any("unavailable" in u or "unsupported" in u for u in urls_to_check):
-            return geo, False, "gemini_unavailable_redirect"
-        if resp.status_code >= 400:
-            return geo, False, f"gemini_http_{resp.status_code}"
-        body = resp.text or ""
-        low_body = body.lower()
-        if any(phrase in low_body for phrase in _GEMINI_BLOCKED_BODY_PHRASES):
-            return geo, False, "gemini_region_blocked"
-        m_cc = _GEMINI_WIZ_COUNTRY_RE.search(body)
-        if m_cc:
-            cc = m_cc.group(1).upper()
-            if cc in _GEMINI_BLOCKED_COUNTRIES:
-                return geo, False, f"gemini_google_geo={cc}"
-            return geo, True, f"gemini_ok({cc})"
-        return geo, None, "gemini_unverified"
-    except Exception as exc:  # noqa: BLE001
-        return geo, None, f"gemini_err:{type(exc).__name__}"
+            urls_to_check: list[str] = [str(getattr(resp, "url", "") or "").lower()]
+            for hist in getattr(resp, "history", ()) or ():
+                urls_to_check.append(str(getattr(hist, "url", "") or "").lower())
+                h_loc = str((getattr(hist, "headers", None) or {}).get("location") or "").lower()
+                if h_loc:
+                    urls_to_check.append(h_loc)
+            loc = str((getattr(resp, "headers", None) or {}).get("location") or "").lower()
+            if loc:
+                urls_to_check.append(loc)
+            if any("/sorry" in u for u in urls_to_check):
+                return geo, False, "gemini_sorry_captcha"
+            if any("unavailable" in u or "unsupported" in u for u in urls_to_check):
+                return geo, False, "gemini_unavailable_redirect"
+            if resp.status_code >= 400:
+                return geo, False, f"gemini_http_{resp.status_code}"
+            body = resp.text or ""
+            low_body = body.lower()
+            if any(phrase in low_body for phrase in _GEMINI_BLOCKED_BODY_PHRASES):
+                return geo, False, "gemini_region_blocked"
+            m_cc = _GEMINI_WIZ_COUNTRY_RE.search(body)
+            if m_cc:
+                cc = m_cc.group(1).upper()
+                if cc in _GEMINI_BLOCKED_COUNTRIES:
+                    return geo, False, f"gemini_google_geo={cc}"
+                return geo, True, f"gemini_ok({cc})"
+            return geo, None, "gemini_unverified"
+        except Exception as exc:  # noqa: BLE001
+            return geo, None, f"gemini_err:{type(exc).__name__}"
+    finally:
+        if own_client:
+            await eff_client.aclose()
 
 
 async def probe_clean_egress_via_proxy(
     proxy_url: str,
     *,
     timeout: float = 3.5,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[str | None, bool | None]:
     """Return `(effective_geo, clean_egress)` where `clean_egress` checks a strict geo-sensitive target."""
-    geo, clean, _reason = await probe_clean_egress_detailed_via_proxy(proxy_url, timeout=timeout)
+    geo, clean, _reason = await probe_clean_egress_detailed_via_proxy(proxy_url, timeout=timeout, client=client)
     return geo, clean
 
 
-async def probe_google_geo_via_proxy(proxy_url: str, timeout: float = 4.0) -> str | None:
+async def probe_google_geo_via_proxy(
+    proxy_url: str,
+    timeout: float = 4.0,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> str | None:
     """Empirically detect Google's country assignment (INNERTUBE_CONTEXT_GL) through `proxy_url`."""
-    if not proxy_url:
+    if not proxy_url and client is None:
         return None
-    try:
-        async with httpx.AsyncClient(
+    own_client = client is None
+    eff_client = (
+        httpx.AsyncClient(
             proxy=proxy_url,
             timeout=timeout,
             follow_redirects=True,
             trust_env=False,
-        ) as client:
-            async with client.stream(
+        )
+        if own_client
+        else client
+    )
+    try:
+        try:
+            async with eff_client.stream(
                 "GET",
                 "https://www.youtube.com/?hl=en",
                 headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"},
+                timeout=timeout,
+                follow_redirects=True,
             ) as resp:
                 if resp.status_code >= 400:
                     return None
@@ -295,9 +352,12 @@ async def probe_google_geo_via_proxy(proxy_url: str, timeout: float = 4.0) -> st
                         break
                     if len(buf) > 128:
                         buf = buf[-128:]
-    except Exception:
+        except Exception:
+            return None
         return None
-    return None
+    finally:
+        if own_client:
+            await eff_client.aclose()
 
 
 def is_auto_select_node(node_or_tag: VpnNode | dict[str, Any] | str) -> bool:

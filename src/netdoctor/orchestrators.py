@@ -2956,14 +2956,16 @@ class VpnLayerOrchestrator:
             clash_available = bool(proxies)
 
         real_count = sum(1 for n in nodes if not is_placeholder_node(n) and bool(n.get("enabled", True)))
-        top_n = max(1, int(e2e_top_n or 12))
-        two_phase = (
-            e2e_probe_fn is not None
-            or real_count > top_n
-        )
-        sem = asyncio.Semaphore(20)
-        tcp_prefilter_sem = asyncio.Semaphore(32)
-        e2e_timeout = min(max(float(timeout), 3.0), 3.5)
+        top_n = max(1, int(e2e_top_n or 64))
+        tcp_prefilter_sem = asyncio.Semaphore(48)
+        phase2_sem = asyncio.Semaphore(24)
+        tcp_timeout = 1.2
+        per_node_timeout = min(max(float(timeout), 1.5), 3.0)
+        clash_delay_timeout_ms = min(int(per_node_timeout * 1000), 2500)
+        bridge_elapsed = 0.0
+        tcp_elapsed = 0.0
+        http_elapsed = 0.0
+        ai_elapsed = 0.0
 
         async def _tcp_prefilter(server: str, port: int) -> tuple[bool, float | None, str]:
             t_s = time.perf_counter()
@@ -2972,7 +2974,7 @@ class VpnLayerOrchestrator:
                 async with tcp_prefilter_sem:
                     _, writer = await asyncio.wait_for(
                         asyncio.open_connection(server, port),
-                        timeout=1.5,
+                        timeout=tcp_timeout,
                     )
                 rtt = round((time.perf_counter() - t_s) * 1000.0, 1)
                 return True, rtt, "ok"
@@ -2986,215 +2988,167 @@ class VpnLayerOrchestrator:
                     except Exception:  # noqa: BLE001
                         pass
 
-        async def _probe_tcp_or_tls(
-            node: dict[str, Any],
-            server: str,
-            port: int,
-            is_udp_proto: bool,
-            prev_health: dict[str, Any],
-        ) -> tuple[bool, float | None, str, bool]:
-            if tcp_probe_fn is not None:
-                async with tcp_prefilter_sem:
-                    ok, rtt, err = await asyncio.wait_for(tcp_probe_fn(node), timeout=1.5)
-                clean_rtt = round(float(rtt), 1) if ok and rtt is not None else None
-                return bool(ok), clean_rtt, str(err or ("ok" if ok else "tcp_failed")), (True if ok else bool(prev_health.get("protocol_ok", 1)))
-            if not is_udp_proto:
-                pf_ok, pf_rtt, pf_err = await _tcp_prefilter(server, port)
-                if not pf_ok:
-                    return False, None, pf_err, bool(prev_health.get("protocol_ok", 1))
-            raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
-            tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
-            reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
-            sec = str(node.get("security") or raw_ob.get("security") or "").strip().lower()
-            tr = raw_ob.get("transport") if isinstance(raw_ob.get("transport"), dict) else {}
-            tr_type = str(tr.get("type") or node.get("transport") or "").strip().lower()
-            is_reality = sec == "reality" or bool(reality_cfg.get("enabled")) or bool(reality_cfg.get("public_key"))
-            tls_enabled = bool(tls_cfg.get("enabled")) and node.get("tls_enabled") is not False and sec not in ("none", "reality")
-            # Reality, non-TLS, and WS nodes fail raw Python OpenSSL handshakes; verify them via Clash/Xray in Phase 2.
-            use_strict_tls = (
-                not is_udp_proto
-                and tls_enabled
-                and not bool(tls_cfg.get("insecure"))
-                and not is_reality
-                and tr_type != "ws"
+        async def _measure_clash_once(clash_tag: str) -> tuple[bool, float | None, str]:
+            delay_res = await clash_client.measure_node_delay(  # type: ignore[union-attr]
+                clash_tag,
+                url="https://www.gstatic.com/generate_204",
+                timeout_ms=clash_delay_timeout_ms,
             )
-            if use_strict_tls:
-                sni = str(tls_cfg.get("server_name") or server).strip() or server
-                tls_ok, tls_rtt, tls_err = await _probe_node_tls_handshake(
-                    server,
-                    port,
-                    sni=sni,
-                    timeout=e2e_timeout,
+            if delay_res.get("ok") and delay_res.get("delay_ms") is not None:
+                return True, round(float(delay_res["delay_ms"]), 1), "ok"
+            err_str = str(delay_res.get("error") or "timeout")
+            if _is_clash_controller_error(err_str, bool(delay_res.get("controller_error"))):
+                return False, None, "clash_unavailable"
+            if _is_tls_cert_error(err_str):
+                return False, None, _format_tls_x509_error(err_str)
+            return False, None, err_str
+
+        def _prepare_base_entry(node: dict[str, Any]) -> dict[str, Any]:
+            raw_tag = str(node.get("tag") or "")
+            clean_tag = raw_tag.strip()
+            server = str(node.get("server") or "").strip()
+            try:
+                port = int(node.get("server_port") or 443)
+            except (TypeError, ValueError):
+                port = 0
+            proto = str(node.get("protocol") or "").lower()
+            is_udp_proto = proto in ("wireguard", "amneziawg", "hysteria", "hysteria2", "tuic")
+            try:
+                prio = int(node.get("priority") if node.get("priority") is not None else 100)
+            except (TypeError, ValueError):
+                prio = 100
+            enabled = bool(node.get("enabled", True))
+            builtin_auto = is_auto_select_node(node)
+
+            enriched = dict(node)
+            enriched["priority"] = prio
+            enriched["enabled"] = enabled
+            enriched["is_builtin_auto"] = builtin_auto
+
+            if is_placeholder_node(node):
+                enriched.update(
+                    alive=False,
+                    ping_ms=None,
+                    probe_result="placeholder",
+                    cb_state="closed",
+                    protocol_ok=True,
+                    tunnel_verified=False,
+                    is_placeholder=True,
+                    _skip_cb_record=True,
                 )
-                proto_ok = (
-                    False if _is_tls_cert_error(tls_err) else (True if tls_ok else bool(prev_health.get("protocol_ok", 1)))
-                )
-                return tls_ok, tls_rtt, tls_err, proto_ok
-            if not is_udp_proto:
-                return True, pf_rtt, pf_err, True
-            tcp_res = await probe_tcp(server, port=port, timeout=min(e2e_timeout, 1.5))
-            tcp_ok = tcp_res.result == "ok"
-            tcp_rtt = round(tcp_res.rtt_ms, 1) if tcp_res.rtt_ms is not None else None
-            return tcp_ok, tcp_rtt, tcp_res.result, (True if tcp_ok else bool(prev_health.get("protocol_ok", 1)))
-
-        async def _probe_one(node: dict[str, Any]) -> dict[str, Any]:
-            async with sem:
-                raw_tag = str(node.get("tag") or "")
-                clean_tag = raw_tag.strip()
-                server = str(node.get("server") or "").strip()
-                try:
-                    port = int(node.get("server_port") or 443)
-                except (TypeError, ValueError):
-                    port = 0
-                proto = str(node.get("protocol") or "").lower()
-                is_udp_proto = proto in ("wireguard", "amneziawg", "hysteria", "hysteria2", "tuic")
-                try:
-                    prio = int(node.get("priority") if node.get("priority") is not None else 100)
-                except (TypeError, ValueError):
-                    prio = 100
-                enabled = bool(node.get("enabled", True))
-                builtin_auto = is_auto_select_node(node)
-
-                enriched = dict(node)
-                enriched["priority"] = prio
-                enriched["enabled"] = enabled
-                enriched["is_builtin_auto"] = builtin_auto
-
-                if is_placeholder_node(node):
-                    enriched.update(
-                        alive=False,
-                        ping_ms=None,
-                        probe_result="placeholder",
-                        cb_state="closed",
-                        protocol_ok=True,
-                        tunnel_verified=False,
-                        is_placeholder=True,
-                        _skip_cb_record=True,
-                    )
-                    return enriched
-
-                enriched["is_placeholder"] = False
-                if not enabled:
-                    enriched.update(
-                        alive=False,
-                        ping_ms=None,
-                        probe_result="disabled",
-                        cb_state="closed",
-                        protocol_ok=True,
-                        tunnel_verified=False,
-                        _skip_cb_record=True,
-                    )
-                    return enriched
-
-                prev_health = health_map.get(raw_tag) or health_map.get(clean_tag) or {}
-                prev_cb = str(prev_health.get("cb_state") or "closed")
-                if prev_cb == "open" and self._is_quarantine_expired(str(prev_health.get("quarantined_until") or "")):
-                    prev_cb = "half_open"
-
-                if not server:
-                    enriched.update(
-                        alive=False,
-                        ping_ms=None,
-                        probe_result="invalid",
-                        cb_state=prev_cb,
-                        protocol_ok=False,
-                        tunnel_verified=False,
-                        _skip_cb_record=True,
-                    )
-                    return enriched
-
-                clash_tag = raw_tag if raw_tag in proxies else (clean_tag if clean_tag in proxies else None)
-                skip_cb_record = False
-                if not two_phase and clash_available and clash_tag:
-                    if not is_udp_proto and tcp_probe_fn is None:
-                        pf_ok, pf_rtt, pf_err = await _tcp_prefilter(server, port)
-                        if not pf_ok:
-                            enriched["alive"] = False
-                            enriched["ping_ms"] = None
-                            enriched["tcp_ping_ms"] = None
-                            enriched["probe_result"] = pf_err
-                            enriched["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
-                            enriched["tunnel_verified"] = False
-                            enriched["_clash_tag"] = clash_tag
-                            enriched["_skip_cb_record"] = False
-                            enriched["_prev_cb"] = prev_cb
-                            enriched["_prev_health"] = prev_health
-                            return enriched
-                        enriched["tcp_ping_ms"] = pf_rtt
-                    ok, tunnel_rtt, err_msg = await self._measure_clash_with_retry(clash_client, clash_tag, e2e_timeout)  # type: ignore[arg-type]
-                    if ok:
-                        enriched["alive"] = True
-                        enriched["ping_ms"] = tunnel_rtt
-                        enriched["e2e_ping_ms"] = tunnel_rtt
-                        enriched["probe_result"] = "ok"
-                        enriched["protocol_ok"] = True
-                        enriched["tunnel_verified"] = True
-                    else:
-                        probe_err, proto_ok, skip_cb_record = await self._classify_tunnel_failure(
-                            err_msg,
-                            server=server,
-                            port=port,
-                            is_udp=is_udp_proto,
-                            prev_proto_ok=bool(prev_health.get("protocol_ok", 1)),
-                            timeout=e2e_timeout,
-                        )
-                        enriched["alive"] = False
-                        enriched["ping_ms"] = None
-                        enriched["probe_result"] = probe_err
-                        enriched["protocol_ok"] = proto_ok
-                        enriched["tunnel_verified"] = not skip_cb_record
-                elif is_udp_proto and tcp_probe_fn is None:
-                    # Never run probe_tcp against pure UDP protocols (Hysteria2/TUIC/WG/AmneziaWG).
-                    if clash_available and clash_tag:
-                        ok, tunnel_rtt, err_msg = await self._measure_clash_with_retry(clash_client, clash_tag, e2e_timeout)  # type: ignore[arg-type]
-                        if ok:
-                            enriched["alive"] = True
-                            enriched["ping_ms"] = tunnel_rtt
-                            enriched["e2e_ping_ms"] = tunnel_rtt
-                            enriched["probe_result"] = "ok"
-                            enriched["protocol_ok"] = True
-                            enriched["tunnel_verified"] = True
-                        else:
-                            probe_err, proto_ok, skip_cb_record = await self._classify_tunnel_failure(
-                                err_msg,
-                                server=server,
-                                port=port,
-                                is_udp=True,
-                                prev_proto_ok=bool(prev_health.get("protocol_ok", 1)),
-                                timeout=e2e_timeout,
-                            )
-                            enriched["alive"] = False
-                            enriched["ping_ms"] = None
-                            enriched["probe_result"] = probe_err
-                            enriched["protocol_ok"] = proto_ok
-                            enriched["tunnel_verified"] = not skip_cb_record
-                    else:
-                        enriched["alive"] = False
-                        enriched["ping_ms"] = None
-                        enriched["probe_result"] = "udp_unverifiable"
-                        enriched["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
-                        enriched["tunnel_verified"] = False
-                        skip_cb_record = True
-                else:
-                    p1_ok, p1_rtt, p1_err, p1_proto_ok = await _probe_tcp_or_tls(
-                        node, server, port, is_udp_proto, prev_health
-                    )
-                    enriched["alive"] = p1_ok
-                    enriched["tcp_ping_ms"] = p1_rtt
-                    enriched["ping_ms"] = p1_rtt
-                    enriched["probe_result"] = p1_err
-                    enriched["protocol_ok"] = p1_proto_ok
-                    enriched["tunnel_verified"] = False
-
-                enriched["_clash_tag"] = clash_tag
-                enriched["_skip_cb_record"] = skip_cb_record
-                enriched["_prev_cb"] = prev_cb
-                enriched["_prev_health"] = prev_health
                 return enriched
 
-        probed = await asyncio.gather(*(_probe_one(n) for n in nodes))
+            enriched["is_placeholder"] = False
+            if not enabled:
+                enriched.update(
+                    alive=False,
+                    ping_ms=None,
+                    probe_result="disabled",
+                    cb_state="closed",
+                    protocol_ok=True,
+                    tunnel_verified=False,
+                    _skip_cb_record=True,
+                )
+                return enriched
+
+            prev_health = health_map.get(raw_tag) or health_map.get(clean_tag) or {}
+            prev_cb = str(prev_health.get("cb_state") or "closed")
+            if prev_cb == "open" and self._is_quarantine_expired(str(prev_health.get("quarantined_until") or "")):
+                prev_cb = "half_open"
+
+            if not server:
+                enriched.update(
+                    alive=False,
+                    ping_ms=None,
+                    probe_result="invalid",
+                    cb_state=prev_cb,
+                    protocol_ok=False,
+                    tunnel_verified=False,
+                    _skip_cb_record=True,
+                )
+                return enriched
+
+            clash_tag = raw_tag if raw_tag in proxies else (clean_tag if clean_tag in proxies else None)
+            enriched["_clash_tag"] = clash_tag
+            enriched["_skip_cb_record"] = False
+            enriched["_prev_cb"] = prev_cb
+            enriched["_prev_health"] = prev_health
+            enriched["_is_udp_proto"] = is_udp_proto
+            enriched["_server"] = server
+            enriched["_port"] = port
+            enriched["_needs_p1"] = True
+            return enriched
+
+        probed = [_prepare_base_entry(n) for n in nodes]
+        p1_targets = [e for e in probed if e.pop("_needs_p1", False)]
+
+        # Phase 1: fast bounded TCP prefilter (Semaphore(48), timeout=1.2s)
+        t_tcp0 = time.perf_counter()
+
+        async def _run_p1(e: dict[str, Any]) -> None:
+            server = str(e.get("_server") or "")
+            port = int(e.get("_port") or 443)
+            is_udp_proto = bool(e.get("_is_udp_proto"))
+            prev_health = e.get("_prev_health") or {}
+            if tcp_probe_fn is not None:
+                try:
+                    async with tcp_prefilter_sem:
+                        ok, rtt, err = await asyncio.wait_for(tcp_probe_fn(e), timeout=tcp_timeout)
+                except (OSError, asyncio.TimeoutError):
+                    ok, rtt, err = False, None, "tcp_timeout"
+                except Exception as exc:  # noqa: BLE001
+                    ok, rtt, err = False, None, str(exc)[:80] or "tcp_failed"
+                clean_rtt = round(float(rtt), 1) if ok and rtt is not None else None
+                e["alive"] = bool(ok)
+                e["tcp_ping_ms"] = clean_rtt
+                e["ping_ms"] = clean_rtt
+                e["probe_result"] = str(err or ("ok" if ok else "tcp_failed"))
+                e["protocol_ok"] = True if ok else bool(prev_health.get("protocol_ok", 1))
+                e["tunnel_verified"] = False
+                return
+
+            if is_udp_proto:
+                clash_tag = e.get("_clash_tag")
+                if clash_available and clash_tag:
+                    # Pure UDP protocols skip TCP prefilter and go straight to Phase 2 Clash delay.
+                    e["alive"] = True
+                    e["tcp_ping_ms"] = None
+                    e["ping_ms"] = None
+                    e["probe_result"] = "pending_udp"
+                    e["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
+                    e["tunnel_verified"] = False
+                    e["_p1_udp_pass"] = True
+                else:
+                    e["alive"] = False
+                    e["ping_ms"] = None
+                    e["probe_result"] = "udp_unverifiable"
+                    e["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
+                    e["tunnel_verified"] = False
+                    e["_skip_cb_record"] = True
+                return
+
+            pf_ok, pf_rtt, pf_err = await _tcp_prefilter(server, port)
+            e["alive"] = pf_ok
+            e["tcp_ping_ms"] = pf_rtt
+            e["ping_ms"] = pf_rtt
+            e["probe_result"] = pf_err
+            e["protocol_ok"] = True if pf_ok else bool(prev_health.get("protocol_ok", 1))
+            e["tunnel_verified"] = False
+
+        if p1_targets:
+            await asyncio.gather(*(_run_p1(e) for e in p1_targets))
+        tcp_elapsed = time.perf_counter() - t_tcp0
+
+        p1_alive = [
+            e for e in p1_targets
+            if e.get("alive") and not e.get("_skip_cb_record")
+        ]
+        tcp_alive_count = len(p1_alive)
 
         geo_results: dict[str, str] = {}
+        clean_egress_results: dict[str, bool | None] = {}
+        clean_reason_results: dict[str, str] = {}
+        clean_probed_tags: set[str] = set()
         pref_node_early = str(policy.get("priority_node") or "").strip()
         ai_pref_early = str(policy.get("ai_node") or "").strip()
 
@@ -3202,63 +3156,65 @@ class VpnLayerOrchestrator:
             low = tag.lower()
             return "ai" in low or "🤖" in tag
 
-        if two_phase and (e2e_probe_fn is not None or clash_available):
-            p1_alive = [
-                e for e in probed
-                if e.get("alive") and not e.get("_skip_cb_record") and not e.get("tunnel_verified")
-            ]
-            p1_alive.sort(
-                key=lambda e: (
-                    0 if self._node_region(e) != "ru" else 1,
-                    0 if (str(e.get("tag") or "").strip() in {pref_node_early, ai_pref_early} - {""}) else 1,
-                    0 if _is_ai_tag(str(e.get("tag") or "")) else 1,
-                    int(e.get("priority") if e.get("priority") is not None else 100),
-                    float(
-                        e.get("tcp_ping_ms")
-                        if e.get("tcp_ping_ms") is not None
-                        else (e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0)
-                    ),
-                )
+        p1_alive.sort(
+            key=lambda e: (
+                0 if self._node_region(e) != "ru" else 1,
+                0 if (str(e.get("tag") or "").strip() in {pref_node_early, ai_pref_early} - {""}) else 1,
+                0 if _is_ai_tag(str(e.get("tag") or "")) else 1,
+                int(e.get("priority") if e.get("priority") is not None else 100),
+                float(
+                    e.get("tcp_ping_ms")
+                    if e.get("tcp_ping_ms") is not None
+                    else (e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0)
+                ),
             )
-            e2e_candidates = p1_alive[:top_n]
-            e2e_timeout = min(max(float(timeout), 4.5), 5.0)
+        )
+        e2e_candidates = p1_alive[:top_n]
+        tested_count = 0
 
-            def _apply_e2e_result(
-                e: dict[str, Any],
-                ok: bool,
-                lat_ms: float | None,
-                err_msg: str,
-                country: str | None = None,
-            ) -> None:
-                t = str(e.get("tag") or "").strip()
-                e["tunnel_verified"] = True
-                if ok:
-                    eff_lat = round(float(lat_ms), 1) if lat_ms is not None else (
-                        e.get("tcp_ping_ms") if e.get("tcp_ping_ms") is not None else e.get("ping_ms")
-                    )
-                    e["alive"] = True
-                    e["e2e_ping_ms"] = eff_lat
-                    e["ping_ms"] = eff_lat
-                    e["probe_result"] = "ok"
-                    e["protocol_ok"] = True
-                    clean_c = str(country or "").strip().upper()
-                    if len(clean_c) == 2 and clean_c.isalpha():
-                        geo_results[t] = clean_c
-                        e["egress_country"] = clean_c
-                else:
-                    e["alive"] = False
-                    e["e2e_ping_ms"] = None
-                    e["ping_ms"] = None
-                    e["probe_result"] = str(err_msg or "e2e_failed")[:120]
-                    e["protocol_ok"] = False
+        def _apply_e2e_result(
+            e: dict[str, Any],
+            ok: bool,
+            lat_ms: float | None,
+            err_msg: str,
+            country: str | None = None,
+            clean_flag: bool | None = None,
+        ) -> None:
+            t = str(e.get("tag") or "").strip()
+            e["tunnel_verified"] = True
+            if ok:
+                eff_lat = round(float(lat_ms), 1) if lat_ms is not None else (
+                    e.get("tcp_ping_ms") if e.get("tcp_ping_ms") is not None else e.get("ping_ms")
+                )
+                e["alive"] = True
+                e["e2e_ping_ms"] = eff_lat
+                e["ping_ms"] = eff_lat
+                e["probe_result"] = "ok"
+                e["protocol_ok"] = True
+                clean_c = str(country or "").strip().upper()
+                if len(clean_c) == 2 and clean_c.isalpha():
+                    geo_results[t] = clean_c
+                    e["egress_country"] = clean_c
+                if clean_flag is not None:
+                    clean_egress_results[t] = bool(clean_flag)
+                    clean_probed_tags.add(t)
+            else:
+                e["alive"] = False
+                e["e2e_ping_ms"] = None
+                e["ping_ms"] = None
+                e["probe_result"] = str(err_msg or "e2e_failed")[:120]
+                e["protocol_ok"] = False
 
-            if e2e_probe_fn is not None and e2e_candidates:
-                e2e_sem = asyncio.Semaphore(20)
+        # Phase 2: HTTP/TLS (+ optional strict TLS when Clash is absent) in a single Semaphore(24) pool, <= 3.0s per node.
+        t_http0 = time.perf_counter()
+        if e2e_candidates:
+            if e2e_probe_fn is not None:
+                tested_count = len(e2e_candidates)
 
                 async def _run_custom_e2e(e: dict[str, Any]) -> None:
-                    async with e2e_sem:
+                    async with phase2_sem:
                         try:
-                            res = await asyncio.wait_for(e2e_probe_fn(e), timeout=e2e_timeout)
+                            res = await asyncio.wait_for(e2e_probe_fn(e), timeout=per_node_timeout)
                         except Exception as exc:
                             _apply_e2e_result(e, False, None, str(exc) or type(exc).__name__)
                             return
@@ -3271,35 +3227,88 @@ class VpnLayerOrchestrator:
                             res.get("latency_ms"),
                             str(res.get("error") or ("ok" if res.get("ok") else "e2e_failed")),
                             res.get("country") or res.get("egress_country") or res.get("effective_geo"),
+                            res.get("clean_egress"),
                         )
 
                 await asyncio.gather(*(_run_custom_e2e(c) for c in e2e_candidates))
-            elif clash_available and e2e_candidates:
-                # Always probe through isolated Clash /delay endpoint; NEVER switch live vpn-select.
-                clash_sem = asyncio.Semaphore(20)
+            elif clash_available:
+                clash_targets = [c for c in e2e_candidates if c.get("_clash_tag")]
+                tested_count = len(clash_targets)
 
                 async def _run_clash_e2e(e: dict[str, Any]) -> None:
-                    c_tag = e.get("_clash_tag")
+                    c_tag = str(e.get("_clash_tag") or "")
                     if not c_tag:
                         return
-                    async with clash_sem:
-                        ok_c, c_rtt, c_err = await self._measure_clash_with_retry(clash_client, c_tag, e2e_timeout)  # type: ignore[arg-type]
+                    async with phase2_sem:
+                        try:
+                            ok_c, c_rtt, c_err = await asyncio.wait_for(
+                                _measure_clash_once(c_tag),
+                                timeout=per_node_timeout,
+                            )
+                        except (OSError, asyncio.TimeoutError):
+                            ok_c, c_rtt, c_err = False, None, "timeout"
                         if ok_c:
                             _apply_e2e_result(e, True, c_rtt, "ok")
                         else:
                             probe_err, proto_ok, skip_cb = await self._classify_tunnel_failure(
                                 c_err,
-                                server=str(e.get("server") or "").strip(),
-                                port=int(e.get("server_port") or 443),
-                                is_udp=str(e.get("protocol") or "").lower() in ("wireguard", "amneziawg", "hysteria", "hysteria2", "tuic"),
+                                server=str(e.get("_server") or "").strip(),
+                                port=int(e.get("_port") or 443),
+                                is_udp=bool(e.get("_is_udp_proto")),
                                 prev_proto_ok=bool((e.get("_prev_health") or {}).get("protocol_ok", 1)),
-                                timeout=e2e_timeout,
+                                timeout=min(per_node_timeout, 1.0),
                             )
                             _apply_e2e_result(e, False, None, probe_err)
                             e["protocol_ok"] = proto_ok
                             e["_skip_cb_record"] = skip_cb
 
-                await asyncio.gather(*(_run_clash_e2e(c) for c in e2e_candidates))
+                if clash_targets:
+                    await asyncio.gather(*(_run_clash_e2e(c) for c in clash_targets))
+            elif tcp_probe_fn is None:
+                # Strict TLS check only when Clash is unavailable and node uses standard TLS (not Reality/WS).
+                async def _run_strict_tls(e: dict[str, Any]) -> None:
+                    if e.get("_is_udp_proto"):
+                        return
+                    raw_ob = e.get("raw_outbound") if isinstance(e.get("raw_outbound"), dict) else {}
+                    tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
+                    reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
+                    sec = str(e.get("security") or raw_ob.get("security") or "").strip().lower()
+                    tr = raw_ob.get("transport") if isinstance(raw_ob.get("transport"), dict) else {}
+                    tr_type = str(tr.get("type") or e.get("transport") or "").strip().lower()
+                    is_reality = sec == "reality" or bool(reality_cfg.get("enabled")) or bool(reality_cfg.get("public_key"))
+                    tls_enabled = bool(tls_cfg.get("enabled")) and e.get("tls_enabled") is not False and sec not in ("none", "reality")
+                    use_strict_tls = (
+                        tls_enabled
+                        and not bool(tls_cfg.get("insecure"))
+                        and not is_reality
+                        and tr_type != "ws"
+                    )
+                    if not use_strict_tls:
+                        return
+                    server = str(e.get("_server") or "")
+                    port = int(e.get("_port") or 443)
+                    sni = str(tls_cfg.get("server_name") or server).strip() or server
+                    prev_health = e.get("_prev_health") or {}
+                    async with phase2_sem:
+                        tls_ok, tls_rtt, tls_err = await _probe_node_tls_handshake(
+                            server,
+                            port,
+                            sni=sni,
+                            timeout=per_node_timeout,
+                        )
+                    e["alive"] = tls_ok
+                    if tls_ok:
+                        e["ping_ms"] = tls_rtt
+                    else:
+                        e["ping_ms"] = None
+                    e["probe_result"] = tls_err
+                    e["protocol_ok"] = (
+                        False if _is_tls_cert_error(tls_err) else (True if tls_ok else bool(prev_health.get("protocol_ok", 1)))
+                    )
+
+                await asyncio.gather(*(_run_strict_tls(c) for c in e2e_candidates))
+                tested_count = len(e2e_candidates)
+        http_elapsed = time.perf_counter() - t_http0
 
         # Only classify channel_outage when ALL probed nodes failed AND direct control host (1.1.1.1/8.8.8.8) is down.
         quorum_pool = [
@@ -3311,7 +3320,7 @@ class VpnLayerOrchestrator:
         channel_outage = False
         if quorum_pool and alive_count == 0:
             ctrl_fn = control_host_check_fn or self._check_direct_control_host
-            ctrl_ok = await ctrl_fn(timeout=min(timeout, 1.5))
+            ctrl_ok = await ctrl_fn(timeout=min(per_node_timeout, 1.5))
             if not ctrl_ok:
                 channel_outage = True
             elif len(quorum_pool) >= 4:
@@ -3333,7 +3342,8 @@ class VpnLayerOrchestrator:
 
         live_peers_exist = alive_count > 0 and not channel_outage
 
-        # Empirical CF/Google GeoIP check for active & top live non-RU-by-tag nodes (NEVER mutates vpn-select).
+        # AI / GeoIP check: concurrent for injected geo_probe_fn; tightly capped top-4 + shared AsyncClient for live vpn-probe.
+        t_ai0 = time.perf_counter()
         _, active_leaf_geo, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-select") if clash_available else (None, None, None)
         _, active_ai_leaf, _ = ClashApiClient.resolve_active_proxy(proxies, "vpn-ai") if clash_available else (None, None, None)
         priority_geo_tags = {t for t in (active_leaf_geo, active_ai_leaf, ai_pref_early) if t}
@@ -3354,35 +3364,44 @@ class VpnLayerOrchestrator:
                 float(e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0),
             )
         )
-        geo_targets = geo_targets_all[:min(top_n, 24)]
-        clean_egress_results: dict[str, bool | None] = {}
-        clean_reason_results: dict[str, str] = {}
-        clean_probed_tags: set[str] = set()
-        if geo_targets and (geo_probe_fn is not None or (clash_available and vpn_probe_proxy_url)):
-            if geo_probe_fn is not None:
-                async def _run_custom_geo(e: dict[str, Any]) -> tuple[str, str | None]:
-                    t = str(e.get("tag") or "").strip()
+        if geo_targets_all and geo_probe_fn is not None:
+            geo_targets = geo_targets_all[:min(top_n, 24)]
+
+            async def _run_custom_geo(e: dict[str, Any]) -> tuple[str, str | None]:
+                t = str(e.get("tag") or "").strip()
+                async with phase2_sem:
                     try:
-                        code = await geo_probe_fn(e)
+                        code = await asyncio.wait_for(geo_probe_fn(e), timeout=per_node_timeout)
                     except Exception:
                         code = None
-                    clean_code = str(code or "").strip().upper()
-                    return t, clean_code if len(clean_code) == 2 and clean_code.isalpha() else None
+                clean_code = str(code or "").strip().upper()
+                return t, clean_code if len(clean_code) == 2 and clean_code.isalpha() else None
 
-                for g_tag, g_code in await asyncio.gather(*(_run_custom_geo(e) for e in geo_targets)):
-                    if g_tag and g_code:
-                        geo_results[g_tag] = g_code
-            elif clash_client is not None and vpn_probe_proxy_url:
-                geo_timeout = min(max(timeout, 3.5), 5.0)
-                has_probe_selector = "vpn-probe" in proxies
-                orig_probe_sel = (
-                    ClashApiClient.resolve_active_proxy(proxies, "vpn-probe")[0]
-                    if has_probe_selector
-                    else None
-                )
-                switched_probe = False
-                use_legacy_clean_fn = probe_clean_egress_via_proxy is not _ORIG_PROBE_CLEAN_EGRESS
-                try:
+            for g_tag, g_code in await asyncio.gather(*(_run_custom_geo(e) for e in geo_targets)):
+                if g_tag and g_code:
+                    geo_results[g_tag] = g_code
+        elif geo_targets_all and clash_client is not None and vpn_probe_proxy_url and clash_available:
+            # Live Clash vpn-probe is a single selector; cap to top 4 candidates with a shared AsyncClient.
+            geo_targets = geo_targets_all[:4]
+            geo_timeout = min(per_node_timeout, 1.8)
+            has_probe_selector = "vpn-probe" in proxies
+            orig_probe_sel = (
+                ClashApiClient.resolve_active_proxy(proxies, "vpn-probe")[0]
+                if has_probe_selector
+                else None
+            )
+            switched_probe = False
+            use_legacy_clean_fn = probe_clean_egress_via_proxy is not _ORIG_PROBE_CLEAN_EGRESS
+            shared_limits = httpx.Limits(max_connections=16, max_keepalive_connections=8)
+            try:
+                async with httpx.AsyncClient(
+                    proxy=vpn_probe_proxy_url,
+                    timeout=geo_timeout,
+                    limits=shared_limits,
+                    follow_redirects=True,
+                    max_redirects=5,
+                    trust_env=False,
+                ) as shared_geo_client:
                     for e in geo_targets:
                         t = str(e.get("tag") or "").strip()
                         raw_t = str(e.get("tag") or "")
@@ -3392,27 +3411,35 @@ class VpnLayerOrchestrator:
                         clean_flag: bool | None = None
                         clean_reason = ""
                         did_detailed_probe = False
+                        code: str | None = None
                         if has_probe_selector:
                             ok_sw = await clash_client.select_outbound("vpn-probe", c_tag)
                             if not ok_sw:
                                 continue
                             switched_probe = True
+                        elif c_tag != active_leaf_geo:
+                            continue
+                        try:
                             if use_legacy_clean_fn:
-                                code, clean_flag = await probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                                code, clean_flag = await asyncio.wait_for(
+                                    probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout),
+                                    timeout=geo_timeout + 0.5,
+                                )
                                 clean_reason = "gemini_ok" if clean_flag is True else ("gemini_blocked" if clean_flag is False else "")
                             else:
-                                code, clean_flag, clean_reason = await probe_clean_egress_detailed_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
+                                code, clean_flag, clean_reason = await asyncio.wait_for(
+                                    probe_clean_egress_detailed_via_proxy(
+                                        vpn_probe_proxy_url,
+                                        timeout=geo_timeout,
+                                        client=shared_geo_client,
+                                    ),
+                                    timeout=geo_timeout + 0.5,
+                                )
                                 did_detailed_probe = True
-                        elif c_tag == active_leaf_geo:
-                            # Without an isolated vpn-probe selector, only inspect active_leaf without switching vpn-select.
-                            if use_legacy_clean_fn:
-                                code, clean_flag = await probe_clean_egress_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
-                                clean_reason = "gemini_ok" if clean_flag is True else ("gemini_blocked" if clean_flag is False else "")
-                            else:
-                                code, clean_flag, clean_reason = await probe_clean_egress_detailed_via_proxy(vpn_probe_proxy_url, timeout=geo_timeout)
-                                did_detailed_probe = True
-                        else:
+                        except (OSError, asyncio.TimeoutError):
                             code = None
+                            clean_flag = None
+                            clean_reason = "timeout"
                         clean_code = str(code or "").strip().upper()
                         if len(clean_code) == 2 and clean_code.isalpha():
                             geo_results[t] = clean_code
@@ -3423,16 +3450,21 @@ class VpnLayerOrchestrator:
                             clean_egress_results[t] = bool(clean_flag)
                         if clean_reason:
                             clean_reason_results[t] = clean_reason
-                finally:
-                    if switched_probe and orig_probe_sel:
-                        try:
-                            await clash_client.select_outbound("vpn-probe", orig_probe_sel)
-                        except Exception:
-                            pass
+            finally:
+                if switched_probe and orig_probe_sel:
+                    try:
+                        await clash_client.select_outbound("vpn-probe", orig_probe_sel)
+                    except Exception:
+                        pass
+        ai_elapsed = time.perf_counter() - t_ai0
 
         geo_now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         for enriched in probed:
             enriched.pop("_clash_tag", None)
+            enriched.pop("_is_udp_proto", None)
+            enriched.pop("_server", None)
+            enriched.pop("_port", None)
+            enriched.pop("_p1_udp_pass", None)
             skip_cb_record = bool(enriched.pop("_skip_cb_record", False))
             prev_cb = str(enriched.pop("_prev_cb", "closed"))
             prev_health = dict(enriched.pop("_prev_health", {}) or {})
@@ -3576,6 +3608,17 @@ class VpnLayerOrchestrator:
         real_total = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)))
         real_alive = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)) and n.get("alive"))
         elapsed_vpn = time.perf_counter() - probe_t0
+        logger.info(
+            "VPN test breakdown: total=%d tcp_alive=%d tested=%d | tcp=%.2fs bridge=%.2fs http=%.2fs ai=%.2fs total_time=%.2fs",
+            real_total,
+            tcp_alive_count,
+            tested_count,
+            tcp_elapsed,
+            bridge_elapsed,
+            http_elapsed,
+            ai_elapsed,
+            elapsed_vpn,
+        )
         logger.info("VPN test finished: %d nodes (alive=%d) in %.2fs", real_total, real_alive, elapsed_vpn)
         return probed
 
