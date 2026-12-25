@@ -4,13 +4,16 @@ import type {
   AppRouteMode,
   DiagnosticBundleResponse,
   DiagnosticCheckResponse,
+  DnsAutoPickResponse,
   DnsConfigPatch,
   DnsOverviewResponse,
   DomainFixMode,
   DomainFixResponse,
   DpiStatsResponse,
-  MonitorConnectionItem,
+  MonitorConnectionsResponse,
+  MonitorLogsDirResponse,
   MonitorLogsResponse,
+  MonitorSiteProbeResponse,
   MonitorSitesResponse,
   PolicyItem,
   PolicyUpsertRequest,
@@ -188,11 +191,12 @@ export const api = {
     }),
 
   // Expert mode: Monitor
-  getMonitorSites: (params?: { q?: string; layer?: string; limit?: number }) => {
+  getMonitorSites: (params?: { q?: string; layer?: string; limit?: number; problems_only?: boolean }) => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
     if (params?.layer) qs.set("layer", params.layer);
     if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.problems_only) qs.set("problems_only", "true");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return request<MonitorSitesResponse>(`/api/v1/monitor/sites${suffix}`);
   },
@@ -204,12 +208,26 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  getMonitorConnections: (params?: { q?: string; layer?: string }) => {
+  probeMonitorSite: (domain: string) =>
+    request<MonitorSiteProbeResponse>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}/probe`, {
+      method: "POST",
+    }),
+  deleteMonitorSite: (domain: string) =>
+    request<ActionResult>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}`, {
+      method: "DELETE",
+    }),
+  maintainMonitorSites: (action: "reset_problematic" | "clear_unpinned") =>
+    request<ActionResult>("/api/v1/monitor/sites/maintenance", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
+  getMonitorConnections: (params?: { q?: string; layer?: string; process?: string }) => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
     if (params?.layer) qs.set("layer", params.layer);
+    if (params?.process) qs.set("process", params.process);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<MonitorConnectionItem[]>(`/api/v1/monitor/connections${suffix}`);
+    return request<MonitorConnectionsResponse>(`/api/v1/monitor/connections${suffix}`);
   },
   getMonitorLogs: (params: { source: string; tail?: number; level?: string }) => {
     const qs = new URLSearchParams();
@@ -218,9 +236,20 @@ export const api = {
     if (params.level) qs.set("level", params.level);
     return request<MonitorLogsResponse>(`/api/v1/monitor/logs?${qs.toString()}`);
   },
+  getMonitorLogsDir: () => request<MonitorLogsDirResponse>("/api/v1/monitor/logs/dir"),
 
   // Expert mode: DNS & DPI
   getDnsOverview: () => request<DnsOverviewResponse>("/api/v1/dns/overview"),
+  benchmarkDns: (ids?: string[]) =>
+    request<DnsOverviewResponse>("/api/v1/dns/benchmark", {
+      method: "POST",
+      body: JSON.stringify({ ids: ids ?? null }),
+    }),
+  autoPickDns: (profile: "fast" | "adblock") =>
+    request<DnsAutoPickResponse>("/api/v1/dns/auto-pick", {
+      method: "POST",
+      body: JSON.stringify({ profile }),
+    }),
   patchDnsConfig: (patch: DnsConfigPatch) =>
     request<DnsOverviewResponse>("/api/v1/dns/config", {
       method: "PATCH",

@@ -242,69 +242,67 @@ export function HomePage({ onNavigate }: HomePageProps) {
       <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114]">
         <ProgressBar active={toggleBusy} color={isRunning ? "blue" : "emerald"} />
         <div className="p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <button
-                type="button"
-                onClick={handleToggleStack}
-                disabled={toggleBusy}
-                className={`inline-flex h-12 min-w-[136px] items-center justify-center gap-2 rounded-lg border px-5 text-sm font-medium transition-all duration-150 ease-out active:scale-[0.98] disabled:opacity-60 ${
-                  isRunning
-                    ? "border-[#10B981]/50 bg-[#10B981]/15 text-[#10B981] hover:bg-[#10B981]/20"
-                    : "border-[#27272A] bg-[#18181B] text-zinc-100 hover:bg-zinc-800"
-                }`}
-              >
-                {toggleBusy ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Power className="h-4 w-4" />
-                )}
-                <span>{isRunning ? "Выключить" : "Включить"}</span>
-              </button>
+          <div className="flex flex-wrap items-center gap-4">
+            <button
+              type="button"
+              onClick={handleToggleStack}
+              disabled={toggleBusy}
+              className={`inline-flex h-12 min-w-[136px] items-center justify-center gap-2 rounded-lg border px-5 text-sm font-medium transition-all duration-150 ease-out active:scale-[0.98] disabled:opacity-60 ${
+                isRunning
+                  ? "border-[#10B981]/50 bg-[#10B981]/15 text-[#10B981] hover:bg-[#10B981]/20"
+                  : "border-[#27272A] bg-[#18181B] text-zinc-100 hover:bg-zinc-800"
+              }`}
+            >
+              {toggleBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Power className="h-4 w-4" />
+              )}
+              <span>{isRunning ? "Выключить" : "Включить"}</span>
+            </button>
 
-              <div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`h-2 w-2 rounded-full transition-colors duration-200 ${
-                      isRunning ? "bg-[#10B981]" : "bg-[#71717A]"
-                    }`}
-                  />
-                  <span className="text-base font-medium text-zinc-100">
-                    {isRunning ? "Защита активна" : "Защита остановлена"}
+            <div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full transition-colors duration-200 ${
+                    isRunning ? "bg-[#10B981]" : "bg-[#71717A]"
+                  }`}
+                />
+                <span className="text-base font-medium text-zinc-100">
+                  {isRunning ? "Защита активна" : "Защита остановлена"}
+                </span>
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+                {status?.direct_country && (
+                  <span className="font-mono">
+                    Регион: <strong className="text-zinc-200">{status.direct_country}</strong>
                   </span>
-                </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
-                  {status?.direct_country && (
-                    <span className="font-mono">
-                      Регион: <strong className="text-zinc-200">{status.direct_country}</strong>
-                    </span>
-                  )}
-                  {status?.network_isp && (
-                    <span className="truncate max-w-[200px]">{status.network_isp}</span>
-                  )}
-                  <span className="font-mono tabular-nums">
-                    {status?.counts.domains ?? 0} сайтов · {status?.counts.apps ?? 0} программ
-                  </span>
-                </div>
+                )}
+                {status?.network_isp && (
+                  <span className="truncate max-w-[200px]">{status.network_isp}</span>
+                )}
+                <span className="font-mono tabular-nums">
+                  {status?.counts.domains ?? 0} сайтов · {status?.counts.apps ?? 0} программ
+                </span>
               </div>
             </div>
+          </div>
 
-            <div className="flex flex-col items-end gap-1.5">
-              <SegmentedControl
-                value={stackMode}
-                options={STACK_MODE_OPTIONS}
-                onChange={(m) => void handleModeChange(m)}
-                disabled={modeBusy || isRunning}
-                disabledReason="Остановите защиту, чтобы сменить режим"
-                size="md"
-              />
-              {isRunning && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300/90">
-                  <Lock className="h-3 w-3 shrink-0" />
-                  Остановите защиту, чтобы сменить режим
-                </span>
-              )}
-            </div>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <SegmentedControl
+              value={stackMode}
+              options={STACK_MODE_OPTIONS}
+              onChange={(m) => void handleModeChange(m)}
+              disabled={modeBusy || isRunning}
+              disabledReason="Остановите защиту, чтобы сменить режим"
+              size="md"
+            />
+            {isRunning && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-amber-300/90">
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                Остановите защиту, чтобы сменить режим
+              </span>
+            )}
           </div>
 
           {stackMode === "hybrid" && !hasSubs ? (

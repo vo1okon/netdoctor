@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Gauge, RefreshCw, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
-import { Switch } from "../components/ui/Switch";
 import { useAppState } from "../context/AppStateContext";
-import type { DnsOverviewResponse, DpiStatsResponse } from "../types";
+import type { DnsOverviewResponse, DnsSelectionMode, DpiStatsResponse } from "../types";
 
-type DnsMode = "auto" | "manual";
 type FamilyFilter = "all" | "general" | "video" | "cloudflare";
 
-const DNS_MODE_OPTS: Array<{ value: DnsMode; label: string; activeClass: string }> = [
-  { value: "auto", label: "Авто (быстрейший живой)", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+const DNS_MODE_OPTS: Array<{ value: DnsSelectionMode; label: string; activeClass: string }> = [
+  { value: "auto_fast", label: "Авто (быстрый)", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "auto_adblock", label: "Авто (без рекламы)", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
   { value: "manual", label: "Вручную", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
 ];
 
@@ -28,11 +27,17 @@ function formatCooldown(sec: number): string {
   return `${Math.ceil(sec / 60)}m`;
 }
 
+function formatPing(ping: number | null | undefined): string {
+  return typeof ping === "number" && Number.isFinite(ping) ? `${Math.round(ping)} ms` : "—";
+}
+
 export function DnsDpiPage() {
-  const { pushToast, runCoalescedMutation } = useAppState();
+  const { pushToast, runCoalescedMutation, overlayLocks } = useAppState();
 
   const [dns, setDns] = useState<DnsOverviewResponse | null>(null);
   const [dnsLoading, setDnsLoading] = useState(true);
+  const [benchmarking, setBenchmarking] = useState(false);
+  const [autoPicking, setAutoPicking] = useState(false);
   const [flushingDns, setFlushingDns] = useState(false);
   const [moreDnsOpen, setMoreDnsOpen] = useState(false);
   const [customDoh, setCustomDoh] = useState("");
@@ -44,34 +49,49 @@ export function DnsDpiPage() {
   const [confirmReset, setConfirmReset] = useState(false);
   const [resettingDpi, setResettingDpi] = useState(false);
 
-  const loadDns = useCallback(async (silent = false) => {
-    if (!silent) setDnsLoading(true);
-    try {
-      const ov = await api.getDnsOverview();
-      setDns(ov);
-      setCustomDoh((prev) => prev || ov.custom_doh_url || "");
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить DNS");
-      }
-    } finally {
-      setDnsLoading(false);
-    }
-  }, [pushToast]);
+  const applyDnsResponse = useCallback(
+    (ov: DnsOverviewResponse) => {
+      setDns(
+        overlayLocks("dns:", ov as unknown as Record<string, unknown>) as unknown as DnsOverviewResponse
+      );
+    },
+    [overlayLocks]
+  );
 
-  const loadDpi = useCallback(async (silent = false) => {
-    if (!silent) setDpiLoading(true);
-    try {
-      const stats = await api.getDpiStats();
-      setDpi(stats);
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить статистику DPI");
+  const loadDns = useCallback(
+    async (silent = false) => {
+      if (!silent) setDnsLoading(true);
+      try {
+        const ov = await api.getDnsOverview();
+        applyDnsResponse(ov);
+        setCustomDoh((prev) => prev || ov.custom_doh_url || "");
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить DNS");
+        }
+      } finally {
+        setDnsLoading(false);
       }
-    } finally {
-      setDpiLoading(false);
-    }
-  }, [pushToast]);
+    },
+    [applyDnsResponse, pushToast]
+  );
+
+  const loadDpi = useCallback(
+    async (silent = false) => {
+      if (!silent) setDpiLoading(true);
+      try {
+        const stats = await api.getDpiStats();
+        setDpi(stats);
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить статистику DPI");
+        }
+      } finally {
+        setDpiLoading(false);
+      }
+    },
+    [pushToast]
+  );
 
   useEffect(() => {
     void loadDns();
@@ -82,6 +102,7 @@ export function DnsDpiPage() {
     setFlushingDns(true);
     try {
       await api.flushDns();
+      pushToast("info", "DNS-кэш Windows очищен");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось очистить DNS-кэш");
     } finally {
@@ -89,16 +110,47 @@ export function DnsDpiPage() {
     }
   };
 
-  const handleModeChange = (mode: DnsMode) => {
+  const handleAutoPick = async () => {
+    if (!dns) return;
+    setAutoPicking(true);
+    try {
+      const profile: "fast" | "adblock" =
+        dns.mode === "auto_adblock" ? "adblock" : "fast";
+      const res = await api.autoPickDns(profile);
+      applyDnsResponse(res.overview);
+      pushToast(
+        "info",
+        `Выбран ${res.selected_dns_name}${res.selected_ping_ms !== null ? ` (${res.selected_ping_ms} ms)` : ""}`
+      );
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка автоподбора DNS");
+    } finally {
+      setAutoPicking(false);
+    }
+  };
+
+  const handleBenchmarkAll = async () => {
+    setBenchmarking(true);
+    try {
+      const next = await api.benchmarkDns();
+      applyDnsResponse(next);
+      pushToast("info", "Замер задержек DNS завершён");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось замерить DNS");
+    } finally {
+      setBenchmarking(false);
+    }
+  };
+
+  const handleModeChange = (mode: DnsSelectionMode) => {
     if (!dns) return;
     runCoalescedMutation({
       key: "dns:mode",
       value: mode,
       baseline: dns.mode,
-      skipLock: true,
       applyLocal: (val) => setDns((prev) => (prev ? { ...prev, mode: val } : prev)),
       commit: (val) => api.patchDnsConfig({ mode: val }),
-      onSuccess: (next) => setDns(next),
+      onSuccess: (next) => applyDnsResponse(next),
       errorMessage: "Ошибка смены режима DNS",
     });
   };
@@ -106,10 +158,9 @@ export function DnsDpiPage() {
   const handleSelectDns = (dnsId: string) => {
     if (!dns) return;
     runCoalescedMutation({
-      key: "dns:active",
+      key: "dns:active_dns_id",
       value: dnsId,
       baseline: dns.active_dns_id,
-      skipLock: true,
       applyLocal: (val) => {
         setDns((prev) => {
           if (!prev) return prev;
@@ -120,28 +171,14 @@ export function DnsDpiPage() {
             mode: "manual",
             active_dns_id: val,
             active_dns_name: found?.name ?? val,
-            active_dns_ping_ms: found?.ping_ms ?? prev.active_dns_ping_ms,
-            adblock_enabled: Boolean(found?.filtered),
+            active_dns_ping_ms: found?.ping_ms ?? null,
+            adblock_enabled: Boolean(found?.is_adblock ?? found?.filtered),
           };
         });
       },
       commit: (val) => api.patchDnsConfig({ dns_id: val, mode: "manual" }),
-      onSuccess: (next) => setDns(next),
+      onSuccess: (next) => applyDnsResponse(next),
       errorMessage: "Не удалось выбрать DNS-провайдер",
-    });
-  };
-
-  const handleToggleAdblock = (checked: boolean) => {
-    if (!dns) return;
-    runCoalescedMutation({
-      key: "dns:adblock",
-      value: checked,
-      baseline: dns.adblock_enabled,
-      skipLock: true,
-      applyLocal: (val) => setDns((prev) => (prev ? { ...prev, adblock_enabled: val, mode: "manual" } : prev)),
-      commit: (val) => api.patchDnsConfig({ adblock: val }),
-      onSuccess: (next) => setDns(next),
-      errorMessage: "Не удалось переключить блокировку рекламы",
     });
   };
 
@@ -152,8 +189,8 @@ export function DnsDpiPage() {
     setSavingCustom(true);
     try {
       const next = await api.patchDnsConfig({ custom_doh_url: url, mode: "manual" });
-      setDns(next);
-      pushToast("info", "Кастомный DoH применён");
+      applyDnsResponse(next);
+      pushToast("info", "Свой DoH-сервер применён");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения DoH URL");
     } finally {
@@ -164,13 +201,12 @@ export function DnsDpiPage() {
   const handleSelectSmartDns = (smartId: string) => {
     if (!dns) return;
     runCoalescedMutation({
-      key: "dns:smartdns_id",
+      key: "dns:active_smartdns_id",
       value: smartId,
       baseline: dns.active_smartdns_id,
-      skipLock: true,
       applyLocal: (val) => setDns((prev) => (prev ? { ...prev, active_smartdns_id: val } : prev)),
       commit: (val) => api.patchDnsConfig({ smartdns_id: val }),
-      onSuccess: (next) => setDns(next),
+      onSuccess: (next) => applyDnsResponse(next),
       errorMessage: "Не удалось выбрать SmartDNS",
     });
   };
@@ -202,7 +238,7 @@ export function DnsDpiPage() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">DNS и DPI</h1>
         <p className="text-sm text-zinc-500">
-          Защищённые DoH-резолверы, SmartDNS и живая EWMA-статистика стратегий
+          Защищённые DoH-резолверы, автоподбор по пингу, SmartDNS и статистика стратегий
         </p>
       </div>
 
@@ -210,15 +246,26 @@ export function DnsDpiPage() {
       <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-zinc-100">Защищённый DNS</h2>
-          <button
-            type="button"
-            disabled={flushingDns}
-            onClick={() => void handleFlushDns()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>Сбросить DNS-кэш Windows</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={autoPicking || !dns}
+              onClick={() => void handleAutoPick()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#10B981]/30 bg-[#10B981]/10 px-3 py-1.5 text-xs font-medium text-[#34D399] transition-colors hover:bg-[#10B981]/20 disabled:opacity-50"
+            >
+              <Sparkles className={`h-3.5 w-3.5 ${autoPicking ? "animate-pulse" : ""}`} />
+              <span>{autoPicking ? "Подбор..." : "Подобрать лучший"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={flushingDns}
+              onClick={() => void handleFlushDns()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Сбросить DNS-кэш</span>
+            </button>
+          </div>
         </div>
 
         {dnsLoading && !dns ? (
@@ -231,7 +278,7 @@ export function DnsDpiPage() {
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="font-medium text-zinc-100">{dns.active_dns_name || dns.active_dns_id}</span>
                   <span className="font-mono text-zinc-400 tabular-nums">
-                    {dns.active_dns_ping_ms !== null ? `${Math.round(dns.active_dns_ping_ms)} ms` : "—"}
+                    {formatPing(dns.active_dns_ping_ms)}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 font-mono text-[10px]">
@@ -258,19 +305,22 @@ export function DnsDpiPage() {
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <SegmentedControl value={dns.mode} options={DNS_MODE_OPTS} onChange={handleModeChange} />
-                <Switch
-                  checked={dns.adblock_enabled}
-                  onChange={handleToggleAdblock}
-                  label="Блокировка рекламы"
-                  accent="emerald"
-                  size="sm"
-                />
+                <button
+                  type="button"
+                  disabled={benchmarking}
+                  onClick={() => void handleBenchmarkAll()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <Gauge className={`h-3.5 w-3.5 ${benchmarking ? "animate-pulse" : ""}`} />
+                  <span>{benchmarking ? "Замер..." : "Замерить все"}</span>
+                </button>
               </div>
 
               {/* Top-5 providers */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {dns.top_providers.map((prov) => {
                   const active = dns.active_dns_id === prov.id;
+                  const shortTag = prov.tags?.[0] ?? (prov.is_adblock ? "Без рекламы" : "");
                   return (
                     <button
                       key={prov.id}
@@ -285,10 +335,27 @@ export function DnsDpiPage() {
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-xs font-medium text-zinc-100">{prov.name}</span>
                         <span className="shrink-0 font-mono text-[10px] text-zinc-400 tabular-nums">
-                          {prov.ping_ms !== null ? `${Math.round(prov.ping_ms)} ms` : prov.ip}
+                          {formatPing(prov.ping_ms)}
                         </span>
                       </div>
-                      <div className="truncate text-[11px] text-zinc-500">{prov.description}</div>
+                      <div className="flex items-center justify-between gap-2">
+                        {shortTag ? (
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                              prov.is_adblock
+                                ? "border-[#A855F7]/30 bg-[#A855F7]/10 text-[#C084FC]"
+                                : "border-[#27272A] bg-[#18181B] text-zinc-400"
+                            }`}
+                          >
+                            {shortTag}
+                          </span>
+                        ) : (
+                          <span />
+                        )}
+                        {active && dns.mode !== "manual" && (
+                          <span className="text-[10px] text-[#34D399]">авто</span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -325,7 +392,7 @@ export function DnsDpiPage() {
                         disabled={savingCustom || !customDoh.trim()}
                         className="rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
                       >
-                        Применить DoH
+                        Применить
                       </button>
                     </form>
 
@@ -345,7 +412,7 @@ export function DnsDpiPage() {
                           >
                             <span className="truncate">{prov.name}</span>
                             <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                              {prov.ping_ms !== null ? `${Math.round(prov.ping_ms)}ms` : prov.ip}
+                              {formatPing(prov.ping_ms)}
                             </span>
                           </button>
                         );
@@ -356,12 +423,29 @@ export function DnsDpiPage() {
               </div>
 
               {/* Separate SmartDNS card */}
-              <div className="rounded-md border border-[#A855F7]/25 bg-[#A855F7]/5 p-3.5 space-y-2.5">
+              <div
+                className={`rounded-md border p-3.5 space-y-2.5 transition-opacity ${
+                  dns.smartdns_active_in_routing
+                    ? "border-[#A855F7]/35 bg-[#A855F7]/8"
+                    : "border-[#27272A] bg-[#09090B]/70 opacity-70"
+                }`}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs font-medium text-zinc-100">SmartDNS</div>
-                    <div className="text-[11px] text-zinc-400">
-                      Нужен только для обхода гео-блоков AI в режиме Без VPN
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-zinc-100">SmartDNS</span>
+                      {dns.smartdns_active_in_routing ? (
+                        <span className="rounded border border-[#A855F7]/30 bg-[#A855F7]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C084FC]">
+                          Активен в маршрутизации
+                        </span>
+                      ) : (
+                        <span className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          Не используется · AI идёт через VPN
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-zinc-500">
+                      Нужен только если выбран SmartDNS для нейросетей или в режиме «Без VPN»
                     </div>
                   </div>
                 </div>
@@ -374,9 +458,11 @@ export function DnsDpiPage() {
                         type="button"
                         onClick={() => handleSelectSmartDns(prov.id)}
                         className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                          active
+                          active && dns.smartdns_active_in_routing
                             ? "border-[#A855F7]/50 bg-[#A855F7]/20 text-[#C084FC]"
-                            : "border-[#27272A] bg-[#09090B] text-zinc-300 hover:border-[#A855F7]/30"
+                            : active
+                            ? "border-zinc-600 bg-zinc-800 text-zinc-200"
+                            : "border-[#27272A] bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
                         }`}
                       >
                         {prov.name}

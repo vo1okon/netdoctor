@@ -29,7 +29,7 @@ function splitActiveClasses(cls: string): { pillClass: string; textClass: string
     }
   }
   return {
-    pillClass: pillTokens.join(" ") || "bg-zinc-700/70 shadow-sm",
+    pillClass: pillTokens.join(" ") || "bg-zinc-700/80 shadow-sm",
     textClass: textTokens.join(" ") || "text-zinc-100",
   };
 }
@@ -54,7 +54,7 @@ export function SegmentedControl<T extends string>({
   const pad = size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-xs";
   const activeOpt = options.find((o) => o.value === value);
   const { pillClass, textClass } = splitActiveClasses(
-    activeOpt?.activeClass ?? "bg-zinc-700/70 text-zinc-100 shadow-sm"
+    activeOpt?.activeClass ?? "bg-zinc-700/80 text-zinc-100 shadow-sm"
   );
 
   useLayoutEffect(() => {
@@ -64,8 +64,8 @@ export function SegmentedControl<T extends string>({
         setIndicator((prev) => (prev.width === 0 ? prev : { left: 0, width: 0, ready: false }));
         return;
       }
-      const nextLeft = btn.offsetLeft;
-      const nextWidth = btn.offsetWidth;
+      const nextLeft = Math.round(btn.offsetLeft);
+      const nextWidth = Math.round(btn.offsetWidth);
       setIndicator((prev) => {
         if (prev.ready && prev.left === nextLeft && prev.width === nextWidth) return prev;
         return { left: nextLeft, width: nextWidth, ready: true };
@@ -93,12 +93,12 @@ export function SegmentedControl<T extends string>({
         <span
           aria-hidden="true"
           style={{
-            transform: `translateX(${indicator.left}px)`,
+            left: `${indicator.left}px`,
             width: `${indicator.width}px`,
           }}
-          className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded will-change-transform ${
+          className={`pointer-events-none absolute top-0.5 bottom-0.5 z-0 rounded ${
             indicator.ready
-              ? "transition-[transform,width] duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)]"
+              ? "transition-[left,width] duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)]"
               : ""
           } ${pillClass}`}
         />

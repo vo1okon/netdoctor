@@ -241,6 +241,7 @@ class SettingsResponse(BaseModel):
     vpn_sub_auto_update_enabled: bool = True
     vpn_sub_auto_update_hours: float = 6.0
     auto_heal_enabled: bool = True
+    adblock_dns_enabled: bool = False
     stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
 
 
@@ -252,6 +253,7 @@ class SettingsPatchRequest(BaseModel):
     vpn_sub_auto_update_enabled: bool | None = None
     vpn_sub_auto_update_hours: float | None = None
     auto_heal_enabled: bool | None = None
+    adblock_dns_enabled: bool | None = None
 
 
 class PolicyItem(BaseModel):
@@ -305,10 +307,9 @@ class DpiStatsResponse(BaseModel):
 
 DefaultRoute = Literal["vpn", "direct"]
 AutoEscalateMode = Literal["full", "dpi_only", "off"]
-OffloadMode = Literal["auto", "video_only", "off"]
 AiRouteMode = Literal["vpn_ai", "vpn_main", "smartdns", "direct"]
 GeoServicesMode = Literal["auto_region", "always_vpn", "direct"]
-TelegramRouteMode = Literal["ws_proxy", "vpn", "dpi", "direct"]
+TelegramRouteMode = Literal["ws_proxy", "vpn", "direct"]
 QuicPolicyMode = Literal["reject", "allow"]
 
 
@@ -316,7 +317,7 @@ class RoutingConfigResponse(BaseModel):
     default_route: DefaultRoute = "vpn"
     stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
     auto_escalate: AutoEscalateMode = "full"
-    offload_mode: OffloadMode = "auto"
+    offload_enabled: bool = True
     ai_route: AiRouteMode = "vpn_ai"
     local_country: str = "auto"
     detected_country: str | None = None
@@ -329,13 +330,16 @@ class RoutingConfigResponse(BaseModel):
 class RoutingConfigPatchRequest(BaseModel):
     default_route: DefaultRoute | None = None
     auto_escalate: AutoEscalateMode | None = None
-    offload_mode: OffloadMode | None = None
+    offload_enabled: bool | None = None
     ai_route: AiRouteMode | None = None
     local_country: str | None = None
     cdn_games_direct: bool | None = None
     geo_services_mode: GeoServicesMode | None = None
     telegram_route: TelegramRouteMode | None = None
     quic_policy: QuicPolicyMode | None = None
+
+
+SiteDiagnosis = Literal["ok", "dpi_rst", "timeout", "geo_403", "dns_poison", "offloaded", "unknown"]
 
 
 class MonitorSiteItem(BaseModel):
@@ -347,6 +351,9 @@ class MonitorSiteItem(BaseModel):
     ttfb_ms: float | None = None
     consecutive_fails: int = 0
     updated_at: str = ""
+    diagnosis: SiteDiagnosis = "ok"
+    diagnosis_label: str = "OK"
+    has_problem: bool = False
 
 
 class MonitorSitesResponse(BaseModel):
@@ -358,6 +365,22 @@ class MonitorSitesResponse(BaseModel):
 class MonitorSiteUpdateRequest(BaseModel):
     mode: Literal["auto", "direct", "dpi", "vpn", "ai"]
     strategy_id: str | None = None
+
+
+class MonitorSiteProbeResponse(BaseModel):
+    ok: bool = False
+    domain: str
+    status_code: int | None = None
+    latency_ms: float | None = None
+    effective_layer: str = "direct"
+    strategy_id: str | None = None
+    diagnosis: SiteDiagnosis = "unknown"
+    diagnosis_label: str = "Неизвестно"
+    error: str = ""
+
+
+class MonitorSitesMaintenanceRequest(BaseModel):
+    action: Literal["reset_problematic", "clear_unpinned"]
 
 
 class MonitorConnectionItem(BaseModel):
@@ -375,6 +398,11 @@ class MonitorConnectionItem(BaseModel):
     health: str = ""
 
 
+class MonitorConnectionsResponse(BaseModel):
+    items: list[MonitorConnectionItem] = Field(default_factory=list)
+    processes: list[str] = Field(default_factory=list)
+
+
 class MonitorLogLine(BaseModel):
     text: str
     level: Literal["info", "warn", "error"] = "info"
@@ -387,6 +415,13 @@ class MonitorLogsResponse(BaseModel):
     lines: list[MonitorLogLine] = Field(default_factory=list)
 
 
+class MonitorLogsDirResponse(BaseModel):
+    path: str
+
+
+DnsSelectionMode = Literal["auto_fast", "auto_adblock", "manual"]
+
+
 class DnsProviderItem(BaseModel):
     id: str
     name: str
@@ -395,7 +430,9 @@ class DnsProviderItem(BaseModel):
     description: str = ""
     category: str = ""
     filtered: bool = False
-    ping_ms: float | None = None
+    is_adblock: bool = False
+    tags: list[str] = Field(default_factory=list)
+    ping_ms: int | None = None
     alive: bool | None = None
     pool_enabled: bool = True
     builtin: bool = True
@@ -404,8 +441,8 @@ class DnsProviderItem(BaseModel):
 class DnsOverviewResponse(BaseModel):
     active_dns_id: str = ""
     active_dns_name: str = ""
-    active_dns_ping_ms: float | None = None
-    mode: Literal["auto", "manual"] = "auto"
+    active_dns_ping_ms: int | None = None
+    mode: DnsSelectionMode = "auto_fast"
     adblock_enabled: bool = False
     dns_vpn_status: Literal["ok", "inactive"] = "inactive"
     dns_local_status: Literal["ok", "inactive"] = "inactive"
@@ -413,15 +450,33 @@ class DnsOverviewResponse(BaseModel):
     other_providers: list[DnsProviderItem] = Field(default_factory=list)
     custom_doh_url: str = ""
     smartdns_enabled: bool = True
+    smartdns_active_in_routing: bool = False
     active_smartdns_id: str = ""
     smartdns_providers: list[DnsProviderItem] = Field(default_factory=list)
     stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
 
 
 class DnsConfigPatchRequest(BaseModel):
-    mode: Literal["auto", "manual"] | None = None
+    mode: Literal["auto_fast", "auto_adblock", "manual", "auto"] | None = None
     dns_id: str | None = None
     adblock: bool | None = None
     custom_doh_url: str | None = None
     smartdns_id: str | None = None
     smartdns_enabled: bool | None = None
+
+
+class DnsBenchmarkRequest(BaseModel):
+    ids: list[str] | None = None
+
+
+class DnsAutoPickRequest(BaseModel):
+    profile: Literal["fast", "adblock"] = "fast"
+
+
+class DnsAutoPickResponse(BaseModel):
+    ok: bool = True
+    profile: Literal["fast", "adblock"]
+    selected_dns_id: str = ""
+    selected_dns_name: str = ""
+    selected_ping_ms: int | None = None
+    overview: DnsOverviewResponse

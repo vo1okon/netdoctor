@@ -4751,6 +4751,15 @@ def format_clash_chain_and_rule(clash_conn: dict[str, Any]) -> tuple[str, str, s
 class VpnToDpiOffloadManager:
     """Declarative traffic-thresholded VPN->DPI atomic offload with passive canary and rollback."""
 
+    @staticmethod
+    def is_enabled(storage: Storage) -> bool:
+        """Check `routing_offload_enabled` (soft-migrating legacy `routing_offload_mode`)."""
+        raw_bool = storage.get_setting("routing_offload_enabled", "").strip().lower()
+        if raw_bool:
+            return raw_bool not in ("0", "false", "no", "off")
+        raw_mode = storage.get_setting("routing_offload_mode", "auto").strip().lower()
+        return raw_mode != "off"
+
     def __init__(
         self,
         *,
@@ -7028,10 +7037,15 @@ class RealtimeConnectionMonitor:
                             shared_clash_conns, backend, storage, net_key, now=now_mono
                         )
                     )
-                    heavy_targets = self.offload_manager.record_vpn_connections(
-                        shared_clash_conns, now=now_mono
+                    offload_enabled = VpnToDpiOffloadManager.is_enabled(storage)
+                    heavy_targets = (
+                        self.offload_manager.record_vpn_connections(
+                            shared_clash_conns, now=now_mono
+                        )
+                        if offload_enabled
+                        else []
                     )
-                    if heavy_targets and _is_admin():
+                    if offload_enabled and heavy_targets and _is_admin():
                         prof = storage.get_network_profile(net_key)
                         best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
                         if not best_tls and hasattr(backend, "select_speculative_dpi_preset"):

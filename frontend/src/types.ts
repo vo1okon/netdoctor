@@ -179,6 +179,7 @@ export interface SettingsResponse {
   vpn_sub_auto_update_enabled: boolean;
   vpn_sub_auto_update_hours: number;
   auto_heal_enabled: boolean;
+  adblock_dns_enabled: boolean;
   stack_mode: StackMode;
 }
 
@@ -199,17 +200,16 @@ export interface ToastMessage {
 
 export type DefaultRoute = "vpn" | "direct";
 export type AutoEscalateMode = "full" | "dpi_only" | "off";
-export type OffloadMode = "auto" | "video_only" | "off";
 export type AiRouteMode = "vpn_ai" | "vpn_main" | "smartdns" | "direct";
 export type GeoServicesMode = "auto_region" | "always_vpn" | "direct";
-export type TelegramRouteMode = "ws_proxy" | "vpn" | "dpi" | "direct";
+export type TelegramRouteMode = "ws_proxy" | "vpn" | "direct";
 export type QuicPolicyMode = "reject" | "allow";
 
 export interface RoutingConfigResponse {
   default_route: DefaultRoute;
   stack_mode: StackMode;
   auto_escalate: AutoEscalateMode;
-  offload_mode: OffloadMode;
+  offload_enabled: boolean;
   ai_route: AiRouteMode;
   local_country: string;
   detected_country: string | null;
@@ -243,6 +243,15 @@ export interface PolicyUpsertRequest {
   meta?: Record<string, unknown>;
 }
 
+export type SiteDiagnosis =
+  | "ok"
+  | "dpi_rst"
+  | "timeout"
+  | "geo_403"
+  | "dns_poison"
+  | "offloaded"
+  | "unknown";
+
 export interface MonitorSiteItem {
   domain: string;
   effective_layer: string;
@@ -252,6 +261,21 @@ export interface MonitorSiteItem {
   ttfb_ms: number | null;
   consecutive_fails: number;
   updated_at: string;
+  diagnosis: SiteDiagnosis;
+  diagnosis_label: string;
+  has_problem: boolean;
+}
+
+export interface MonitorSiteProbeResponse {
+  ok: boolean;
+  domain: string;
+  status_code: number | null;
+  latency_ms: number | null;
+  effective_layer: string;
+  strategy_id: string | null;
+  diagnosis: SiteDiagnosis;
+  diagnosis_label: string;
+  error: string;
 }
 
 export interface MonitorSitesResponse {
@@ -275,6 +299,11 @@ export interface MonitorConnectionItem {
   health: string;
 }
 
+export interface MonitorConnectionsResponse {
+  items: MonitorConnectionItem[];
+  processes: string[];
+}
+
 export interface MonitorLogLine {
   text: string;
   level: "info" | "warn" | "error";
@@ -287,6 +316,12 @@ export interface MonitorLogsResponse {
   lines: MonitorLogLine[];
 }
 
+export interface MonitorLogsDirResponse {
+  path: string;
+}
+
+export type DnsSelectionMode = "auto_fast" | "auto_adblock" | "manual";
+
 export interface DnsProviderItem {
   id: string;
   name: string;
@@ -295,6 +330,8 @@ export interface DnsProviderItem {
   description: string;
   category: string;
   filtered: boolean;
+  is_adblock: boolean;
+  tags: string[];
   ping_ms: number | null;
   alive: boolean | null;
   pool_enabled: boolean;
@@ -305,7 +342,7 @@ export interface DnsOverviewResponse {
   active_dns_id: string;
   active_dns_name: string;
   active_dns_ping_ms: number | null;
-  mode: "auto" | "manual";
+  mode: DnsSelectionMode;
   adblock_enabled: boolean;
   dns_vpn_status: "ok" | "inactive";
   dns_local_status: "ok" | "inactive";
@@ -313,18 +350,28 @@ export interface DnsOverviewResponse {
   other_providers: DnsProviderItem[];
   custom_doh_url: string;
   smartdns_enabled: boolean;
+  smartdns_active_in_routing: boolean;
   active_smartdns_id: string;
   smartdns_providers: DnsProviderItem[];
   stack_mode: StackMode;
 }
 
 export interface DnsConfigPatch {
-  mode?: "auto" | "manual";
+  mode?: DnsSelectionMode | "auto";
   dns_id?: string;
   adblock?: boolean;
   custom_doh_url?: string;
   smartdns_id?: string;
   smartdns_enabled?: boolean;
+}
+
+export interface DnsAutoPickResponse {
+  ok: boolean;
+  profile: "fast" | "adblock";
+  selected_dns_id: string;
+  selected_dns_name: string;
+  selected_ping_ms: number | null;
+  overview: DnsOverviewResponse;
 }
 
 export interface DpiStatItem {

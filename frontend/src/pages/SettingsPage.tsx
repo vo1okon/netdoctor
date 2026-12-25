@@ -160,6 +160,20 @@ export function SettingsPage() {
 
         <div className="flex items-center justify-between gap-4 p-4">
           <div>
+            <div className="text-sm font-medium text-zinc-100">Блокировать рекламу и трекеры</div>
+            <div className="text-xs text-zinc-500">
+              Использует фильтрующий DNS (AdGuard / Control D). Может скрывать отдельные счётчики
+            </div>
+          </div>
+          <Switch
+            checked={Boolean(settings.adblock_dns_enabled)}
+            onChange={(checked) => patch({ adblock_dns_enabled: checked })}
+            accent="emerald"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4 p-4">
+          <div>
             <div className="text-sm font-medium text-zinc-100">Обновления</div>
             <div className="text-xs text-zinc-500 font-mono">
               {updateInfo

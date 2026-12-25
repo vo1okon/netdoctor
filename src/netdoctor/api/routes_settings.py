@@ -20,6 +20,7 @@ from netdoctor.api.schemas import (
 )
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
+from netdoctor.orchestrators import is_filtered_dns_server
 from netdoctor.storage import Storage
 
 
@@ -36,6 +37,9 @@ def _read_settings(engine) -> SettingsResponse:
         stack_mode = st.get_setting("stack_mode", "hybrid").strip() or "hybrid"
         if stack_mode not in ("hybrid", "dpi_only"):
             stack_mode = "hybrid"
+        dns_mode = st.get_setting("dns_selection_mode", "auto_fast").strip().lower() or "auto_fast"
+        active_dns = engine.orchestrator.dns.get_active_dns(st)
+        adblock_dns_enabled = (dns_mode == "auto_adblock") or bool(is_filtered_dns_server(active_dns))
     finally:
         st.close()
     autostart_status = engine.get_autostart_status()
@@ -48,6 +52,7 @@ def _read_settings(engine) -> SettingsResponse:
         vpn_sub_auto_update_enabled=bool(sub_auto.get("enabled", True)),
         vpn_sub_auto_update_hours=float(sub_auto.get("interval_hours") or 6.0),
         auto_heal_enabled=bool(auto_heal),
+        adblock_dns_enabled=adblock_dns_enabled,
         stack_mode=stack_mode,  # type: ignore[arg-type]
     )
 
@@ -79,6 +84,8 @@ def _apply_settings_patch(engine, body: SettingsPatchRequest) -> SettingsRespons
         finally:
             st.close()
         engine.trigger_apply_configs()
+    if body.adblock_dns_enabled is not None:
+        engine.auto_pick_dns_profile("adblock" if body.adblock_dns_enabled else "fast")
     if body.vpn_sub_auto_update_enabled is not None or body.vpn_sub_auto_update_hours is not None:
         cur = engine.get_vpn_sub_auto_update_settings()
         eff_en = bool(cur.get("enabled", True)) if body.vpn_sub_auto_update_enabled is None else body.vpn_sub_auto_update_enabled

@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
+  Bug,
   Copy,
+  FolderOpen,
   Loader2,
+  MoreHorizontal,
   Pause,
   Pin,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
@@ -20,6 +25,8 @@ import type {
   MonitorConnectionItem,
   MonitorLogsResponse,
   MonitorSiteItem,
+  MonitorSiteProbeResponse,
+  SiteDiagnosis,
 } from "../types";
 
 type MonitorTab = "sites" | "connections" | "logs";
@@ -72,6 +79,16 @@ const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
   block: { label: "Block", cls: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]" },
 };
 
+const DIAGNOSIS_BADGE: Record<SiteDiagnosis, string> = {
+  ok: "border-[#22C55E]/30 bg-[#22C55E]/15 text-[#4ADE80]",
+  offloaded: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]",
+  dpi_rst: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]",
+  timeout: "border-amber-500/30 bg-amber-500/15 text-amber-300",
+  geo_403: "border-[#A855F7]/30 bg-[#A855F7]/15 text-[#C084FC]",
+  dns_poison: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]",
+  unknown: "border-zinc-600/40 bg-zinc-700/30 text-zinc-400",
+};
+
 function formatBytes(n: number): string {
   if (!n || n < 0) return "0 B";
   if (n < 1024) return `${n} B`;
@@ -90,13 +107,19 @@ export function MonitorPage() {
   const [sitesLoading, setSitesLoading] = useState(false);
   const [siteQuery, setSiteQuery] = useState("");
   const [siteLayer, setSiteLayer] = useState<LayerFilter>("all");
+  const [problemsOnly, setProblemsOnly] = useState(false);
+  const [maintOpen, setMaintOpen] = useState(false);
+  const [maintBusy, setMaintBusy] = useState(false);
   const [selectedSite, setSelectedSite] = useState<MonitorSiteItem | null>(null);
   const [inspectorMode, setInspectorMode] = useState<SiteRouteMode>("auto");
   const [inspectorStrategy, setInspectorStrategy] = useState("");
   const [inspectorBusy, setInspectorBusy] = useState(false);
+  const [probeResult, setProbeResult] = useState<MonitorSiteProbeResponse | null>(null);
 
   // Connections state
   const [connections, setConnections] = useState<MonitorConnectionItem[]>([]);
+  const [processes, setProcesses] = useState<string[]>([]);
+  const [connProcess, setConnProcess] = useState("");
   const [connLoading, setConnLoading] = useState(false);
   const [connPaused, setConnPaused] = useState(false);
   const [connQuery, setConnQuery] = useState("");
@@ -109,50 +132,70 @@ export function MonitorPage() {
   const [logData, setLogData] = useState<MonitorLogsResponse | null>(null);
   const [logLoading, setLogLoading] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [bundleBusy, setBundleBusy] = useState(false);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
 
-  const loadSites = useCallback(async (silent = false) => {
-    if (!silent) setSitesLoading(true);
-    try {
-      const res = await api.getMonitorSites({ q: siteQuery.trim(), layer: siteLayer, limit: 300 });
-      setSites(res.items);
-      setAvailableStrategies(res.available_strategies);
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить домены");
+  const loadSites = useCallback(
+    async (silent = false) => {
+      if (!silent) setSitesLoading(true);
+      try {
+        const res = await api.getMonitorSites({
+          q: siteQuery.trim(),
+          layer: siteLayer,
+          limit: 300,
+          problems_only: problemsOnly,
+        });
+        setSites(res.items);
+        setAvailableStrategies(res.available_strategies);
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить домены");
+        }
+      } finally {
+        setSitesLoading(false);
       }
-    } finally {
-      setSitesLoading(false);
-    }
-  }, [pushToast, siteLayer, siteQuery]);
+    },
+    [problemsOnly, pushToast, siteLayer, siteQuery]
+  );
 
-  const loadConnections = useCallback(async (silent = false) => {
-    if (!silent) setConnLoading(true);
-    try {
-      const res = await api.getMonitorConnections({ q: connQuery.trim(), layer: connLayer });
-      setConnections(res);
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить подключения");
+  const loadConnections = useCallback(
+    async (silent = false) => {
+      if (!silent) setConnLoading(true);
+      try {
+        const res = await api.getMonitorConnections({
+          q: connQuery.trim(),
+          layer: connLayer,
+          process: connProcess || undefined,
+        });
+        setConnections(res.items);
+        setProcesses(res.processes);
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить подключения");
+        }
+      } finally {
+        setConnLoading(false);
       }
-    } finally {
-      setConnLoading(false);
-    }
-  }, [connLayer, connQuery, pushToast]);
+    },
+    [connLayer, connProcess, connQuery, pushToast]
+  );
 
-  const loadLogs = useCallback(async (silent = false) => {
-    if (!silent) setLogLoading(true);
-    try {
-      const res = await api.getMonitorLogs({ source: logSource, tail: 250, level: logLevel });
-      setLogData(res);
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось прочитать лог");
+  const loadLogs = useCallback(
+    async (silent = false) => {
+      if (!silent) setLogLoading(true);
+      try {
+        const res = await api.getMonitorLogs({ source: logSource, tail: 250, level: logLevel });
+        setLogData(res);
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось прочитать лог");
+        }
+      } finally {
+        setLogLoading(false);
       }
-    } finally {
-      setLogLoading(false);
-    }
-  }, [logLevel, logSource, pushToast]);
+    },
+    [logLevel, logSource, pushToast]
+  );
 
   useEffect(() => {
     if (tab === "sites") void loadSites();
@@ -187,6 +230,7 @@ export function MonitorPage() {
 
   const openInspector = (site: MonitorSiteItem) => {
     setSelectedSite(site);
+    setProbeResult(null);
     const rawLayer = site.effective_layer.toLowerCase();
     if (!site.pinned) {
       setInspectorMode("auto");
@@ -230,7 +274,20 @@ export function MonitorPage() {
     }
   };
 
-  const probeInspectorDomain = async () => {
+  const probeInspectorNow = async () => {
+    if (!selectedSite) return;
+    setInspectorBusy(true);
+    try {
+      const res = await api.probeMonitorSite(selectedSite.domain);
+      setProbeResult(res);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка проверки домена");
+    } finally {
+      setInspectorBusy(false);
+    }
+  };
+
+  const autoFixInspectorDomain = async () => {
     if (!selectedSite) return;
     setInspectorBusy(true);
     try {
@@ -238,9 +295,38 @@ export function MonitorPage() {
       pushToast(res.ok ? "info" : "warn", `${selectedSite.domain}: ${res.detail}`);
       await loadSites(true);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка проверки домена");
+      pushToast("error", err instanceof Error ? err.message : "Ошибка автоподбора");
     } finally {
       setInspectorBusy(false);
+    }
+  };
+
+  const forgetInspectorDomain = async () => {
+    if (!selectedSite) return;
+    setInspectorBusy(true);
+    try {
+      await api.deleteMonitorSite(selectedSite.domain);
+      pushToast("info", `Домен ${selectedSite.domain} удалён из кэша`);
+      setSelectedSite(null);
+      await loadSites(true);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось удалить домен");
+    } finally {
+      setInspectorBusy(false);
+    }
+  };
+
+  const runMaintenance = async (action: "reset_problematic" | "clear_unpinned") => {
+    setMaintOpen(false);
+    setMaintBusy(true);
+    try {
+      const res = await api.maintainMonitorSites(action);
+      pushToast("info", res.message);
+      await loadSites(true);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка обслуживания кэша");
+    } finally {
+      setMaintBusy(false);
     }
   };
 
@@ -263,6 +349,34 @@ export function MonitorPage() {
       pushToast("info", "Логи скопированы");
     } catch {
       pushToast("error", "Не удалось скопировать в буфер обмена");
+    }
+  };
+
+  const openLogsFolder = async () => {
+    try {
+      const res = await api.getMonitorLogsDir();
+      if (window.pywebview?.api?.reveal_path) {
+        await window.pywebview.api.reveal_path(res.path);
+      } else {
+        pushToast("info", `Папка логов: ${res.path}`);
+      }
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось открыть папку логов");
+    }
+  };
+
+  const createBugReport = async () => {
+    setBundleBusy(true);
+    try {
+      const res = await api.createDiagnosticsBundle("Из раздела Логи (Монитор сети)");
+      pushToast("info", `Баг-репорт создан: ${res.path}`);
+      if (window.pywebview?.api?.reveal_path && res.path) {
+        await window.pywebview.api.reveal_path(res.path);
+      }
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось создать баг-репорт");
+    } finally {
+      setBundleBusy(false);
     }
   };
 
@@ -293,6 +407,51 @@ export function MonitorPage() {
             <SegmentedControl value={siteLayer} options={LAYER_OPTS} onChange={setSiteLayer} />
             <button
               type="button"
+              onClick={() => setProblemsOnly((v) => !v)}
+              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                problemsOnly
+                  ? "border-[#EF4444]/40 bg-[#EF4444]/15 text-[#F87171]"
+                  : "border-[#27272A] bg-[#18181B] text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              Только проблемные
+            </button>
+            <div className="relative">
+              <button
+                type="button"
+                disabled={maintBusy}
+                onClick={() => setMaintOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
+                <span>Обслуживание</span>
+              </button>
+              {maintOpen && (
+                <div
+                  className="absolute right-0 z-20 mt-1 w-56 rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl"
+                  onMouseLeave={() => setMaintOpen(false)}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void runMaintenance("reset_problematic")}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#18181B]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Сбросить проблемные</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runMaintenance("clear_unpinned")}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#F87171] hover:bg-[#18181B]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Очистить неподтверждённые</span>
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
               onClick={() => void loadSites()}
               className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
               title="Обновить"
@@ -314,6 +473,7 @@ export function MonitorPage() {
                   <tr>
                     <th className="px-3.5 py-2 font-medium">Домен</th>
                     <th className="px-3 py-2 font-medium">Слой</th>
+                    <th className="px-3 py-2 font-medium">Диагноз</th>
                     <th className="px-3 py-2 font-medium">Стратегия</th>
                     <th className="px-3 py-2 text-right font-medium">TTFB</th>
                     <th className="px-3.5 py-2 text-right font-medium">Статус</th>
@@ -325,6 +485,7 @@ export function MonitorPage() {
                       label: site.effective_layer,
                       cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                     };
+                    const diagCls = DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown;
                     return (
                       <tr
                         key={site.domain}
@@ -337,6 +498,11 @@ export function MonitorPage() {
                             className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
                           >
                             {badge.label}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2">
+                          <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${diagCls}`}>
+                            {site.diagnosis_label}
                           </span>
                         </td>
                         <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
@@ -373,16 +539,28 @@ export function MonitorPage() {
       {tab === "connections" && (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative min-w-[200px] flex-1">
+            <div className="relative min-w-[180px] flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
                 type="text"
                 value={connQuery}
                 onChange={(e) => setConnQuery(e.target.value)}
-                placeholder="Фильтр по процессу, хосту или IP..."
+                placeholder="Фильтр по процессу, хосту, IP или правилу..."
                 className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
               />
             </div>
+            <select
+              value={connProcess}
+              onChange={(e) => setConnProcess(e.target.value)}
+              className="max-w-[180px] rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
+            >
+              <option value="">Все процессы</option>
+              {processes.map((proc) => (
+                <option key={proc} value={proc}>
+                  {proc}
+                </option>
+              ))}
+            </select>
             <SegmentedControl value={connLayer} options={LAYER_OPTS} onChange={setConnLayer} />
             <button
               type="button"
@@ -414,6 +592,7 @@ export function MonitorPage() {
                     <th className="px-3 py-2 font-medium">Процесс</th>
                     <th className="px-3 py-2 font-medium">Хост / IP:порт</th>
                     <th className="px-3 py-2 font-medium">Слой</th>
+                    <th className="px-3 py-2 font-medium">Правило</th>
                     <th className="px-3 py-2 font-medium">Стратегия / Нода</th>
                     <th className="px-3 py-2 text-right font-medium">Трафик</th>
                     <th className="px-3 py-2 text-right font-medium"></th>
@@ -429,9 +608,20 @@ export function MonitorPage() {
                     return (
                       <tr key={c.id} className="group transition-colors hover:bg-[#18181B]/70">
                         <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
-                          {c.process || "—"}
+                          {c.process ? (
+                            <button
+                              type="button"
+                              onClick={() => setConnProcess(c.process === connProcess ? "" : c.process)}
+                              className="hover:text-[#60A5FA] hover:underline"
+                              title="Фильтровать по процессу"
+                            >
+                              {c.process}
+                            </button>
+                          ) : (
+                            "—"
+                          )}
                         </td>
-                        <td className="max-w-[240px] truncate px-3 py-2 font-mono text-zinc-100" title={endpoint}>
+                        <td className="max-w-[210px] truncate px-3 py-2 font-mono text-zinc-100" title={endpoint}>
                           {endpoint}
                         </td>
                         <td className="px-3 py-2">
@@ -441,7 +631,13 @@ export function MonitorPage() {
                             {badge.label}
                           </span>
                         </td>
-                        <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
+                        <td
+                          className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400"
+                          title={c.rule || undefined}
+                        >
+                          {c.rule || "—"}
+                        </td>
+                        <td className="max-w-[140px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
                           {c.strategy_id || "—"}
                         </td>
                         <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
@@ -512,6 +708,23 @@ export function MonitorPage() {
                 size="sm"
               />
             </div>
+            <button
+              type="button"
+              onClick={() => void openLogsFolder()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span>Открыть папку логов</span>
+            </button>
+            <button
+              type="button"
+              disabled={bundleBusy}
+              onClick={() => void createBugReport()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <Bug className="h-3.5 w-3.5" />
+              <span>Баг-репорт</span>
+            </button>
             <button
               type="button"
               onClick={() => void copyLogs()}
@@ -616,7 +829,13 @@ export function MonitorPage() {
                 </div>
               )}
 
-              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1 font-mono">
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1.5 font-mono">
+                <div className="flex justify-between text-zinc-400">
+                  <span>Диагноз</span>
+                  <span className={`rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium ${DIAGNOSIS_BADGE[selectedSite.diagnosis]}`}>
+                    {selectedSite.diagnosis_label}
+                  </span>
+                </div>
                 <div className="flex justify-between text-zinc-400">
                   <span>Текущий слой</span>
                   <span className="text-zinc-100 uppercase">{selectedSite.effective_layer}</span>
@@ -636,6 +855,28 @@ export function MonitorPage() {
                   <span className="text-zinc-200 tabular-nums">{selectedSite.consecutive_fails}</span>
                 </div>
               </div>
+
+              {probeResult && (
+                <div
+                  className={`rounded-md border p-3 text-xs space-y-1 ${
+                    probeResult.ok
+                      ? "border-[#10B981]/30 bg-[#10B981]/10 text-[#34D399]"
+                      : "border-[#EF4444]/30 bg-[#EF4444]/10 text-[#F87171]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-medium">
+                    <span>{probeResult.diagnosis_label}</span>
+                    <span className="font-mono tabular-nums">
+                      {probeResult.latency_ms !== null ? `${Math.round(probeResult.latency_ms)} ms` : "—"}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] opacity-85">
+                    {probeResult.status_code !== null
+                      ? `HTTP ${probeResult.status_code}`
+                      : probeResult.error || "Нет ответа"}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2 border-t border-[#27272A] pt-3">
@@ -652,12 +893,23 @@ export function MonitorPage() {
                 <button
                   type="button"
                   disabled={inspectorBusy}
-                  onClick={() => void probeInspectorDomain()}
+                  onClick={() => void probeInspectorNow()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  <span>Проверить сейчас</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={inspectorBusy}
+                  onClick={() => void autoFixInspectorDomain()}
                   className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   <Wrench className="h-3.5 w-3.5" />
-                  <span>Проверить домен</span>
+                  <span>Автоподбор</span>
                 </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   disabled={inspectorBusy}
@@ -666,6 +918,15 @@ export function MonitorPage() {
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   <span>Сбросить в Авто</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={inspectorBusy}
+                  onClick={() => void forgetInspectorDomain()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#EF4444]/30 bg-[#EF4444]/10 px-3 py-1.5 text-xs text-[#F87171] hover:bg-[#EF4444]/20 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Забыть домен</span>
                 </button>
               </div>
             </div>

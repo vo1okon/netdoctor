@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Lock, Plus, Search, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Lock, Plus, Search, Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
@@ -10,7 +10,6 @@ import type {
   AutoEscalateMode,
   DefaultRoute,
   GeoServicesMode,
-  OffloadMode,
   PolicyItem,
   QuicPolicyMode,
   RoutingConfigPatch,
@@ -26,12 +25,6 @@ const DEFAULT_ROUTE_OPTS: Array<{ value: DefaultRoute; label: string; activeClas
 const AUTO_ESCALATE_OPTS: Array<{ value: AutoEscalateMode; label: string; activeClass: string }> = [
   { value: "full", label: "DPI → VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
   { value: "dpi_only", label: "Только DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "off", label: "Выкл", activeClass: "bg-zinc-700/70 text-zinc-200" },
-];
-
-const OFFLOAD_OPTS: Array<{ value: OffloadMode; label: string; activeClass: string }> = [
-  { value: "auto", label: "Авто (YT/DC)", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "video_only", label: "Только видео", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
   { value: "off", label: "Выкл", activeClass: "bg-zinc-700/70 text-zinc-200" },
 ];
 
@@ -59,7 +52,6 @@ const GEO_SERVICES_OPTS: Array<{ value: GeoServicesMode; label: string; activeCl
 const TELEGRAM_OPTS: Array<{ value: TelegramRouteMode; label: string; activeClass: string }> = [
   { value: "ws_proxy", label: "WS-прокси", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "direct", label: "Напрямую", activeClass: "bg-zinc-700/70 text-zinc-200" },
 ];
 
@@ -70,23 +62,47 @@ const QUIC_OPTS: Array<{ value: QuicPolicyMode; label: string; activeClass: stri
 
 const SCOPE_FILTER_OPTS = [
   { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "domain", label: "domain", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "app", label: "app", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "service", label: "service", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "country", label: "country", activeClass: "bg-amber-500/20 text-amber-300" },
-  { value: "default", label: "default", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "domain", label: "Сайт", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "app", label: "Программа", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "service", label: "Сервис", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "country", label: "Страна", activeClass: "bg-amber-500/20 text-amber-300" },
 ];
+
+const SCOPE_LABELS: Record<string, string> = {
+  domain: "Сайт",
+  app: "Программа",
+  service: "Сервис",
+  country: "Страна",
+  default: "По умолчанию",
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  direct: "Напрямую",
+  dpi: "DPI",
+  vpn: "VPN",
+  ai: "AI",
+  tcp_vpn: "TCP → VPN",
+  block: "Блок",
+};
+
+const SOURCE_LABELS: Record<string, string> = {
+  user: "Вручную",
+  auto: "Авто",
+  system: "Авто",
+  catalog: "Авто",
+};
 
 const ACTION_BADGES: Record<string, string> = {
   dpi: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]",
   vpn: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]",
+  tcp_vpn: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]",
   ai: "border-[#A855F7]/30 bg-[#A855F7]/15 text-[#C084FC]",
   direct: "border-zinc-600/40 bg-zinc-700/40 text-zinc-300",
   block: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]",
 };
 
 export function RoutingPage() {
-  const { status, pushToast, runCoalescedMutation, refreshStatus } = useAppState();
+  const { status, pushToast, runCoalescedMutation, overlayLocks, refreshStatus } = useAppState();
   const isRunning = Boolean(status?.running);
 
   const [config, setConfig] = useState<RoutingConfigResponse | null>(null);
@@ -94,6 +110,7 @@ export function RoutingPage() {
 
   const [policies, setPolicies] = useState<PolicyItem[]>([]);
   const [loadingPolicies, setLoadingPolicies] = useState(true);
+  const [rulesOpen, setRulesOpen] = useState(true);
   const [scopeFilter, setScopeFilter] = useState("all");
   const [search, setSearch] = useState("");
 
@@ -102,33 +119,41 @@ export function RoutingPage() {
   const [newAction, setNewAction] = useState("vpn");
   const [addingPolicy, setAddingPolicy] = useState(false);
 
-  const loadConfig = useCallback(async (silent = false) => {
-    if (!silent) setLoadingConfig(true);
-    try {
-      const cfg = await api.getRoutingConfig();
-      setConfig(cfg);
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить маршрутизацию");
+  const loadConfig = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingConfig(true);
+      try {
+        const cfg = await api.getRoutingConfig();
+        setConfig(
+          overlayLocks("routing:", cfg as unknown as Record<string, unknown>) as unknown as RoutingConfigResponse
+        );
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить маршрутизацию");
+        }
+      } finally {
+        setLoadingConfig(false);
       }
-    } finally {
-      setLoadingConfig(false);
-    }
-  }, [pushToast]);
+    },
+    [overlayLocks, pushToast]
+  );
 
-  const loadPolicies = useCallback(async (silent = false) => {
-    if (!silent) setLoadingPolicies(true);
-    try {
-      const list = await api.getPolicies({ enabled_only: false });
-      setPolicies(list);
-    } catch (err) {
-      if (!silent) {
-        pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить правила");
+  const loadPolicies = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingPolicies(true);
+      try {
+        const list = await api.getPolicies({ enabled_only: false });
+        setPolicies(list);
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить правила");
+        }
+      } finally {
+        setLoadingPolicies(false);
       }
-    } finally {
-      setLoadingPolicies(false);
-    }
-  }, [pushToast]);
+    },
+    [pushToast]
+  );
 
   useEffect(() => {
     void loadConfig();
@@ -145,13 +170,14 @@ export function RoutingPage() {
       key: `routing:${String(key)}`,
       value,
       baseline,
-      skipLock: true,
       applyLocal: (val) => {
         setConfig((prev) => (prev ? { ...prev, [key]: val } : prev));
       },
       commit: (val) => api.patchRoutingConfig({ [key]: val } as RoutingConfigPatch),
       onSuccess: (next) => {
-        setConfig(next);
+        setConfig(
+          overlayLocks("routing:", next as unknown as Record<string, unknown>) as unknown as RoutingConfigResponse
+        );
         void loadPolicies(true);
         void refreshStatus();
       },
@@ -169,9 +195,12 @@ export function RoutingPage() {
       setNewTarget("");
       await loadPolicies(true);
       await refreshStatus();
-      pushToast("info", `Правило добавлено: ${newScope}:${cleanTarget} → ${newAction}`);
+      pushToast(
+        "info",
+        `Исключение добавлено: ${SCOPE_LABELS[newScope] ?? newScope} ${cleanTarget} → ${ACTION_LABELS[newAction] ?? newAction}`
+      );
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Не удалось добавить правило");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось добавить исключение");
     } finally {
       setAddingPolicy(false);
     }
@@ -187,23 +216,29 @@ export function RoutingPage() {
       await refreshStatus();
     } catch (err) {
       setPolicies(prev);
-      pushToast("error", err instanceof Error ? err.message : "Не удалось удалить правило");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось удалить исключение");
     }
   };
 
+  const visiblePolicies = useMemo(
+    () => policies.filter((p) => !(p.scope === "default" && p.target === "*")),
+    [policies]
+  );
+
   const filteredPolicies = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return policies.filter((p) => {
+    return visiblePolicies.filter((p) => {
       if (scopeFilter !== "all" && p.scope !== scopeFilter) return false;
       if (!q) return true;
       return (
         p.target.toLowerCase().includes(q) ||
         p.action.toLowerCase().includes(q) ||
         p.scope.toLowerCase().includes(q) ||
-        p.source.toLowerCase().includes(q)
+        (SCOPE_LABELS[p.scope] ?? "").toLowerCase().includes(q) ||
+        (ACTION_LABELS[p.action] ?? "").toLowerCase().includes(q)
       );
     });
-  }, [policies, scopeFilter, search]);
+  }, [visiblePolicies, scopeFilter, search]);
 
   const isDpiOnly = config?.stack_mode === "dpi_only";
 
@@ -212,7 +247,7 @@ export function RoutingPage() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Маршрутизация</h1>
         <p className="text-sm text-zinc-500">
-          Конструктор 9 политик маршрутизации и редактор правил PolicyEngine
+          Поведение трафика по категориям и ручные исключения
         </p>
       </div>
 
@@ -265,17 +300,18 @@ export function RoutingPage() {
                 />
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div className="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div className="text-sm font-medium text-zinc-100">Разгрузка VPN → DPI</div>
                   <div className="text-xs text-zinc-500">
-                    Переносить быстрый трафик с VPN на прямой DPI, чтобы экономить канал
+                    Автоматически переносить тяжёлый трафик (YouTube, Discord) с VPN на прямой DPI
                   </div>
                 </div>
-                <SegmentedControl
-                  value={config.offload_mode}
-                  options={OFFLOAD_OPTS}
-                  onChange={(v) => patchField("offload_mode", v)}
+                <Switch
+                  checked={config.offload_enabled}
+                  onChange={(checked) => patchField("offload_enabled", checked)}
+                  label={config.offload_enabled ? "Вкл" : "Выкл"}
+                  accent="emerald"
                 />
               </div>
             </section>
@@ -341,7 +377,7 @@ export function RoutingPage() {
                 <Switch
                   checked={config.cdn_games_direct}
                   onChange={(checked) => patchField("cdn_games_direct", checked)}
-                  label="Всегда напрямую"
+                  label={config.cdn_games_direct ? "Напрямую" : "По общим правилам"}
                   accent="emerald"
                 />
               </div>
@@ -373,7 +409,7 @@ export function RoutingPage() {
                 <div>
                   <div className="text-sm font-medium text-zinc-100">Telegram</div>
                   <div className="text-xs text-zinc-500">
-                    Локальный WS-прокси (MTProto) или прозрачный туннель
+                    Встроенный WS-прокси (MTProto), VPN или напрямую
                   </div>
                 </div>
                 <SegmentedControl
@@ -401,128 +437,139 @@ export function RoutingPage() {
         )
       )}
 
-      {/* PolicyEngine rules table */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-medium text-zinc-100">
-              Активные правила PolicyEngine
-              <span className="ml-2 rounded bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
-                {filteredPolicies.length}
-              </span>
-            </h2>
-          </div>
-        </div>
+      {/* Rules and exceptions */}
+      <section className="rounded-lg border border-[#27272A] bg-[#111114]">
+        <button
+          type="button"
+          onClick={() => setRulesOpen((v) => !v)}
+          className="flex w-full items-center justify-between px-4 py-3 text-left transition-colors hover:bg-[#18181B]/50"
+        >
+          <span className="flex items-center gap-2 text-sm font-medium text-zinc-100">
+            {rulesOpen ? <ChevronDown className="h-4 w-4 text-zinc-400" /> : <ChevronRight className="h-4 w-4 text-zinc-400" />}
+            Правила и исключения ({visiblePolicies.length})
+          </span>
+          <span className="text-xs text-zinc-500">
+            {rulesOpen ? "Свернуть" : "Развернуть"}
+          </span>
+        </button>
 
-        <form onSubmit={handleAddPolicy} className="flex flex-wrap gap-2">
-          <select
-            value={newScope}
-            onChange={(e) => setNewScope(e.target.value)}
-            className="rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
-          >
-            <option value="domain">domain</option>
-            <option value="app">app</option>
-            <option value="service">service</option>
-            <option value="country">country</option>
-          </select>
-          <input
-            type="text"
-            value={newTarget}
-            onChange={(e) => setNewTarget(e.target.value)}
-            placeholder={newScope === "app" ? "discord.exe" : "example.com"}
-            className="min-w-[180px] flex-1 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
-          />
-          <select
-            value={newAction}
-            onChange={(e) => setNewAction(e.target.value)}
-            className="rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
-          >
-            <option value="vpn">vpn</option>
-            <option value="dpi">dpi</option>
-            <option value="ai">ai</option>
-            <option value="direct">direct</option>
-            <option value="block">block</option>
-          </select>
-          <button
-            type="submit"
-            disabled={addingPolicy || !newTarget.trim()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Добавить</span>
-          </button>
-        </form>
+        {rulesOpen && (
+          <div className="space-y-3 border-t border-[#27272A] p-4">
+            <form onSubmit={handleAddPolicy} className="flex flex-wrap gap-2">
+              <select
+                value={newScope}
+                onChange={(e) => setNewScope(e.target.value)}
+                className="rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
+              >
+                <option value="domain">Сайт</option>
+                <option value="app">Программа</option>
+                <option value="service">Сервис</option>
+                <option value="country">Страна</option>
+              </select>
+              <input
+                type="text"
+                value={newTarget}
+                onChange={(e) => setNewTarget(e.target.value)}
+                placeholder={newScope === "app" ? "discord.exe" : "example.com"}
+                className="min-w-[180px] flex-1 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+              />
+              <select
+                value={newAction}
+                onChange={(e) => setNewAction(e.target.value)}
+                className="rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
+              >
+                <option value="direct">Напрямую</option>
+                <option value="dpi">DPI</option>
+                <option value="vpn">VPN</option>
+                <option value="ai">AI</option>
+                <option value="tcp_vpn">TCP → VPN</option>
+              </select>
+              <button
+                type="submit"
+                disabled={addingPolicy || !newTarget.trim()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Добавить</span>
+              </button>
+            </form>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[180px] flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Фильтр по домену, процессу или действию..."
-              className="w-full rounded-md border border-[#27272A] bg-[#09090B] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
-            />
-          </div>
-          <SegmentedControl
-            value={scopeFilter}
-            options={SCOPE_FILTER_OPTS}
-            onChange={setScopeFilter}
-          />
-        </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative min-w-[180px] flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Поиск по сайту, программе или маршруту..."
+                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                />
+              </div>
+              <SegmentedControl
+                value={scopeFilter}
+                options={SCOPE_FILTER_OPTS}
+                onChange={setScopeFilter}
+              />
+            </div>
 
-        {loadingPolicies && policies.length === 0 ? (
-          <SkeletonRows count={4} heightClass="h-10" />
-        ) : filteredPolicies.length === 0 ? (
-          <div className="rounded-md border border-dashed border-[#27272A] py-6 text-center text-xs text-zinc-500">
-            Правила не найдены
-          </div>
-        ) : (
-          <div className="overflow-x-auto rounded-md border border-[#27272A] bg-[#09090B]">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[#27272A] bg-[#111114] text-[11px] uppercase tracking-wider text-zinc-500">
-                <tr>
-                  <th className="px-3 py-2 font-medium">Scope</th>
-                  <th className="px-3 py-2 font-medium">Цель</th>
-                  <th className="px-3 py-2 font-medium">Действие</th>
-                  <th className="px-3 py-2 font-medium">Источник</th>
-                  <th className="w-10 px-3 py-2 text-right font-medium"></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#27272A]">
-                {filteredPolicies.map((p) => {
-                  const badgeCls =
-                    ACTION_BADGES[p.action] ?? "border-[#27272A] bg-[#18181B] text-zinc-300";
-                  return (
-                    <tr
-                      key={`${p.source}:${p.scope}:${p.target}`}
-                      className="group transition-colors hover:bg-[#18181B]/60"
-                    >
-                      <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">{p.scope}</td>
-                      <td className="px-3 py-2 font-mono text-zinc-100">{p.target}</td>
-                      <td className="px-3 py-2">
-                        <span
-                          className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badgeCls}`}
-                        >
-                          {p.action}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-zinc-500">{p.source}</td>
-                      <td className="px-3 py-2 text-right">
-                        <button
-                          type="button"
-                          onClick={() => void handleDeletePolicy(p)}
-                          title="Удалить правило"
-                          className="rounded p-1 text-zinc-500 opacity-60 transition-colors hover:bg-[#EF4444]/15 hover:text-[#F87171] group-hover:opacity-100"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
+            {loadingPolicies && policies.length === 0 ? (
+              <SkeletonRows count={4} heightClass="h-10" />
+            ) : filteredPolicies.length === 0 ? (
+              <div className="rounded-md border border-dashed border-[#27272A] py-6 text-center text-xs text-zinc-500">
+                Исключений пока нет
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-md border border-[#27272A] bg-[#09090B]">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#27272A] bg-[#111114] text-[11px] uppercase tracking-wider text-zinc-500">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">Тип</th>
+                      <th className="px-3 py-2 font-medium">Цель</th>
+                      <th className="px-3 py-2 font-medium">Маршрут</th>
+                      <th className="px-3 py-2 font-medium">Источник</th>
+                      <th className="w-10 px-3 py-2 text-right font-medium"></th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#27272A]">
+                    {filteredPolicies.map((p) => {
+                      const badgeCls =
+                        ACTION_BADGES[p.action] ?? "border-[#27272A] bg-[#18181B] text-zinc-300";
+                      return (
+                        <tr
+                          key={`${p.source}:${p.scope}:${p.target}`}
+                          className="group transition-colors hover:bg-[#18181B]/60"
+                        >
+                          <td className="px-3 py-2 text-[11px] text-zinc-400">
+                            {SCOPE_LABELS[p.scope] ?? p.scope}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-zinc-100">{p.target}</td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${badgeCls}`}
+                            >
+                              {ACTION_LABELS[p.action] ?? p.action}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-[11px] text-zinc-500">
+                            {SOURCE_LABELS[p.source] ?? "Авто"}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePolicy(p)}
+                              title="Удалить исключение"
+                              className="rounded p-1 text-zinc-500 opacity-60 transition-colors hover:bg-[#EF4444]/15 hover:text-[#F87171] group-hover:opacity-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </section>

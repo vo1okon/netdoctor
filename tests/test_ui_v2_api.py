@@ -456,9 +456,21 @@ def test_expert_routing_config_and_dpi_only_guard(tmp_path: Path) -> None:
     assert cfg["default_route"] in ("vpn", "direct")
     assert cfg["stack_mode"] in ("hybrid", "dpi_only")
     assert cfg["auto_escalate"] in ("full", "dpi_only", "off")
-    assert cfg["offload_mode"] in ("auto", "video_only", "off")
+    assert isinstance(cfg["offload_enabled"], bool)
     assert cfg["ai_route"] in ("vpn_ai", "vpn_main", "smartdns", "direct")
+    assert cfg["telegram_route"] in ("ws_proxy", "vpn", "direct")
     assert cfg["quic_policy"] in ("reject", "allow")
+
+    # Soft migration check: legacy offload_mode="off" and telegram_route="dpi"
+    st_mig = Storage(engine.db_path)
+    try:
+        st_mig.set_setting("routing_offload_mode", "off")
+        st_mig.set_setting("routing_telegram_route", "dpi")
+    finally:
+        st_mig.close()
+    migrated = client.get("/api/v1/routing/config", headers=headers).json()
+    assert migrated["offload_enabled"] is False
+    assert migrated["telegram_route"] == "ws_proxy"
 
     with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
         engine, "flush_windows_dns_cache", return_value={"ok": True}
@@ -467,11 +479,11 @@ def test_expert_routing_config_and_dpi_only_guard(tmp_path: Path) -> None:
             "/api/v1/routing/config",
             json={
                 "auto_escalate": "dpi_only",
-                "offload_mode": "video_only",
+                "offload_enabled": True,
                 "ai_route": "smartdns",
                 "cdn_games_direct": False,
                 "geo_services_mode": "always_vpn",
-                "telegram_route": "dpi",
+                "telegram_route": "vpn",
                 "quic_policy": "allow",
             },
             headers=headers,
@@ -479,11 +491,11 @@ def test_expert_routing_config_and_dpi_only_guard(tmp_path: Path) -> None:
         assert r_patch.status_code == 200
         upd = r_patch.json()
         assert upd["auto_escalate"] == "dpi_only"
-        assert upd["offload_mode"] == "video_only"
+        assert upd["offload_enabled"] is True
         assert upd["ai_route"] == "smartdns"
         assert upd["cdn_games_direct"] is False
         assert upd["geo_services_mode"] == "always_vpn"
-        assert upd["telegram_route"] == "dpi"
+        assert upd["telegram_route"] == "vpn"
         assert upd["quic_policy"] == "allow"
 
     # Guard: cannot set default_route="vpn" when stack_mode is dpi_only
@@ -535,6 +547,68 @@ def test_expert_monitor_sites_connections_and_logs(tmp_path: Path) -> None:
     assert "items" in sites_resp.json()
     assert "available_strategies" in sites_resp.json()
 
+    # Seed decisions for diagnosis filter, forget, and maintenance
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        from netdoctor.models import Decision, Protocol
+
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="bad-site.example",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="s1",
+                consecutive_fails=3,
+                status="failed",
+                pinned=False,
+            )
+        )
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="good-site.example",
+                protocol=Protocol.TLS,
+                layer="direct",
+                strategy_id=None,
+                consecutive_fails=0,
+                status="active",
+                pinned=False,
+            )
+        )
+    finally:
+        st.close()
+
+    prob_resp = client.get("/api/v1/monitor/sites", params={"problems_only": "true"}, headers=headers)
+    assert prob_resp.status_code == 200
+    prob_domains = {it["domain"] for it in prob_resp.json()["items"]}
+    assert "bad-site.example" in prob_domains
+    assert "good-site.example" not in prob_domains
+
+    with patch("netdoctor.api.routes_expert.httpx.Client") as m_client:
+        mock_resp = m_client.return_value.__enter__.return_value.get.return_value
+        mock_resp.status_code = 200
+        probe = client.post("/api/v1/monitor/sites/good-site.example/probe", headers=headers)
+        assert probe.status_code == 200
+        assert probe.json()["ok"] is True
+        assert probe.json()["diagnosis"] == "ok"
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "flush_windows_dns_cache", return_value={"ok": True}
+    ):
+        maint = client.post(
+            "/api/v1/monitor/sites/maintenance",
+            json={"action": "reset_problematic"},
+            headers=headers,
+        )
+        assert maint.status_code == 200
+        assert maint.json()["data"]["deleted"] == 1
+
+        deleted = client.delete("/api/v1/monitor/sites/good-site.example", headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["data"]["deleted"] == 1
+
     fake_conns = {
         "network_key": "AS12389:home:default",
         "active_connections": [
@@ -547,7 +621,7 @@ def test_expert_monitor_sites_connections_and_logs(tmp_path: Path) -> None:
                 "network": "tcp",
                 "effective_layer": "dpi",
                 "strategy_id": "tls_split_1",
-                "rule": "dpi_routes_slot",
+                "rule_display": "rule_set=rs-direct",
                 "upload_bytes": 1024,
                 "download_bytes": 4096,
                 "health": "protected",
@@ -561,7 +635,7 @@ def test_expert_monitor_sites_connections_and_logs(tmp_path: Path) -> None:
                 "network": "tcp",
                 "effective_layer": "vpn",
                 "strategy_id": "vpn-select",
-                "rule": "user:domain",
+                "rule": "rs-vpn",
                 "upload_bytes": 512,
                 "download_bytes": 2048,
                 "health": "protected",
@@ -573,11 +647,21 @@ def test_expert_monitor_sites_connections_and_logs(tmp_path: Path) -> None:
     with patch.object(engine, "get_connections_snapshot", return_value=fake_conns):
         all_c = client.get("/api/v1/monitor/connections", headers=headers)
         assert all_c.status_code == 200
-        assert len(all_c.json()) == 2
+        payload = all_c.json()
+        assert len(payload["items"]) == 2
+        assert payload["processes"] == ["chrome.exe", "telegram.exe"]
+        assert payload["items"][0]["rule"] == "rule_set=rs-direct"
         dpi_c = client.get("/api/v1/monitor/connections", params={"layer": "dpi"}, headers=headers)
         assert dpi_c.status_code == 200
-        assert len(dpi_c.json()) == 1
-        assert dpi_c.json()[0]["host"] == "youtube.com"
+        assert len(dpi_c.json()["items"]) == 1
+        assert dpi_c.json()["items"][0]["host"] == "youtube.com"
+        proc_c = client.get("/api/v1/monitor/connections", params={"process": "telegram.exe"}, headers=headers)
+        assert proc_c.status_code == 200
+        assert [it["host"] for it in proc_c.json()["items"]] == ["t.me"]
+
+    logs_dir_resp = client.get("/api/v1/monitor/logs/dir", headers=headers)
+    assert logs_dir_resp.status_code == 200
+    assert Path(logs_dir_resp.json()["path"]).resolve() == Path(engine.logs_dir).resolve()
 
     # Logs: ANSI stripped and level filter works
     l_all = client.get("/api/v1/monitor/logs", params={"source": "sing-box", "tail": 50}, headers=headers)
@@ -612,20 +696,53 @@ def test_expert_dns_overview_config_and_dpi_reset(tmp_path: Path) -> None:
     ov_data = ov.json()
     assert len(ov_data["top_providers"]) == 5
     assert "smartdns_providers" in ov_data
+    assert ov_data["smartdns_active_in_routing"] is False
+    for p in ov_data["top_providers"]:
+        assert p["ping_ms"] is None or isinstance(p["ping_ms"], int)
+        assert isinstance(p["tags"], list)
+
+    async def _fake_probe(servers, timeout=1.5):
+        out = []
+        for idx, s in enumerate(servers):
+            row = dict(s)
+            row["alive"] = True
+            row["ping_ms"] = 12 + idx * 5
+            out.append(row)
+        return out
 
     with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
         engine, "_reload_running_services", return_value={"ok": True}
     ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}), patch.object(
-        engine, "roll_base_dns_sync", return_value={"ok": True}
+        engine.orchestrator.dns, "probe_dns_catalog", side_effect=_fake_probe
     ):
+        bench = client.post("/api/v1/dns/benchmark", json={}, headers=headers)
+        assert bench.status_code == 200
+        assert all(isinstance(p["ping_ms"], int) for p in bench.json()["top_providers"])
+
+        pick_fast = client.post("/api/v1/dns/auto-pick", json={"profile": "fast"}, headers=headers)
+        assert pick_fast.status_code == 200
+        assert pick_fast.json()["profile"] == "fast"
+        assert pick_fast.json()["overview"]["mode"] == "auto_fast"
+        assert isinstance(pick_fast.json()["selected_ping_ms"], int)
+
+        pick_ad = client.post("/api/v1/dns/auto-pick", json={"profile": "adblock"}, headers=headers)
+        assert pick_ad.status_code == 200
+        assert pick_ad.json()["profile"] == "adblock"
+        assert pick_ad.json()["overview"]["mode"] == "auto_adblock"
+        assert pick_ad.json()["overview"]["adblock_enabled"] is True
+
+        # Settings adblock_dns_enabled toggle
+        s_off = client.patch("/api/v1/settings", json={"adblock_dns_enabled": False}, headers=headers)
+        assert s_off.status_code == 200
+        assert s_off.json()["adblock_dns_enabled"] is False
+        s_on = client.patch("/api/v1/settings", json={"adblock_dns_enabled": True}, headers=headers)
+        assert s_on.status_code == 200
+        assert s_on.json()["adblock_dns_enabled"] is True
+
         p_dns = client.patch("/api/v1/dns/config", json={"dns_id": "quad9", "mode": "manual"}, headers=headers)
         assert p_dns.status_code == 200
         assert p_dns.json()["active_dns_id"] == "quad9"
         assert p_dns.json()["mode"] == "manual"
-
-        p_ad = client.patch("/api/v1/dns/config", json={"adblock": True}, headers=headers)
-        assert p_ad.status_code == 200
-        assert p_ad.json()["adblock_enabled"] is True
 
         p_doh = client.patch(
             "/api/v1/dns/config",
@@ -634,10 +751,11 @@ def test_expert_dns_overview_config_and_dpi_reset(tmp_path: Path) -> None:
         )
         assert p_doh.status_code == 200
         assert p_doh.json()["custom_doh_url"] == "https://dns.example.org/dns-query"
+        assert p_doh.json()["active_dns_id"] == "custom"
 
         bad_doh = client.patch(
             "/api/v1/dns/config",
-            json={"custom_doh_url": "http://insecure.example.org/dns-query"},
+            json={"custom_doh_url": "http://evil"},
             headers=headers,
         )
         assert bad_doh.status_code == 400
@@ -672,3 +790,120 @@ def test_expert_dns_overview_config_and_dpi_reset(tmp_path: Path) -> None:
 
     stats_after = client.get("/api/v1/dpi/stats", headers=headers).json()
     assert len(stats_after["items"]) == 0
+
+
+def test_routing_constructor_real_singbox_diff_and_check(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    from netdoctor.config_gen import build_singbox_rulesets_payload, generate_singbox_config
+    from netdoctor.core.services import get_direct_cdn_domains, get_geo_vpn_domains
+    from netdoctor.models import VpnNode
+    from netdoctor.orchestrators import VpnToDpiOffloadManager
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sb_exe = repo_root / "bin" / "sing-box.exe"
+    rs_dir = tmp_path / "rules"
+    node = VpnNode(
+        tag="vless-de",
+        protocol="vless",
+        server="198.51.100.10",
+        server_port=443,
+        raw_outbound={
+            "type": "vless",
+            "tag": "vless-de",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "tls": {"enabled": True, "server_name": "example.com"},
+        },
+    )
+
+    def _gen(name: str, **kwargs):
+        out_path = tmp_path / f"{name}.json"
+        cfg = generate_singbox_config(
+            decisions=[],
+            vpn_nodes=[node],
+            output_path=out_path,
+            ruleset_dir=rs_dir / name,
+            write_rulesets=True,
+            routing_mode="vpn_first",
+            country_cc="ru",
+            **kwargs,
+        )
+        if sb_exe.is_file():
+            proc = subprocess.run([str(sb_exe), "check", "-c", str(out_path)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"{name}: sing-box check failed: {proc.stderr or proc.stdout}"
+        return cfg
+
+    # 1. quic_policy reject vs allow
+    cfg_rej = _gen("quic_reject", quic_policy="reject")
+    cfg_allow = _gen("quic_allow", quic_policy="allow")
+    assert any(r.get("protocol") == "quic" and r.get("action") == "reject" for r in cfg_rej["route"]["rules"])
+    assert not any(r.get("protocol") == "quic" and r.get("action") == "reject" for r in cfg_allow["route"]["rules"])
+    assert not any(r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in cfg_allow["route"]["rules"])
+
+    # 2. ai_route direct / vpn_main / smartdns / vpn_ai
+    for ai_mode, exp_out, exp_dns in (
+        ("vpn_ai", "vpn-ai", "dns-ai"),
+        ("vpn_main", "vpn-select", "dns-vpn"),
+        ("direct", "direct", "dns-doh"),
+        ("smartdns", "direct", "dns-smartdns"),
+    ):
+        cfg_ai = _gen(f"ai_{ai_mode}", ai_route=ai_mode)
+        rs_ai_route = [r for r in cfg_ai["route"]["rules"] if r.get("rule_set") == ["rs-ai"]]
+        rs_ai_dns = [r for r in cfg_ai["dns"]["rules"] if r.get("rule_set") == ["rs-ai"]]
+        assert rs_ai_route and rs_ai_route[0]["outbound"] == exp_out, ai_mode
+        assert rs_ai_dns and rs_ai_dns[0]["server"] in (exp_dns, "dns-doh"), ai_mode
+
+    # 3. cdn_games_direct True vs False
+    sample_cdn = get_direct_cdn_domains(country_cc="ru")
+    if sample_cdn:
+        p_cdn_on = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", cdn_games_direct=True)
+        p_cdn_off = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", cdn_games_direct=False)
+        doms_on = set(p_cdn_on["rs-direct"][0]["domain_suffix"]) if p_cdn_on["rs-direct"] else set()
+        doms_off = set(p_cdn_off["rs-direct"][0]["domain_suffix"]) if p_cdn_off["rs-direct"] else set()
+        assert set(sample_cdn) & doms_on
+        assert not (set(sample_cdn) & doms_off)
+
+    # 4. geo_services_mode direct vs always_vpn
+    sample_geo = get_geo_vpn_domains(country_cc="ru", ignore_country=True)
+    if sample_geo:
+        p_geo_vpn = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", geo_services_mode="always_vpn")
+        p_geo_dir = build_singbox_rulesets_payload([], has_usable_vpn=True, routing_mode="vpn_first", country_cc="ru", geo_services_mode="direct")
+        vpn_on = set(p_geo_vpn["rs-vpn"][0]["domain_suffix"]) if p_geo_vpn["rs-vpn"] else set()
+        dir_on = set(p_geo_dir["rs-direct"][0]["domain_suffix"]) if p_geo_dir["rs-direct"] else set()
+        assert set(sample_geo) & vpn_on
+        assert set(sample_geo) & dir_on
+
+    # 5. telegram_route vpn vs direct vs ws_proxy
+    cfg_tg_ws = _gen("tg_ws", telegram_route="ws_proxy")
+    cfg_tg_vpn = _gen("tg_vpn", telegram_route="vpn")
+    cfg_tg_dir = _gen("tg_dir", telegram_route="direct")
+    assert any("Telegram.exe" in (r.get("process_name") or []) and r.get("outbound") == "vpn-select" for r in cfg_tg_vpn["route"]["rules"])
+    assert any("Telegram.exe" in (r.get("process_name") or []) and r.get("outbound") == "direct" for r in cfg_tg_dir["route"]["rules"])
+    assert not any("Telegram.exe" in (r.get("process_name") or []) for r in cfg_tg_ws["route"]["rules"])
+
+    # 6. custom_doh_url real entry + sing-box check
+    cfg_custom = _gen(
+        "custom_doh",
+        doh_server="dns.example.com",
+        doh_path="/custom-query",
+        doh_port=8443,
+        doh_tls_sni="dns.example.com",
+    )
+    doh_srv = next(s for s in cfg_custom["dns"]["servers"] if s["tag"] == "dns-doh")
+    assert doh_srv["type"] == "https"
+    assert doh_srv["server_port"] == 8443
+    assert doh_srv["path"] == "/custom-query"
+    assert doh_srv["tls"]["server_name"] == "dns.example.com"
+
+    # 7. offload_enabled=False stops auto-offload manager
+    st_off = Storage(tmp_path / "offload.db")
+    try:
+        st_off.set_setting("routing_offload_enabled", "0")
+        assert VpnToDpiOffloadManager.is_enabled(st_off) is False
+        st_off.set_setting("routing_offload_enabled", "1")
+        assert VpnToDpiOffloadManager.is_enabled(st_off) is True
+    finally:
+        st_off.close()
+    assert json.dumps(cfg_custom)

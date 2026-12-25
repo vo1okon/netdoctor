@@ -3294,18 +3294,109 @@ class NetdoctorEngine:
             "dns_server": srv,
         }
 
+    def benchmark_dns_servers(self, ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """Probe selected (or all) DNS servers in parallel and cache integer ping_ms values."""
+        storage = Storage(self.db_path)
+        try:
+            all_servers = self.orchestrator.dns.get_all_dns_servers(storage)
+        finally:
+            storage.close()
+        clean_ids = {str(x).strip() for x in (ids or []) if str(x).strip()}
+        targets = [s for s in all_servers if not clean_ids or str(s.get("id") or "") in clean_ids]
+        if targets:
+            probed = _run_coro_sync(self.orchestrator.dns.probe_dns_catalog(targets))
+            with self._lock:
+                for p in probed:
+                    if isinstance(p.get("ping_ms"), (int, float)):
+                        p["ping_ms"] = int(round(float(p["ping_ms"])))
+                    self._cached_dns_pings[str(p["id"])] = p
+        return self._merge_dns_ping_cache(all_servers)
+
+    def auto_pick_dns_profile(self, profile: str = "fast") -> dict[str, Any]:
+        """Benchmark candidate DoH servers for 'fast' or 'adblock' profile and apply the fastest alive one."""
+        eff_profile = "adblock" if str(profile or "").strip().lower() == "adblock" else "fast"
+        storage = Storage(self.db_path)
+        try:
+            all_servers = self.orchestrator.dns.get_all_dns_servers(storage)
+            net_key, _, _, _ = self._resolve_network_info(storage)
+        finally:
+            storage.close()
+
+        standard = [
+            s
+            for s in all_servers
+            if not is_smartdns_server(s)
+            and str(s.get("category") or "").strip().lower() != "custom"
+            and str(s.get("doh_url") or "").strip().startswith("https://")
+            and not s.get("doh_broken")
+        ]
+        if eff_profile == "adblock":
+            preferred_order = ("adguard", "controld_adblock", "nextdns", "adguard_family")
+            targets = [s for s in standard if is_filtered_dns_server(s) and str(s.get("id") or "") not in ("bizone", "opendns", "cf_security", "dns4eu_protective")]
+            if not targets:
+                targets = [s for s in standard if is_filtered_dns_server(s)]
+            fallback_id = "adguard"
+            target_mode = "auto_adblock"
+        else:
+            preferred_order = ("cloudflare", "quad9", "google", "controld_free", "dns4eu", "gcore")
+            targets = [s for s in standard if not is_filtered_dns_server(s)]
+            fallback_id = "cloudflare"
+            target_mode = "auto_fast"
+
+        probed = _run_coro_sync(self.orchestrator.dns.probe_dns_catalog(targets)) if targets else []
+        with self._lock:
+            for p in probed:
+                if isinstance(p.get("ping_ms"), (int, float)):
+                    p["ping_ms"] = int(round(float(p["ping_ms"])))
+                self._cached_dns_pings[str(p["id"])] = p
+
+        def _sort_key(srv: dict[str, Any]) -> tuple[int, float, int, str]:
+            sid = str(srv.get("id") or "")
+            is_alive = 0 if srv.get("alive") is True else 1
+            ping = float(srv["ping_ms"]) if isinstance(srv.get("ping_ms"), (int, float)) else 99999.0
+            pref_idx = preferred_order.index(sid) if sid in preferred_order else 99
+            return (is_alive, ping, pref_idx, sid)
+
+        alive_cands = [p for p in probed if p.get("alive") is True]
+        ranked = sorted(alive_cands or probed, key=_sort_key)
+        best = ranked[0] if ranked else next((s for s in standard if str(s.get("id") or "") == fallback_id), None)
+        if best is None:
+            best = {"id": fallback_id, "name": fallback_id, "ping_ms": None, "alive": False}
+
+        sel_id = str(best.get("id") or fallback_id)
+        storage = Storage(self.db_path)
+        try:
+            storage.set_setting("active_dns_id", sel_id)
+            storage.set_setting(f"base_dns_id:{net_key}", sel_id)
+            storage.set_setting("dns_selection_mode", target_mode)
+        finally:
+            storage.close()
+
+        self.trigger_apply_configs()
+        self._reload_running_services(singbox=True)
+        self.flush_windows_dns_cache()
+        return {
+            "ok": True,
+            "profile": eff_profile,
+            "dns_selection_mode": target_mode,
+            "selected": best,
+            "tested": len(targets),
+            "alive": len(alive_cands),
+        }
+
     def set_dns_selection_mode(self, mode: str) -> dict[str, Any]:
-        """Switch DoH selection mode between 'auto' (clean unfiltered) and 'manual'."""
-        clean_mode = "manual" if str(mode or "").strip().lower() == "manual" else "auto"
+        """Switch DoH selection mode between 'auto_fast', 'auto_adblock', and 'manual'."""
+        raw = str(mode or "").strip().lower()
+        if raw == "auto_adblock":
+            return self.auto_pick_dns_profile("adblock")
+        if raw in ("auto_fast", "auto"):
+            return self.auto_pick_dns_profile("fast")
+        clean_mode = "manual"
         storage = Storage(self.db_path)
         try:
             storage.set_setting("dns_selection_mode", clean_mode)
         finally:
             storage.close()
-        if clean_mode == "auto":
-            roll_res = self.roll_base_dns_sync()
-            if roll_res.get("ok"):
-                return {"ok": True, "dns_selection_mode": clean_mode, **roll_res}
         applied = self.trigger_apply_configs()
         reload_res = self._reload_running_services(singbox=True)
         self.flush_windows_dns_cache()
@@ -6292,15 +6383,17 @@ class NetdoctorEngine:
                 vpn_nodes = [VpnNode(**n) for n in raw_vpn_nodes]
                 game_filter = storage.get_setting("game_filter", "0") == "1"
                 raw_active_id = storage.get_setting("active_dns_id", "quad9").strip()
-                dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
+                dns_mode = storage.get_setting("dns_selection_mode", "auto_fast").strip().lower() or "auto_fast"
                 is_manual_dns = dns_mode == "manual"
+                is_adblock_auto = dns_mode == "auto_adblock"
+                allow_filtered_dns = is_manual_dns or is_adblock_auto
                 active_dns = self.orchestrator.dns.get_active_dns(storage)
                 base_dns = self.orchestrator.dns.get_base_dns(storage, net_key=net_key)
                 active_cat = str(active_dns.get("category") or "").strip().lower()
                 active_id = str(active_dns.get("id") or "").strip()
                 active_doh = str(active_dns.get("doh_url") or "").strip()
-                active_filtered_blocked = (not is_manual_dns) and is_filtered_dns_server(active_dns)
-                if not is_manual_dns and is_filtered_dns_server(base_dns):
+                active_filtered_blocked = (not allow_filtered_dns) and is_filtered_dns_server(active_dns)
+                if not allow_filtered_dns and is_filtered_dns_server(base_dns):
                     base_dns = None
                 cached_active = self._cached_dns_pings.get(active_id)
                 base_id_c = str(base_dns.get("id") or "").strip() if isinstance(base_dns, dict) else ""
@@ -6309,12 +6402,12 @@ class NetdoctorEngine:
                     isinstance(base_dns, dict)
                     and not is_smartdns_server(base_dns)
                     and str(base_dns.get("doh_url") or "").strip().startswith("https://")
-                    and (is_manual_dns or not is_filtered_dns_server(base_dns))
+                    and (allow_filtered_dns or not is_filtered_dns_server(base_dns))
                     and not (isinstance(cached_base, dict) and cached_base.get("alive") is False)
                 )
                 needs_doh_validation = (
                     active_cat != "custom"
-                    and not (is_manual_dns and not is_smartdns_server(active_dns) and raw_active_id == active_id)
+                    and not (allow_filtered_dns and not is_smartdns_server(active_dns) and raw_active_id == active_id)
                     and not (is_smartdns_server(active_dns) and base_is_clean_doh)
                     and (
                         is_smartdns_server(active_dns)
@@ -6343,7 +6436,7 @@ class NetdoctorEngine:
                             base_dns=base_dns,
                             storage=storage,
                             timeout=2.5,
-                            allow_filtered_preferred=is_manual_dns,
+                            allow_filtered_preferred=allow_filtered_dns,
                         )
                     )
                     vid = str(validated_doh.get("id") or "").strip()
@@ -6354,7 +6447,7 @@ class NetdoctorEngine:
                     if validated_doh.get("alive") or orig_active_is_smartdns or active_filtered_blocked or raw_active_id != active_id:
                         active_dns = validated_doh
                         should_repair_setting = (
-                            not is_manual_dns
+                            not allow_filtered_dns
                             and (
                                 not orig_active_is_smartdns
                                 or active_filtered_blocked
@@ -6734,12 +6827,17 @@ class NetdoctorEngine:
             use_https = ("DoH" in badges) or doh_url.startswith("https://")
             dns_type = "https" if use_https else "udp"
             doh_path = "/dns-query"
+            doh_port: int | None = None
+            doh_host: str | None = None
             doh_tls_sni: str | None = None
             if doh_url.startswith("https://"):
                 parsed = urllib.parse.urlparse(doh_url)
                 if parsed.path:
                     doh_path = parsed.path
+                if parsed.port:
+                    doh_port = parsed.port
                 if parsed.hostname:
+                    doh_host = parsed.hostname
                     doh_tls_sni = parsed.hostname
 
             quic_blocked_domains = sorted(
@@ -6758,22 +6856,45 @@ class NetdoctorEngine:
             effective_bypass_procs = sorted(set(extra_procs), key=str.lower)
             primary_is_smartdns = is_smartdns_server(active_dns)
             routing_mode = "vpn_first" if has_real_vpn else "no_vpn"
-            smartdns_available = False if has_real_vpn else smartdns_state["available"]
             eff_country_cc = None
             eff_local_country_setting = "auto"
             eff_local_country_action = "direct"
             eff_default_policy_action = None
             eff_geoip_srs_path = None
+            routing_offload_enabled = True
+            routing_ai_route = "vpn_ai"
+            routing_cdn_games_direct = True
+            routing_geo_services_mode = "auto_region"
+            routing_telegram_route: str | None = None
+            routing_quic_policy = "reject"
             try:
                 _st_pol = Storage(self.db_path)
                 try:
                     from netdoctor.core.policy_engine import PolicyEngine
+                    from netdoctor.orchestrators import VpnToDpiOffloadManager
 
                     _pe = PolicyEngine(_st_pol)
                     eff_local_country_setting = self.geo_region.get_local_country_setting(_st_pol)
                     eff_country_cc = self.geo_region.get_effective_country(net_key, storage=_st_pol)
                     eff_local_country_action = _pe.get_country_local_action()
                     eff_default_policy_action = _pe.get_default_policy().action
+                    routing_offload_enabled = VpnToDpiOffloadManager.is_enabled(_st_pol)
+                    _ai_r = _st_pol.get_setting("routing_ai_route", "vpn_ai").strip().lower()
+                    if _ai_r in ("vpn_ai", "vpn_main", "smartdns", "direct"):
+                        routing_ai_route = _ai_r
+                    _cdn_r = _st_pol.get_setting("routing_cdn_games_direct", "1").strip().lower()
+                    routing_cdn_games_direct = _cdn_r not in ("0", "false", "no", "off")
+                    _geo_r = _st_pol.get_setting("routing_geo_services_mode", "auto_region").strip().lower()
+                    if _geo_r in ("auto_region", "always_vpn", "direct"):
+                        routing_geo_services_mode = _geo_r
+                    _tg_r = _st_pol.get_setting("routing_telegram_route", "").strip().lower()
+                    if _tg_r == "dpi":
+                        routing_telegram_route = "ws_proxy"
+                    elif _tg_r in ("ws_proxy", "vpn", "direct"):
+                        routing_telegram_route = _tg_r
+                    _quic_r = _st_pol.get_setting("routing_quic_policy", "reject").strip().lower()
+                    if _quic_r in ("reject", "allow"):
+                        routing_quic_policy = _quic_r
                 finally:
                     _st_pol.close()
                 _proxy = f"http://127.0.0.1:{self._mixed_port}" if has_real_vpn else None
@@ -6789,6 +6910,11 @@ class NetdoctorEngine:
                         self.geo_region.schedule_ensure_geoip_srs(eff_country_cc, proxy_url=_proxy)
             except Exception:  # noqa: BLE001
                 pass
+            smartdns_available = (
+                smartdns_state["available"]
+                if (not has_real_vpn or routing_ai_route == "smartdns")
+                else False
+            )
             rulesets_payload = build_singbox_rulesets_payload(
                 singbox_decisions,
                 bypass_domains=exclude_domains,
@@ -6803,6 +6929,11 @@ class NetdoctorEngine:
                 has_usable_vpn=has_real_vpn,
                 routing_mode=routing_mode,
                 country_cc=eff_country_cc,
+                offload_enabled=routing_offload_enabled,
+                cdn_games_direct=routing_cdn_games_direct,
+                geo_services_mode=routing_geo_services_mode,
+                telegram_route=routing_telegram_route,
+                quic_policy=routing_quic_policy,
             )
             rules_dir = (self.configs_dir / "rules").resolve()
             _, rs_hashes, _ = write_singbox_rulesets_atomic(
@@ -6816,13 +6947,23 @@ class NetdoctorEngine:
             ).hexdigest()
             preferred_smartdns_id = self._active_smartdns_id or stored_active_smartdns_id or None
             singbox_file = self.configs_dir / "sing-box.json"
+            is_custom_doh = (
+                str(active_dns.get("category") or "").strip().lower() == "custom"
+                or str(active_dns.get("id") or "").strip().lower() == "custom"
+            )
+            eff_doh_server = (
+                str(doh_host or active_dns.get("ip") or "1.1.1.1")
+                if is_custom_doh
+                else str(active_dns.get("ip") or doh_tls_sni or "1.1.1.1")
+            )
             generate_singbox_config(
                 decisions=singbox_decisions,
                 vpn_nodes=(vpn_nodes if has_real_vpn else []),
                 output_path=singbox_file,
-                doh_server=str(active_dns.get("ip") or doh_tls_sni or "1.1.1.1"),
+                doh_server=eff_doh_server,
                 dns_type=dns_type,
                 doh_path=doh_path,
+                doh_port=doh_port,
                 dns_catalog=dns_catalog_map,
                 bypass_domains=exclude_domains,
                 extra_bypass_processes=effective_bypass_procs,
@@ -6875,6 +7016,12 @@ class NetdoctorEngine:
                 geoip_local_srs_path=eff_geoip_srs_path,
                 local_country_action=eff_local_country_action,
                 default_policy=eff_default_policy_action,
+                offload_enabled=routing_offload_enabled,
+                ai_route=routing_ai_route,
+                cdn_games_direct=routing_cdn_games_direct,
+                geo_services_mode=routing_geo_services_mode,
+                telegram_route=routing_telegram_route,
+                quic_policy=routing_quic_policy,
             )
             self._xray_bridge_ports = dict(xray_bridge_ports)
             sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()
