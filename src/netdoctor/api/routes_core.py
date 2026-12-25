@@ -174,7 +174,7 @@ def create_core_router() -> APIRouter:
     async def start_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         res = await asyncio.to_thread(ctx.engine.start_autopilot, force=True)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
         msg = "Защита запущена" if ok else str((res or {}).get("error") or "Не удалось запустить защиту")
         await ctx.broadcast_toast("info" if ok else "error", msg)
@@ -184,7 +184,7 @@ def create_core_router() -> APIRouter:
     async def stop_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         stopped = await asyncio.to_thread(ctx.engine.stop_services)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         msg = "Защита остановлена"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=True, message=msg, data={"stopped": list(stopped or [])})
@@ -193,7 +193,7 @@ def create_core_router() -> APIRouter:
     async def set_stack_mode(body: StackModeRequest, request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         res = await asyncio.to_thread(ctx.engine.set_stack_mode, body.mode)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         label = "С VPN" if body.mode == "hybrid" else "Без VPN (только DPI)"
         await ctx.broadcast_toast("info", f"Режим изменён: {label}")
         return ActionResult(ok=bool(res.get("ok", True)), message=label, data=res if isinstance(res, dict) else {})
@@ -267,7 +267,7 @@ def create_core_router() -> APIRouter:
                 raw = await asyncio.to_thread(ctx.engine.pin_domain_strategy, domain, "tls", body.mode, None, True)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            ctx.notify_status_changed()
+            await ctx.push_status_now()
             strategy_id = (
                 str(raw.get("strategy_id")) if isinstance(raw, dict) and raw.get("strategy_id") else None
             )
@@ -288,7 +288,7 @@ def create_core_router() -> APIRouter:
             raw = await asyncio.to_thread(ctx.engine.find_best_bypass_for_domain, domain)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         winner = raw.get("winner") if isinstance(raw, dict) else None
         ok = bool(raw.get("ok"))
         layer = str(winner.get("layer")) if isinstance(winner, dict) and winner.get("layer") else None
@@ -369,7 +369,7 @@ def create_core_router() -> APIRouter:
         deleted = await asyncio.to_thread(_delete)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Правило для домена не найдено: {clean}")
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         msg = f"Правило для {clean} удалено"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=True, message=msg, data={"deleted": True, "domain": clean})

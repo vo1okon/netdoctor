@@ -126,6 +126,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ target, node_tag: nodeTag }),
     }),
+  autoPickVpnNode: (target: "main" | "ai") =>
+    request<ActionResult>("/api/v1/vpn/auto-pick", {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
   testVpnNodes: (opts?: { node_tag?: string; reset_quarantine?: boolean }) =>
     request<ActionResult>("/api/v1/vpn/test", {
       method: "POST",

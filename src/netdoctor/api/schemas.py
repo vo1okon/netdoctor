@@ -219,6 +219,10 @@ class VpnSelectRequest(BaseModel):
     node_tag: str | None = None
 
 
+class VpnAutoPickRequest(BaseModel):
+    target: Literal["main", "ai"]
+
+
 class VpnTestRequest(BaseModel):
     node_tag: str | None = None
     reset_quarantine: bool = False

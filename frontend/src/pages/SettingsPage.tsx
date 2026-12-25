@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, Loader2, RefreshCw, Trash2 } from "lucide-react";
+import { Bug, FolderOpen, Loader2, Lock, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
@@ -17,13 +17,19 @@ const COUNTRY_OPTIONS = [
 
 export function SettingsPage() {
   const {
+    status,
+    setStatus,
     settings,
     settingsLoading,
     setSettings,
     refreshSettings,
     refreshStatus,
     pushToast,
+    lockField,
+    releaseLock,
+    clearLock,
   } = useAppState();
+  const isRunning = Boolean(status?.running);
 
   const [saving, setSaving] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -41,15 +47,35 @@ export function SettingsPage() {
 
   const patch = async (updates: Partial<SettingsResponse>) => {
     if (!settings) return;
+    const prevSettings = settings;
+    const prevStatus = status;
+    const keys = Object.keys(updates) as Array<keyof SettingsResponse>;
     setSaving(true);
+    for (const k of keys) {
+      lockField(`setting:${k}`, updates[k]);
+    }
     setSettings({ ...settings, ...updates });
+    if (status) {
+      setStatus({
+        ...status,
+        ...(updates.expert_mode !== undefined ? { expert_mode: updates.expert_mode } : {}),
+        ...(updates.local_country !== undefined ? { local_country_setting: updates.local_country } : {}),
+      });
+    }
     try {
       const next = await api.patchSettings(updates);
       setSettings(next);
+      for (const k of keys) {
+        releaseLock(`setting:${k}`, 1200);
+      }
       await refreshStatus();
     } catch (err) {
+      for (const k of keys) {
+        clearLock(`setting:${k}`);
+      }
+      setSettings(prevSettings);
+      if (prevStatus) setStatus(prevStatus);
       pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения настройки");
-      await refreshSettings({ silent: true });
     } finally {
       setSaving(false);
     }
@@ -212,12 +238,21 @@ export function SettingsPage() {
                 <div className="text-xs text-zinc-500 font-mono">
                   Определён: {settings.direct_country ?? "не определён"}
                 </div>
+                {isRunning && (
+                  <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-amber-300/90">
+                    <Lock className="h-3 w-3 shrink-0" />
+                    <span>Остановите защиту, чтобы сменить локальный регион</span>
+                  </div>
+                )}
               </div>
               <SegmentedControl
                 value={settings.local_country}
                 options={COUNTRY_OPTIONS}
-                onChange={(val) => void patch({ local_country: val })}
-                disabled={saving}
+                onChange={(val) => {
+                  if (!isRunning) void patch({ local_country: val });
+                }}
+                disabled={saving || isRunning}
+                disabledReason="Остановите защиту, чтобы сменить локальный регион"
               />
             </div>
 

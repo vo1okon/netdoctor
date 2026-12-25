@@ -245,6 +245,19 @@ def launch_ui_v2(
             win.restore()
         except Exception:  # noqa: BLE001
             pass
+        if sys.platform == "win32":
+            hwnd = _resolve_win32_hwnd(win, "Netdoctor")
+            if hwnd:
+                try:
+                    user32 = ctypes.windll.user32
+                    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                    user32.ShowWindow.restype = wintypes.BOOL
+                    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                    user32.SetForegroundWindow.restype = wintypes.BOOL
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.SetForegroundWindow(hwnd)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Win32 show/foreground failed: %s", exc)
 
     def _toggle_protection() -> None:
         def _work() -> None:
@@ -307,7 +320,8 @@ def launch_ui_v2(
     def _on_closing() -> bool:
         if exiting["flag"]:
             return True
-        if tray_ref["tray"] is not None:
+        tray = tray_ref["tray"]
+        if tray is not None and tray.icon_added:
             try:
                 window.hide()
                 return False
@@ -331,17 +345,31 @@ def launch_ui_v2(
     window.events.loaded += _apply_chrome_async
 
     try:
+        ico_path = Path(__file__).resolve().parent.parent / "netdoctor.ico"
         tray = NetdoctorTrayIcon(
             on_show=_show_window,
             on_toggle_protection=_toggle_protection,
             on_rotate_vpn=_rotate_vpn,
             on_flush_dns=_flush_dns,
             on_exit=_exit_app,
+            icon_path=ico_path,
         )
         tray.start()
-        tray_ref["tray"] = tray
+        if tray.is_running and tray.icon_added:
+            tray_ref["tray"] = tray
+        else:
+            logger.warning(
+                "Tray icon failed to register (is_running=%s, icon_added=%s)",
+                tray.is_running,
+                tray.icon_added,
+            )
+            try:
+                tray.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            tray_ref["tray"] = None
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Tray icon disabled for UI v2: %s", exc)
+        logger.warning("Tray icon disabled for UI v2: %s", exc, exc_info=True)
         tray_ref["tray"] = None
 
     if auto_start_stack:

@@ -363,3 +363,79 @@ def test_app_icon_security_and_display_name(tmp_path: Path) -> None:
     for bad in (r"..\..\Windows\System32\cmd.exe", "../cmd.exe", r"C:\Windows\System32\notepad.exe"):
         resp = client.get("/api/v1/apps/icon", params={"app_key": bad, "token": TOKEN})
         assert resp.status_code == 404
+
+
+def test_vpn_auto_pick_main_and_ai(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    fake_reconcile = {"ok": True, "reconcile": {"selected": "n_fast"}}
+    with patch.object(engine, "set_vpn_selection_mode", return_value=fake_reconcile) as m_mode:
+        r_main = client.post("/api/v1/vpn/auto-pick", json={"target": "main"}, headers=headers)
+        assert r_main.status_code == 200
+        body = r_main.json()
+        assert body["ok"] is True
+        assert body["data"]["target"] == "main"
+        assert body["data"]["selected_node"] == "n_fast"
+        assert body["data"]["mode"] == "auto"
+        m_mode.assert_called_once_with("auto")
+
+    with patch.object(engine, "set_vpn_ai_node", return_value={"ok": True}) as m_ai, patch(
+        "netdoctor.api.routes_vpn.select_best_ai_node",
+        return_value=("n_ai_clean", "clean_egress"),
+    ):
+        r_ai = client.post("/api/v1/vpn/auto-pick", json={"target": "ai"}, headers=headers)
+        assert r_ai.status_code == 200
+        body_ai = r_ai.json()
+        assert body_ai["ok"] is True
+        assert body_ai["data"]["target"] == "ai"
+        assert body_ai["data"]["selected_node"] == "n_ai_clean"
+        assert body_ai["data"]["mode"] == "auto"
+        m_ai.assert_called_once_with(None)
+
+    bad = client.post("/api/v1/vpn/auto-pick", json={"target": "invalid"}, headers=headers)
+    assert bad.status_code == 422
+
+
+def test_extended_service_test_targets_and_tray_icon(tmp_path: Path) -> None:
+    from netdoctor.probes import DEFAULT_SERVICE_TEST_TARGETS, infer_service_group
+    from netdoctor.tray import NetdoctorTrayIcon
+
+    domains = {t["domain"] for t in DEFAULT_SERVICE_TEST_TARGETS}
+    for required in ("youtube.com", "discord.com", "telegram.org", "open.spotify.com", "chatgpt.com", "twitch.tv", "instagram.com", "x.com"):
+        assert required in domains, f"Missing target domain: {required}"
+
+    assert infer_service_group("open.spotify.com") == "spotify"
+    assert infer_service_group("chatgpt.com") == "ai"
+    assert infer_service_group("www.twitch.tv") == "twitch"
+    assert infer_service_group("www.instagram.com") == "instagram"
+    assert infer_service_group("x.com") == "x"
+
+    ico_path = tmp_path / "test_tray.ico"
+    tray = NetdoctorTrayIcon(icon_path=ico_path)
+    tray.start()
+    try:
+        assert tray.is_running is True
+        assert tray.icon_added is True
+        assert ico_path.is_file()
+    finally:
+        tray.stop()
+    assert tray.is_running is False
+    assert tray.icon_added is False
+
+
+def test_immediate_ws_status_push_on_mutation(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+        initial = ws.receive_json()
+        assert initial["type"] == "status"
+
+        with patch.object(engine, "set_stack_mode", return_value={"ok": True}):
+            resp = client.post("/api/v1/stack/mode", json={"mode": "dpi_only"}, headers=headers)
+            assert resp.status_code == 200
+
+        pushed = ws.receive_json()
+        assert pushed["type"] == "status"
+        assert "stack_mode" in pushed["data"]

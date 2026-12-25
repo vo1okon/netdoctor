@@ -170,7 +170,7 @@ def create_settings_router() -> APIRouter:
             res = await asyncio.to_thread(_apply_settings_patch, ctx.engine, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         return res
 
     @router.get("/policies", response_model=list[PolicyItem])
@@ -219,7 +219,7 @@ def create_settings_router() -> APIRouter:
             item = await asyncio.to_thread(_do)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         return item
 
     @router.delete("/policies", response_model=ActionResult)
@@ -238,7 +238,7 @@ def create_settings_router() -> APIRouter:
             return deleted
 
         deleted = await asyncio.to_thread(_do)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         return ActionResult(ok=True, message="Удалено" if deleted else "Не найдено", data={"deleted": deleted})
 
     @router.get("/dpi/stats", response_model=list[DpiStatItem])

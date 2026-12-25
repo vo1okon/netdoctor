@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from netdoctor.api.schemas import (
     ActionResult,
+    VpnAutoPickRequest,
     VpnNodeItem,
     VpnOverviewResponse,
     VpnQuarantineResetRequest,
@@ -17,6 +18,8 @@ from netdoctor.api.schemas import (
     VpnSubscriptionItem,
     VpnTestRequest,
 )
+from netdoctor.orchestrators import select_best_ai_node
+from netdoctor.storage import Storage
 from netdoctor.vpn import is_egress_ru_tainted, is_placeholder_node
 
 
@@ -189,7 +192,7 @@ def create_vpn_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if count <= 0:
             raise HTTPException(status_code=400, detail="Не найдено ни одной валидной VPN-ноды по этой ссылке")
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         msg = f"Добавлено нод: {count}"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=True, message=msg, data={"nodes_added": count})
@@ -198,7 +201,7 @@ def create_vpn_router() -> APIRouter:
     async def refresh_subscription(sub_id: str, request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         counts = await asyncio.to_thread(ctx.engine.refresh_vpn_subscriptions, sub_id=sub_id)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         msg = f"Подписка обновлена ({counts.get(sub_id, sum(counts.values()))} нод)"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=True, message=msg, data={"counts": counts})
@@ -209,7 +212,7 @@ def create_vpn_router() -> APIRouter:
         deleted = await asyncio.to_thread(ctx.engine.delete_vpn_subscription, sub_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Подписка не найдена: {sub_id}")
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         await ctx.broadcast_toast("info", "Подписка удалена")
         return ActionResult(ok=True, message="Подписка удалена", data={"deleted": True})
 
@@ -231,9 +234,58 @@ def create_vpn_router() -> APIRouter:
                 msg = f"AI-нода: {target_tag}" if target_tag else "AI-нода: автовыбор"
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=bool(res.get("ok", True)), message=msg, data=res if isinstance(res, dict) else {})
+
+    @router.post("/auto-pick", response_model=ActionResult)
+    async def auto_pick_vpn_node(body: VpnAutoPickRequest, request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        selected_node = ""
+        if body.target == "main":
+            res = await asyncio.to_thread(ctx.engine.set_vpn_selection_mode, "auto")
+            reconcile = res.get("reconcile") if isinstance(res, dict) else None
+            selected_node = str((reconcile or {}).get("selected") or "").strip()
+            if not selected_node:
+                ov = await asyncio.to_thread(_build_vpn_overview, ctx.engine)
+                selected_node = ov.effective_main_node or next(
+                    (n.tag for n in ov.nodes if n.status == "alive" and not n.is_placeholder),
+                    "",
+                )
+            msg = (
+                f"Подобран основной VPN: {selected_node}"
+                if selected_node
+                else "Включён автоподбор основного VPN"
+            )
+        else:
+            res = await asyncio.to_thread(ctx.engine.set_vpn_ai_node, None)
+
+            def _resolve_ai_node() -> str:
+                st = Storage(ctx.engine.db_path)
+                try:
+                    nodes = st.get_all_subscription_nodes()
+                    health_map = st.get_vpn_node_health_map()
+                finally:
+                    st.close()
+                tag, _mode = select_best_ai_node(nodes, health_map)
+                return str(tag or "").strip()
+
+            try:
+                selected_node = await asyncio.to_thread(_resolve_ai_node)
+            except Exception:  # noqa: BLE001
+                ov = await asyncio.to_thread(_build_vpn_overview, ctx.engine)
+                selected_node = ov.effective_ai_node
+            msg = (
+                f"Подобран AI VPN: {selected_node}"
+                if selected_node
+                else "Включён автоподбор AI VPN"
+            )
+
+        await ctx.push_status_now()
+        await ctx.broadcast_toast("info", msg)
+        data = dict(res) if isinstance(res, dict) else {}
+        data.update({"target": body.target, "selected_node": selected_node, "mode": "auto"})
+        return ActionResult(ok=bool(res.get("ok", True)) if isinstance(res, dict) else True, message=msg, data=data)
 
     @router.post("/test", response_model=ActionResult)
     async def test_vpn_nodes(request: Request, body: VpnTestRequest | None = None) -> ActionResult:
@@ -244,7 +296,7 @@ def create_vpn_router() -> APIRouter:
                 res = await asyncio.to_thread(ctx.engine.probe_vpn_node, target_tag, reset_quarantine=True)
             except ValueError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
-            ctx.notify_status_changed()
+            await ctx.push_status_now()
             alive = bool(res.get("alive") or res.get("ok"))
             msg = f"Нода {target_tag}: {'доступна' if alive else 'недоступна'}"
             await ctx.broadcast_toast("info" if alive else "warn", msg)
@@ -257,7 +309,7 @@ def create_vpn_router() -> APIRouter:
         if body and body.reset_quarantine:
             await asyncio.to_thread(ctx.engine.reset_vpn_quarantine)
         results = await asyncio.to_thread(ctx.engine.probe_all_vpn_nodes)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         real_results = [
             r
             for r in (results or [])
@@ -280,7 +332,7 @@ def create_vpn_router() -> APIRouter:
         ctx = request.app.state.ctx
         tag = (body.node_tag or "").strip() if body else ""
         count = await asyncio.to_thread(ctx.engine.reset_vpn_quarantine, tag or None)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         msg = f"Карантин сброшен для {tag}" if tag else f"Карантин сброшен (обновлено: {count})"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(ok=True, message=msg, data={"reset_count": count, "node_tag": tag or None})

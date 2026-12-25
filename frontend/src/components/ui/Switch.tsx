@@ -2,6 +2,7 @@ interface SwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
+  disabledReason?: string;
   label?: string;
   accent?: "emerald" | "purple" | "blue";
   size?: "sm" | "md";
@@ -17,6 +18,7 @@ export function Switch({
   checked,
   onChange,
   disabled = false,
+  disabledReason,
   label,
   accent = "emerald",
   size = "md",
@@ -31,13 +33,14 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       disabled={disabled}
+      title={disabled && disabledReason ? disabledReason : undefined}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 ease-out focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
+      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
         checked ? ACCENT_BG[accent] : "bg-zinc-700"
       }`}
     >
       <span
-        className={`pointer-events-none inline-block rounded-full bg-white shadow transition-transform duration-150 ease-out ${thumbSize} ${
+        className={`pointer-events-none inline-block rounded-full bg-white shadow will-change-transform transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${thumbSize} ${
           checked ? thumbShift : "translate-x-0.5"
         }`}
       />
@@ -48,6 +51,7 @@ export function Switch({
 
   return (
     <span
+      title={disabled && disabledReason ? disabledReason : undefined}
       onClick={() => {
         if (!disabled) onChange(!checked);
       }}

@@ -65,8 +65,21 @@ class ApiContext:
     def notify_status_changed(self) -> None:
         loop = self._loop
         ev = self._status_event
-        if loop is not None and ev is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(ev.set)
+        if loop is not None and not loop.is_closed():
+            if ev is not None:
+                loop.call_soon_threadsafe(ev.set)
+            with self._ws_lock:
+                has_clients = bool(self._ws_clients)
+            if has_clients:
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(self.push_status_now()))
+
+    async def push_status_now(self) -> None:
+        with self._ws_lock:
+            has_clients = bool(self._ws_clients)
+        if not has_clients:
+            return
+        status = await asyncio.to_thread(build_status_response, self.engine)
+        await self.broadcast_json({"type": "status", "data": status.model_dump(mode="json")})
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
         with self._ws_lock:

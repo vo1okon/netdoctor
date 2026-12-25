@@ -1576,6 +1576,36 @@ DEFAULT_SERVICE_TEST_TARGETS: tuple[dict[str, Any], ...] = (
         "domain": "dc2.telegram.org",
         "url": "tcp://149.154.167.220:443",
     },
+    {
+        "service_group": "spotify",
+        "label": "Spotify",
+        "domain": "open.spotify.com",
+        "url": "https://open.spotify.com/",
+    },
+    {
+        "service_group": "ai",
+        "label": "ChatGPT",
+        "domain": "chatgpt.com",
+        "url": "https://chatgpt.com/",
+    },
+    {
+        "service_group": "twitch",
+        "label": "Twitch",
+        "domain": "twitch.tv",
+        "url": "https://www.twitch.tv/",
+    },
+    {
+        "service_group": "instagram",
+        "label": "Instagram",
+        "domain": "instagram.com",
+        "url": "https://www.instagram.com/",
+    },
+    {
+        "service_group": "x",
+        "label": "X (Twitter)",
+        "domain": "x.com",
+        "url": "https://x.com/",
+    },
 )
 
 
@@ -1587,9 +1617,17 @@ def infer_service_group(domain: str) -> str:
         return "discord"
     if any(k in low for k in ("telegram", "t.me", "telesco.pe", "tdesktop")):
         return "telegram"
+    if "spotify" in low:
+        return "spotify"
+    if any(k in low for k in ("twitch", "ttvnw", "jtvnw")):
+        return "twitch"
     if any(k in low for k in ("chatgpt", "openai", "claude", "anthropic", "grok", "x.ai", "gemini")):
         return "ai"
-    if any(k in low for k in ("instagram", "twimg", "twitter", "x.com", "facebook")):
+    if any(k in low for k in ("instagram", "cdninstagram")):
+        return "instagram"
+    if any(k in low for k in ("x.com", "twitter", "twimg")):
+        return "x"
+    if "facebook" in low:
         return "social"
     return "other"
 

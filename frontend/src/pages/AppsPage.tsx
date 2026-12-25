@@ -74,7 +74,18 @@ function AppIconTile({ app }: { app: AppGroupItem }) {
 }
 
 export function AppsPage() {
-  const { status, apps, appsLoading, appsLoaded, setApps, refreshApps, pushToast } = useAppState();
+  const {
+    status,
+    apps,
+    appsLoading,
+    appsLoaded,
+    setApps,
+    refreshApps,
+    pushToast,
+    lockField,
+    releaseLock,
+    clearLock,
+  } = useAppState();
   const expertMode = Boolean(status?.expert_mode);
 
   const [query, setQuery] = useState("");
@@ -106,15 +117,22 @@ export function AppsPage() {
 
   const handleSetMode = async (app: AppGroupItem, mode: AppRouteMode) => {
     if (app.route_mode === mode) return;
+    const prevMode = app.route_mode;
+    const lockKey = `app:${app.app_key}`;
     setBusyKey(app.app_key);
+    lockField(lockKey, mode);
     setApps((prev) =>
       prev.map((item) => (item.app_key === app.app_key ? { ...item, route_mode: mode } : item))
     );
     try {
       await api.setAppRoute(app.app_key, mode);
+      releaseLock(lockKey, 1200);
     } catch (err) {
+      clearLock(lockKey);
+      setApps((prev) =>
+        prev.map((item) => (item.app_key === app.app_key ? { ...item, route_mode: prevMode } : item))
+      );
       pushToast("error", err instanceof Error ? err.message : "Ошибка изменения маршрута");
-      await refreshApps({ silent: true });
     } finally {
       setBusyKey(null);
     }

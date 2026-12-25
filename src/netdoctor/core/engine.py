@@ -4359,7 +4359,7 @@ class NetdoctorEngine:
         async def _run_all() -> list[dict[str, Any]]:
             import httpx
 
-            sem = asyncio.Semaphore(max(12, len(targets)))
+            sem = asyncio.Semaphore(max(16, len(targets)))
             direct_client = (
                 httpx.AsyncClient(
                     transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=True),

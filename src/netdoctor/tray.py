@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -265,6 +266,15 @@ class _Win32Api:
         u32.RegisterWindowMessageW.restype = wintypes.UINT
         u32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
         u32.LoadIconW.restype = wintypes.HICON
+        u32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.LoadImageW.restype = wintypes.HANDLE
         u32.DestroyIcon.argtypes = [wintypes.HICON]
         u32.DestroyIcon.restype = wintypes.BOOL
         u32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
@@ -762,6 +772,25 @@ def _create_badge_hicon(
     return (fallback or 0, False)
 
 
+def _load_app_hicon(
+    api: _Win32Api,
+    icon_path: Path | None,
+    fallback_rgb: tuple[int, int, int] = (63, 185, 80),
+) -> tuple[int, bool]:
+    """Load the Netdoctor .ico file as a 16x16 HICON, falling back to an in-memory badge."""
+    ico = Path(icon_path) if icon_path is not None else (Path(__file__).resolve().parent / "netdoctor.ico")
+    try:
+        if not ico.is_file():
+            write_app_icon(ico)
+        if ico.is_file():
+            hicon = api.user32.LoadImageW(None, str(ico), 1, 16, 16, 0x0010)
+            if hicon:
+                return (int(hicon), True)
+    except Exception as exc:
+        logger.warning("Failed to load tray .ico from %s: %s", ico, exc)
+    return _create_badge_hicon(api, fallback_rgb)
+
+
 class NetdoctorTrayIcon:
     """Native Win32 system tray icon running its own message pump on a daemon thread."""
 
@@ -775,6 +804,7 @@ class NetdoctorTrayIcon:
         on_flush_dns: Callable[[], Any] | None = None,
         on_exit: Callable[[], Any] | None = None,
         tooltip: str = DEFAULT_TRAY_TOOLTIP,
+        icon_path: str | Path | None = None,
     ) -> None:
         cb_map = dict(callbacks) if callbacks is not None else {}
         self.on_show = on_show if on_show is not None else cb_map.get("on_show") or cb_map.get("show")
@@ -796,6 +826,7 @@ class NetdoctorTrayIcon:
         self.on_exit = on_exit if on_exit is not None else cb_map.get("on_exit") or cb_map.get("exit")
 
         self._tooltip = tooltip or DEFAULT_TRAY_TOOLTIP
+        self._icon_path: Path | None = Path(icon_path) if icon_path is not None else None
         self._icon_color: tuple[int, int, int] = ICON_STATE_COLORS["green"]
 
         self._lock = threading.RLock()
@@ -826,6 +857,12 @@ class NetdoctorTrayIcon:
         """Return True while the tray message-loop thread is active."""
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def icon_added(self) -> bool:
+        """Return True if Shell_NotifyIconW(NIM_ADD) succeeded."""
+        with self._lock:
+            return bool(self._icon_added)
 
     def _build_nid(self, hwnd: int, flags: int = 0) -> NOTIFYICONDATAW:
         nid = NOTIFYICONDATAW()
@@ -907,9 +944,22 @@ class NetdoctorTrayIcon:
     def _add_tray_icon(self, api: _Win32Api, hwnd: int) -> bool:
         nid = self._build_nid(hwnd, flags=NIF_MESSAGE | NIF_ICON | NIF_TIP)
         ok = bool(api.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+        if not ok:
+            logger.warning(
+                "Shell_NotifyIconW(NIM_ADD) failed (Win32 error %d); retrying...",
+                ctypes.get_last_error(),
+            )
+            time.sleep(0.25)
+            ok = bool(api.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+            if not ok:
+                logger.warning(
+                    "Shell_NotifyIconW(NIM_ADD) retry failed (Win32 error %d)",
+                    ctypes.get_last_error(),
+                )
         with self._lock:
             self._icon_added = ok
-            self._delete_pending = True
+            if ok:
+                self._delete_pending = True
         return ok
 
     def _delete_tray_icon(self, api: _Win32Api, hwnd: int) -> None:
@@ -976,7 +1026,7 @@ class NetdoctorTrayIcon:
             hinstance = int(api.kernel32.GetModuleHandleW(None) or 0)
             class_name = f"NetdoctorTrayWindow_{id(self)}_{threading.get_ident()}"
             wndproc = WNDPROC(self._wnd_proc)
-            hicon, owns_icon = _create_badge_hicon(api, self._icon_color)
+            hicon, owns_icon = _load_app_hicon(api, self._icon_path, self._icon_color)
 
             with self._lock:
                 self._hinstance = hinstance
@@ -1033,6 +1083,8 @@ class NetdoctorTrayIcon:
                 self._hmenu = hmenu
 
             self._add_tray_icon(api, hwnd)
+        except Exception as exc:
+            logger.warning("Tray icon thread initialization failed: %s", exc, exc_info=True)
         finally:
             self._ready_event.set()
 

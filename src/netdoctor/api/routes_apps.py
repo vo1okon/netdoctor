@@ -114,7 +114,7 @@ def create_apps_router() -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Программа не найдена: {app_key}")
         target_exe = str(match["root_exe"])
         res = await asyncio.to_thread(ctx.engine.set_app_route_mode, target_exe, engine_mode)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         return ActionResult(
             ok=bool(res.get("ok", True)),
             message=f"{match.get('name') or app_key}: {_ENGINE_TO_API_MODE.get(engine_mode, engine_mode)}",
@@ -129,7 +129,7 @@ def create_apps_router() -> APIRouter:
             raise HTTPException(status_code=400, detail="Путь к .exe не может быть пустым")
         engine_mode = _API_TO_ENGINE_MODE.get(body.mode, "vpn")
         res = await asyncio.to_thread(ctx.engine.set_app_route_mode, exe_path, engine_mode)
-        ctx.notify_status_changed()
+        await ctx.push_status_now()
         name = Path(exe_path).name or exe_path
         await ctx.broadcast_toast("info", f"Добавлена программа: {name}")
         return ActionResult(ok=bool(res.get("ok", True)), message=f"Добавлено: {name}", data=res)

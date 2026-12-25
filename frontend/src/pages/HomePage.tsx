@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
+  Lock,
   Power,
   Search,
   Wrench,
@@ -17,6 +18,7 @@ import { api } from "../api/client";
 import { ProgressBar } from "../components/ui/ProgressBar";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { useAppState } from "../context/AppStateContext";
+import { cleanNodeName } from "../utils/vpnFormat";
 import type { DiagnosticCheckItem, DomainFixMode, NavTab, StackMode } from "../types";
 
 interface HomePageProps {
@@ -28,7 +30,7 @@ const LAYER_META: Record<string, { label: string; color: string; badgeClass: str
   vpn: { label: "VPN", color: "#3B82F6", badgeClass: "text-[#60A5FA] bg-[#3B82F6]/15 border-[#3B82F6]/30" },
   ai: { label: "AI", color: "#A855F7", badgeClass: "text-[#C084FC] bg-[#A855F7]/15 border-[#A855F7]/30" },
   dns: { label: "DNS", color: "#10B981", badgeClass: "text-[#34D399] bg-[#10B981]/15 border-[#10B981]/30" },
-  direct: { label: "Напрямую", color: "#A1A1AA", badgeClass: "text-zinc-300 bg-zinc-700/40 border-zinc-600/40" },
+  direct: { label: "Direct", color: "#A1A1AA", badgeClass: "text-zinc-300 bg-zinc-700/40 border-zinc-600/40" },
 };
 
 const GROUP_LABELS: Record<string, string> = {
@@ -36,7 +38,10 @@ const GROUP_LABELS: Record<string, string> = {
   discord: "Discord",
   telegram: "Telegram",
   spotify: "Spotify",
-  ai: "AI",
+  ai: "ChatGPT / AI",
+  twitch: "Twitch",
+  instagram: "Instagram",
+  x: "X (Twitter)",
   google: "Google",
 };
 
@@ -111,8 +116,12 @@ function groupDiagnosticResults(items: DiagnosticCheckItem[]): ServiceCardGroup[
 export function HomePage({ onNavigate }: HomePageProps) {
   const {
     status,
+    setStatus,
     refreshStatus,
     pushToast,
+    lockField,
+    releaseLock,
+    clearLock,
     checkResult,
     isChecking,
     lastCheckedAt,
@@ -160,12 +169,22 @@ export function HomePage({ onNavigate }: HomePageProps) {
   };
 
   const handleModeChange = async (mode: StackMode) => {
-    if (mode === stackMode || modeBusy) return;
+    if (isRunning || mode === stackMode || modeBusy) return;
+    const prevMode = stackMode;
     setModeBusy(true);
+    lockField("stack_mode", mode);
+    if (status) {
+      setStatus({ ...status, stack_mode: mode });
+    }
     try {
       await api.setStackMode(mode);
+      releaseLock("stack_mode", 1200);
       await refreshStatus();
     } catch (err) {
+      clearLock("stack_mode");
+      if (status) {
+        setStatus({ ...status, stack_mode: prevMode });
+      }
       pushToast("error", err instanceof Error ? err.message : "Ошибка смены режима");
     } finally {
       setModeBusy(false);
@@ -270,13 +289,22 @@ export function HomePage({ onNavigate }: HomePageProps) {
               </div>
             </div>
 
-            <SegmentedControl
-              value={stackMode}
-              options={STACK_MODE_OPTIONS}
-              onChange={(m) => void handleModeChange(m)}
-              disabled={modeBusy}
-              size="md"
-            />
+            <div className="flex flex-col items-end gap-1.5">
+              <SegmentedControl
+                value={stackMode}
+                options={STACK_MODE_OPTIONS}
+                onChange={(m) => void handleModeChange(m)}
+                disabled={modeBusy || isRunning}
+                disabledReason="Остановите защиту, чтобы сменить режим"
+                size="md"
+              />
+              {isRunning && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300/90">
+                  <Lock className="h-3 w-3 shrink-0" />
+                  Остановите защиту, чтобы сменить режим
+                </span>
+              )}
+            </div>
           </div>
 
           {stackMode === "hybrid" && !hasSubs ? (
@@ -301,7 +329,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   ) : activeNode ? (
                     <>
                       <span className="truncate text-[#3B82F6]">
-                        {activeNode.display_name || activeNode.tag}
+                        {cleanNodeName(activeNode.display_name, activeNode.tag)}
                       </span>
                       {activeNode.region && activeNode.region !== "other" && (
                         <span className="rounded bg-[#18181B] px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
@@ -447,56 +475,55 @@ export function HomePage({ onNavigate }: HomePageProps) {
       <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114]">
         <ProgressBar active={isChecking} color="blue" />
         <div className="p-5 space-y-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <Activity className="h-4 w-4 text-zinc-400" />
               <h2 className="text-sm font-medium text-zinc-100">Проверка доступности</h2>
+              {checkResult && (
+                <span className="text-xs text-zinc-400 tabular-nums">
+                  Доступно <strong className="text-zinc-200">{checkResult.passed}</strong> из{" "}
+                  <strong className="text-zinc-200">{checkResult.total}</strong>
+                </span>
+              )}
               {formattedCheckedAt && (
                 <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
                   {formattedCheckedAt}
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => void runConnectivityCheck()}
-              disabled={isChecking}
-              className="inline-flex items-center gap-2 rounded-md border border-[#27272A] bg-[#18181B] px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition-all duration-150 ease-out hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
-            >
-              {isChecking && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>Проверить связь</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {checkResult && checkResult.results.length > serviceGroups.length && (
+                <button
+                  type="button"
+                  onClick={() => setDetailsExpanded(!showDetails)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-400 transition-colors hover:text-zinc-100"
+                >
+                  <span>
+                    {showDetails ? "Скрыть" : `Подробнее (${checkResult.results.length})`}
+                  </span>
+                  {showDetails ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void runConnectivityCheck()}
+                disabled={isChecking}
+                className="inline-flex items-center gap-2 rounded-md border border-[#27272A] bg-[#18181B] px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition-all duration-150 ease-out hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
+              >
+                {isChecking && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Проверить связь</span>
+              </button>
+            </div>
           </div>
 
           {checkResult ? (
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 tabular-nums">
-                <span>
-                  Доступно <strong className="text-zinc-200">{checkResult.passed}</strong> из{" "}
-                  <strong className="text-zinc-200">{checkResult.total}</strong> ({checkResult.success_rate}%)
-                </span>
-                {checkResult.results.length > serviceGroups.length && (
-                  <button
-                    type="button"
-                    onClick={() => setDetailsExpanded(!showDetails)}
-                    className="inline-flex items-center gap-1 text-zinc-400 transition-colors hover:text-zinc-100"
-                  >
-                    <span>
-                      {showDetails
-                        ? "Скрыть детали"
-                        : `Подробнее (${checkResult.results.length})`}
-                    </span>
-                    {showDetails ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
-              </div>
-
-              {/* Grouped compact service cards */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-5">
+              {/* Full-width responsive service cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
                 {serviceGroups.map((group) => {
                   const layer = LAYER_META[group.layer] ?? {
                     label: group.layer || "—",
@@ -512,7 +539,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   return (
                     <div
                       key={group.key}
-                      className={`rounded-md border px-3 py-2.5 transition-colors ${
+                      className={`flex h-[68px] flex-col justify-between rounded-md border px-3 py-2.5 transition-colors ${
                         group.status === "fail"
                           ? "border-[#EF4444]/40 bg-[#EF4444]/10"
                           : group.status === "partial"
@@ -520,7 +547,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                             : "border-[#27272A] bg-[#09090B]"
                       }`}
                     >
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <span
                           className="h-2 w-2 shrink-0 rounded-full"
                           style={{ backgroundColor: dotColor }}
@@ -529,13 +556,13 @@ export function HomePage({ onNavigate }: HomePageProps) {
                           {group.label}
                         </span>
                       </div>
-                      <div className="mt-1.5 flex items-center justify-between gap-1">
+                      <div className="flex items-center justify-between gap-2">
                         <span
-                          className={`rounded border px-1.5 py-0 font-mono text-[9px] uppercase ${layer.badgeClass}`}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] leading-none uppercase ${layer.badgeClass}`}
                         >
                           {layer.label}
                         </span>
-                        <span className="font-mono text-[10px] text-zinc-400 tabular-nums">
+                        <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
                           {group.latencyMs !== null ? `${Math.round(group.latencyMs)} ms` : "—"}
                         </span>
                       </div>
@@ -589,7 +616,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
             </div>
           ) : (
             <p className="text-xs text-zinc-500">
-              Нажмите «Проверить связь», чтобы протестировать ключевые сервисы (YouTube, Discord, Spotify, AI).
+              Нажмите «Проверить связь», чтобы протестировать ключевые сервисы (YouTube, Discord, Telegram, Spotify, ChatGPT, Twitch, Instagram, X).
             </p>
           )}
         </div>
