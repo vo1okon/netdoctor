@@ -24,6 +24,7 @@ from netdoctor.api.schemas import (
     StackModeRequest,
     StatusCounts,
     StatusResponse,
+    TelegramProxyInfo,
     TrafficLayers,
     TrafficTelemetry,
     UpdateApplyRequest,
@@ -104,7 +105,8 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
 
     snap_def_pol = snap.get("default_policy")
     if isinstance(snap_def_pol, dict) and "local_country_setting" in snap and "direct_country" in snap:
-        def_action = "direct" if snap_def_pol.get("action") == "direct" else "vpn"
+        raw_def_act = str(snap_def_pol.get("action") or "vpn").strip().lower()
+        def_action = raw_def_act if raw_def_act in ("vpn", "dpi", "direct") else "vpn"
         def_auto_escalate = bool(snap_def_pol.get("auto_escalate"))
         local_cc_setting = str(snap.get("local_country_setting") or "auto")
         direct_cc = snap.get("direct_country")
@@ -113,7 +115,8 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         try:
             pe = PolicyEngine(st)
             def_pol = pe.get_default_policy()
-            def_action = "direct" if def_pol.action == "direct" else "vpn"
+            raw_def_act = str(def_pol.action or "vpn").strip().lower()
+            def_action = raw_def_act if raw_def_act in ("vpn", "dpi", "direct") else "vpn"
             def_auto_escalate = bool(def_pol.auto_escalate)
             local_cc_setting = engine.geo_region.get_local_country_setting(st)
             direct_cc = engine.geo_region.get_effective_country(net_key, storage=st)
@@ -161,20 +164,51 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
             "session_up_bytes": 0,
             "session_down_bytes": 0,
             "uptime_sec": 0,
+            "started_at": None,
+            "bypass_vpn_percent": None,
             "layers": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layer_bytes": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
             "live_sockets": 0,
         }
     )
     snap_sockets = int(snap.get("live_connections_count") or 0)
     live_sockets = snap_sockets if snap_sockets > 0 else int(t_sample.get("live_sockets") or 0)
     t_layers = t_sample.get("layers") or {}
+    t_layer_bytes = t_sample.get("layer_bytes") or {}
+    bypass_pct = t_sample.get("bypass_vpn_percent")
+    started_at_val = t_sample.get("started_at")
+
+    tg_proxy_info: TelegramProxyInfo | None = None
+    get_tg_fn = getattr(engine, "get_telegram_proxy_info", None)
+    if callable(get_tg_fn):
+        try:
+            raw_tg = get_tg_fn(processes=raw_procs)
+            if isinstance(raw_tg, dict):
+                tg_url = str(raw_tg.get("tg_link") or raw_tg.get("url") or "")
+                tg_port = int(raw_tg.get("port") or 10808)
+                dd_sec = str(raw_tg.get("dd_secret") or "")
+                if not tg_url and dd_sec:
+                    tg_url = f"tg://proxy?server=127.0.0.1&port={tg_port}&secret={dd_sec}"
+                https_url = str(raw_tg.get("https_link") or "")
+                if not https_url and dd_sec:
+                    https_url = f"https://t.me/proxy?server=127.0.0.1&port={tg_port}&secret={dd_sec}"
+                tg_proxy_info = TelegramProxyInfo(
+                    enabled=bool(raw_tg.get("enabled", str(raw_tg.get("mode") or "mtproto").lower() == "mtproto")),
+                    running=bool(raw_tg.get("running", (raw_procs.get("tg-ws-proxy") or {}).get("running"))),
+                    port=tg_port,
+                    tg_link=tg_url,
+                    https_link=https_url,
+                )
+        except Exception:  # noqa: BLE001
+            tg_proxy_info = None
+
     return StatusResponse(
         version=__version__,
         admin=bool(snap.get("is_admin")),
         running=running,
         stack_mode=stack_mode,  # type: ignore[arg-type]
         default_policy=DefaultPolicyInfo(
-            action=def_action,
+            action=def_action,  # type: ignore[arg-type]
             auto_escalate=def_auto_escalate,
         ),
         expert_mode=bool(snap.get("expert_mode")),
@@ -201,11 +235,19 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
             session_up_bytes=int(t_sample.get("session_up_bytes") or 0),
             session_down_bytes=int(t_sample.get("session_down_bytes") or 0),
             uptime_sec=int(t_sample.get("uptime_sec") or 0),
+            started_at=float(started_at_val) if isinstance(started_at_val, (int, float)) else None,
+            bypass_vpn_percent=float(bypass_pct) if isinstance(bypass_pct, (int, float)) else None,
             layers=TrafficLayers(
                 dpi=int(t_layers.get("dpi") or 0),
                 vpn=int(t_layers.get("vpn") or 0),
                 ai=int(t_layers.get("ai") or 0),
                 direct=int(t_layers.get("direct") or 0),
+            ),
+            layer_bytes=TrafficLayers(
+                dpi=int(t_layer_bytes.get("dpi") or 0),
+                vpn=int(t_layer_bytes.get("vpn") or 0),
+                ai=int(t_layer_bytes.get("ai") or 0),
+                direct=int(t_layer_bytes.get("direct") or 0),
             ),
         ),
         vpn_degraded=bool(snap.get("vpn_degraded")),
@@ -215,6 +257,7 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         pending_changes_count=int(pending.get("count") or 0),
         restart_required=restart_req,
         restart_reason=restart_reason,
+        telegram_proxy=tg_proxy_info,
     )
 
 
@@ -229,6 +272,8 @@ def create_core_router() -> APIRouter:
     @router.post("/stack/start", response_model=ActionResult)
     async def start_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
+        if callable(getattr(ctx, "reset_session_traffic", None)):
+            ctx.reset_session_traffic()
         res = await asyncio.to_thread(ctx.engine.start_autopilot, force=True)
         ctx.clear_restart_required()
         await ctx.push_status_now()
@@ -241,6 +286,8 @@ def create_core_router() -> APIRouter:
     async def stop_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
         stopped = await asyncio.to_thread(ctx.engine.stop_services)
+        if callable(getattr(ctx, "reset_session_traffic", None)):
+            ctx.reset_session_traffic()
         ctx.clear_restart_required()
         await ctx.push_status_now()
         msg = "Защита остановлена"
@@ -250,6 +297,8 @@ def create_core_router() -> APIRouter:
     @router.post("/stack/restart", response_model=ActionResult)
     async def restart_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
+        if callable(getattr(ctx, "reset_session_traffic", None)):
+            ctx.reset_session_traffic()
 
         def _do_restart() -> dict[str, Any]:
             stopped = ctx.engine.stop_services()
@@ -482,6 +531,47 @@ def create_core_router() -> APIRouter:
         )
         await ctx.broadcast_toast("info" if ok else "error", msg)
         return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
+
+    @router.get("/telegram/proxy", response_model=TelegramProxyInfo)
+    async def get_telegram_proxy(request: Request) -> TelegramProxyInfo:
+        ctx = request.app.state.ctx
+
+        def _read() -> TelegramProxyInfo:
+            raw = ctx.engine.get_telegram_proxy_info()
+            tg_url = str(raw.get("tg_link") or raw.get("url") or "")
+            tg_port = int(raw.get("port") or 10808)
+            dd_sec = str(raw.get("dd_secret") or "")
+            if not tg_url and dd_sec:
+                tg_url = f"tg://proxy?server=127.0.0.1&port={tg_port}&secret={dd_sec}"
+            https_url = str(raw.get("https_link") or "")
+            if not https_url and dd_sec:
+                https_url = f"https://t.me/proxy?server=127.0.0.1&port={tg_port}&secret={dd_sec}"
+            return TelegramProxyInfo(
+                enabled=bool(raw.get("enabled", str(raw.get("mode") or "mtproto").lower() == "mtproto")),
+                running=bool(raw.get("running", False)),
+                port=tg_port,
+                tg_link=tg_url,
+                https_link=https_url,
+            )
+
+        return await asyncio.to_thread(_read)
+
+    @router.post("/telegram/open-proxy", response_model=ActionResult)
+    async def open_telegram_proxy(request: Request) -> ActionResult:
+        import os
+        import sys
+
+        ctx = request.app.state.ctx
+        raw = await asyncio.to_thread(ctx.engine.get_telegram_proxy_info)
+        tg_url = str(raw.get("tg_link") or raw.get("url") or "").strip()
+        if not tg_url.startswith("tg://proxy?"):
+            raise HTTPException(status_code=400, detail="Ссылка tg://proxy не сформирована")
+        if sys.platform == "win32":
+            try:
+                os.startfile(tg_url)  # type: ignore[attr-defined]
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Не удалось открыть Telegram: {exc}") from exc
+        return ActionResult(ok=True, message="Открываем Telegram...", data={"tg_link": tg_url})
 
     @router.post("/dns/flush", response_model=ActionResult)
     async def flush_dns(request: Request) -> ActionResult:

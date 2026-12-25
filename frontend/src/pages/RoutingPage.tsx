@@ -18,9 +18,15 @@ import type {
   TelegramRouteMode,
 } from "../types";
 
-const DEFAULT_ROUTE_OPTS: Array<{ value: DefaultRoute; label: string; activeClass: string }> = [
+const DEFAULT_ROUTE_HYBRID_OPTS: Array<{ value: DefaultRoute; label: string; activeClass: string }> = [
   { value: "vpn", label: "Сначала VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "direct", label: "Сначала напрямую", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "dpi", label: "Сначала DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "direct", label: "Сначала напрямую", activeClass: "bg-zinc-700/70 text-zinc-100" },
+];
+
+const DEFAULT_ROUTE_DPI_ONLY_OPTS: Array<{ value: DefaultRoute; label: string; activeClass: string }> = [
+  { value: "dpi", label: "Сначала DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "direct", label: "Сначала напрямую", activeClass: "bg-zinc-700/70 text-zinc-100" },
 ];
 
 const AUTO_ESCALATE_OPTS: Array<{ value: AutoEscalateMode; label: string; activeClass: string }> = [
@@ -272,19 +278,11 @@ export function RoutingPage() {
                   <div className="text-xs text-zinc-500">
                     Куда отправлять незнакомые сайты по умолчанию
                   </div>
-                  {isDpiOnly && (
-                    <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-amber-300/90">
-                      <Lock className="h-3 w-3 shrink-0" />
-                      <span>Недоступно в режиме «Без VPN»</span>
-                    </div>
-                  )}
                 </div>
                 <SegmentedControl
-                  value={config.default_route}
-                  options={DEFAULT_ROUTE_OPTS}
+                  value={isDpiOnly && config.default_route === "vpn" ? "dpi" : config.default_route}
+                  options={isDpiOnly ? DEFAULT_ROUTE_DPI_ONLY_OPTS : DEFAULT_ROUTE_HYBRID_OPTS}
                   onChange={(v) => patchField("default_route", v)}
-                  disabled={isDpiOnly}
-                  disabledReason="Переключитесь в режим «С VPN» на Главной"
                 />
               </div>
 

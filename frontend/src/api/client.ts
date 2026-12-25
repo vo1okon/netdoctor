@@ -24,6 +24,7 @@ import type {
   SettingsResponse,
   StackMode,
   StatusResponse,
+  TelegramProxyInfo,
   UpdatesInfo,
   UserDomainRuleItem,
   VpnOverviewResponse,
@@ -170,6 +171,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(opts ?? {}),
     }),
+  getTelegramProxy: () => request<TelegramProxyInfo>("/api/v1/telegram/proxy"),
+  openTelegramProxy: () => request<ActionResult>("/api/v1/telegram/open-proxy", { method: "POST" }),
   flushDns: () => request<ActionResult>("/api/v1/dns/flush", { method: "POST" }),
 
   // Expert mode: Routing & Policies

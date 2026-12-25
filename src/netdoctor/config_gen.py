@@ -3333,7 +3333,7 @@ def generate_singbox_config(
                 dns_rules.append(_with_vpn_dns_strategy({"domain_suffix": br_vpn_dns_doms, "server": vpn_dns_tag}))
             if eff_country_cc and eff_local_action != "off":
                 dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
-        dns_final = "dns-local" if (vpn_first_degraded or eff_default_policy == "direct") else vpn_dns_tag
+        dns_final = "dns-local" if (vpn_first_degraded or eff_default_policy in ("direct", "dpi")) else vpn_dns_tag
     else:
         # Mode «Без VPN»: dns.final == dns-local; optional SmartDNS + DoH for DPI/blocked domains.
         if use_local_rulesets:
@@ -4104,7 +4104,7 @@ def generate_singbox_config(
             route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
-            if not vpn_first_degraded and eff_default_policy != "direct":
+            if not vpn_first_degraded and eff_default_policy not in ("direct", "dpi"):
                 route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
             if has_usable_vpn and eff_tg_route != "direct":
                 tg_dc_fallback: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
@@ -4206,7 +4206,7 @@ def generate_singbox_config(
                 "telegram.org" in br_vpn_dns_doms or "t.me" in br_vpn_dns_doms
             ):
                 route_rules.append({"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"})
-            if not vpn_first_degraded and eff_default_policy != "direct":
+            if not vpn_first_degraded and eff_default_policy not in ("direct", "dpi"):
                 route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
             if has_usable_vpn and eff_tg_route != "direct":
                 tg_dc_fallback_inline: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}

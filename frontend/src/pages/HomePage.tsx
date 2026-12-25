@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -6,15 +6,18 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Loader2,
   Lock,
   Power,
   Search,
+  Send,
   Wrench,
   X,
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
+import { InfoTip } from "../components/ui/InfoTip";
 import { ProgressBar } from "../components/ui/ProgressBar";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { useAppState } from "../context/AppStateContext";
@@ -164,6 +167,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
   const [fixMode, setFixMode] = useState<DomainFixMode>("auto");
   const [fixBusy, setFixBusy] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState<boolean | null>(null);
+  const [liveNowSec, setLiveNowSec] = useState(() => Date.now() / 1000);
 
   const expertMode = Boolean(status?.expert_mode);
   const isRunning = Boolean(status?.running);
@@ -171,6 +175,35 @@ export function HomePage({ onNavigate }: HomePageProps) {
   const hasSubs = (status?.counts.subscriptions ?? 0) > 0 || (status?.counts.vpn_nodes ?? 0) > 0;
   const activeNode = status?.active_main_node;
   const showDetails = detailsExpanded ?? expertMode;
+  const tgProxy = status?.telegram_proxy;
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setLiveNowSec(Date.now() / 1000);
+    const id = window.setInterval(() => {
+      setLiveNowSec(Date.now() / 1000);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isRunning, status?.traffic?.started_at]);
+
+  const handleOpenTelegramProxy = async () => {
+    try {
+      await api.openTelegramProxy();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось открыть Telegram");
+    }
+  };
+
+  const handleCopyTelegramProxy = async () => {
+    const link = tgProxy?.tg_link;
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      pushToast("info", "Ссылка Telegram-прокси скопирована");
+    } catch {
+      pushToast("error", "Не удалось скопировать ссылку");
+    }
+  };
 
   const serviceGroups = useMemo(
     () => (checkResult ? groupDiagnosticResults(checkResult.results) : []),
@@ -326,6 +359,27 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 Остановите защиту, чтобы сменить режим
               </span>
             )}
+            {isRunning && tgProxy?.running && tgProxy.tg_link && (
+              <div className="ml-auto inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenTelegramProxy()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#3B82F6]/35 bg-[#3B82F6]/15 px-3 py-1.5 text-xs font-medium text-[#60A5FA] transition-colors hover:bg-[#3B82F6]/25"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>Подключить Telegram</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyTelegramProxy()}
+                  title="Скопировать ссылку"
+                  aria-label="Скопировать ссылку Telegram-прокси"
+                  className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </div>
 
           {stackMode === "hybrid" && !hasSubs ? (
@@ -396,11 +450,21 @@ export function HomePage({ onNavigate }: HomePageProps) {
         const upBps = isRunning ? (traffic?.up_bps ?? 0) : 0;
         const sessDown = isRunning ? (traffic?.session_down_bytes ?? 0) : 0;
         const sessUp = isRunning ? (traffic?.session_up_bytes ?? 0) : 0;
-        const uptimeSec = isRunning ? (traffic?.uptime_sec ?? 0) : 0;
+        const startedAt = traffic?.started_at;
+        const uptimeSec = isRunning
+          ? typeof startedAt === "number" && startedAt > 0
+            ? Math.max(0, Math.floor(liveNowSec - startedAt))
+            : (traffic?.uptime_sec ?? 0)
+          : 0;
         const layers = isRunning
           ? (traffic?.layers ?? { dpi: 0, vpn: 0, ai: 0, direct: 0 })
           : { dpi: 0, vpn: 0, ai: 0, direct: 0 };
-        const totalLayers = layers.dpi + layers.vpn + layers.ai + layers.direct;
+        const layerBytes = isRunning
+          ? (traffic?.layer_bytes ?? { dpi: 0, vpn: 0, ai: 0, direct: 0 })
+          : { dpi: 0, vpn: 0, ai: 0, direct: 0 };
+        const totalLayerBytes =
+          layerBytes.direct + layerBytes.dpi + layerBytes.vpn + layerBytes.ai;
+        const bypassPct = isRunning ? (traffic?.bypass_vpn_percent ?? null) : null;
 
         const W = 420;
         const H = 56;
@@ -427,16 +491,55 @@ export function HomePage({ onNavigate }: HomePageProps) {
         const downArea = `0,${H} ${downPts} ${W},${H}`;
 
         const layerSegments = [
-          { key: "dpi", label: "DPI", count: layers.dpi, dot: "bg-[#10B981]", bar: "bg-[#10B981]" },
-          { key: "vpn", label: "VPN", count: layers.vpn, dot: "bg-[#3B82F6]", bar: "bg-[#3B82F6]" },
-          { key: "ai", label: "AI", count: layers.ai, dot: "bg-[#A855F7]", bar: "bg-[#A855F7]" },
-          { key: "direct", label: "Direct", count: layers.direct, dot: "bg-zinc-500", bar: "bg-zinc-500" },
+          {
+            key: "direct",
+            label: "Напрямую",
+            bytes: layerBytes.direct,
+            sockets: layers.direct,
+            tip: "Локальные сайты, банки, игры и CDN — родная скорость без VPN",
+            dot: "bg-zinc-400",
+            bar: "bg-zinc-400",
+          },
+          {
+            key: "dpi",
+            label: "DPI",
+            bytes: layerBytes.dpi,
+            sockets: layers.dpi,
+            tip: "YouTube, Discord и др. — обход без VPN на полной скорости",
+            dot: "bg-[#10B981]",
+            bar: "bg-[#10B981]",
+          },
+          {
+            key: "vpn",
+            label: "VPN",
+            bytes: layerBytes.vpn,
+            sockets: layers.vpn,
+            tip: "Сайты с блокировкой по IP и гео-ограничениями",
+            dot: "bg-[#3B82F6]",
+            bar: "bg-[#3B82F6]",
+          },
+          {
+            key: "ai",
+            label: "AI",
+            bytes: layerBytes.ai,
+            sockets: layers.ai,
+            tip: "ChatGPT, Claude, Gemini — выделенный чистый маршрут для нейросетей",
+            dot: "bg-[#A855F7]",
+            bar: "bg-[#A855F7]",
+          },
         ];
 
         return (
           <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-sm font-medium text-zinc-100">Трафик и каналы</h2>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-sm font-medium text-zinc-100">Трафик и каналы</h2>
+                {stackMode === "hybrid" && isRunning && totalLayerBytes > 0 && bypassPct !== null && (
+                  <span className="rounded-full border border-[#10B981]/35 bg-[#10B981]/15 px-2 py-0.5 font-mono text-[10px] font-medium text-[#34D399] tabular-nums">
+                    Мимо VPN: {Math.round(bypassPct)}%
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
                 <span className={isRunning ? "text-[#34D399]" : "text-zinc-500"}>
                   ↓ {formatSpeed(downBps)}
@@ -492,27 +595,41 @@ export function HomePage({ onNavigate }: HomePageProps) {
             </div>
 
             <div className="mt-3 space-y-2">
-              <div className="flex h-1 w-full overflow-hidden rounded-full bg-zinc-800">
-                {totalLayers > 0 &&
+              <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                {totalLayerBytes > 0 &&
                   layerSegments.map((seg) =>
-                    seg.count > 0 ? (
+                    seg.bytes > 0 ? (
                       <div
                         key={seg.key}
                         className={`h-full ${seg.bar} transition-all duration-300`}
-                        style={{ width: `${(seg.count / totalLayers) * 100}%` }}
+                        style={{ width: `${(seg.bytes / totalLayerBytes) * 100}%` }}
                       />
                     ) : null
                   )}
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums">
-                <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
-                  {layerSegments.map((seg) => (
-                    <span key={seg.key} className="inline-flex items-center gap-1.5 text-zinc-400">
-                      <span className={`h-1.5 w-1.5 rounded-full ${isRunning ? seg.dot : "bg-zinc-600"}`} />
-                      <span>{seg.label}</span>
-                      <span className={isRunning ? "text-zinc-200" : "text-zinc-500"}>{seg.count}</span>
-                    </span>
-                  ))}
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-[11px] font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  {layerSegments.map((seg) => {
+                    const pct =
+                      totalLayerBytes > 0 ? Math.round((seg.bytes / totalLayerBytes) * 100) : 0;
+                    return (
+                      <span
+                        key={seg.key}
+                        title={`Активных сокетов: ${seg.sockets}`}
+                        className="inline-flex items-center gap-1.5 text-zinc-400"
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${isRunning ? seg.dot : "bg-zinc-600"}`}
+                        />
+                        <span>{seg.label}</span>
+                        <InfoTip text={seg.tip} />
+                        <span className={isRunning ? "text-zinc-200" : "text-zinc-500"}>
+                          {formatBytesCompact(seg.bytes)}
+                        </span>
+                        <span className="text-zinc-500">({pct}%)</span>
+                      </span>
+                    );
+                  })}
                 </div>
                 <span className="text-zinc-500">
                   За сессию: ↓ {formatBytesCompact(sessDown)} · ↑ {formatBytesCompact(sessUp)}

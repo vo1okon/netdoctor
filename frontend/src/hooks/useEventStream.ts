@@ -18,11 +18,18 @@ export function useEventStream({ onStatus, onToast }: EventStreamHandlers): void
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | undefined;
+    let watchdogTimer: number | undefined;
+    let lastMessageAt = Date.now();
 
     const connect = () => {
       if (closed) return;
+      lastMessageAt = Date.now();
       ws = new WebSocket(getWsUrl());
+      ws.onopen = () => {
+        lastMessageAt = Date.now();
+      };
       ws.onmessage = (ev) => {
+        lastMessageAt = Date.now();
         try {
           const msg = JSON.parse(String(ev.data)) as {
             type?: string;
@@ -39,6 +46,9 @@ export function useEventStream({ onStatus, onToast }: EventStreamHandlers): void
           // ignore malformed messages
         }
       };
+      ws.onerror = () => {
+        ws?.close();
+      };
       ws.onclose = () => {
         if (!closed) {
           retryTimer = window.setTimeout(connect, 2000);
@@ -47,9 +57,15 @@ export function useEventStream({ onStatus, onToast }: EventStreamHandlers): void
     };
 
     connect();
+    watchdogTimer = window.setInterval(() => {
+      if (!closed && ws && ws.readyState === WebSocket.OPEN && Date.now() - lastMessageAt > 6000) {
+        ws.close();
+      }
+    }, 2000);
     return () => {
       closed = true;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      if (watchdogTimer !== undefined) window.clearInterval(watchdogTimer);
       ws?.close();
     };
   }, []);

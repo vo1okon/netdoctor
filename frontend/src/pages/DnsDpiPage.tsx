@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Gauge, RefreshCw, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Gauge, RefreshCw, Search, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
@@ -8,6 +8,15 @@ import { useAppState } from "../context/AppStateContext";
 import type { DnsOverviewResponse, DnsSelectionMode, DpiStatsResponse } from "../types";
 
 type FamilyFilter = "all" | "general" | "video" | "cloudflare";
+type DnsTagFilter = "all" | "fast" | "adblock" | "private" | "antivirus";
+
+const DNS_TAG_FILTER_OPTS: Array<{ value: DnsTagFilter; label: string; activeClass: string }> = [
+  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "fast", label: "Быстрые", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "adblock", label: "Без рекламы", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "private", label: "Приватные", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "antivirus", label: "Антивирус", activeClass: "bg-amber-500/20 text-amber-300" },
+];
 
 const DNS_MODE_OPTS: Array<{ value: DnsSelectionMode; label: string; activeClass: string }> = [
   { value: "auto_fast", label: "Авто (быстрый)", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
@@ -41,6 +50,8 @@ export function DnsDpiPage() {
   const [autoPicking, setAutoPicking] = useState(false);
   const [flushingDns, setFlushingDns] = useState(false);
   const [moreDnsOpen, setMoreDnsOpen] = useState(false);
+  const [dnsQuery, setDnsQuery] = useState("");
+  const [dnsTagFilter, setDnsTagFilter] = useState<DnsTagFilter>("all");
   const [customDoh, setCustomDoh] = useState("");
   const [savingCustom, setSavingCustom] = useState(false);
 
@@ -232,6 +243,34 @@ export function DnsDpiPage() {
     return items.filter((it) => it.strategy_family.toLowerCase() === familyFilter);
   }, [dpi, familyFilter]);
 
+  const filterDnsList = useCallback(
+    (list: DnsOverviewResponse["top_providers"]) => {
+      const q = dnsQuery.trim().toLowerCase();
+      return list.filter((p) => {
+        if (q) {
+          const hay = `${p.name} ${p.doh_url} ${p.ip} ${p.description} ${p.id}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        const tagsLow = (p.tags ?? []).map((t) => t.toLowerCase());
+        if (dnsTagFilter === "fast") return tagsLow.some((t) => t.includes("быстр"));
+        if (dnsTagFilter === "adblock") return Boolean(p.is_adblock || p.filtered || tagsLow.some((t) => t.includes("реклам")));
+        if (dnsTagFilter === "private") return tagsLow.some((t) => t.includes("приват"));
+        if (dnsTagFilter === "antivirus") return tagsLow.some((t) => t.includes("антивирус"));
+        return true;
+      });
+    },
+    [dnsQuery, dnsTagFilter]
+  );
+
+  const visibleTopProviders = useMemo(
+    () => filterDnsList(dns?.top_providers ?? []),
+    [dns?.top_providers, filterDnsList]
+  );
+  const visibleOtherProviders = useMemo(
+    () => filterDnsList(dns?.other_providers ?? []),
+    [dns?.other_providers, filterDnsList]
+  );
+
   const tcpRunning = Boolean(dpi?.processes?.["winws2-tcp"]?.running);
   const udpRunning = Boolean(dpi?.processes?.["winws2-udp"]?.running);
 
@@ -318,9 +357,29 @@ export function DnsDpiPage() {
                 </button>
               </div>
 
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-[180px] flex-1">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      type="text"
+                      value={dnsQuery}
+                      onChange={(e) => setDnsQuery(e.target.value)}
+                      placeholder="Поиск DNS по названию или домену..."
+                      className="w-full rounded-md border border-[#27272A] bg-[#09090B] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <SegmentedControl
+                  value={dnsTagFilter}
+                  options={DNS_TAG_FILTER_OPTS}
+                  onChange={setDnsTagFilter}
+                />
+              </div>
+
               {/* Top-5 providers */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {dns.top_providers.map((prov) => {
+                {visibleTopProviders.map((prov) => {
                   const active = dns.active_dns_id === prov.id;
                   const shortTag = prov.tags?.[0] ?? (prov.is_adblock ? "Без рекламы" : "");
                   return (
@@ -375,7 +434,7 @@ export function DnsDpiPage() {
                     Ещё DNS / Свой DoH URL
                   </span>
                   <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                    {dns.other_providers.length}
+                    {visibleOtherProviders.length}
                   </span>
                 </button>
 
@@ -399,7 +458,7 @@ export function DnsDpiPage() {
                     </form>
 
                     <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {dns.other_providers.map((prov) => {
+                      {visibleOtherProviders.map((prov) => {
                         const active = dns.active_dns_id === prov.id;
                         return (
                           <button

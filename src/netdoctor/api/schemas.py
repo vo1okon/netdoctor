@@ -25,8 +25,16 @@ class VpnNodeBrief(BaseModel):
 
 
 class DefaultPolicyInfo(BaseModel):
-    action: Literal["vpn", "direct"] = "vpn"
+    action: Literal["vpn", "dpi", "direct"] = "vpn"
     auto_escalate: bool = True
+
+
+class TelegramProxyInfo(BaseModel):
+    enabled: bool = True
+    running: bool = False
+    port: int = 10808
+    tg_link: str = ""
+    https_link: str = ""
 
 
 class StatusCounts(BaseModel):
@@ -50,7 +58,10 @@ class TrafficTelemetry(BaseModel):
     session_up_bytes: int = 0
     session_down_bytes: int = 0
     uptime_sec: int = 0
+    started_at: float | None = None
+    bypass_vpn_percent: float | None = None
     layers: TrafficLayers = Field(default_factory=TrafficLayers)
+    layer_bytes: TrafficLayers = Field(default_factory=TrafficLayers)
 
 
 class StatusResponse(BaseModel):
@@ -77,6 +88,7 @@ class StatusResponse(BaseModel):
     pending_changes_count: int = 0
     restart_required: bool = False
     restart_reason: str | None = None
+    telegram_proxy: TelegramProxyInfo | None = None
 
 
 class ActionResult(BaseModel):
@@ -350,7 +362,7 @@ class DpiStatsResponse(BaseModel):
     items: list[DpiStatItem] = Field(default_factory=list)
 
 
-DefaultRoute = Literal["vpn", "direct"]
+DefaultRoute = Literal["vpn", "dpi", "direct"]
 AutoEscalateMode = Literal["full", "dpi_only", "off"]
 AiRouteMode = Literal["vpn_ai", "vpn_main", "smartdns", "direct"]
 GeoServicesMode = Literal["auto_region", "always_vpn", "direct"]

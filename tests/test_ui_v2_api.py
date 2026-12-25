@@ -1539,3 +1539,268 @@ def test_launcher_fallbacks_to_tkinter_when_webview2_missing(tmp_path: Path, mon
     assert len(fallback_calls) == 1
     assert start_called["flag"] is False
 
+
+def test_run_bat_checks_webview_import() -> None:
+    bat_text = (Path(__file__).resolve().parents[1] / "run.bat").read_text(encoding="utf-8")
+    assert "fastapi, uvicorn, websockets, webview" in bat_text
+
+
+def test_ai_layer_classification_and_session_layer_bytes(tmp_path: Path) -> None:
+    from netdoctor.api.server import ApiContext
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # 1. ApiContext._classify_clash_layer recognizes both vpn-ai chain and rs-ai rule
+    assert ApiContext._classify_clash_layer({"chains": ["vpn-ai", "node-1"], "rule": "RuleSet", "rulePayload": "rs-vpn"}) == "ai"
+    assert ApiContext._classify_clash_layer({"chains": ["node-1"], "rule": "RuleSet", "rulePayload": "rs-ai"}) == "ai"
+    assert ApiContext._classify_clash_layer({"chains": ["direct"], "rule": "RuleSet", "rulePayload": "rs-ai"}) == "ai"
+    assert ApiContext._classify_clash_layer({"chains": ["dpi"], "rule": "dpi"}) == "dpi"
+    assert ApiContext._classify_clash_layer({"chains": ["direct"], "rule": "final"}) == "direct"
+
+    # 2. session_layer_bytes accumulates deltas per conn_id and preserves closed direct socket bytes
+    ctx: ApiContext = client.app.state.ctx
+    ctx.reset_session_traffic()
+
+    tick1 = {
+        "uploadTotal": 100,
+        "downloadTotal": 900,
+        "connections": [
+            {"id": "c-direct", "chains": ["direct"], "rule": "final", "upload": 100, "download": 400},
+            {"id": "c-vpn", "chains": ["vpn-select", "de1"], "rule": "RuleSet", "rulePayload": "rs-vpn", "upload": 0, "download": 500},
+        ],
+    }
+    tick2 = {
+        "uploadTotal": 300,
+        "downloadTotal": 1700,
+        "connections": [
+            # c-direct closed and vanished!
+            {"id": "c-vpn", "chains": ["vpn-select", "de1"], "rule": "RuleSet", "rulePayload": "rs-vpn", "upload": 100, "download": 900},
+            {"id": "c-ai", "chains": ["vpn-ai", "us1"], "rule": "RuleSet", "rulePayload": "rs-ai", "upload": 100, "download": 400},
+        ],
+    }
+
+    class _FakeClash:
+        def __init__(self, payloads):
+            self._payloads = list(payloads)
+            self._idx = 0
+
+        def get_connections_sync(self, timeout=None):
+            p = self._payloads[min(self._idx, len(self._payloads) - 1)]
+            self._idx += 1
+            return p
+
+    orig_clash = engine.clash_api
+    try:
+        engine.clash_api = _FakeClash([tick1, tick2])
+        s1 = ctx.sample_traffic(running=True, snap={"processes": {}})
+        assert s1["layer_bytes"]["direct"] == 500
+        assert s1["layer_bytes"]["vpn"] == 500
+        assert s1["layer_bytes"]["ai"] == 0
+        assert s1["bypass_vpn_percent"] == 50.0
+        assert isinstance(s1["started_at"], float)
+
+        # Force cache expiry so tick2 is sampled
+        ctx._traffic_cache_ts = 0.0
+        s2 = ctx.sample_traffic(running=True, snap={"processes": {}})
+        assert s2["layer_bytes"]["direct"] == 500  # preserved after close!
+        assert s2["layer_bytes"]["vpn"] == 1000
+        assert s2["layer_bytes"]["ai"] == 500
+        assert s2["bypass_vpn_percent"] == 25.0
+
+        # Reset on stack restart
+        with patch.object(engine, "stop_services", return_value=[]), patch.object(
+            engine, "start_autopilot", return_value={"ok": True}
+        ):
+            r = client.post("/api/v1/stack/restart", headers=headers)
+            assert r.status_code == 200
+        assert ctx.session_layer_bytes == {"direct": 0, "dpi": 0, "vpn": 0, "ai": 0}
+        assert ctx.conn_bytes_seen == {}
+    finally:
+        engine.clash_api = orig_clash
+
+    # 3. Monitor /connections promotes vpn-ai / rs-ai to effective_layer="ai"
+    fake_snap = {
+        "active_connections": [
+            {
+                "id": "1",
+                "process": "chrome.exe",
+                "domain": "chatgpt.com",
+                "effective_layer": "vpn",
+                "layer": "vpn",
+                "clash_chains": ["vpn-ai", "us-1"],
+                "clash_rule": "RuleSet",
+                "clash_rule_payload": "rs-ai",
+            },
+            {
+                "id": "2",
+                "process": "chrome.exe",
+                "domain": "claude.ai",
+                "effective_layer": "direct",
+                "layer": "direct",
+                "clash_chains": ["direct"],
+                "rule_display": "rule_set=rs-ai",
+            },
+        ]
+    }
+    with patch.object(engine, "get_connections_snapshot", return_value=fake_snap):
+        resp = client.get("/api/v1/monitor/connections?layer=ai", headers=headers)
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert {i["host"] for i in items} == {"chatgpt.com", "claude.ai"}
+    assert all(i["effective_layer"] == "ai" for i in items)
+
+
+def test_monitor_sites_dns_filter_and_telegram_proxy_and_dpi_default_route(tmp_path: Path) -> None:
+    from netdoctor.models import Decision, Protocol
+    from netdoctor.storage import Storage
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # Seed a DNS decision and a DPI decision
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        st.save_decision(
+            Decision(network_key=nk, domain="dns-example.com", protocol=Protocol.TLS, layer="dns", strategy_id="controld")
+        )
+        st.save_decision(
+            Decision(network_key=nk, domain="dpi-example.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_alt")
+        )
+    finally:
+        st.close()
+
+    dns_resp = client.get("/api/v1/monitor/sites?layer=dns", headers=headers)
+    assert dns_resp.status_code == 200
+    dns_items = dns_resp.json()["items"]
+    assert [it["domain"] for it in dns_items] == ["dns-example.com"]
+    assert dns_items[0]["effective_layer"] == "dns"
+
+    # Telegram proxy metadata in /status and /telegram/proxy
+    st_resp = client.get("/api/v1/status", headers=headers)
+    assert st_resp.status_code == 200
+    tg_st = st_resp.json()["telegram_proxy"]
+    assert tg_st is not None
+    assert tg_st["tg_link"].startswith("tg://proxy?server=127.0.0.1&port=")
+    assert "secret=" in tg_st["tg_link"]
+
+    tg_ep = client.get("/api/v1/telegram/proxy", headers=headers)
+    assert tg_ep.status_code == 200
+    assert tg_ep.json()["tg_link"] == tg_st["tg_link"]
+    assert tg_ep.json()["https_link"].startswith("https://t.me/proxy?server=127.0.0.1&port=")
+
+    # default_route="dpi" allowed in dpi_only mode; "vpn" still rejected
+    engine.set_stack_mode("dpi_only")
+    bad = client.patch("/api/v1/routing/config", headers=headers, json={"default_route": "vpn"})
+    assert bad.status_code == 400
+
+    ok = client.patch("/api/v1/routing/config", headers=headers, json={"default_route": "dpi"})
+    assert ok.status_code == 200
+    assert ok.json()["default_route"] == "dpi"
+    assert ok.json()["stack_mode"] == "dpi_only"
+
+    # Generate sing-box config and validate with sing-box.exe check if binary exists
+    engine.trigger_apply_configs()
+    sb_cfg = Path(engine.configs_dir) / "sing-box.json"
+    assert sb_cfg.is_file()
+    sb_bin = Path(__file__).resolve().parents[1] / "bin" / "sing-box.exe"
+    if sb_bin.is_file():
+        import subprocess
+
+        proc = subprocess.run([str(sb_bin), "check", "-c", str(sb_cfg)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr or proc.stdout}"
+
+
+@pytest.mark.asyncio
+async def test_akamai_403_and_tarpit_direct_escalate_to_vpn() -> None:
+    from netdoctor.probes import is_waf_or_geo_403
+    from netdoctor.selector import run_strategy_pipeline
+
+    # Akamai 403 detection
+    akamai_body = (
+        "<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD><BODY>"
+        "You don't have permission to access \"http://www.hyatt.com/\" on this server."
+        "Reference #18.abc123.1700000000.deadbeef edgesuite.net</BODY></HTML>"
+    ).lower()
+    assert is_waf_or_geo_403(403, akamai_body) is True
+    assert is_waf_or_geo_403(403, "cf-error attention required") is True
+    assert is_waf_or_geo_403(200, "access denied") is False
+
+    # 1. Akamai 403 on direct escalates to VPN
+    res_403 = await run_strategy_pipeline(
+        network_key="AS1:home",
+        domain="hyatt.com",
+        vpn_available=True,
+        can_dns=False,
+        direct_probe_fn=lambda: {"ok": False, "latency_ms": 180.0, "error": "WAF/Geo 403", "geo_block": True},
+        vpn_probe_fn=lambda: {"ok": True, "latency_ms": 420.0, "status_code": 200},
+    )
+    assert res_403["decision"] is not None
+    assert res_403["decision"].layer == "vpn"
+
+    # 2. Slow tarpit direct (>2500ms) escalates to VPN when VPN is clean and >=2x faster (<2000ms)
+    res_tarpit = await run_strategy_pipeline(
+        network_key="AS1:home",
+        domain="marriott.com",
+        vpn_available=True,
+        can_dns=False,
+        direct_probe_fn=lambda: {"ok": True, "latency_ms": 3400.0, "error": ""},
+        vpn_probe_fn=lambda: {"ok": True, "latency_ms": 480.0, "status_code": 200},
+    )
+    assert res_tarpit["decision"] is not None
+    assert res_tarpit["decision"].layer == "vpn"
+    assert res_tarpit["decision"].ttfb_ms == 480.0
+
+    # 3. Slow direct stays direct when VPN is not >=2x faster
+    res_slow_vpn = await run_strategy_pipeline(
+        network_key="AS1:home",
+        domain="slow-both.example",
+        vpn_available=True,
+        can_dns=False,
+        direct_probe_fn=lambda: {"ok": True, "latency_ms": 3000.0, "error": ""},
+        vpn_probe_fn=lambda: {"ok": True, "latency_ms": 2100.0, "status_code": 200},
+    )
+    assert res_slow_vpn["decision"] is not None
+    assert res_slow_vpn["decision"].layer == "direct"
+
+
+@pytest.mark.asyncio
+async def test_parallel_vpn_node_probe_prefilter_fast() -> None:
+    import asyncio
+    import time
+    from netdoctor.orchestrators import VpnLayerOrchestrator
+
+    nodes = [
+        {"tag": f"dead-{i}", "server": f"192.0.2.{i + 1}", "server_port": 443, "protocol": "vless", "enabled": True}
+        for i in range(20)
+    ] + [
+        {"tag": f"alive-{i}", "server": f"198.51.100.{i + 1}", "server_port": 443, "protocol": "vless", "enabled": True}
+        for i in range(5)
+    ]
+
+    async def _fake_tcp(node):
+        await asyncio.sleep(0.05)
+        if node["tag"].startswith("alive-"):
+            return True, 50.0, "ok"
+        return False, None, "tcp_timeout"
+
+    async def _fake_e2e(node):
+        await asyncio.sleep(0.08)
+        return {"ok": True, "latency_ms": 120.0, "country": "NL"}
+
+    orch = VpnLayerOrchestrator()
+    t0 = time.perf_counter()
+    results = await orch.probe_vpn_nodes(
+        nodes,
+        timeout=3.5,
+        e2e_top_n=10,
+        tcp_probe_fn=_fake_tcp,
+        e2e_probe_fn=_fake_e2e,
+    )
+    elapsed = time.perf_counter() - t0
+    alive = [r for r in results if r.get("alive")]
+    assert len(alive) == 5
+    assert elapsed < 2.0, f"Parallel VPN probe took too long: {elapsed:.2f}s"
+
+

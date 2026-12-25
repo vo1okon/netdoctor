@@ -33,7 +33,7 @@ import type {
 } from "../types";
 
 type MonitorTab = "sites" | "connections" | "logs";
-type LayerFilter = "all" | "dpi" | "vpn" | "ai" | "direct";
+type LayerFilter = "all" | "dpi" | "vpn" | "ai" | "dns" | "direct";
 type LogSource = "netdoctor" | "sing-box" | "xray" | "winws2-tcp" | "winws2-udp";
 type LogLevelFilter = "all" | "warn";
 type SiteRouteMode = "auto" | "dpi" | "vpn" | "ai" | "direct";
@@ -49,6 +49,7 @@ const LAYER_OPTS: Array<{ value: LayerFilter; label: string; activeClass: string
   { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
   { value: "ai", label: "AI", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "dns", label: "DNS", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "direct", label: "Direct", activeClass: "bg-zinc-700/60 text-zinc-200" },
 ];
 

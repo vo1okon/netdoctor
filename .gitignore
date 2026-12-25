@@ -76,3 +76,4 @@ frontend/.vite/
 /ipset-telegram.txt
 /netdoctor_router.lua
 /windivert_main_tcp.txt
+webview2_profile/

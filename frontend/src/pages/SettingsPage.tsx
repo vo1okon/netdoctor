@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Bug,
+  Copy,
   Download,
   Eraser,
   FolderOpen,
@@ -8,6 +9,7 @@ import {
   Lock,
   RefreshCw,
   RotateCcw,
+  Send,
   Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -235,6 +237,36 @@ export function SettingsPage() {
     }
   };
 
+  const handleOpenTelegramProxy = async () => {
+    try {
+      await api.openTelegramProxy();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Не удалось открыть Telegram");
+    }
+  };
+
+  const handleCopyTelegramProxy = async () => {
+    let link = status?.telegram_proxy?.tg_link || "";
+    if (!link) {
+      try {
+        const info = await api.getTelegramProxy();
+        link = info.tg_link;
+      } catch {
+        link = "";
+      }
+    }
+    if (!link) {
+      pushToast("error", "Ссылка Telegram-прокси недоступна");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      pushToast("info", "Ссылка Telegram-прокси скопирована");
+    } catch {
+      pushToast("error", "Не удалось скопировать ссылку");
+    }
+  };
+
   if (settingsLoading && !settings) {
     return (
       <div className="h-full overflow-y-auto px-6 py-5">
@@ -334,6 +366,35 @@ export function SettingsPage() {
                   onChange={(checked) => patch({ adblock_dns_enabled: checked })}
                   accent="emerald"
                 />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+                <div>
+                  <div className="text-sm font-medium text-zinc-100">Telegram (WS-прокси)</div>
+                  <div className="text-xs text-zinc-500 font-mono">
+                    127.0.0.1:{status?.telegram_proxy?.port ?? settings.tg_ws_port ?? 10808}
+                    {status?.telegram_proxy?.running ? " · активен" : " · остановлен"}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenTelegramProxy()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#3B82F6]/35 bg-[#3B82F6]/15 px-3 py-1.5 text-xs font-medium text-[#60A5FA] transition-colors hover:bg-[#3B82F6]/25"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>Подключить Telegram</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTelegramProxy()}
+                    title="Скопировать ссылку"
+                    aria-label="Скопировать ссылку"
+                    className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 p-4">

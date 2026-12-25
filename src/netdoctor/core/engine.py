@@ -1957,6 +1957,23 @@ class NetdoctorEngine:
                         cur_layer = str(conn.get("layer") or "").strip().lower()
                         raw_route = str(conn.get("route_display") or "").strip().lower()
                         dom = str(conn.get("domain") or conn.get("matched_domain") or "").strip()
+                        c_chains_low = " ".join(str(x).lower() for x in (conn.get("clash_chains") or conn.get("chains") or []))
+                        c_rule_low = " ".join(
+                            str(conn.get(k) or "").lower()
+                            for k in ("clash_rule", "clash_rule_payload", "rule_display", "rule")
+                        )
+                        is_ai_flow = (
+                            "vpn-ai" in c_chains_low
+                            or "ai-proxy" in c_chains_low
+                            or "ai-vpn" in c_chains_low
+                            or "rs-ai" in c_rule_low
+                        )
+                        if is_ai_flow and cur_layer != "unlocker":
+                            conn["layer"] = "ai"
+                            conn["effective_layer"] = "ai"
+                            if conn.get("health") == "direct":
+                                conn["health"] = "protected"
+                            continue
                         if (
                             dpi_routes_map
                             and (cur_layer == "direct" or raw_route in ("", "direct", "direct-out"))
@@ -5191,6 +5208,7 @@ class NetdoctorEngine:
 
         def _direct_probe() -> dict[str, Any]:
             nonlocal temp_dirty
+            direct_timeout = min(max(float(timeout), 1.0), 4.5)
             if existing is not None and existing.layer == "dpi" and not getattr(existing, "pinned", False):
                 self.apply_dpi_route_hot_reload(existing.domain, None, layer="direct", save=False)
                 temp_dirty = True
@@ -5198,14 +5216,18 @@ class NetdoctorEngine:
                     time.sleep(0.15)
             if probe_fn is not None:
                 res_d = _test(proxy_url=None)
+                d_stage = str(res_d.get("stage") or "").lower()
+                d_code = res_d.get("status_code") if res_d.get("status_code") is not None else res_d.get("http_status")
                 return {
-                    "ok": bool(res_d.get("ok")), "latency_ms": res_d.get("latency_ms"),
+                    "ok": bool(res_d.get("ok")),
+                    "latency_ms": res_d.get("latency_ms"),
                     "error": res_d.get("error", ""),
-                    "geo_block": res_d.get("stage") == "geo_block" or res_d.get("http_status") in (403, 451),
+                    "body_timeout": bool(res_d.get("body_timeout")) or d_stage == "tarpit_timeout",
+                    "geo_block": d_stage in ("geo_block", "geo_403") or d_code in (403, 451),
                 }
             if dom_is_stream and probe_host == dom:
                 return {"ok": False, "latency_ms": None, "error": "stream_shard_required", "geo_block": False}
-            probes = _run_coro_sync(run_fast_triage_probes(dom, timeout=timeout, **({"probe_host": probe_host} if probe_host != dom else {})))
+            probes = _run_coro_sync(run_fast_triage_probes(dom, timeout=direct_timeout, **({"probe_host": probe_host} if probe_host != dom else {})))
             if probes.dns.system != "ok" and probes.dns.doh != "ok" and probe_host == dom:
                 return {"ok": False, "skipped": "unresolvable_dns", "error": "unresolvable_dns"}
             rep = classify_probes(domain=dom, probes=probes, bypass_active=False)
@@ -6969,6 +6991,21 @@ class NetdoctorEngine:
                         winws_file.unlink()
                     except OSError:
                         pass
+                _pre_def_pol_action: str | None = None
+                try:
+                    from netdoctor.core.policy_engine import PolicyEngine as _PrePolicyEngine
+
+                    _st_pre_pol = Storage(self.db_path)
+                    try:
+                        _pre_def_pol_action = _PrePolicyEngine(_st_pre_pol).get_default_policy().action
+                    finally:
+                        _st_pre_pol.close()
+                except Exception:  # noqa: BLE001
+                    _pre_def_pol_action = None
+                _eff_default_on_dpi = (
+                    _pre_def_pol_action == "dpi"
+                    or (not has_real_vpn and _pre_def_pol_action != "direct")
+                )
                 winws2_tcp_args, palette_idx, routes_map = generate_winws2_tcp_config(
                     decisions=winws_decisions,
                     strategies=strategies,
@@ -6985,7 +7022,7 @@ class NetdoctorEngine:
                     dns_infra_ips=dns_infra_ips,
                     dns_infra_domains=dns_infra_domains,
                     xray_config_path=active_xray_path,
-                    default_on_dpi=not has_real_vpn,
+                    default_on_dpi=_eff_default_on_dpi,
                 )
                 winws2_udp_args = generate_winws2_udp_config(
                     decisions=winws_decisions,
@@ -7411,12 +7448,17 @@ class NetdoctorEngine:
         running = bool((procs.get("tg-ws-proxy") or {}).get("running"))
         mode = self.get_telegram_mode()
         tg_port = self.get_tg_ws_port()
+        tg_link = f"tg://proxy?server=127.0.0.1&port={tg_port}&secret={dd_secret}"
+        https_link = f"https://t.me/proxy?server=127.0.0.1&port={tg_port}&secret={dd_secret}"
         return {
             "host": "127.0.0.1",
             "port": tg_port,
             "secret": clean_secret,
             "dd_secret": dd_secret,
-            "url": f"tg://proxy?server=127.0.0.1&port={tg_port}&secret={dd_secret}",
+            "url": tg_link,
+            "tg_link": tg_link,
+            "https_link": https_link,
+            "enabled": (mode == "mtproto"),
             "running": running,
             "mode": mode,
             "port_changed_warning": self._tg_port_warning,

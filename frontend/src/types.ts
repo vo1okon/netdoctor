@@ -32,7 +32,18 @@ export interface TrafficTelemetry {
   session_up_bytes: number;
   session_down_bytes: number;
   uptime_sec: number;
+  started_at?: number | null;
+  bypass_vpn_percent?: number | null;
   layers: TrafficLayers;
+  layer_bytes?: TrafficLayers;
+}
+
+export interface TelegramProxyInfo {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  tg_link: string;
+  https_link: string;
 }
 
 export interface StatusResponse {
@@ -41,7 +52,7 @@ export interface StatusResponse {
   running: boolean;
   stack_mode: StackMode;
   default_policy: {
-    action: "vpn" | "direct";
+    action: "vpn" | "dpi" | "direct";
     auto_escalate: boolean;
   };
   expert_mode: boolean;
@@ -68,6 +79,7 @@ export interface StatusResponse {
   pending_changes_count: number;
   restart_required: boolean;
   restart_reason: string | null;
+  telegram_proxy?: TelegramProxyInfo | null;
 }
 
 export interface ActionResult {
@@ -228,7 +240,7 @@ export interface ToastMessage {
   message: string;
 }
 
-export type DefaultRoute = "vpn" | "direct";
+export type DefaultRoute = "vpn" | "dpi" | "direct";
 export type AutoEscalateMode = "full" | "dpi_only" | "off";
 export type AiRouteMode = "vpn_ai" | "vpn_main" | "smartdns" | "direct";
 export type GeoServicesMode = "auto_region" | "always_vpn" | "direct";

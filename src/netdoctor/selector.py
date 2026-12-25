@@ -783,11 +783,14 @@ async def run_strategy_pipeline(
                 return _out(q_dec)
         return _out(_fallback_decision(network_key, dom_clean, Protocol.QUIC, vpn_available))
 
+    slow_direct_dec: Decision | None = None
+    slow_direct_ms: float | None = None
+    direct_timeout = min(max(float(timeout), 1.0), 4.5)
     if "direct" in allowed and (direct_probe_fn is not None or eff_verdicts is None):
         if direct_probe_fn is not None:
             d_res = dict(await _maybe_await(direct_probe_fn()))
         else:
-            probes = await run_fast_triage_probes(dom_clean, timeout=min(float(timeout), 2.0), **({"probe_host": eff_ph} if opt_ph else {}))
+            probes = await run_fast_triage_probes(dom_clean, timeout=min(direct_timeout, 2.0), **({"probe_host": eff_ph} if opt_ph else {}))
             if probes.dns.system != "ok" and probes.dns.doh != "ok" and opt_ph is None:
                 tried.append({"layer": "direct", "strategy_id": None, "ok": False, "latency_ms": None, "error": "unresolvable_dns"})
                 return _out(None, skipped="unresolvable_dns")
@@ -815,7 +818,14 @@ async def run_strategy_pipeline(
         if d_res.get("geo_block") or d_res.get("skip_dpi"):
             eff_skip_dpi = True
         if d_res.get("ok"):
-            return _out(Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="direct", strategy_id=None, ttfb_ms=d_res.get("latency_ms")))
+            d_lat_raw = d_res.get("latency_ms")
+            d_lat = float(d_lat_raw) if isinstance(d_lat_raw, (int, float)) else None
+            is_tarpit = bool(d_res.get("body_timeout")) or (d_lat is not None and d_lat > 2500.0)
+            direct_dec = Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="direct", strategy_id=None, ttfb_ms=d_lat)
+            if not is_tarpit:
+                return _out(direct_dec)
+            slow_direct_dec = direct_dec
+            slow_direct_ms = d_lat if d_lat is not None else 4500.0
 
     if eff_verdicts is not None and "direct" in allowed and dns_roll_fn is None and direct_probe_fn is None and dpi_probe_fn is None:
         quick = _quick_non_dpi_decision(network_key, dom_clean, eff_verdicts, protocol, vpn_available=vpn_available, smartdns_enabled=smartdns_enabled)
@@ -949,12 +959,23 @@ async def run_strategy_pipeline(
             v_raw = await _maybe_await(vpn_probe_fn()) if vpn_probe_fn is not None else True
             v_ok = bool(v_raw.get("ok")) if isinstance(v_raw, dict) else bool(v_raw)
             v_ms = v_raw.get("latency_ms") if isinstance(v_raw, dict) else None
+            v_status = v_raw.get("status_code") if isinstance(v_raw, dict) else None
             v_err = str(v_raw.get("error") or "") if isinstance(v_raw, dict) else ""
+            v_clean_status = v_status is None or (200 <= int(v_status) < 400)
             tried.append({"layer": "vpn", "strategy_id": "vpn-select", "ok": v_ok, "latency_ms": v_ms, "error": v_err})
-            if v_ok:
+            if v_ok and v_clean_status:
                 winner = Decision(network_key=network_key, domain=dom_clean, probe_host=opt_ph, protocol=protocol, layer="vpn", strategy_id="vpn-select", ttfb_ms=v_ms)
-        elif fallback_to_degraded:
+        elif fallback_to_degraded and slow_direct_dec is None:
             winner = _fallback_decision(network_key, dom_clean, protocol, False, probe_host=opt_ph)
+
+    if slow_direct_dec is not None:
+        if winner is not None and winner.layer != "direct":
+            w_ms = float(winner.ttfb_ms) if isinstance(winner.ttfb_ms, (int, float)) else None
+            ref_ms = slow_direct_ms if slow_direct_ms is not None else 4500.0
+            if w_ms is not None and w_ms < 2000.0 and w_ms * 2.0 <= ref_ms:
+                return _out(winner, req_adm=requires_admin)
+            return _out(slow_direct_dec, req_adm=requires_admin)
+        return _out(slow_direct_dec, req_adm=requires_admin)
 
     return _out(winner, req_adm=requires_admin)
 

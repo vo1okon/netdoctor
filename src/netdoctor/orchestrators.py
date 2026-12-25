@@ -2935,6 +2935,7 @@ class VpnLayerOrchestrator:
         if not nodes:
             return []
 
+        probe_t0 = time.perf_counter()
         health_map = storage.get_vpn_node_health_map() if storage is not None else {}
         policy = (
             storage.get_vpn_selection_policy()
@@ -2960,8 +2961,30 @@ class VpnLayerOrchestrator:
             e2e_probe_fn is not None
             or real_count > top_n
         )
-        sem = asyncio.Semaphore(min(max(1, int(phase1_concurrency or 8)), 8))
-        e2e_timeout = min(max(float(timeout), 4.5), 5.0)
+        sem = asyncio.Semaphore(20)
+        tcp_prefilter_sem = asyncio.Semaphore(32)
+        e2e_timeout = min(max(float(timeout), 3.0), 3.5)
+
+        async def _tcp_prefilter(server: str, port: int) -> tuple[bool, float | None, str]:
+            t_s = time.perf_counter()
+            writer: asyncio.StreamWriter | None = None
+            try:
+                async with tcp_prefilter_sem:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(server, port),
+                        timeout=1.5,
+                    )
+                rtt = round((time.perf_counter() - t_s) * 1000.0, 1)
+                return True, rtt, "ok"
+            except (OSError, asyncio.TimeoutError):
+                return False, None, "tcp_timeout"
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:  # noqa: BLE001
+                        pass
 
         async def _probe_tcp_or_tls(
             node: dict[str, Any],
@@ -2971,9 +2994,14 @@ class VpnLayerOrchestrator:
             prev_health: dict[str, Any],
         ) -> tuple[bool, float | None, str, bool]:
             if tcp_probe_fn is not None:
-                ok, rtt, err = await tcp_probe_fn(node)
+                async with tcp_prefilter_sem:
+                    ok, rtt, err = await asyncio.wait_for(tcp_probe_fn(node), timeout=1.5)
                 clean_rtt = round(float(rtt), 1) if ok and rtt is not None else None
                 return bool(ok), clean_rtt, str(err or ("ok" if ok else "tcp_failed")), (True if ok else bool(prev_health.get("protocol_ok", 1)))
+            if not is_udp_proto:
+                pf_ok, pf_rtt, pf_err = await _tcp_prefilter(server, port)
+                if not pf_ok:
+                    return False, None, pf_err, bool(prev_health.get("protocol_ok", 1))
             raw_ob = node.get("raw_outbound") if isinstance(node.get("raw_outbound"), dict) else {}
             tls_cfg = raw_ob.get("tls") if isinstance(raw_ob.get("tls"), dict) else {}
             reality_cfg = tls_cfg.get("reality") if isinstance(tls_cfg.get("reality"), dict) else {}
@@ -2996,13 +3024,15 @@ class VpnLayerOrchestrator:
                     server,
                     port,
                     sni=sni,
-                    timeout=timeout,
+                    timeout=e2e_timeout,
                 )
                 proto_ok = (
                     False if _is_tls_cert_error(tls_err) else (True if tls_ok else bool(prev_health.get("protocol_ok", 1)))
                 )
                 return tls_ok, tls_rtt, tls_err, proto_ok
-            tcp_res = await probe_tcp(server, port=port, timeout=timeout)
+            if not is_udp_proto:
+                return True, pf_rtt, pf_err, True
+            tcp_res = await probe_tcp(server, port=port, timeout=min(e2e_timeout, 1.5))
             tcp_ok = tcp_res.result == "ok"
             tcp_rtt = round(tcp_res.rtt_ms, 1) if tcp_res.rtt_ms is not None else None
             return tcp_ok, tcp_rtt, tcp_res.result, (True if tcp_ok else bool(prev_health.get("protocol_ok", 1)))
@@ -3076,6 +3106,21 @@ class VpnLayerOrchestrator:
                 clash_tag = raw_tag if raw_tag in proxies else (clean_tag if clean_tag in proxies else None)
                 skip_cb_record = False
                 if not two_phase and clash_available and clash_tag:
+                    if not is_udp_proto and tcp_probe_fn is None:
+                        pf_ok, pf_rtt, pf_err = await _tcp_prefilter(server, port)
+                        if not pf_ok:
+                            enriched["alive"] = False
+                            enriched["ping_ms"] = None
+                            enriched["tcp_ping_ms"] = None
+                            enriched["probe_result"] = pf_err
+                            enriched["protocol_ok"] = bool(prev_health.get("protocol_ok", 1))
+                            enriched["tunnel_verified"] = False
+                            enriched["_clash_tag"] = clash_tag
+                            enriched["_skip_cb_record"] = False
+                            enriched["_prev_cb"] = prev_cb
+                            enriched["_prev_health"] = prev_health
+                            return enriched
+                        enriched["tcp_ping_ms"] = pf_rtt
                     ok, tunnel_rtt, err_msg = await self._measure_clash_with_retry(clash_client, clash_tag, e2e_timeout)  # type: ignore[arg-type]
                     if ok:
                         enriched["alive"] = True
@@ -3208,12 +3253,12 @@ class VpnLayerOrchestrator:
                     e["protocol_ok"] = False
 
             if e2e_probe_fn is not None and e2e_candidates:
-                e2e_sem = asyncio.Semaphore(6)
+                e2e_sem = asyncio.Semaphore(20)
 
                 async def _run_custom_e2e(e: dict[str, Any]) -> None:
                     async with e2e_sem:
                         try:
-                            res = await e2e_probe_fn(e)
+                            res = await asyncio.wait_for(e2e_probe_fn(e), timeout=e2e_timeout)
                         except Exception as exc:
                             _apply_e2e_result(e, False, None, str(exc) or type(exc).__name__)
                             return
@@ -3231,7 +3276,7 @@ class VpnLayerOrchestrator:
                 await asyncio.gather(*(_run_custom_e2e(c) for c in e2e_candidates))
             elif clash_available and e2e_candidates:
                 # Always probe through isolated Clash /delay endpoint; NEVER switch live vpn-select.
-                clash_sem = asyncio.Semaphore(8)
+                clash_sem = asyncio.Semaphore(20)
 
                 async def _run_clash_e2e(e: dict[str, Any]) -> None:
                     c_tag = e.get("_clash_tag")
@@ -3528,6 +3573,10 @@ class VpnLayerOrchestrator:
             return (*base, is_ru, is_geo_tainted, clean_rank, e2e_rank, ping, prio, tag)
 
         probed.sort(key=_probed_sort_key)
+        real_total = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)))
+        real_alive = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)) and n.get("alive"))
+        elapsed_vpn = time.perf_counter() - probe_t0
+        logger.info("VPN test finished: %d nodes (alive=%d) in %.2fs", real_total, real_alive, elapsed_vpn)
         return probed
 
     def rotate_vpn_node(
@@ -6549,6 +6598,21 @@ class RealtimeConnectionMonitor:
             row_route_disp = str(cmeta.get("route_display") or layer)
             row_rule_disp = str(cmeta.get("rule_display") or "—")
             row_net_ip_disp = str(cmeta.get("net_ip_display") or f"{proto.upper()} {rip}:{rport}")
+            c_chains_low = " ".join(str(x).lower() for x in (cmeta.get("clash_chains") or []))
+            c_rule_low = " ".join(
+                str(cmeta.get(k) or "").lower()
+                for k in ("clash_rule", "clash_rule_payload", "rule_display")
+            )
+            is_ai_flow = (
+                "vpn-ai" in c_chains_low
+                or "ai-proxy" in c_chains_low
+                or "ai-vpn" in c_chains_low
+                or "rs-ai" in c_rule_low
+            )
+            if is_ai_flow and not is_unlocker_conn:
+                layer = "ai"
+                if health == "direct":
+                    health = "protected"
             up_b = int(upload_bytes if upload_bytes is not None else (cmeta.get("upload_bytes") or 0))
             dn_b = int(download_bytes if download_bytes is not None else (cmeta.get("download_bytes") or 0))
             return {
@@ -6562,6 +6626,7 @@ class RealtimeConnectionMonitor:
                 "domain": display_domain,
                 "matched_domain": matched_domain or "",
                 "layer": layer,
+                "effective_layer": "ai" if (is_ai_flow and not is_unlocker_conn) else layer,
                 "strategy_id": strategy_id,
                 "clash_chains": cmeta.get("clash_chains") or [],
                 "clash_rule": cmeta.get("clash_rule") or "",

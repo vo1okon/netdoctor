@@ -224,7 +224,7 @@ class PolicyEngine:
         policies = self.list_policies(scope="default", source="user", enabled_only=True)
         for p in policies:
             if p.target == "*":
-                act = "direct" if p.action == "direct" else "vpn"
+                act = p.action if p.action in ("vpn", "dpi", "direct") else "vpn"
                 auto_esc = bool(p.meta.get("auto_escalate", True))
                 return DefaultPolicy(action=act, auto_escalate=auto_esc)
         raw_mode = str(self.storage.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
@@ -232,8 +232,8 @@ class PolicyEngine:
 
     def set_default_policy(self, action: str, *, auto_escalate: bool = True) -> DefaultPolicy:
         clean = str(action or "").strip().lower()
-        if clean not in ("vpn", "direct"):
-            raise ValueError(f"Default policy action must be 'vpn' or 'direct', got {action!r}")
+        if clean not in ("vpn", "dpi", "direct"):
+            raise ValueError(f"Default policy action must be 'vpn', 'dpi', or 'direct', got {action!r}")
         self.upsert_policy(
             "default",
             "*",
@@ -279,7 +279,7 @@ class PolicyEngine:
                 elif p.scope == "country" and p.target == "local" and p.action in ("direct", "vpn", "off"):
                     country_local_action = p.action
                 elif p.scope == "default" and p.target == "*":
-                    act = "direct" if p.action == "direct" else "vpn"
+                    act = p.action if p.action in ("vpn", "dpi", "direct") else "vpn"
                     default_policy = DefaultPolicy(action=act, auto_escalate=bool(p.meta.get("auto_escalate", True)))
             elif p.source == "adaptive" and p.scope == "domain":
                 adaptive_domains[p.target] = p

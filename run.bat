@@ -20,9 +20,9 @@ set "NEED_INSTALL=0"
 if not exist ".venv\Scripts\pythonw.exe" if not exist ".venv\Scripts\netdoctor-gui.exe" set "NEED_INSTALL=1"
 if "%NEED_INSTALL%"=="0" (
     if exist ".venv\Scripts\pythonw.exe" (
-        ".venv\Scripts\pythonw.exe" -c "import netdoctor, httpx, dns, yaml, pydantic, typer, rich, psutil, tkinter, cryptography, h2, socksio, fastapi, uvicorn, websockets" >nul 2>&1
+        ".venv\Scripts\pythonw.exe" -c "import netdoctor, httpx, dns, yaml, pydantic, typer, rich, psutil, tkinter, cryptography, h2, socksio, fastapi, uvicorn, websockets, webview" >nul 2>&1
     ) else (
-        ".venv\Scripts\python.exe" -c "import netdoctor, httpx, dns, yaml, pydantic, typer, rich, psutil, tkinter, cryptography, h2, socksio, fastapi, uvicorn, websockets" >nul 2>&1
+        ".venv\Scripts\python.exe" -c "import netdoctor, httpx, dns, yaml, pydantic, typer, rich, psutil, tkinter, cryptography, h2, socksio, fastapi, uvicorn, websockets, webview" >nul 2>&1
     )
     if errorlevel 1 set "NEED_INSTALL=1"
 )

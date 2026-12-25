@@ -70,7 +70,7 @@ def _read_routing_config(engine: Any) -> RoutingConfigResponse:
         if stack_mode not in ("hybrid", "dpi_only"):
             stack_mode = "hybrid"
 
-        default_route = "direct" if def_pol.action == "direct" else "vpn"
+        default_route = def_pol.action if def_pol.action in ("vpn", "dpi", "direct") else "vpn"
 
         auto_esc_raw = st.get_setting("routing_auto_escalate", "").strip().lower()
         if auto_esc_raw in ("full", "dpi_only", "off"):
@@ -299,6 +299,13 @@ def _list_monitor_sites(
         if not dom:
             continue
         eff_layer = str(r.get("effective_layer") or r.get("layer") or "direct").strip().lower()
+        r_strat_low = str(r.get("strategy_id") or "").strip().lower()
+        r_rule_low = " ".join(
+            str(r.get(k) or "").lower()
+            for k in ("rule", "rule_display", "clash_rule", "clash_rule_payload")
+        )
+        if r_strat_low == "vpn-ai" or "rs-ai" in r_rule_low:
+            eff_layer = "ai"
         ttfb = r.get("ttfb_ms")
         diag, diag_label, has_problem = _classify_site_diagnosis(r)
         by_domain[dom] = MonitorSiteItem(
@@ -617,6 +624,20 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         if not isinstance(c, dict):
             continue
         eff_layer = str(c.get("effective_layer") or c.get("layer") or "direct").strip().lower()
+        c_chains_low = " ".join(str(x).lower() for x in (c.get("clash_chains") or c.get("chains") or []))
+        c_outbound_low = str(c.get("outbound") or "").strip().lower()
+        c_rule_low = " ".join(
+            str(c.get(k) or "").lower()
+            for k in ("rule", "rule_display", "clash_rule", "clash_rule_payload")
+        )
+        if (
+            "vpn-ai" in c_chains_low
+            or "vpn-ai" in c_outbound_low
+            or "ai-proxy" in c_chains_low
+            or "ai-vpn" in c_chains_low
+            or "rs-ai" in c_rule_low
+        ):
+            eff_layer = "ai"
         host = str(c.get("domain") or c.get("host") or c.get("matched_domain") or "").strip()
         proc = str(c.get("process") or c.get("process_name") or "").strip()
         if proc:

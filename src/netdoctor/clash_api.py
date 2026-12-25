@@ -344,13 +344,24 @@ class ClashApiClient:
         except Exception:
             return False
 
-    def get_connections_sync(self) -> dict[str, Any]:
+    def get_connections_sync(self, timeout: float | None = None) -> dict[str, Any]:
         """Synchronous counterpart of `get_connections()`."""
         try:
             with self._sync_lock:
-                resp = self._get_sync_client_unlocked().get("/connections")
+                client = self._get_sync_client_unlocked()
+                if timeout is not None:
+                    resp = client.get("/connections", timeout=float(timeout))
+                else:
+                    resp = client.get("/connections")
             return self._parse_json_dict(resp)
         except Exception:
+            with self._sync_lock:
+                if self._sync_client is not None and not self._sync_client.is_closed:
+                    try:
+                        self._sync_client.close()
+                    except Exception:
+                        pass
+                self._sync_client = None
             return {}
 
     def close_connections_by_node_sync(self, node_tag: str) -> int:

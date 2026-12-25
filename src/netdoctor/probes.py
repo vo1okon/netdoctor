@@ -959,6 +959,26 @@ _GEO_BLOCK_LOCATION_MARKERS: tuple[str, ...] = (
     "geoblock",
     "not-available",
 )
+_WAF_GEO_403_MARKERS: tuple[str, ...] = (
+    "access denied",
+    "reference #",
+    "edgesuite.net",
+    "you don't have permission to access",
+    "cf-error",
+    "attention required",
+)
+
+
+def is_waf_or_geo_403(
+    status_code: int | None,
+    body_low: str = "",
+    location_low: str = "",
+) -> bool:
+    """Detect Akamai/Cloudflare/WAF/Geo-block 403 responses that must escalate off direct."""
+    if status_code != 403:
+        return False
+    combined = f"{body_low or ''}\n{location_low or ''}".lower()
+    return any(m in combined for m in _WAF_GEO_403_MARKERS)
 
 
 def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
@@ -1010,6 +1030,7 @@ def _parse_http_head_meta(raw_head: bytes) -> dict[str, Any]:
         http_status == 451
         or any(m in loc_low for m in _GEO_BLOCK_LOCATION_MARKERS)
         or any(m in body_low for m in _GEO_BLOCK_BODY_MARKERS)
+        or is_waf_or_geo_403(http_status, body_low, loc_low)
         or ("access denied" in body_low and ("country" in body_low or "region" in body_low))
     )
     cf_challenge = (
@@ -1763,7 +1784,32 @@ async def probe_domain_connectivity(
                         sample.extend(chunk[: 4096 - len(sample)])
                     if bytes_read >= read_limit:
                         break
-            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError, OSError):
+            except httpx.TimeoutException:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if min_bytes > 0:
+                    return {
+                        "domain": clean_dom,
+                        "service_group": group,
+                        "url": target_url,
+                        "ok": False,
+                        "status_code": status_code,
+                        "latency_ms": elapsed_ms,
+                        "stage": "throttle_16kb",
+                        "body_timeout": True,
+                        "error": f"Обрыв/троттлинг потока ({bytes_read} из {min_bytes} байт)",
+                    }
+                return {
+                    "domain": clean_dom,
+                    "service_group": group,
+                    "url": target_url,
+                    "ok": False,
+                    "status_code": status_code,
+                    "latency_ms": elapsed_ms,
+                    "stage": "tarpit_timeout",
+                    "body_timeout": True,
+                    "error": "Таймаут чтения тела ответа (tarpit/DPI)",
+                }
+            except (httpx.RemoteProtocolError, httpx.ReadError, OSError):
                 if min_bytes > 0:
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                     return {
@@ -1794,6 +1840,18 @@ async def probe_domain_connectivity(
                 "latency_ms": reported_ms,
                 "stage": "dpi_redirect",
                 "error": f"ISP block page -> {loc[:80] or clean_dom}",
+            }
+        is_waf_403 = is_waf_or_geo_403(status_code, body_head, loc)
+        if is_waf_403:
+            return {
+                "domain": clean_dom,
+                "service_group": group,
+                "url": target_url,
+                "ok": False,
+                "status_code": status_code,
+                "latency_ms": reported_ms,
+                "stage": "geo_403",
+                "error": f"WAF/Geo 403 (HTTP {status_code})",
             }
         is_geo_marker = (
             status_code == 451
