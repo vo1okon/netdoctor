@@ -18,6 +18,10 @@ dependencies = [
     "rich>=13.7.0",
     "psutil>=5.9.8",
     "cryptography>=42.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "websockets>=12.0",
+    "pywebview>=5.0",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +40,7 @@ netdoctor-gui = "netdoctor.gui:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-netdoctor = ["core/*.yaml", "core/data/*.srs"]
+netdoctor = ["core/*.yaml", "core/data/*.srs", "ui_v2/dist/*", "ui_v2/dist/assets/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

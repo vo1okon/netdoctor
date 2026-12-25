@@ -706,6 +706,7 @@ def cmd_gui(
     replace_pid: int | None = typer.Option(None, "--replace-pid", help="Gracefully stop an older GUI PID (used after UAC relaunch)"),
     no_elevate: bool = typer.Option(False, "--no-elevate", help="Launch GUI without requesting Administrator elevation"),
     foreground: bool = typer.Option(False, "--foreground", help="Keep GUI attached to current console instead of detaching"),
+    v2: bool = typer.Option(False, "--v2", help="Launch UI v2 (WebView2 + React)"),
 ) -> None:
     """Launch minimal netdoctor desktop control panel."""
     # Allow direct Python calls in tests where Typer OptionInfo objects remain as defaults.
@@ -723,8 +724,24 @@ def cmd_gui(
     replace_pid = _opt(replace_pid)
     no_elevate = bool(_opt(no_elevate))
     foreground = bool(_opt(foreground))
+    v2 = bool(_opt(v2))
 
     if headless_check:
+        if v2:
+            from netdoctor.ui_v2.launcher import launch_ui_v2
+
+            snap = launch_ui_v2(
+                db_path=db_path,
+                logs_dir=logs_dir,
+                configs_dir=configs_dir,
+                lists_dir=lists_dir,
+                bin_dir=bin_dir,
+                headless_check=True,
+                minimized=minimized,
+                auto_start_stack=auto_start_stack,
+            )
+            typer.echo(json.dumps(snap, indent=2, ensure_ascii=False))
+            return
         snap = launch_gui(
             db_path=db_path,
             logs_dir=logs_dir,
@@ -767,7 +784,7 @@ def cmd_gui(
             console.print(f"[red]Не удалось запустить GUI от имени администратора: {res.get('error')}[/red]")
             raise typer.Exit(code=1)
 
-        if not foreground and (_has_console_window() or Path(sys.executable).name.lower() != "pythonw.exe"):
+        if not v2 and not foreground and (_has_console_window() or Path(sys.executable).name.lower() != "pythonw.exe"):
             res = launch_gui_detached(
                 db_path=app_paths.db_path,
                 configs_dir=app_paths.configs_dir,
@@ -785,6 +802,20 @@ def cmd_gui(
 
     if replace_pid is not None:
         terminate_pid_gracefully(replace_pid)
+    if v2:
+        from netdoctor.ui_v2.launcher import launch_ui_v2
+
+        launch_ui_v2(
+            db_path=str(app_paths.db_path),
+            logs_dir=str(app_paths.logs_dir),
+            configs_dir=str(app_paths.configs_dir),
+            lists_dir=str(app_paths.lists_dir),
+            bin_dir=str(app_paths.bin_dir),
+            headless_check=False,
+            minimized=minimized,
+            auto_start_stack=auto_start_stack,
+        )
+        return
     launch_gui(
         db_path=str(app_paths.db_path),
         logs_dir=str(app_paths.logs_dir),

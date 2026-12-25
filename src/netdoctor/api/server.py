@@ -1,0 +1,257 @@
+"""FastAPI + WebSocket server bound strictly to 127.0.0.1 with ephemeral port and per-run token."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import mimetypes
+import secrets
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
+from netdoctor.api.routes_apps import create_apps_router
+from netdoctor.api.routes_core import build_status_response, create_core_router
+from netdoctor.api.routes_settings import create_settings_router
+from netdoctor.api.routes_vpn import create_vpn_router
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DIST_DIR = Path(__file__).resolve().parent.parent / "ui_v2" / "dist"
+WS_STATUS_INTERVAL_SEC = 1.5
+_DEV_CORS_ORIGINS = ["http://127.0.0.1:5173", "http://localhost:5173"]
+
+_FALLBACK_HTML = """<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Netdoctor</title>
+  </head>
+  <body style="background:#09090B;color:#FAFAFA;font-family:system-ui,sans-serif;padding:2rem;">
+    <h1>Netdoctor UI v2</h1>
+    <p>Фронтенд не собран. Запустите <code>npm run build</code> в папке <code>frontend/</code>.</p>
+  </body>
+</html>
+"""
+
+
+class ApiContext:
+    """Shared runtime state between HTTP routes and WebSocket event subscribers."""
+
+    def __init__(self, engine: Any, *, api_token: str | None = None, dist_dir: Path | None = None) -> None:
+        self.engine = engine
+        self.api_token = api_token or secrets.token_urlsafe(32)
+        self.dist_dir = (dist_dir or DEFAULT_DIST_DIR).resolve()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ws_clients: set[WebSocket] = set()
+        self._status_event: asyncio.Event | None = None
+        self._ws_lock = threading.Lock()
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        if self._status_event is None:
+            self._status_event = asyncio.Event()
+
+    def notify_status_changed(self) -> None:
+        loop = self._loop
+        ev = self._status_event
+        if loop is not None and ev is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(ev.set)
+
+    async def broadcast_json(self, payload: dict[str, Any]) -> None:
+        with self._ws_lock:
+            clients = list(self._ws_clients)
+        stale: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_json(payload)
+            except Exception:  # noqa: BLE001
+                stale.append(ws)
+        if stale:
+            with self._ws_lock:
+                for ws in stale:
+                    self._ws_clients.discard(ws)
+
+    async def broadcast_toast(self, level: str, message: str) -> None:
+        eff_level = level if level in ("info", "warn", "error") else "info"
+        await self.broadcast_json({"type": "toast", "level": eff_level, "message": str(message)})
+
+    def register_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self._ws_clients.add(ws)
+
+    def unregister_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self._ws_clients.discard(ws)
+
+
+def _inject_meta_token(raw_html: str, token: str) -> str:
+    safe_token = html.escape(token, quote=True)
+    meta_tag = f'    <meta name="nd-token" content="{safe_token}" />\n'
+    if "</head>" in raw_html:
+        return raw_html.replace("</head>", meta_tag + "</head>", 1)
+    return meta_tag + raw_html
+
+
+def create_app(
+    engine: Any,
+    *,
+    api_token: str | None = None,
+    dist_dir: Path | None = None,
+    dev_cors: bool = False,
+) -> FastAPI:
+    ctx = ApiContext(engine, api_token=api_token, dist_dir=dist_dir)
+    app = FastAPI(title="Netdoctor Local API", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.ctx = ctx
+
+    if dev_cors:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=_DEV_CORS_ORIGINS,
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and request.method != "OPTIONS":
+            provided = request.headers.get("X-Netdoctor-Token", "")
+            if not provided or not secrets.compare_digest(provided, ctx.api_token):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    app.include_router(create_core_router())
+    app.include_router(create_apps_router())
+    app.include_router(create_vpn_router())
+    app.include_router(create_settings_router())
+
+    @app.websocket("/ws/events")
+    async def ws_events(websocket: WebSocket) -> None:
+        ctx.attach_loop(asyncio.get_running_loop())
+        token = websocket.query_params.get("token", "")
+        if not token or not secrets.compare_digest(token, ctx.api_token):
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        ctx.register_ws(websocket)
+        ev = ctx._status_event or asyncio.Event()
+        ctx._status_event = ev
+
+        async def _send_status() -> None:
+            status = await asyncio.to_thread(build_status_response, ctx.engine)
+            await websocket.send_json({"type": "status", "data": status.model_dump(mode="json")})
+
+        async def _reader() -> None:
+            while True:
+                await websocket.receive_text()
+
+        reader_task = asyncio.create_task(_reader())
+        try:
+            await _send_status()
+            while True:
+                ev.clear()
+                wait_ev = asyncio.create_task(ev.wait())
+                done, pending = await asyncio.wait(
+                    {wait_ev, reader_task},
+                    timeout=WS_STATUS_INTERVAL_SEC,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if reader_task in done:
+                    wait_ev.cancel()
+                    break
+                if wait_ev in pending:
+                    wait_ev.cancel()
+                await _send_status()
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            reader_task.cancel()
+            ctx.unregister_ws(websocket)
+
+    @app.get("/assets/{file_path:path}")
+    async def serve_asset(file_path: str):
+        assets_root = (ctx.dist_dir / "assets").resolve()
+        target = (assets_root / file_path).resolve()
+        if not str(target).startswith(str(assets_root)) or not target.is_file():
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        media_type, _ = mimetypes.guess_type(str(target))
+        return FileResponse(target, media_type=media_type or "application/octet-stream")
+
+    @app.get("/{full_path:path}", response_class=HTMLResponse)
+    async def serve_spa(full_path: str):
+        if full_path.startswith("api/") or full_path.startswith("ws/"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        # Serve root-level static files (e.g. favicon.ico, *.svg) if present inside dist_dir.
+        if full_path:
+            dist_root = ctx.dist_dir.resolve()
+            candidate = (dist_root / full_path).resolve()
+            if str(candidate).startswith(str(dist_root)) and candidate.is_file() and candidate.name != "index.html":
+                media_type, _ = mimetypes.guess_type(str(candidate))
+                return FileResponse(candidate, media_type=media_type or "application/octet-stream")
+
+        index_path = ctx.dist_dir / "index.html"
+        raw_html = index_path.read_text(encoding="utf-8") if index_path.is_file() else _FALLBACK_HTML
+        return HTMLResponse(content=_inject_meta_token(raw_html, ctx.api_token))
+
+    return app
+
+
+class ApiServerThread:
+    """Runs uvicorn serving the local API strictly on 127.0.0.1 with an OS-assigned ephemeral port."""
+
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        api_token: str | None = None,
+        dist_dir: Path | None = None,
+        dev_cors: bool = False,
+    ) -> None:
+        self.app = create_app(engine, api_token=api_token, dist_dir=dist_dir, dev_cors=dev_cors)
+        self.ctx: ApiContext = self.app.state.ctx
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(128)
+        self.port: int = int(self._sock.getsockname()[1])
+        self.token: str = self.ctx.api_token
+        self.url: str = f"http://127.0.0.1:{self.port}"
+        config = uvicorn.Config(self.app, log_level="warning", access_log=False)
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(target=self._run, name="netdoctor-api", daemon=True)
+
+    def _run(self) -> None:
+        try:
+            self._server.run(sockets=[self._sock])
+        finally:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def start(self, timeout: float = 5.0) -> None:
+        self._thread.start()
+        deadline = time.monotonic() + timeout
+        while not self._server.started and self._thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._server.should_exit = True
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        try:
+            self._sock.close()
+        except OSError:
+            pass

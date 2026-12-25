@@ -1,0 +1,264 @@
+"""Core status, stack lifecycle, diagnostics, domain fix, DNS and updates routes."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from netdoctor import __version__
+from netdoctor.api.schemas import (
+    ActionResult,
+    DefaultPolicyInfo,
+    DiagnosticBundleRequest,
+    DiagnosticBundleResponse,
+    DiagnosticCheckItem,
+    DiagnosticCheckResponse,
+    DomainFixRequest,
+    DomainFixResponse,
+    ProcessState,
+    StackModeRequest,
+    StatusCounts,
+    StatusResponse,
+    VpnNodeBrief,
+)
+from netdoctor.core.policy_engine import PolicyEngine
+from netdoctor.diagnostics_bundle import build_diagnostics_bundle
+from netdoctor.storage import Storage
+from netdoctor.vpn import is_egress_ru_tainted
+
+TRACKED_PROCESSES: tuple[str, ...] = ("sing-box", "xray", "winws2-tcp", "winws2-udp", "tg-ws-proxy")
+
+
+def _extract_vpn_brief(nodes: list[dict[str, Any]], tag: str | None) -> VpnNodeBrief | None:
+    clean_tag = str(tag or "").strip()
+    if not clean_tag:
+        return None
+    match = next((n for n in nodes if str(n.get("tag") or "").strip() == clean_tag), None)
+    if match is None:
+        return VpnNodeBrief(tag=clean_tag, display_name=clean_tag, alive=False)
+    ping_raw = match.get("ping_ms")
+    if ping_raw is None:
+        ping_raw = match.get("latency_ms")
+    ping_ms = float(ping_raw) if isinstance(ping_raw, (int, float)) else None
+    alive = bool(match.get("alive", match.get("ok", ping_ms is not None)))
+    clean_egress = bool(match.get("clean_egress", not is_egress_ru_tainted(match)))
+    return VpnNodeBrief(
+        tag=clean_tag,
+        display_name=str(match.get("display_name") or clean_tag),
+        region=str(match.get("region") or "other"),
+        ping_ms=ping_ms,
+        clean_egress=clean_egress,
+        alive=alive,
+    )
+
+
+def build_status_response(engine: Any) -> StatusResponse:
+    snap = engine.get_status_snapshot()
+    net_key = str(snap.get("network_key") or "")
+    st = Storage(engine.db_path)
+    try:
+        pe = PolicyEngine(st)
+        def_pol = pe.get_default_policy()
+        local_cc_setting = engine.geo_region.get_local_country_setting(st)
+        direct_cc = engine.geo_region.get_effective_country(net_key, storage=st)
+    finally:
+        st.close()
+
+    raw_procs = snap.get("processes") or {}
+    procs: dict[str, ProcessState] = {}
+    for pname in TRACKED_PROCESSES:
+        p = raw_procs.get(pname) or {}
+        if not isinstance(p, dict):
+            procs[pname] = ProcessState(running=False)
+            continue
+        procs[pname] = ProcessState(
+            running=bool(p.get("running")),
+            pid=int(p["pid"]) if isinstance(p.get("pid"), int) else None,
+            memory_mb=float(p["memory_mb"]) if isinstance(p.get("memory_mb"), (int, float)) else None,
+            uptime_sec=float(p["uptime_sec"]) if isinstance(p.get("uptime_sec"), (int, float)) else None,
+            detail=str(p.get("detail") or ""),
+        )
+
+    orch_vpn = (snap.get("orchestrators") or {}).get("vpn") or {}
+    nodes = list(snap.get("vpn_nodes") or [])
+    active_main = _extract_vpn_brief(nodes, orch_vpn.get("best_node"))
+    active_ai = _extract_vpn_brief(nodes, orch_vpn.get("ai_node"))
+
+    stack_mode = str(snap.get("stack_mode") or "hybrid")
+    if stack_mode not in ("hybrid", "dpi_only"):
+        stack_mode = "hybrid"
+
+    pending = snap.get("pending_changes") or {}
+    return StatusResponse(
+        version=__version__,
+        admin=bool(snap.get("is_admin")),
+        running=bool(snap.get("running")),
+        stack_mode=stack_mode,  # type: ignore[arg-type]
+        default_policy=DefaultPolicyInfo(
+            action="direct" if def_pol.action == "direct" else "vpn",
+            auto_escalate=bool(def_pol.auto_escalate),
+        ),
+        expert_mode=bool(snap.get("expert_mode")),
+        direct_country=direct_cc.upper() if direct_cc else None,
+        local_country_setting=local_cc_setting,
+        network_key=net_key,
+        network_isp=str(snap.get("network_isp") or ""),
+        network_asn=int(snap.get("network_asn") or 0),
+        processes=procs,
+        active_main_node=active_main,
+        active_ai_node=active_ai,
+        counts=StatusCounts(
+            domains=len(snap.get("domain_rows") or []),
+            apps=len(snap.get("app_groups") or []),
+            live_sockets=int(snap.get("live_connections_count") or 0),
+            vpn_nodes=int(snap.get("vpn_nodes_count") or len(nodes)),
+            subscriptions=len(snap.get("subscriptions_meta") or []),
+        ),
+        vpn_degraded=bool(snap.get("vpn_degraded")),
+        vpn_degraded_reason=str(snap.get("vpn_degraded_reason") or ""),
+        vpn_refresh_phase=str(snap.get("vpn_refresh_phase") or "idle"),
+        dns_alert=snap.get("dns_alert"),
+        pending_changes_count=int(pending.get("count") or 0),
+    )
+
+
+def create_core_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["core"])
+
+    @router.get("/status", response_model=StatusResponse)
+    async def get_status(request: Request) -> StatusResponse:
+        ctx = request.app.state.ctx
+        return await asyncio.to_thread(build_status_response, ctx.engine)
+
+    @router.post("/stack/start", response_model=ActionResult)
+    async def start_stack(request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        res = await asyncio.to_thread(ctx.engine.start_autopilot, force=True)
+        ctx.notify_status_changed()
+        ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+        msg = "Защита запущена" if ok else str((res or {}).get("error") or "Не удалось запустить защиту")
+        await ctx.broadcast_toast("info" if ok else "error", msg)
+        return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
+
+    @router.post("/stack/stop", response_model=ActionResult)
+    async def stop_stack(request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        stopped = await asyncio.to_thread(ctx.engine.stop_services)
+        ctx.notify_status_changed()
+        msg = "Защита остановлена"
+        await ctx.broadcast_toast("info", msg)
+        return ActionResult(ok=True, message=msg, data={"stopped": list(stopped or [])})
+
+    @router.post("/stack/mode", response_model=ActionResult)
+    async def set_stack_mode(body: StackModeRequest, request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        res = await asyncio.to_thread(ctx.engine.set_stack_mode, body.mode)
+        ctx.notify_status_changed()
+        label = "С VPN" if body.mode == "hybrid" else "Без VPN (только DPI)"
+        await ctx.broadcast_toast("info", f"Режим изменён: {label}")
+        return ActionResult(ok=bool(res.get("ok", True)), message=label, data=res if isinstance(res, dict) else {})
+
+    @router.post("/diagnostics/check", response_model=DiagnosticCheckResponse)
+    async def diagnostics_check(request: Request) -> DiagnosticCheckResponse:
+        ctx = request.app.state.ctx
+        raw = await asyncio.to_thread(ctx.engine.run_connectivity_tests, include_key_services=True)
+        items: list[DiagnosticCheckItem] = []
+        for r in raw.get("results") or []:
+            lat = r.get("latency_ms")
+            if lat is None:
+                lat = r.get("ttfb_ms")
+            items.append(
+                DiagnosticCheckItem(
+                    domain=str(r.get("domain") or ""),
+                    label=str(r.get("label") or r.get("service_group") or r.get("domain") or ""),
+                    ok=bool(r.get("ok")),
+                    layer=str(r.get("layer") or ""),
+                    strategy_id=str(r.get("strategy_id") or ""),
+                    latency_ms=float(lat) if isinstance(lat, (int, float)) else None,
+                    error=str(r.get("error") or ""),
+                    status_code=int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
+                )
+            )
+        return DiagnosticCheckResponse(
+            ok=bool(raw.get("ok", True)),
+            passed=int(raw.get("passed") or 0),
+            total=int(raw.get("total") or len(items)),
+            success_rate=float(raw.get("success_rate") or 0.0),
+            results=items,
+        )
+
+    @router.post("/diagnostics/bundle", response_model=DiagnosticBundleResponse)
+    async def diagnostics_bundle(body: DiagnosticBundleRequest, request: Request) -> DiagnosticBundleResponse:
+        ctx = request.app.state.ctx
+        eng = ctx.engine
+        base_dir = Path(eng.db_path).resolve().parent
+        snap = await asyncio.to_thread(eng.get_status_snapshot)
+        zip_path = await asyncio.to_thread(
+            build_diagnostics_bundle,
+            base_dir,
+            user_comment=body.comment,
+            db_path=eng.db_path,
+            configs_dir=eng.configs_dir,
+            logs_dir=eng.logs_dir,
+            engine_state={"stack_mode": snap.get("stack_mode"), "running": snap.get("running")},
+        )
+        p = Path(zip_path).resolve()
+        await ctx.broadcast_toast("info", f"Баг-репорт сохранён: {p.name}")
+        return DiagnosticBundleResponse(ok=True, path=str(p), filename=p.name, folder=str(p.parent))
+
+    @router.post("/domains/fix", response_model=DomainFixResponse)
+    async def fix_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
+        ctx = request.app.state.ctx
+        domain = body.domain.strip().lower()
+        if not domain:
+            raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+        try:
+            raw = await asyncio.to_thread(ctx.engine.find_best_bypass_for_domain, domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx.notify_status_changed()
+        winner = raw.get("winner") if isinstance(raw, dict) else None
+        ok = bool(raw.get("ok"))
+        layer = str(winner.get("layer")) if isinstance(winner, dict) and winner.get("layer") else None
+        strategy_id = str(winner.get("strategy_id")) if isinstance(winner, dict) and winner.get("strategy_id") else None
+        latency_ms = (
+            float(winner["latency_ms"])
+            if isinstance(winner, dict) and isinstance(winner.get("latency_ms"), (int, float))
+            else None
+        )
+        if ok and layer:
+            layer_ru = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}.get(
+                layer, layer
+            )
+            detail = f"Применён слой: {layer_ru}" + (f" ({strategy_id})" if strategy_id else "")
+        else:
+            detail = str(raw.get("failure_reason") or "Не удалось подобрать рабочий обход")
+        return DomainFixResponse(
+            ok=ok,
+            domain=str(raw.get("domain") or domain),
+            layer=layer,
+            strategy_id=strategy_id,
+            latency_ms=latency_ms,
+            detail=detail,
+            requires_admin=bool(raw.get("requires_admin")),
+            raw={k: v for k, v in raw.items() if k != "rows"} if isinstance(raw, dict) else {},
+        )
+
+    @router.get("/updates/check")
+    async def check_updates(request: Request, force: bool = Query(default=False)) -> dict[str, Any]:
+        ctx = request.app.state.ctx
+        return await asyncio.to_thread(ctx.engine.check_updates, force=force)
+
+    @router.post("/dns/flush", response_model=ActionResult)
+    async def flush_dns(request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        res = await asyncio.to_thread(ctx.engine.flush_windows_dns_cache)
+        ok = bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+        msg = "DNS-кэш Windows очищен" if ok else "Не удалось очистить DNS-кэш"
+        await ctx.broadcast_toast("info" if ok else "warn", msg)
+        return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
+
+    return router
