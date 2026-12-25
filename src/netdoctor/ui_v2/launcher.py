@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from netdoctor.tray import NetdoctorTrayIcon, write_app_icon
 
 logger = logging.getLogger(__name__)
 
+_WM_CLOSE = 0x0010
 _WM_SETICON = 0x0080
 _ICON_SMALL = 0
 _ICON_BIG = 1
@@ -30,40 +32,170 @@ _LR_LOADFROMFILE = 0x0010
 _GCLP_HICON = -14
 _GCLP_HICONSM = -34
 _GW_OWNER = 4
+_SMTO_NORMAL = 0x0000
+_SMTO_ABORTIFHUNG = 0x0002
+_SW_RESTORE = 9
+
+_WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+_WEBVIEW2_REG_SUBKEYS = (
+    rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}",
+    rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}",
+)
+
+
+def is_webview2_runtime_installed() -> bool:
+    """Check Windows registry for Microsoft Edge WebView2 Runtime before launching pywebview."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+    except ImportError:
+        return False
+
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for subkey in _WEBVIEW2_REG_SUBKEYS:
+            try:
+                with winreg.OpenKey(root, subkey) as key:
+                    pv, _ = winreg.QueryValueEx(key, "pv")
+                    pv_str = str(pv or "").strip()
+                    if pv_str and pv_str != "0.0.0.0":
+                        return True
+            except OSError:
+                continue
+    return False
+
+
+def _send_message_timeout(
+    user32: Any,
+    hwnd: int,
+    msg: int,
+    wparam: int,
+    lparam: int,
+    timeout_ms: int = 500,
+) -> bool:
+    """Send a Win32 message with SMTO_ABORTIFHUNG | SMTO_NORMAL so background threads never deadlock."""
+    try:
+        user32.SendMessageTimeoutW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        user32.SendMessageTimeoutW.restype = ctypes.c_void_p
+        result = ctypes.c_size_t(0)
+        ok = user32.SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            _SMTO_ABORTIFHUNG | _SMTO_NORMAL,
+            int(timeout_ms),
+            ctypes.byref(result),
+        )
+        return bool(ok)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("SendMessageTimeoutW failed (msg=0x%X): %s", msg, exc)
+        return False
+
+
+def _begin_invoke_winforms(native: Any, action: Callable[[], None]) -> bool:
+    """Run a WinForms UI action asynchronously via BeginInvoke when called off the STA UI thread."""
+    if native is None:
+        return False
+    try:
+        if getattr(native, "IsDisposed", False):
+            return False
+        invoke_required = bool(getattr(native, "InvokeRequired", False))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("WinForms state check failed: %s", exc)
+        return False
+
+    if not invoke_required:
+        try:
+            action()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("WinForms direct UI action failed: %s", exc)
+            return False
+
+    try:
+        if not bool(getattr(native, "IsHandleCreated", True)):
+            return False
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("WinForms IsHandleCreated check failed: %s", exc)
+        return False
+
+    delegate = None
+    try:
+        import System  # type: ignore[import-not-found]
+
+        delegate = System.Action(action)
+    except Exception:  # noqa: BLE001
+        try:
+            import System.Windows.Forms  # type: ignore[import-not-found]
+
+            delegate = System.Windows.Forms.MethodInvoker(action)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("WinForms delegate creation skipped: %s", exc)
+            return False
+
+    try:
+        native.BeginInvoke(delegate)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("WinForms BeginInvoke failed: %s", exc)
+        return False
 
 
 def _resolve_win32_hwnd(window: Any, title: str) -> int:
+    """Resolve the window HWND without touching WinForms native.Handle across threads."""
     native = getattr(window, "native", None)
     if native is not None:
-        handle = getattr(native, "Handle", None)
-        if handle is not None:
-            for attr in ("ToInt64", "ToInt32"):
-                fn = getattr(handle, attr, None)
-                if callable(fn):
-                    try:
-                        val = int(fn())
-                        if val:
-                            return val
-                    except Exception:  # noqa: BLE001
-                        pass
-            try:
-                val = int(handle)
-                if val:
-                    return val
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            invoke_required = bool(getattr(native, "InvokeRequired", True))
+        except Exception:  # noqa: BLE001
+            invoke_required = True
+        if not invoke_required:
+            handle = getattr(native, "Handle", None)
+            if handle is not None:
+                for attr in ("ToInt64", "ToInt32"):
+                    fn = getattr(handle, attr, None)
+                    if callable(fn):
+                        try:
+                            val = int(fn())
+                            if val:
+                                return val
+                        except Exception:  # noqa: BLE001
+                            pass
+                try:
+                    val = int(handle)
+                    if val:
+                        return val
+                except Exception:  # noqa: BLE001
+                    pass
     try:
         user32 = ctypes.windll.user32
         user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         user32.FindWindowW.restype = wintypes.HWND
-        hwnd = user32.FindWindowW(None, title)
-        return int(hwnd or 0)
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        hwnd = int(user32.FindWindowW(None, title) or 0)
+        if not hwnd:
+            return 0
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == 0 or pid.value == os.getpid():
+            return hwnd
+        return hwnd
     except Exception:  # noqa: BLE001
         return 0
 
 
 def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int]) -> bool:
-    """Apply Netdoctor .ico via WM_SETICON and enable Windows 10/11 dark titlebar via DWM."""
+    """Apply Netdoctor .ico asynchronously (BeginInvoke / SendMessageTimeoutW) and enable DWM dark titlebar."""
     if sys.platform != "win32":
         return False
     hwnd = _resolve_win32_hwnd(window, title)
@@ -78,15 +210,17 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
         if ico_path.is_file():
             native = getattr(window, "native", None)
             if native is not None:
-                try:
+                ico_str = str(ico_path)
+
+                def _set_native_icon() -> None:
                     import System.Drawing  # type: ignore[import-not-found]
 
-                    native.Icon = System.Drawing.Icon(str(ico_path))
+                    native.Icon = System.Drawing.Icon(ico_str)
                     if hasattr(native, "ShowIcon"):
                         native.ShowIcon = True
+
+                if _begin_invoke_winforms(native, _set_native_icon):
                     applied = True
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("WinForms native.Icon assignment skipped: %s", exc)
 
             user32 = ctypes.windll.user32
             user32.LoadImageW.argtypes = [
@@ -98,8 +232,6 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
                 wintypes.UINT,
             ]
             user32.LoadImageW.restype = ctypes.c_void_p
-            user32.SendMessageW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
-            user32.SendMessageW.restype = ctypes.c_void_p
             user32.DestroyIcon.argtypes = [ctypes.c_void_p]
             user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
             user32.GetWindow.restype = wintypes.HWND
@@ -121,12 +253,15 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
             except Exception:  # noqa: BLE001
                 pass
 
+            msg_ok = False
             for target_hwnd in targets:
                 if h_small:
-                    user32.SendMessageW(target_hwnd, _WM_SETICON, _ICON_SMALL, h_small)
+                    if _send_message_timeout(user32, target_hwnd, _WM_SETICON, _ICON_SMALL, h_small, timeout_ms=500):
+                        msg_ok = True
                     set_class_long(target_hwnd, _GCLP_HICONSM, h_small)
                 if h_big:
-                    user32.SendMessageW(target_hwnd, _WM_SETICON, _ICON_BIG, h_big)
+                    if _send_message_timeout(user32, target_hwnd, _WM_SETICON, _ICON_BIG, h_big, timeout_ms=500):
+                        msg_ok = True
                     set_class_long(target_hwnd, _GCLP_HICON, h_big)
 
             if new_handles:
@@ -137,7 +272,8 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
                         user32.DestroyIcon(old_h)
                     except Exception:  # noqa: BLE001
                         pass
-                applied = True
+                if msg_ok:
+                    applied = True
     except Exception as exc:  # noqa: BLE001
         logger.debug("Win32 WM_SETICON failed: %s", exc)
 
@@ -254,6 +390,14 @@ def launch_ui_v2(
             auto_start_stack=auto_start_stack,
         )
 
+    if not is_webview2_runtime_installed():
+        msg = "Microsoft Edge WebView2 Runtime not found in Windows registry; falling back to legacy Tkinter GUI."
+        logger.warning(msg)
+        exc = RuntimeError("Microsoft Edge WebView2 Runtime is not installed")
+        if allow_legacy_fallback:
+            return _fallback_to_legacy(exc)
+        raise exc
+
     stored_start_minimized = False
     stored_auto_start_prot = False
     try:
@@ -287,7 +431,8 @@ def launch_ui_v2(
         dist_dir=dist_dir or DEFAULT_DIST_DIR,
         dev_cors=bool(dev_url),
     )
-    server.start()
+    server.start(timeout=5.0)
+    logger.info("ui_v2: api_ready url=%s", server.url)
 
     if dev_url:
         sep = "&" if "?" in dev_url else "?"
@@ -296,11 +441,16 @@ def launch_ui_v2(
     else:
         target_url = f"{server.url}/"
 
+    storage_dir = Path(engine.db_path).resolve().parent / "webview2_profile"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+
     js_api = DesktopJsApi()
     exiting = {"flag": False}
     window_ref: dict[str, Any] = {"win": None}
     tray_ref: dict[str, NetdoctorTrayIcon | None] = {"tray": None}
     icon_holders: list[int] = []
+    chrome_lock = threading.Lock()
+    chrome_state = {"scheduled": False, "applied": False}
 
     def _destroy_icons() -> None:
         if sys.platform != "win32" or not icon_holders:
@@ -318,23 +468,33 @@ def launch_ui_v2(
 
     def _show_window() -> None:
         win = window_ref["win"]
-        if win is None:
+        if win is None or exiting["flag"]:
             return
-        try:
-            win.show()
-            win.restore()
-        except Exception:  # noqa: BLE001
-            pass
+        native = getattr(win, "native", None)
+        if native is not None:
+
+            def _do_show() -> None:
+                try:
+                    import System.Windows.Forms  # type: ignore[import-not-found]
+
+                    native.Show()
+                    native.WindowState = System.Windows.Forms.FormWindowState.Normal
+                    native.Activate()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("WinForms async show failed: %s", exc)
+
+            _begin_invoke_winforms(native, _do_show)
+
         if sys.platform == "win32":
             hwnd = _resolve_win32_hwnd(win, "Netdoctor")
             if hwnd:
                 try:
                     user32 = ctypes.windll.user32
-                    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-                    user32.ShowWindow.restype = wintypes.BOOL
+                    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+                    user32.ShowWindowAsync.restype = wintypes.BOOL
                     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
                     user32.SetForegroundWindow.restype = wintypes.BOOL
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.ShowWindowAsync(hwnd, _SW_RESTORE)
                     user32.SetForegroundWindow(hwnd)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Win32 show/foreground failed: %s", exc)
@@ -366,23 +526,43 @@ def launch_ui_v2(
         if exiting["flag"]:
             return
         exiting["flag"] = True
-        try:
-            engine.stop_services()
-        except Exception:  # noqa: BLE001
-            pass
-        tray = tray_ref["tray"]
-        if tray is not None:
+
+        def _teardown() -> None:
             try:
-                tray.stop()
+                engine.stop_services()
             except Exception:  # noqa: BLE001
                 pass
-        server.stop()
+            tray = tray_ref["tray"]
+            if tray is not None:
+                try:
+                    tray.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            server.stop()
+
+        threading.Thread(target=_teardown, name="netdoctor-exit-teardown", daemon=True).start()
+
         win = window_ref["win"]
         if win is not None:
-            try:
-                win.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+            native = getattr(win, "native", None)
+            invoked = False
+            if native is not None:
+                invoked = _begin_invoke_winforms(native, lambda: native.Close())
+            if not invoked and sys.platform == "win32":
+                hwnd = _resolve_win32_hwnd(win, "Netdoctor")
+                if hwnd:
+                    try:
+                        user32 = ctypes.windll.user32
+                        user32.PostMessageW.argtypes = [
+                            wintypes.HWND,
+                            wintypes.UINT,
+                            wintypes.WPARAM,
+                            wintypes.LPARAM,
+                        ]
+                        user32.PostMessageW.restype = wintypes.BOOL
+                        user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Win32 PostMessageW(WM_CLOSE) failed: %s", exc)
 
     window = webview.create_window(
         "Netdoctor",
@@ -396,6 +576,7 @@ def launch_ui_v2(
     )
     window_ref["win"] = window
     js_api.attach_window(window)
+    logger.info("ui_v2: window_created")
 
     def _on_closing() -> bool:
         if exiting["flag"]:
@@ -422,44 +603,78 @@ def launch_ui_v2(
     window.events.closing += _on_closing
 
     def _apply_chrome_async() -> None:
-        def _worker() -> None:
-            if _apply_win32_window_chrome(window, "Netdoctor", icon_holders):
+        with chrome_lock:
+            if chrome_state["applied"] or chrome_state["scheduled"] or exiting["flag"]:
                 return
-            time.sleep(0.15)
-            _apply_win32_window_chrome(window, "Netdoctor", icon_holders)
+            chrome_state["scheduled"] = True
 
-        threading.Thread(target=_worker, daemon=True).start()
+        def _worker() -> None:
+            try:
+                time.sleep(0.2)
+                if exiting["flag"]:
+                    return
+                ok = _apply_win32_window_chrome(window, "Netdoctor", icon_holders)
+                if not ok:
+                    time.sleep(0.15)
+                    if exiting["flag"]:
+                        return
+                    ok = _apply_win32_window_chrome(window, "Netdoctor", icon_holders)
+                if ok:
+                    with chrome_lock:
+                        chrome_state["applied"] = True
+                    logger.info("ui_v2: icon_applied")
+            finally:
+                with chrome_lock:
+                    chrome_state["scheduled"] = False
 
-    window.events.shown += _apply_chrome_async
+        threading.Thread(target=_worker, name="netdoctor-icon-apply", daemon=True).start()
+
+    def _on_shown() -> None:
+        logger.info("ui_v2: shown")
+        _apply_chrome_async()
+
+    window.events.shown += _on_shown
     window.events.loaded += _apply_chrome_async
 
-    try:
-        ico_path = Path(__file__).resolve().parent.parent / "netdoctor.ico"
-        tray = NetdoctorTrayIcon(
-            on_show=_show_window,
-            on_toggle_protection=_toggle_protection,
-            on_rotate_vpn=_rotate_vpn,
-            on_flush_dns=_flush_dns,
-            on_exit=_exit_app,
-            icon_path=ico_path,
-        )
-        tray.start()
-        if tray.is_running and tray.icon_added:
-            tray_ref["tray"] = tray
-        else:
-            logger.warning(
-                "Tray icon failed to register (is_running=%s, icon_added=%s)",
-                tray.is_running,
-                tray.icon_added,
+    def _init_tray() -> None:
+        if exiting["flag"]:
+            return
+        try:
+            ico_path = Path(__file__).resolve().parent.parent / "netdoctor.ico"
+            tray = NetdoctorTrayIcon(
+                on_show=_show_window,
+                on_toggle_protection=_toggle_protection,
+                on_rotate_vpn=_rotate_vpn,
+                on_flush_dns=_flush_dns,
+                on_exit=_exit_app,
+                icon_path=ico_path,
             )
-            try:
-                tray.stop()
-            except Exception:  # noqa: BLE001
-                pass
+            tray.start()
+            if exiting["flag"]:
+                try:
+                    tray.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            if tray.is_running and tray.icon_added:
+                tray_ref["tray"] = tray
+                logger.info("ui_v2: tray_started")
+            else:
+                logger.warning(
+                    "Tray icon failed to register (is_running=%s, icon_added=%s)",
+                    tray.is_running,
+                    tray.icon_added,
+                )
+                try:
+                    tray.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                tray_ref["tray"] = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Tray icon disabled for UI v2: %s", exc, exc_info=True)
             tray_ref["tray"] = None
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Tray icon disabled for UI v2: %s", exc, exc_info=True)
-        tray_ref["tray"] = None
+
+    threading.Thread(target=_init_tray, name="netdoctor-tray-init", daemon=True).start()
 
     if effective_auto_start:
         threading.Thread(
@@ -467,14 +682,18 @@ def launch_ui_v2(
             daemon=True,
         ).start()
 
-    try:
-        engine.schedule_first_run_dns_pick(on_done=server.ctx.notify_status_changed)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Failed to schedule first-run DNS auto-pick: %s", exc)
+    def _init_first_run_dns() -> None:
+        try:
+            engine.schedule_first_run_dns_pick(on_done=server.ctx.notify_status_changed)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to schedule first-run DNS auto-pick: %s", exc)
 
+    threading.Thread(target=_init_first_run_dns, name="netdoctor-dns-pick-init", daemon=True).start()
+
+    logger.info("ui_v2: webview_starting storage_path=%s", storage_dir)
     fallback_exc: Exception | None = None
     try:
-        webview.start(gui="edgechromium", debug=bool(dev_url))
+        webview.start(gui="edgechromium", storage_path=str(storage_dir), debug=bool(dev_url))
     except Exception as exc:  # noqa: BLE001
         if not allow_legacy_fallback:
             raise

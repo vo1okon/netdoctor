@@ -294,6 +294,8 @@ def create_app(
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
         path = request.url.path
+        if path == "/api/v1/health" and request.method == "GET":
+            return await call_next(request)
         if path.startswith("/api/") and request.method != "OPTIONS":
             provided = request.headers.get("X-Netdoctor-Token", "")
             if not provided and path == "/api/v1/apps/icon" and request.method == "GET":
@@ -301,6 +303,10 @@ def create_app(
             if not provided or not secrets.compare_digest(provided, ctx.api_token):
                 return JSONResponse({"detail": "Unauthorized"}, status_code=401)
         return await call_next(request)
+
+    @app.get("/api/v1/health")
+    async def api_health() -> dict[str, bool]:
+        return {"ok": True}
 
     app.include_router(create_core_router())
     app.include_router(create_apps_router())
@@ -414,10 +420,38 @@ class ApiServerThread:
                 pass
 
     def start(self, timeout: float = 5.0) -> None:
+        effective_timeout = min(max(0.1, float(timeout)), 5.0)
         self._thread.start()
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + effective_timeout
         while not self._server.started and self._thread.is_alive() and time.monotonic() < deadline:
             time.sleep(0.02)
+
+        if not self._server.started:
+            raise RuntimeError(
+                f"Local API server failed to start on 127.0.0.1:{self.port} within {effective_timeout:.1f}s"
+            )
+
+        ready = False
+        while time.monotonic() < deadline:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=min(remaining, 0.5)) as conn:
+                    conn.settimeout(min(remaining, 0.5))
+                    conn.sendall(
+                        f"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode(
+                            "ascii"
+                        )
+                    )
+                    resp = conn.recv(256)
+                    if resp.startswith(b"HTTP/1.1 200") or resp.startswith(b"HTTP/1.0 200"):
+                        ready = True
+                        break
+            except OSError:
+                time.sleep(0.02)
+        if not ready:
+            raise RuntimeError(
+                f"Local API server failed to become ready on 127.0.0.1:{self.port} within {effective_timeout:.1f}s"
+            )
 
     def stop(self, timeout: float = 3.0) -> None:
         self._server.should_exit = True

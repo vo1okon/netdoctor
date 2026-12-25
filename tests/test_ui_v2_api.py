@@ -1389,3 +1389,153 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
     assert res == {"fallback": True}
     assert len(fallback_calls) == 1
 
+
+def test_launcher_has_no_blocking_sendmessage_or_sync_invoke() -> None:
+    import re
+
+    launcher_path = Path(__file__).resolve().parent.parent / "src" / "netdoctor" / "ui_v2" / "launcher.py"
+    src = launcher_path.read_text(encoding="utf-8")
+
+    assert "SendMessageW" not in src
+    assert "SendMessageTimeoutW" in src
+    assert "PostMessageW" in src
+    assert "BeginInvoke" in src
+    assert re.search(r"\.Invoke\s*\(", src) is None
+    for crumb in (
+        "ui_v2: api_ready",
+        "ui_v2: window_created",
+        "ui_v2: webview_starting",
+        "ui_v2: shown",
+        "ui_v2: icon_applied",
+        "ui_v2: tray_started",
+    ):
+        assert crumb in src
+
+
+def test_launcher_passes_storage_path_and_uses_loopback_ip(tmp_path: Path, monkeypatch) -> None:
+    import types
+    import netdoctor.ui_v2.launcher as launcher_mod
+
+    captured: dict = {}
+
+    class _FakeEvent:
+        def __iadd__(self, fn):
+            return self
+
+    class _FakeWindow:
+        def __init__(self, title, url, **kwargs):
+            captured["title"] = title
+            captured["url"] = url
+            captured["window_kwargs"] = kwargs
+            self.events = types.SimpleNamespace(closing=_FakeEvent(), shown=_FakeEvent(), loaded=_FakeEvent())
+            self.native = None
+
+        def hide(self):
+            pass
+
+        def destroy(self):
+            pass
+
+    class _FakeWebview:
+        @staticmethod
+        def create_window(title, url, **kwargs):
+            return _FakeWindow(title, url, **kwargs)
+
+        @staticmethod
+        def start(**kwargs):
+            captured["start_kwargs"] = kwargs
+
+    class _FakeTray:
+        def __init__(self, **kwargs):
+            self.is_running = True
+            self.icon_added = True
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: True)
+    monkeypatch.setattr(launcher_mod, "NetdoctorTrayIcon", _FakeTray)
+    monkeypatch.setitem(__import__("sys").modules, "webview", _FakeWebview)
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text("<html><head></head><body>ok</body></html>", encoding="utf-8")
+
+    launcher_mod.launch_ui_v2(
+        db_path=str(tmp_path / "netdoctor.db"),
+        logs_dir=str(tmp_path / "logs"),
+        configs_dir=str(tmp_path / "configs"),
+        lists_dir=str(tmp_path / "lists"),
+        bin_dir=str(tmp_path / "bin"),
+        dist_dir=dist_dir,
+        allow_legacy_fallback=False,
+    )
+
+    assert captured["url"].startswith("http://127.0.0.1:")
+    assert "localhost" not in captured["url"]
+    assert captured["start_kwargs"]["gui"] == "edgechromium"
+    storage_path = Path(captured["start_kwargs"]["storage_path"])
+    assert storage_path == (tmp_path / "webview2_profile").resolve()
+    assert storage_path.is_dir()
+
+
+def test_status_endpoint_fast_on_stopped_stack(tmp_path: Path) -> None:
+    import time
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    health = client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert health.json() == {"ok": True}
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("scan_active_connections must not be called on a stopped stack")
+
+    with patch.object(engine.orchestrator.monitor, "scan_active_connections", side_effect=_boom):
+        # First call initializes SQLite schema and warms route handler; second checks steady stopped-stack latency.
+        first = client.get("/api/v1/status", headers=headers)
+        assert first.status_code == 200
+        assert first.json()["running"] is False
+
+        t0 = time.perf_counter()
+        resp = client.get("/api/v1/status", headers=headers)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert resp.status_code == 200
+    assert resp.json()["running"] is False
+    assert elapsed_ms < 50.0, f"GET /api/v1/status on stopped stack took {elapsed_ms:.1f}ms (>= 50ms)"
+
+
+def test_launcher_fallbacks_to_tkinter_when_webview2_missing(tmp_path: Path, monkeypatch) -> None:
+    import netdoctor.gui as gui_mod
+    import netdoctor.ui_v2.launcher as launcher_mod
+
+    fallback_calls: list[dict] = []
+    start_called = {"flag": False}
+
+    class _FakeWebview:
+        @staticmethod
+        def start(**kwargs):
+            start_called["flag"] = True
+
+    monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: False)
+    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: fallback_calls.append(kw) or {"fallback": True})
+    monkeypatch.setitem(__import__("sys").modules, "webview", _FakeWebview)
+
+    res = launcher_mod.launch_ui_v2(
+        db_path=str(tmp_path / "nowv2.db"),
+        logs_dir=str(tmp_path / "logs"),
+        configs_dir=str(tmp_path / "configs"),
+        lists_dir=str(tmp_path / "lists"),
+        bin_dir=str(tmp_path / "bin"),
+        allow_legacy_fallback=True,
+    )
+
+    assert res == {"fallback": True}
+    assert len(fallback_calls) == 1
+    assert start_called["flag"] is False
+

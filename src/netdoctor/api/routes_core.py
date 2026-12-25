@@ -92,16 +92,33 @@ def _extract_vpn_brief(
 
 
 def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusResponse:
-    snap = engine.get_status_snapshot()
+    from netdoctor.core.engine import NetdoctorEngine
+
+    use_fast = (
+        getattr(getattr(engine, "get_status_snapshot", None), "__func__", None)
+        is NetdoctorEngine.get_status_snapshot
+        and callable(getattr(engine, "get_fast_status_snapshot", None))
+    )
+    snap = engine.get_fast_status_snapshot() if use_fast else engine.get_status_snapshot()
     net_key = str(snap.get("network_key") or "")
-    st = Storage(engine.db_path)
-    try:
-        pe = PolicyEngine(st)
-        def_pol = pe.get_default_policy()
-        local_cc_setting = engine.geo_region.get_local_country_setting(st)
-        direct_cc = engine.geo_region.get_effective_country(net_key, storage=st)
-    finally:
-        st.close()
+
+    snap_def_pol = snap.get("default_policy")
+    if isinstance(snap_def_pol, dict) and "local_country_setting" in snap and "direct_country" in snap:
+        def_action = "direct" if snap_def_pol.get("action") == "direct" else "vpn"
+        def_auto_escalate = bool(snap_def_pol.get("auto_escalate"))
+        local_cc_setting = str(snap.get("local_country_setting") or "auto")
+        direct_cc = snap.get("direct_country")
+    else:
+        st = Storage(engine.db_path)
+        try:
+            pe = PolicyEngine(st)
+            def_pol = pe.get_default_policy()
+            def_action = "direct" if def_pol.action == "direct" else "vpn"
+            def_auto_escalate = bool(def_pol.auto_escalate)
+            local_cc_setting = engine.geo_region.get_local_country_setting(st)
+            direct_cc = engine.geo_region.get_effective_country(net_key, storage=st)
+        finally:
+            st.close()
 
     raw_procs = snap.get("processes") or {}
     procs: dict[str, ProcessState] = {}
@@ -157,8 +174,8 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         running=running,
         stack_mode=stack_mode,  # type: ignore[arg-type]
         default_policy=DefaultPolicyInfo(
-            action="direct" if def_pol.action == "direct" else "vpn",
-            auto_escalate=bool(def_pol.auto_escalate),
+            action=def_action,
+            auto_escalate=def_auto_escalate,
         ),
         expert_mode=bool(snap.get("expert_mode")),
         direct_country=direct_cc.upper() if direct_cc else None,
@@ -170,11 +187,13 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         active_main_node=active_main,
         active_ai_node=active_ai,
         counts=StatusCounts(
-            domains=len(snap.get("domain_rows") or []),
-            apps=len(snap.get("app_groups") or []),
+            domains=int(snap["domains_count"]) if "domains_count" in snap else len(snap.get("domain_rows") or []),
+            apps=int(snap["apps_count"]) if "apps_count" in snap else len(snap.get("app_groups") or []),
             live_sockets=live_sockets,
             vpn_nodes=int(snap.get("vpn_nodes_count") or len(nodes)),
-            subscriptions=len(snap.get("subscriptions_meta") or []),
+            subscriptions=int(snap["subscriptions_count"])
+            if "subscriptions_count" in snap
+            else len(snap.get("subscriptions_meta") or []),
         ),
         traffic=TrafficTelemetry(
             up_bps=int(t_sample.get("up_bps") or 0),

@@ -1207,6 +1207,147 @@ class NetdoctorEngine:
                 }
         return processes
 
+    def get_fast_status_snapshot(self) -> dict[str, Any]:
+        """Lightweight status snapshot for UI v2 cold-start polling without YAML/psutil/Clash/network I/O."""
+        from netdoctor.core.policy_engine import PolicyEngine
+
+        processes = self._collect_processes_state()
+        is_running = any(bool(p.get("running")) for p in processes.values())
+
+        storage = Storage(self.db_path)
+        try:
+            net_key, net_asn, net_kind, net_isp = self._resolve_network_info(storage)
+            stack_mode = storage.get_setting("stack_mode", "hybrid").strip() or "hybrid"
+            if stack_mode not in ("hybrid", "dpi_only"):
+                stack_mode = "hybrid"
+            expert_mode = storage.get_setting("expert_mode", "0") == "1"
+            def_pol = PolicyEngine(storage).get_default_policy()
+            local_cc_setting = self.geo_region.get_local_country_setting(storage)
+            direct_cc = self.geo_region.get_effective_country(net_key, storage=storage)
+            vpn_nodes = storage.get_all_subscription_nodes()
+            vpn_health_map = storage.get_vpn_node_health_map()
+            vpn_policy = storage.get_vpn_selection_policy()
+            active_dns = self.orchestrator.dns.get_active_dns(storage)
+            with storage._lock:
+                domains_count = int(
+                    storage.conn.execute(
+                        "SELECT COUNT(*) FROM decisions WHERE network_key = ? AND status != 'removed'",
+                        (net_key,),
+                    ).fetchone()[0]
+                )
+                apps_count = int(storage.conn.execute("SELECT COUNT(*) FROM apps").fetchone()[0])
+                subs_count = int(storage.conn.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0])
+        finally:
+            storage.close()
+
+        recent_conns = (
+            self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0)
+            if is_running
+            else []
+        )
+
+        with self._lock:
+            cached_vpn = dict(self._cached_vpn_health) if self._cached_vpn_health else {}
+            pending_vpn_node = getattr(self.orchestrator.vpn, "_pending_optimal_node", None)
+            pending_count = (
+                int(bool(self._pending_winws2_reload))
+                + int(bool(self._pending_singbox_reload))
+                + int(bool(pending_vpn_node))
+            )
+            vpn_degraded = bool(self._vpn_degraded_no_alive)
+            sub_refreshing = bool(self._sub_refresh_in_progress)
+
+        best_node = cached_vpn.get("best_node") or vpn_policy.get("priority_node")
+        best_ping_ms = cached_vpn.get("best_ping_ms")
+        alive_count = int(cached_vpn.get("alive_count") or 0)
+        ai_node = vpn_policy.get("ai_node")
+
+        enriched_vpn_nodes = self._merge_vpn_ping_cache(
+            vpn_nodes,
+            health_map=vpn_health_map,
+            policy=vpn_policy,
+            active_node_tag=best_node,
+            active_ai_node_tag=ai_node,
+        )
+
+        dns_alert: str | None = None
+        sb_log = self.logs_dir / "sing-box.log"
+        if sb_log.is_file():
+            sb_tail = _read_tail_lines(sb_log, max_lines=60)
+            m_doh = re.search(
+                r"cannot validate certificate for ([0-9a-fA-F:.]+) because it doesn't contain any IP SANs",
+                sb_tail,
+                re.IGNORECASE,
+            )
+            if m_doh:
+                bad_ip = m_doh.group(1)
+                if str(active_dns.get("ip") or "") == bad_ip or str(active_dns.get("id") or "") == "zapret_dns":
+                    dns_alert = (
+                        f"DoH-сервер {bad_ip} ({active_dns.get('name', 'DNS')}) отклоняет TLS-сертификат "
+                        f"(нет IP SAN) — сайты не резолвятся. Переключитесь на Comss DNS или Cloudflare."
+                    )
+        if dns_alert is None and str(active_dns.get("id") or "") == "zapret_dns":
+            dns_alert = (
+                "Выбранный Zapret DNS (188.114.97.1) использует сертификат без IP SAN и ломает DoH в sing-box. "
+                "Переключитесь на Comss DNS или Cloudflare."
+            )
+
+        vpn_refresh_phase = (
+            "checking"
+            if sub_refreshing
+            else (
+                "all_unavailable"
+                if vpn_degraded
+                else (
+                    "active"
+                    if (str(best_node or "").strip() and alive_count > 0)
+                    else "idle"
+                )
+            )
+        )
+
+        return {
+            "network_key": net_key,
+            "network_asn": net_asn,
+            "network_kind": net_kind,
+            "network_isp": net_isp,
+            "is_admin": _is_admin(),
+            "running": is_running,
+            "stack_mode": stack_mode,
+            "expert_mode": expert_mode,
+            "default_policy": {
+                "action": "direct" if def_pol.action == "direct" else "vpn",
+                "auto_escalate": bool(def_pol.auto_escalate),
+            },
+            "local_country_setting": local_cc_setting,
+            "direct_country": direct_cc,
+            "processes": processes,
+            "orchestrators": {
+                "vpn": {
+                    "best_node": best_node,
+                    "best_ping_ms": best_ping_ms,
+                    "alive_count": alive_count,
+                    "ai_node": ai_node,
+                },
+                "realtime": {"active_connections": len(recent_conns)},
+            },
+            "live_connections_count": len(recent_conns),
+            "vpn_nodes": enriched_vpn_nodes,
+            "vpn_nodes_count": len(enriched_vpn_nodes),
+            "domains_count": domains_count,
+            "apps_count": apps_count,
+            "subscriptions_count": subs_count,
+            "dns_alert": dns_alert,
+            "pending_changes": {"count": pending_count},
+            "vpn_degraded": vpn_degraded,
+            "vpn_degraded_reason": (
+                "VPN-серверы не отвечают — включён безопасный режим без VPN"
+                if vpn_degraded
+                else ""
+            ),
+            "vpn_refresh_phase": vpn_refresh_phase,
+        }
+
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return full system, network, decisions, domain rows, VPN nodes, and process status snapshot."""
         storage = Storage(self.db_path)
@@ -1302,12 +1443,17 @@ class NetdoctorEngine:
             storage.close()
 
         processes = self._collect_processes_state()
-        recent_conns = self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0)
+        is_running = any(bool(p.get("running")) for p in processes.values())
+        recent_conns = (
+            self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0)
+            if is_running
+            else []
+        )
         if getattr(self.get_orchestrators_summary, "__func__", None) is NetdoctorEngine.get_orchestrators_summary:
             orchestrators = self.get_orchestrators_summary(
                 probe_live=False,
                 processes=processes,
-                connections=recent_conns,
+                connections=recent_conns if is_running else [],
             )
         else:
             orchestrators = self.get_orchestrators_summary(probe_live=False, processes=processes)
