@@ -73,6 +73,7 @@ class StackModeRequest(BaseModel):
 class DiagnosticCheckItem(BaseModel):
     domain: str
     label: str = ""
+    service_group: str = ""
     ok: bool = False
     layer: str = ""
     strategy_id: str = ""
@@ -86,6 +87,7 @@ class DiagnosticCheckResponse(BaseModel):
     passed: int = 0
     total: int = 0
     success_rate: float = 0.0
+    checked_at: str | None = None
     results: list[DiagnosticCheckItem] = Field(default_factory=list)
 
 
@@ -100,8 +102,19 @@ class DiagnosticBundleResponse(BaseModel):
     folder: str
 
 
+DomainFixMode = Literal["auto", "dpi", "vpn", "direct"]
+
+
 class DomainFixRequest(BaseModel):
     domain: str = Field(..., min_length=1)
+    mode: DomainFixMode = "auto"
+
+
+class UserDomainRuleItem(BaseModel):
+    domain: str
+    action: str
+    updated_at: str = ""
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class DomainFixResponse(BaseModel):
@@ -122,12 +135,15 @@ AnyAppRouteMode = Literal["auto", "direct", "dpi", "tcp_vpn", "vpn", "direct_dpi
 class AppGroupItem(BaseModel):
     app_key: str
     name: str
+    display_name: str = ""
     root_name: str
     root_exe: str
     running: bool = False
     route_mode: ApiAppRouteMode = "auto"
     publisher: str = ""
     has_raw_sockets: bool = False
+    has_icon: bool = False
+    is_system: bool = False
     domains: list[str] = Field(default_factory=list)
     processes: list[str] = Field(default_factory=list)
 
@@ -156,10 +172,21 @@ class VpnNodeItem(BaseModel):
     protocol: str = ""
     region: str = "other"
     ping_ms: float | None = None
+    ewma_rtt_ms: float | None = None
+    tcp_ping_ms: float | None = None
     alive: bool = False
+    status: Literal["alive", "unknown", "quarantined", "dead"] = "unknown"
+    cb_state: str = "closed"
+    protocol_ok: bool = True
+    consecutive_fails: int = 0
+    last_error: str = ""
+    quarantined: bool = False
+    tunnel_verified: bool = False
     clean_egress: bool = False
     active_main: bool = False
     active_ai: bool = False
+    is_main_selected: bool = False
+    is_ai_selected: bool = False
     subscription_id: str = "default"
     priority: int = 100
     is_placeholder: bool = False
@@ -171,8 +198,13 @@ class VpnOverviewResponse(BaseModel):
     nodes: list[VpnNodeItem] = Field(default_factory=list)
     mode: str = "auto"
     priority_node: str = ""
+    ai_node: str = ""
     active_main: str = ""
     active_ai: str = ""
+    main_is_auto: bool = True
+    ai_is_auto: bool = True
+    effective_main_node: str = ""
+    effective_ai_node: str = ""
     sub_auto_update_enabled: bool = True
     sub_auto_update_hours: float = 6.0
 
@@ -184,6 +216,15 @@ class VpnSubscriptionCreateRequest(BaseModel):
 
 class VpnSelectRequest(BaseModel):
     target: Literal["main", "ai"]
+    node_tag: str | None = None
+
+
+class VpnTestRequest(BaseModel):
+    node_tag: str | None = None
+    reset_quarantine: bool = False
+
+
+class VpnQuarantineResetRequest(BaseModel):
     node_tag: str | None = None
 
 

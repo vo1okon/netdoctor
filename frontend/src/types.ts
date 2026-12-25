@@ -1,5 +1,6 @@
 export type StackMode = "hybrid" | "dpi_only";
 export type AppRouteMode = "auto" | "direct" | "dpi" | "tcp_vpn" | "vpn";
+export type DomainFixMode = "auto" | "dpi" | "vpn" | "direct";
 
 export interface ProcessState {
   running: boolean;
@@ -59,6 +60,7 @@ export interface ActionResult {
 export interface DiagnosticCheckItem {
   domain: string;
   label: string;
+  service_group?: string;
   ok: boolean;
   layer: string;
   strategy_id: string;
@@ -72,7 +74,15 @@ export interface DiagnosticCheckResponse {
   passed: number;
   total: number;
   success_rate: number;
+  checked_at?: string | null;
   results: DiagnosticCheckItem[];
+}
+
+export interface UserDomainRuleItem {
+  domain: string;
+  action: string;
+  updated_at: string;
+  meta: Record<string, unknown>;
 }
 
 export interface DiagnosticBundleResponse {
@@ -95,12 +105,15 @@ export interface DomainFixResponse {
 export interface AppGroupItem {
   app_key: string;
   name: string;
+  display_name?: string;
   root_name: string;
   root_exe: string;
   running: boolean;
   route_mode: AppRouteMode;
   publisher: string;
   has_raw_sockets: boolean;
+  has_icon?: boolean;
+  is_system?: boolean;
   domains: string[];
   processes: string[];
 }
@@ -120,10 +133,21 @@ export interface VpnNodeItem {
   protocol: string;
   region: string;
   ping_ms: number | null;
+  ewma_rtt_ms?: number | null;
+  tcp_ping_ms?: number | null;
   alive: boolean;
+  status: "alive" | "unknown" | "quarantined" | "dead";
+  cb_state?: string;
+  protocol_ok?: boolean;
+  consecutive_fails?: number;
+  last_error?: string;
+  quarantined: boolean;
+  tunnel_verified?: boolean;
   clean_egress: boolean;
   active_main: boolean;
   active_ai: boolean;
+  is_main_selected: boolean;
+  is_ai_selected: boolean;
   subscription_id: string;
   priority: number;
   is_placeholder: boolean;
@@ -135,8 +159,13 @@ export interface VpnOverviewResponse {
   nodes: VpnNodeItem[];
   mode: string;
   priority_node: string;
+  ai_node: string;
   active_main: string;
   active_ai: string;
+  main_is_auto: boolean;
+  ai_is_auto: boolean;
+  effective_main_node: string;
+  effective_ai_node: string;
   sub_auto_update_enabled: boolean;
   sub_auto_update_hours: number;
 }

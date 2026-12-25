@@ -192,3 +192,174 @@ def test_api_server_thread_binds_localhost_ephemeral_port(tmp_path: Path) -> Non
         assert len(server.token) >= 32
     finally:
         server.stop()
+
+
+def test_domain_fix_modes_and_user_rules(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    with patch.object(engine, "trigger_apply_configs", return_value={"ok": True}), patch.object(
+        engine, "_reload_running_services", return_value={"ok": True}
+    ), patch.object(engine, "flush_windows_dns_cache", return_value={"ok": True}):
+        r_vpn = client.post(
+            "/api/v1/domains/fix",
+            json={"domain": "https://Example.COM/path", "mode": "vpn"},
+            headers=headers,
+        )
+        assert r_vpn.status_code == 200
+        body_vpn = r_vpn.json()
+        assert body_vpn["ok"] is True
+        assert body_vpn["domain"] == "example.com"
+        assert body_vpn["layer"] == "vpn"
+
+        r_dpi = client.post(
+            "/api/v1/domains/fix",
+            json={"domain": "dpi-site.org", "mode": "dpi"},
+            headers=headers,
+        )
+        assert r_dpi.status_code == 200
+        assert r_dpi.json()["layer"] == "dpi"
+
+        rules = client.get("/api/v1/domains/user-rules", headers=headers)
+        assert rules.status_code == 200
+        by_dom = {r["domain"]: r["action"] for r in rules.json()}
+        assert by_dom["example.com"] == "vpn"
+        assert by_dom["dpi-site.org"] == "dpi"
+
+        deleted = client.delete("/api/v1/domains/user-rules/example.com", headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["data"]["deleted"] is True
+
+        rules_after = client.get("/api/v1/domains/user-rules", headers=headers).json()
+        assert all(r["domain"] != "example.com" for r in rules_after)
+
+        missing = client.delete("/api/v1/domains/user-rules/example.com", headers=headers)
+        assert missing.status_code == 404
+
+
+def test_diagnostics_last_persists_in_memory(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    empty = client.get("/api/v1/diagnostics/last", headers=headers)
+    assert empty.status_code == 200
+    assert empty.json() is None
+
+    fake_result = {
+        "ok": True,
+        "passed": 1,
+        "total": 2,
+        "success_rate": 50.0,
+        "results": [
+            {
+                "domain": "youtube.com",
+                "label": "YouTube",
+                "service_group": "youtube",
+                "ok": True,
+                "layer": "dpi",
+                "strategy_id": "s1",
+                "latency_ms": 85.4,
+                "status_code": 204,
+            },
+            {
+                "domain": "discord.com",
+                "label": "Discord",
+                "service_group": "discord",
+                "ok": False,
+                "layer": "dpi",
+                "error": "timeout",
+            },
+        ],
+    }
+    with patch.object(engine, "run_connectivity_tests", return_value=fake_result):
+        ran = client.post("/api/v1/diagnostics/check", headers=headers)
+        assert ran.status_code == 200
+        assert ran.json()["passed"] == 1
+        assert ran.json()["checked_at"]
+
+    last = client.get("/api/v1/diagnostics/last", headers=headers)
+    assert last.status_code == 200
+    data = last.json()
+    assert data["passed"] == 1
+    assert data["results"][0]["service_group"] == "youtube"
+
+
+def test_vpn_overview_sorting_flags_and_auto_reset(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    fake_snap = {
+        "orchestrators": {"vpn": {"best_node": "n_fast", "ai_node": "n_slow", "best_ping_ms": 55.0}},
+        "vpn_policy": {"mode": "priority", "priority_node": "n_fast", "ai_node": "n_slow"},
+        "vpn_sub_auto_update": {"enabled": True, "interval_hours": 6.0},
+        "subscriptions_meta": [],
+        "vpn_nodes": [
+            {"tag": "n_quar", "display_name": "Quarantined", "protocol": "vless", "server": "1.1.1.1", "server_port": 443, "cb_state": "open", "alive": False, "last_error": "timeout"},
+            {"tag": "n_dead", "display_name": "Dead", "protocol": "vless", "server": "1.1.1.2", "server_port": 443, "cb_state": "closed", "alive": False, "consecutive_fails": 2},
+            {"tag": "n_unknown", "display_name": "Unknown", "protocol": "vless", "server": "1.1.1.3", "server_port": 443, "cb_state": "closed", "alive": None, "ping_ms": None},
+            {"tag": "n_alive_noping", "display_name": "Alive NoPing", "protocol": "vless", "server": "1.1.1.4", "server_port": 443, "cb_state": "closed", "alive": True, "ping_ms": None},
+            {"tag": "n_slow", "display_name": "Slow", "protocol": "vless", "server": "1.1.1.5", "server_port": 443, "cb_state": "closed", "alive": True, "ping_ms": 180.0, "clean_egress": True},
+            {"tag": "n_fast", "display_name": "Fast", "protocol": "vless", "server": "1.1.1.6", "server_port": 443, "cb_state": "closed", "alive": True, "ping_ms": 42.0, "clean_egress": False},
+        ],
+    }
+
+    with patch.object(engine, "get_status_snapshot", return_value=fake_snap):
+        ov = client.get("/api/v1/vpn/overview", headers=headers)
+        assert ov.status_code == 200
+        body = ov.json()
+        tags = [n["tag"] for n in body["nodes"]]
+        assert tags == ["n_fast", "n_slow", "n_alive_noping", "n_unknown", "n_dead", "n_quar"]
+        assert body["main_is_auto"] is False
+        assert body["ai_is_auto"] is False
+        assert body["effective_main_node"] == "n_fast"
+        assert body["effective_ai_node"] == "n_slow"
+        by_tag = {n["tag"]: n for n in body["nodes"]}
+        assert by_tag["n_fast"]["is_main_selected"] is True
+        assert by_tag["n_fast"]["clean_egress"] is False
+        assert by_tag["n_slow"]["is_ai_selected"] is True
+        assert by_tag["n_slow"]["clean_egress"] is True
+        assert by_tag["n_quar"]["quarantined"] is True
+
+    with patch.object(engine, "set_vpn_selection_mode", return_value={"ok": True}) as m_mode, patch.object(
+        engine, "set_vpn_ai_node", return_value={"ok": True}
+    ) as m_ai:
+        r_main = client.post("/api/v1/vpn/select", json={"target": "main", "node_tag": "vpn-auto"}, headers=headers)
+        assert r_main.status_code == 200
+        m_mode.assert_called_once_with("auto")
+
+        r_ai = client.post("/api/v1/vpn/select", json={"target": "ai", "node_tag": "vpn-auto"}, headers=headers)
+        assert r_ai.status_code == 200
+        m_ai.assert_called_once_with(None)
+
+
+def test_app_icon_security_and_display_name(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    st = Storage(engine.db_path)
+    try:
+        st.upsert_app(
+            exe_path=r"C:\Games\Ubisoft\upc.exe",
+            install_root=r"C:\Games\Ubisoft",
+            publisher="Ubisoft",
+            route_mode="auto",
+        )
+    finally:
+        st.close()
+
+    apps = client.get("/api/v1/apps", headers=headers)
+    assert apps.status_code == 200
+    upc = next(a for a in apps.json() if a["app_key"] == "upc.exe")
+    assert upc["display_name"] == "Ubisoft Connect"
+    assert isinstance(upc["has_icon"], bool)
+
+    # Auth required (either header or query token)
+    assert client.get("/api/v1/apps/icon", params={"app_key": "upc.exe"}).status_code == 401
+
+    # Unknown app_key -> 404
+    assert client.get("/api/v1/apps/icon", params={"app_key": "nonexistent.exe"}, headers=headers).status_code == 404
+
+    # Path traversal attempts -> 404
+    for bad in (r"..\..\Windows\System32\cmd.exe", "../cmd.exe", r"C:\Windows\System32\notepad.exe"):
+        resp = client.get("/api/v1/apps/icon", params={"app_key": bad, "token": TOKEN})
+        assert resp.status_code == 404

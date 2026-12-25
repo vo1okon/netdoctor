@@ -1985,6 +1985,104 @@ class NetdoctorEngine:
         finally:
             self._vpn_reconcile_lock.release()
 
+    def reset_vpn_quarantine(self, node_tag: str | None = None) -> int:
+        """Reset quarantine/circuit-breaker state for one node or all unhealthy VPN nodes."""
+        clean_tag = str(node_tag or "").strip()
+        storage = Storage(self.db_path)
+        try:
+            with storage._lock, storage.conn:
+                if clean_tag:
+                    cur = storage.conn.execute(
+                        """
+                        UPDATE vpn_node_health
+                        SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
+                        WHERE node_tag = ?
+                        """,
+                        (clean_tag,),
+                    )
+                    updated = int(cur.rowcount or 0)
+                    if updated == 0:
+                        storage.conn.execute(
+                            """
+                            INSERT OR REPLACE INTO vpn_node_health
+                            (node_tag, cb_state, consecutive_fails, quarantined_until, protocol_ok, last_error)
+                            VALUES (?, 'closed', 0, '', 1, '')
+                            """,
+                            (clean_tag,),
+                        )
+                        updated = 1
+                else:
+                    cur = storage.conn.execute(
+                        """
+                        UPDATE vpn_node_health
+                        SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
+                        WHERE cb_state != 'closed' OR consecutive_fails > 0 OR COALESCE(quarantined_until, '') != ''
+                        """
+                    )
+                    updated = int(cur.rowcount or 0)
+        finally:
+            storage.close()
+
+        with self._lock:
+            targets = [clean_tag] if clean_tag else list(self._cached_vpn_nodes.keys())
+            for t in targets:
+                cached = self._cached_vpn_nodes.get(t)
+                if isinstance(cached, dict):
+                    cached["cb_state"] = "closed"
+                    cached["consecutive_fails"] = 0
+                    cached["quarantined_until"] = ""
+                    cached["protocol_ok"] = True
+                    cached["last_error"] = ""
+        return updated
+
+    def probe_vpn_node(self, node_tag: str, *, reset_quarantine: bool = True) -> dict[str, Any]:
+        """Probe a single VPN node (optionally clearing quarantine first) and update cache."""
+        clean_tag = str(node_tag or "").strip()
+        if not clean_tag:
+            raise ValueError("Node tag cannot be empty")
+        acquired = self._vpn_reconcile_lock.acquire(timeout=30.0)
+        if not acquired:
+            raise RuntimeError("VPN reconciliation is busy")
+        try:
+            proc_state = self._collect_processes_state()
+            sb_running = bool((proc_state.get("sing-box") or {}).get("running"))
+            clash_client = self.clash_api if sb_running else None
+            probe_proxy_url = f"http://127.0.0.1:{self._vpn_probe_port}" if clash_client is not None else None
+            storage = Storage(self.db_path)
+            try:
+                nodes = storage.get_all_subscription_nodes()
+                target = next((n for n in nodes if str(n.get("tag") or "").strip() == clean_tag), None)
+                if target is None:
+                    raise ValueError(f"VPN node not found: {clean_tag}")
+                if reset_quarantine:
+                    with storage._lock, storage.conn:
+                        storage.conn.execute(
+                            """
+                            UPDATE vpn_node_health
+                            SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
+                            WHERE node_tag = ?
+                            """,
+                            (clean_tag,),
+                        )
+                health = _run_coro_sync(
+                    self.orchestrator.vpn.check_health(
+                        [target],
+                        clash_client=clash_client,
+                        storage=storage,
+                        vpn_probe_proxy_url=probe_proxy_url,
+                        force_geo=False,
+                    )
+                )
+                probed_list = list(health.get("nodes") or [])
+                probed = probed_list[0] if probed_list else dict(target)
+            finally:
+                storage.close()
+            with self._lock:
+                self._cached_vpn_nodes[clean_tag] = probed
+            return probed
+        finally:
+            self._vpn_reconcile_lock.release()
+
     def run_calibration_sync(
         self,
         *,
@@ -4259,7 +4357,29 @@ class NetdoctorEngine:
         )
 
         async def _run_all() -> list[dict[str, Any]]:
-            sem = asyncio.Semaphore(8)
+            import httpx
+
+            sem = asyncio.Semaphore(max(12, len(targets)))
+            direct_client = (
+                httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=True),
+                    timeout=timeout,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
+                if probe_fn is None
+                else None
+            )
+            proxy_client = (
+                httpx.AsyncClient(
+                    proxy=f"http://127.0.0.1:{self._mixed_port}",
+                    timeout=timeout,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
+                if (probe_fn is None and sb_running)
+                else None
+            )
 
             async def _one(t: dict[str, Any]) -> dict[str, Any]:
                 async with sem:
@@ -4297,9 +4417,11 @@ class NetdoctorEngine:
                             proxy_url=proxy_url,
                             timeout=timeout,
                             min_bytes=int(t.get("min_bytes") or 0),
+                            client=proxy_client if proxy_url is not None else direct_client,
                         )
                     item = dict(res)
                     item["domain"] = dom
+                    item["service_group"] = str(item.get("service_group") or t["service_group"])
                     item["url"] = str(t["url"])
                     item["probe_host"] = str(
                         t.get("probe_host") or urllib.parse.urlsplit(str(t["url"])).hostname or dom
@@ -4309,7 +4431,13 @@ class NetdoctorEngine:
                     item["strategy_id"] = (dec.strategy_id or "") if dec is not None else ""
                     return item
 
-            return list(await asyncio.gather(*(_one(t) for t in targets)))
+            try:
+                return list(await asyncio.gather(*(_one(t) for t in targets)))
+            finally:
+                if direct_client is not None:
+                    await direct_client.aclose()
+                if proxy_client is not None:
+                    await proxy_client.aclose()
 
         results = _run_coro_sync(_run_all()) if targets else []
         winws_running_now = _is_winws_running(proc_state)

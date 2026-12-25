@@ -1,8 +1,9 @@
-"""VPN subscriptions, node selection, and latency probing routes (`/api/v1/vpn`)."""
+"""VPN subscriptions, node selection, quarantine reset, and latency probing routes (`/api/v1/vpn`)."""
 
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -10,20 +11,45 @@ from netdoctor.api.schemas import (
     ActionResult,
     VpnNodeItem,
     VpnOverviewResponse,
+    VpnQuarantineResetRequest,
     VpnSelectRequest,
     VpnSubscriptionCreateRequest,
     VpnSubscriptionItem,
+    VpnTestRequest,
 )
 from netdoctor.vpn import is_egress_ru_tainted, is_placeholder_node
+
+
+def _to_float_or_none(val: object) -> float | None:
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def _node_sort_key(node: VpnNodeItem) -> tuple[int, int, float, int, str]:
+    if node.is_placeholder:
+        return (3, 0, 1e9, node.priority, node.tag.lower())
+    if node.status == "alive" and not node.quarantined:
+        return (0, 0 if node.ping_ms is not None else 1, node.ping_ms if node.ping_ms is not None else 1e9, node.priority, node.tag.lower())
+    if node.status == "unknown":
+        return (1, 0, 0.0, node.priority, node.tag.lower())
+    if node.status == "dead":
+        return (2, 0, 0.0, node.priority, node.tag.lower())
+    return (2, 1, 0.0, node.priority, node.tag.lower())
 
 
 def _build_vpn_overview(engine) -> VpnOverviewResponse:
     snap = engine.get_status_snapshot()
     orch_vpn = (snap.get("orchestrators") or {}).get("vpn") or {}
-    active_main = str(orch_vpn.get("best_node") or "")
-    active_ai = str(orch_vpn.get("ai_node") or "")
+    active_main = str(orch_vpn.get("best_node") or "").strip()
+    active_ai = str(orch_vpn.get("ai_node") or "").strip()
+    best_ping_fb = _to_float_or_none(orch_vpn.get("best_ping_ms"))
     policy = snap.get("vpn_policy") or {}
     sub_auto = snap.get("vpn_sub_auto_update") or {}
+
+    mode = str(policy.get("mode") or "auto").strip().lower()
+    priority_node = str(policy.get("priority_node") or "").strip()
+    ai_policy_node = str(policy.get("ai_node") or "").strip()
+    main_is_auto = mode != "priority" or not priority_node
+    ai_is_auto = not ai_policy_node
 
     subs = [
         VpnSubscriptionItem(
@@ -42,11 +68,57 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
         tag = str(n.get("tag") or "").strip()
         if not tag:
             continue
-        ping_raw = n.get("ping_ms")
-        if ping_raw is None:
-            ping_raw = n.get("latency_ms")
-        ping_ms = float(ping_raw) if isinstance(ping_raw, (int, float)) else None
-        alive = bool(n.get("alive", n.get("ok", ping_ms is not None)))
+        ewma_rtt_ms = _to_float_or_none(n.get("ewma_rtt_ms"))
+        tcp_ping_ms = _to_float_or_none(n.get("tcp_ping_ms"))
+        ping_ms = _to_float_or_none(n.get("ping_ms"))
+        if ping_ms is None:
+            ping_ms = _to_float_or_none(n.get("latency_ms"))
+        if ping_ms is None:
+            ping_ms = ewma_rtt_ms
+        if ping_ms is None:
+            ping_ms = tcp_ping_ms
+        if ping_ms is None and active_main and tag == active_main:
+            ping_ms = best_ping_fb
+
+        cb_state = str(n.get("cb_state") or "closed").strip().lower()
+        protocol_ok = bool(n.get("protocol_ok", True))
+        consecutive_fails = int(n.get("consecutive_fails") or 0)
+        last_error = str(n.get("last_error") or n.get("probe_result") or "").strip()
+        if last_error.lower() == "ok":
+            last_error = ""
+        quarantined = cb_state == "open"
+        tunnel_verified = bool(n.get("tunnel_verified", False))
+
+        is_active_main_role = bool(active_main and tag == active_main)
+        is_active_ai_role = bool(active_ai and tag == active_ai)
+        alive_raw = n.get("alive")
+        ok_raw = n.get("ok")
+
+        alive = bool(
+            not quarantined
+            and (
+                alive_raw is True
+                or ok_raw is True
+                or (
+                    (is_active_main_role or is_active_ai_role)
+                    and alive_raw is not False
+                    and (ping_ms is not None or cb_state == "closed")
+                )
+            )
+        )
+        status: Literal["alive", "unknown", "quarantined", "dead"]
+        if quarantined:
+            status = "quarantined"
+        elif alive:
+            status = "alive"
+        elif alive_raw is False or consecutive_fails > 0 or bool(last_error):
+            status = "dead"
+        else:
+            status = "unknown"
+
+        is_main_selected = (not main_is_auto and priority_node == tag) or (main_is_auto and is_active_main_role)
+        is_ai_selected = (not ai_is_auto and ai_policy_node == tag) or (ai_is_auto and is_active_ai_role)
+
         ru_tainted = bool(is_egress_ru_tainted(n))
         nodes.append(
             VpnNodeItem(
@@ -55,10 +127,21 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
                 protocol=str(n.get("protocol") or ""),
                 region=str(n.get("region") or "other"),
                 ping_ms=ping_ms,
+                ewma_rtt_ms=ewma_rtt_ms,
+                tcp_ping_ms=tcp_ping_ms,
                 alive=alive,
+                status=status,
+                cb_state=cb_state,
+                protocol_ok=protocol_ok,
+                consecutive_fails=consecutive_fails,
+                last_error=last_error,
+                quarantined=quarantined,
+                tunnel_verified=tunnel_verified,
                 clean_egress=bool(n.get("clean_egress", not ru_tainted)),
-                active_main=bool(active_main and tag == active_main),
-                active_ai=bool(active_ai and tag == active_ai),
+                active_main=is_active_main_role,
+                active_ai=is_active_ai_role,
+                is_main_selected=is_main_selected,
+                is_ai_selected=is_ai_selected,
                 subscription_id=str(n.get("subscription_id") or "default"),
                 priority=int(n.get("priority") if n.get("priority") is not None else 100),
                 is_placeholder=bool(is_placeholder_node(n)),
@@ -66,13 +149,20 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
             )
         )
 
+    nodes.sort(key=_node_sort_key)
+
     return VpnOverviewResponse(
         subscriptions=subs,
         nodes=nodes,
-        mode=str(policy.get("mode") or "auto"),
-        priority_node=str(policy.get("priority_node") or ""),
+        mode=mode,
+        priority_node=priority_node,
+        ai_node=ai_policy_node,
         active_main=active_main,
         active_ai=active_ai,
+        main_is_auto=main_is_auto,
+        ai_is_auto=ai_is_auto,
+        effective_main_node=active_main or (priority_node if not main_is_auto else ""),
+        effective_ai_node=active_ai or (ai_policy_node if not ai_is_auto else ""),
         sub_auto_update_enabled=bool(sub_auto.get("enabled", True)),
         sub_auto_update_hours=float(sub_auto.get("interval_hours") or 6.0),
     )
@@ -146,17 +236,53 @@ def create_vpn_router() -> APIRouter:
         return ActionResult(ok=bool(res.get("ok", True)), message=msg, data=res if isinstance(res, dict) else {})
 
     @router.post("/test", response_model=ActionResult)
-    async def test_vpn_nodes(request: Request) -> ActionResult:
+    async def test_vpn_nodes(request: Request, body: VpnTestRequest | None = None) -> ActionResult:
         ctx = request.app.state.ctx
+        target_tag = (body.node_tag or "").strip() if body else ""
+        if target_tag:
+            try:
+                res = await asyncio.to_thread(ctx.engine.probe_vpn_node, target_tag, reset_quarantine=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            ctx.notify_status_changed()
+            alive = bool(res.get("alive") or res.get("ok"))
+            msg = f"Нода {target_tag}: {'доступна' if alive else 'недоступна'}"
+            await ctx.broadcast_toast("info" if alive else "warn", msg)
+            return ActionResult(
+                ok=True,
+                message=msg,
+                data={"total": 1, "alive": 1 if alive else 0, "results": [res]},
+            )
+
+        if body and body.reset_quarantine:
+            await asyncio.to_thread(ctx.engine.reset_vpn_quarantine)
         results = await asyncio.to_thread(ctx.engine.probe_all_vpn_nodes)
         ctx.notify_status_changed()
-        alive_count = sum(1 for r in (results or []) if r.get("alive") or r.get("ok"))
-        msg = f"Проверено нод: {len(results or [])}, живых: {alive_count}"
+        real_results = [
+            r
+            for r in (results or [])
+            if not is_placeholder_node(r) and bool(r.get("enabled", True))
+        ]
+        alive_count = sum(1 for r in real_results if r.get("alive") or r.get("ok"))
+        msg = f"Проверено нод: {len(real_results)}, живых: {alive_count}"
         await ctx.broadcast_toast("info", msg)
         return ActionResult(
             ok=True,
             message=msg,
-            data={"total": len(results or []), "alive": alive_count, "results": results or []},
+            data={"total": len(real_results), "alive": alive_count, "results": results or []},
         )
+
+    @router.post("/quarantine/reset", response_model=ActionResult)
+    async def reset_vpn_quarantine(
+        request: Request,
+        body: VpnQuarantineResetRequest | None = None,
+    ) -> ActionResult:
+        ctx = request.app.state.ctx
+        tag = (body.node_tag or "").strip() if body else ""
+        count = await asyncio.to_thread(ctx.engine.reset_vpn_quarantine, tag or None)
+        ctx.notify_status_changed()
+        msg = f"Карантин сброшен для {tag}" if tag else f"Карантин сброшен (обновлено: {count})"
+        await ctx.broadcast_toast("info", msg)
+        return ActionResult(ok=True, message=msg, data={"reset_count": count, "node_tag": tag or None})
 
     return router

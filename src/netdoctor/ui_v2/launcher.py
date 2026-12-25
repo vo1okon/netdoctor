@@ -2,21 +2,127 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
 from netdoctor.api.server import ApiServerThread, DEFAULT_DIST_DIR
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.paths import hidden_subprocess_kwargs
-from netdoctor.tray import NetdoctorTrayIcon
+from netdoctor.tray import NetdoctorTrayIcon, write_app_icon
 
 logger = logging.getLogger(__name__)
+
+_WM_SETICON = 0x0080
+_ICON_SMALL = 0
+_ICON_BIG = 1
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+
+
+def _resolve_win32_hwnd(window: Any, title: str) -> int:
+    native = getattr(window, "native", None)
+    if native is not None:
+        handle = getattr(native, "Handle", None)
+        if handle is not None:
+            for attr in ("ToInt64", "ToInt32"):
+                fn = getattr(handle, attr, None)
+                if callable(fn):
+                    try:
+                        val = int(fn())
+                        if val:
+                            return val
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                val = int(handle)
+                if val:
+                    return val
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        hwnd = user32.FindWindowW(None, title)
+        return int(hwnd or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int]) -> bool:
+    """Apply Netdoctor .ico via WM_SETICON and enable Windows 10/11 dark titlebar via DWM."""
+    if sys.platform != "win32":
+        return False
+    hwnd = _resolve_win32_hwnd(window, title)
+    if not hwnd:
+        return False
+
+    applied = False
+    try:
+        ico_path = Path(__file__).resolve().parent.parent / "netdoctor.ico"
+        if not ico_path.is_file():
+            write_app_icon(ico_path)
+        if ico_path.is_file():
+            user32 = ctypes.windll.user32
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = ctypes.c_void_p
+            user32.SendMessageW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+            user32.SendMessageW.restype = ctypes.c_void_p
+            user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+
+            h_small = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
+            h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 32, 32, _LR_LOADFROMFILE)
+            new_handles = [int(h) for h in (h_small, h_big) if h]
+            if h_small:
+                user32.SendMessageW(hwnd, _WM_SETICON, _ICON_SMALL, h_small)
+            if h_big:
+                user32.SendMessageW(hwnd, _WM_SETICON, _ICON_BIG, h_big)
+            if new_handles:
+                old = list(icon_holders)
+                icon_holders[:] = new_handles
+                for old_h in old:
+                    try:
+                        user32.DestroyIcon(old_h)
+                    except Exception:  # noqa: BLE001
+                        pass
+                applied = True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Win32 WM_SETICON failed: %s", exc)
+
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            res = dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+            if res == 0:
+                applied = True
+                break
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Win32 DWM dark titlebar failed: %s", exc)
+    return applied
 
 
 class DesktopJsApi:
@@ -114,6 +220,21 @@ def launch_ui_v2(
     exiting = {"flag": False}
     window_ref: dict[str, Any] = {"win": None}
     tray_ref: dict[str, NetdoctorTrayIcon | None] = {"tray": None}
+    icon_holders: list[int] = []
+
+    def _destroy_icons() -> None:
+        if sys.platform != "win32" or not icon_holders:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+            for h in list(icon_holders):
+                try:
+                    user32.DestroyIcon(h)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            icon_holders.clear()
 
     def _show_window() -> None:
         win = window_ref["win"]
@@ -197,6 +318,18 @@ def launch_ui_v2(
 
     window.events.closing += _on_closing
 
+    def _apply_chrome_async() -> None:
+        def _worker() -> None:
+            if _apply_win32_window_chrome(window, "Netdoctor", icon_holders):
+                return
+            time.sleep(0.15)
+            _apply_win32_window_chrome(window, "Netdoctor", icon_holders)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    window.events.shown += _apply_chrome_async
+    window.events.loaded += _apply_chrome_async
+
     try:
         tray = NetdoctorTrayIcon(
             on_show=_show_window,
@@ -228,4 +361,5 @@ def launch_ui_v2(
             except Exception:  # noqa: BLE001
                 pass
         server.stop()
+        _destroy_icons()
     return None

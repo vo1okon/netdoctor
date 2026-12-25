@@ -1,24 +1,30 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Bug, FolderOpen, Loader2, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api/client";
-import type { DiagnosticBundleResponse, SettingsResponse, ToastMessage, UpdatesInfo } from "../types";
-
-interface SettingsPageProps {
-  onRefreshStatus: () => Promise<void>;
-  onToast: (level: ToastMessage["level"], message: string) => void;
-}
+import { SegmentedControl } from "../components/ui/SegmentedControl";
+import { SkeletonRows } from "../components/ui/Skeleton";
+import { Switch } from "../components/ui/Switch";
+import { useAppState } from "../context/AppStateContext";
+import type { DiagnosticBundleResponse, SettingsResponse, UpdatesInfo } from "../types";
 
 const COUNTRY_OPTIONS = [
-  { value: "auto", label: "Авто" },
-  { value: "ru", label: "RU" },
-  { value: "kz", label: "KZ" },
-  { value: "by", label: "BY" },
-  { value: "off", label: "Выкл" },
+  { value: "auto", label: "Авто", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "ru", label: "RU", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "kz", label: "KZ", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "by", label: "BY", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "off", label: "Выкл", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
 ];
 
-export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
-  const [settings, setSettings] = useState<SettingsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+export function SettingsPage() {
+  const {
+    settings,
+    settingsLoading,
+    setSettings,
+    refreshSettings,
+    refreshStatus,
+    pushToast,
+  } = useAppState();
+
   const [saving, setSaving] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdatesInfo | null>(null);
@@ -29,20 +35,9 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
   const [bundleBusy, setBundleBusy] = useState(false);
   const [bundleResult, setBundleResult] = useState<DiagnosticBundleResponse | null>(null);
 
-  const loadSettings = useCallback(async () => {
-    try {
-      const s = await api.getSettings();
-      setSettings(s);
-    } catch (err) {
-      onToast("error", err instanceof Error ? err.message : "Не удалось загрузить настройки");
-    } finally {
-      setLoading(false);
-    }
-  }, [onToast]);
-
   useEffect(() => {
-    void loadSettings();
-  }, [loadSettings]);
+    void refreshSettings({ silent: settings !== null });
+  }, [settings, refreshSettings]);
 
   const patch = async (updates: Partial<SettingsResponse>) => {
     if (!settings) return;
@@ -51,10 +46,10 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
     try {
       const next = await api.patchSettings(updates);
       setSettings(next);
-      await onRefreshStatus();
+      await refreshStatus();
     } catch (err) {
-      onToast("error", err instanceof Error ? err.message : "Ошибка сохранения настройки");
-      await loadSettings();
+      pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения настройки");
+      await refreshSettings({ silent: true });
     } finally {
       setSaving(false);
     }
@@ -66,12 +61,12 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
       const info = await api.checkUpdates(true);
       setUpdateInfo(info);
       if (info.update_available) {
-        onToast("info", `Доступно обновление: ${String(info.latest_version ?? "")}`);
+        pushToast("info", `Доступно обновление: ${String(info.latest_version ?? "")}`);
       } else {
-        onToast("info", "Установлена актуальная версия");
+        pushToast("info", "Установлена актуальная версия");
       }
     } catch (err) {
-      onToast("error", err instanceof Error ? err.message : "Не удалось проверить обновления");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось проверить обновления");
     } finally {
       setCheckingUpdates(false);
     }
@@ -82,7 +77,7 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
     try {
       await api.flushDns();
     } catch (err) {
-      onToast("error", err instanceof Error ? err.message : "Не удалось сбросить DNS-кэш");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось сбросить DNS-кэш");
     } finally {
       setFlushingDns(false);
     }
@@ -95,7 +90,7 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
       const res = await api.createDiagnosticsBundle(bundleComment.trim());
       setBundleResult(res);
     } catch (err) {
-      onToast("error", err instanceof Error ? err.message : "Не удалось создать баг-репорт");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось создать баг-репорт");
     } finally {
       setBundleBusy(false);
     }
@@ -106,18 +101,23 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
     if (reveal) {
       await reveal(path);
     } else {
-      onToast("info", `Файл сохранён: ${path}`);
+      pushToast("info", `Файл сохранён: ${path}`);
     }
   };
 
-  if (loading || !settings) {
+  if (settingsLoading && !settings) {
     return (
-      <div className="flex items-center justify-center py-12 text-zinc-500 text-sm">
-        <Loader2 className="h-4 w-4 animate-spin mr-2" />
-        Загрузка настроек...
+      <div className="mx-auto max-w-3xl space-y-5">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Настройки</h1>
+          <p className="text-sm text-zinc-500">Автозапуск, обновления, диагностика и режим эксперта</p>
+        </div>
+        <SkeletonRows count={4} heightClass="h-16" />
       </div>
     );
   }
+
+  if (!settings) return null;
 
   return (
     <div className="mx-auto max-w-3xl space-y-5">
@@ -135,12 +135,11 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
               Автоматически запускать стек при старте Netdoctor
             </div>
           </div>
-          <input
-            type="checkbox"
+          <Switch
             checked={settings.auto_start_protection}
             disabled={saving}
-            onChange={(e) => void patch({ auto_start_protection: e.target.checked })}
-            className="h-4 w-4 accent-[#10B981] cursor-pointer"
+            onChange={(checked) => void patch({ auto_start_protection: checked })}
+            accent="emerald"
           />
         </div>
 
@@ -158,8 +157,8 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
           <button
             type="button"
             disabled={checkingUpdates}
-            onClick={handleCheckUpdates}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+            onClick={() => void handleCheckUpdates()}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
             <span>Проверить</span>
@@ -180,7 +179,7 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
               setBundleComment("");
               setBundleModalOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98]"
           >
             <Bug className="h-3.5 w-3.5" />
             <span>Создать баг-репорт</span>
@@ -197,44 +196,32 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
               Открывает разделы «Маршрутизация», «Монитор сети», «DNS и DPI», расширенные режимы программ (DPI, TCP→VPN) и тонкие настройки региона.
             </div>
           </div>
-          <input
-            type="checkbox"
+          <Switch
             checked={settings.expert_mode}
             disabled={saving}
-            onChange={(e) => void patch({ expert_mode: e.target.checked })}
-            className="h-4 w-4 accent-[#A855F7] cursor-pointer"
+            onChange={(checked) => void patch({ expert_mode: checked })}
+            accent="purple"
           />
         </div>
 
         {settings.expert_mode && (
           <>
-            <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-4 p-4 animate-fade-slide-in">
               <div>
                 <div className="text-sm font-medium text-zinc-100">Локальный регион (local_country)</div>
                 <div className="text-xs text-zinc-500 font-mono">
                   Определён: {settings.direct_country ?? "не определён"}
                 </div>
               </div>
-              <div className="inline-flex rounded-md border border-[#27272A] bg-[#09090B] p-0.5">
-                {COUNTRY_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    disabled={saving}
-                    onClick={() => void patch({ local_country: opt.value })}
-                    className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
-                      settings.local_country === opt.value
-                        ? "bg-[#A855F7]/20 text-[#C084FC]"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                value={settings.local_country}
+                options={COUNTRY_OPTIONS}
+                onChange={(val) => void patch({ local_country: val })}
+                disabled={saving}
+              />
             </div>
 
-            <div className="flex items-center justify-between gap-4 p-4">
+            <div className="flex items-center justify-between gap-4 p-4 animate-fade-slide-in">
               <div>
                 <div className="text-sm font-medium text-zinc-100">DNS-кэш Windows</div>
                 <div className="text-xs text-zinc-500">
@@ -244,8 +231,8 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
               <button
                 type="button"
                 disabled={flushingDns}
-                onClick={handleFlushDns}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+                onClick={() => void handleFlushDns()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>Сбросить DNS-кэш Windows</span>
@@ -257,7 +244,7 @@ export function SettingsPage({ onRefreshStatus, onToast }: SettingsPageProps) {
 
       {bundleModalOpen && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-5 space-y-4">
+          <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-5 space-y-4 animate-fade-slide-in">
             <h3 className="text-base font-medium text-zinc-100">Создать баг-репорт</h3>
             {bundleResult ? (
               <div className="space-y-3">

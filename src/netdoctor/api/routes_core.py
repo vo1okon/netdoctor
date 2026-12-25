@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from netdoctor.api.schemas import (
     StackModeRequest,
     StatusCounts,
     StatusResponse,
+    UserDomainRuleItem,
     VpnNodeBrief,
 )
 from netdoctor.core.policy_engine import PolicyEngine
@@ -32,18 +35,48 @@ from netdoctor.vpn import is_egress_ru_tainted
 TRACKED_PROCESSES: tuple[str, ...] = ("sing-box", "xray", "winws2-tcp", "winws2-udp", "tg-ws-proxy")
 
 
-def _extract_vpn_brief(nodes: list[dict[str, Any]], tag: str | None) -> VpnNodeBrief | None:
+def _clean_domain_input(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        parsed = urllib.parse.urlsplit(s)
+        s = parsed.hostname or ""
+    else:
+        s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if ":" in s and not s.startswith("["):
+            s = s.rsplit(":", 1)[0]
+    return s.strip().lower().strip(".")
+
+
+def _extract_vpn_brief(
+    nodes: list[dict[str, Any]],
+    tag: str | None,
+    *,
+    fallback_ping_ms: float | int | None = None,
+) -> VpnNodeBrief | None:
     clean_tag = str(tag or "").strip()
     if not clean_tag:
         return None
+    fb_ping = float(fallback_ping_ms) if isinstance(fallback_ping_ms, (int, float)) else None
     match = next((n for n in nodes if str(n.get("tag") or "").strip() == clean_tag), None)
     if match is None:
-        return VpnNodeBrief(tag=clean_tag, display_name=clean_tag, alive=False)
+        return VpnNodeBrief(tag=clean_tag, display_name=clean_tag, ping_ms=fb_ping, alive=False)
     ping_raw = match.get("ping_ms")
     if ping_raw is None:
         ping_raw = match.get("latency_ms")
-    ping_ms = float(ping_raw) if isinstance(ping_raw, (int, float)) else None
-    alive = bool(match.get("alive", match.get("ok", ping_ms is not None)))
+    if ping_raw is None:
+        ping_raw = match.get("ewma_rtt_ms")
+    ping_ms = float(ping_raw) if isinstance(ping_raw, (int, float)) else fb_ping
+    cb_state = str(match.get("cb_state") or "closed")
+    alive = bool(
+        cb_state != "open"
+        and (
+            match.get("alive") is True
+            or match.get("ok") is True
+            or (match.get("alive") is not False and ping_ms is not None)
+        )
+    )
     clean_egress = bool(match.get("clean_egress", not is_egress_ru_tainted(match)))
     return VpnNodeBrief(
         tag=clean_tag,
@@ -84,7 +117,11 @@ def build_status_response(engine: Any) -> StatusResponse:
 
     orch_vpn = (snap.get("orchestrators") or {}).get("vpn") or {}
     nodes = list(snap.get("vpn_nodes") or [])
-    active_main = _extract_vpn_brief(nodes, orch_vpn.get("best_node"))
+    active_main = _extract_vpn_brief(
+        nodes,
+        orch_vpn.get("best_node"),
+        fallback_ping_ms=orch_vpn.get("best_ping_ms"),
+    )
     active_ai = _extract_vpn_brief(nodes, orch_vpn.get("ai_node"))
 
     stack_mode = str(snap.get("stack_mode") or "hybrid")
@@ -161,6 +198,11 @@ def create_core_router() -> APIRouter:
         await ctx.broadcast_toast("info", f"Режим изменён: {label}")
         return ActionResult(ok=bool(res.get("ok", True)), message=label, data=res if isinstance(res, dict) else {})
 
+    @router.get("/diagnostics/last", response_model=DiagnosticCheckResponse | None)
+    async def diagnostics_last(request: Request) -> DiagnosticCheckResponse | None:
+        ctx = request.app.state.ctx
+        return ctx.last_diagnostics_check
+
     @router.post("/diagnostics/check", response_model=DiagnosticCheckResponse)
     async def diagnostics_check(request: Request) -> DiagnosticCheckResponse:
         ctx = request.app.state.ctx
@@ -174,6 +216,7 @@ def create_core_router() -> APIRouter:
                 DiagnosticCheckItem(
                     domain=str(r.get("domain") or ""),
                     label=str(r.get("label") or r.get("service_group") or r.get("domain") or ""),
+                    service_group=str(r.get("service_group") or ""),
                     ok=bool(r.get("ok")),
                     layer=str(r.get("layer") or ""),
                     strategy_id=str(r.get("strategy_id") or ""),
@@ -182,13 +225,16 @@ def create_core_router() -> APIRouter:
                     status_code=int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
                 )
             )
-        return DiagnosticCheckResponse(
+        resp = DiagnosticCheckResponse(
             ok=bool(raw.get("ok", True)),
             passed=int(raw.get("passed") or 0),
             total=int(raw.get("total") or len(items)),
             success_rate=float(raw.get("success_rate") or 0.0),
+            checked_at=datetime.now(timezone.utc).isoformat(),
             results=items,
         )
+        ctx.last_diagnostics_check = resp
+        return resp
 
     @router.post("/diagnostics/bundle", response_model=DiagnosticBundleResponse)
     async def diagnostics_bundle(body: DiagnosticBundleRequest, request: Request) -> DiagnosticBundleResponse:
@@ -212,9 +258,32 @@ def create_core_router() -> APIRouter:
     @router.post("/domains/fix", response_model=DomainFixResponse)
     async def fix_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
         ctx = request.app.state.ctx
-        domain = body.domain.strip().lower()
+        domain = _clean_domain_input(body.domain)
         if not domain:
             raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+        layer_ru_map = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}
+        if body.mode in ("dpi", "vpn", "direct"):
+            try:
+                raw = await asyncio.to_thread(ctx.engine.pin_domain_strategy, domain, "tls", body.mode, None, True)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            ctx.notify_status_changed()
+            strategy_id = (
+                str(raw.get("strategy_id")) if isinstance(raw, dict) and raw.get("strategy_id") else None
+            )
+            detail = f"Закреплён режим: {layer_ru_map.get(body.mode, body.mode)}"
+            await ctx.broadcast_toast("info", f"{domain}: {detail}")
+            return DomainFixResponse(
+                ok=True,
+                domain=domain,
+                layer=body.mode,
+                strategy_id=strategy_id,
+                latency_ms=None,
+                detail=detail,
+                requires_admin=bool(raw.get("requires_admin")) if isinstance(raw, dict) else False,
+                raw=raw if isinstance(raw, dict) else {},
+            )
+
         try:
             raw = await asyncio.to_thread(ctx.engine.find_best_bypass_for_domain, domain)
         except ValueError as exc:
@@ -230,9 +299,7 @@ def create_core_router() -> APIRouter:
             else None
         )
         if ok and layer:
-            layer_ru = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}.get(
-                layer, layer
-            )
+            layer_ru = layer_ru_map.get(layer, layer)
             detail = f"Применён слой: {layer_ru}" + (f" ({strategy_id})" if strategy_id else "")
         else:
             detail = str(raw.get("failure_reason") or "Не удалось подобрать рабочий обход")
@@ -246,6 +313,66 @@ def create_core_router() -> APIRouter:
             requires_admin=bool(raw.get("requires_admin")),
             raw={k: v for k, v in raw.items() if k != "rows"} if isinstance(raw, dict) else {},
         )
+
+    @router.get("/domains/user-rules", response_model=list[UserDomainRuleItem])
+    async def list_user_domain_rules(request: Request) -> list[UserDomainRuleItem]:
+        ctx = request.app.state.ctx
+
+        def _read() -> list[UserDomainRuleItem]:
+            st = Storage(ctx.engine.db_path)
+            try:
+                pe = PolicyEngine(st)
+                policies = pe.list_policies(scope="domain", source="user", enabled_only=True)
+                return [
+                    UserDomainRuleItem(
+                        domain=p.target,
+                        action=p.action,
+                        updated_at=p.updated_at,
+                        meta=dict(p.meta or {}),
+                    )
+                    for p in policies
+                ]
+            finally:
+                st.close()
+
+        return await asyncio.to_thread(_read)
+
+    @router.delete("/domains/user-rules/{domain:path}", response_model=ActionResult)
+    async def delete_user_domain_rule(domain: str, request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        clean = _clean_domain_input(domain)
+        if not clean:
+            raise HTTPException(status_code=400, detail="Домен не может быть пустым")
+
+        def _delete() -> bool:
+            st = Storage(ctx.engine.db_path)
+            try:
+                pe = PolicyEngine(st)
+                deleted = pe.delete_policy("domain", clean, source="user")
+            finally:
+                st.close()
+            if deleted:
+                try:
+                    ctx.engine.set_domain_pinned(clean, "tls", False)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ctx.engine.trigger_apply_configs()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ctx.engine.flush_windows_dns_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+            return deleted
+
+        deleted = await asyncio.to_thread(_delete)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Правило для домена не найдено: {clean}")
+        ctx.notify_status_changed()
+        msg = f"Правило для {clean} удалено"
+        await ctx.broadcast_toast("info", msg)
+        return ActionResult(ok=True, message=msg, data={"deleted": True, "domain": clean})
 
     @router.get("/updates/check")
     async def check_updates(request: Request, force: bool = Query(default=False)) -> dict[str, Any]:

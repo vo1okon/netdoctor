@@ -1652,6 +1652,7 @@ async def probe_domain_connectivity(
     timeout: float = 3.5,
     verify_tls: bool = True,
     min_bytes: int = 0,
+    client: httpx.AsyncClient | None = None,
 ) -> dict[str, object]:
     """Run a real live end-to-end connectivity check (HTTPS GET/stream or TCP/443) for a domain/service."""
     silence_proactor_connection_reset()
@@ -1676,7 +1677,6 @@ async def probe_domain_connectivity(
             "error": "" if ok else f"TCP {host}:{port} -> {res.result}",
         }
 
-    t0 = time.perf_counter()
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1685,54 +1685,64 @@ async def probe_domain_connectivity(
         "Accept": "*/*",
     }
     bytes_read = 0
+    owns_client = client is None
+    active_client = client
+    t0 = 0.0
+    ttfb_ms: float | None = None
     try:
-        async with httpx.AsyncClient(
-            proxy=proxy_url,
-            timeout=timeout,
-            follow_redirects=False,
-            verify=verify_tls,
-            trust_env=False,
-        ) as client:
-            if min_bytes > 0:
-                async with client.stream("GET", target_url, headers=headers) as resp:
-                    status_code = int(resp.status_code)
-                    loc = str(resp.headers.get("location") or "").lower()
-                    ctype = str(resp.headers.get("content-type") or "").lower()
-                    cl_raw = str(resp.headers.get("content-length") or "").strip()
-                    content_length = int(cl_raw) if cl_raw.isdigit() else None
-                    sample = bytearray()
-                    try:
-                        async for chunk in resp.aiter_bytes():
-                            bytes_read += len(chunk)
-                            if len(sample) < 4096:
-                                sample.extend(chunk[: 4096 - len(sample)])
-                            if bytes_read >= min_bytes:
-                                break
-                    except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError, OSError):
-                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                        return {
-                            "domain": clean_dom,
-                            "service_group": group,
-                            "url": target_url,
-                            "ok": False,
-                            "status_code": status_code,
-                            "latency_ms": elapsed_ms,
-                            "stage": "throttle_16kb",
-                            "error": f"Обрыв/троттлинг потока ({bytes_read} из {min_bytes} байт)",
-                        }
-                    is_text_like = any(t in ctype for t in ("html", "json", "text")) or not ctype
-                    body_head = bytes(sample).decode("utf-8", errors="ignore").lower() if is_text_like else ""
+        if owns_client:
+            if proxy_url is None:
+                active_client = httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=verify_tls),
+                    timeout=timeout,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
             else:
-                resp = await client.get(target_url, headers=headers)
-                status_code = int(resp.status_code)
-                loc = str(resp.headers.get("location") or "").lower()
-                ctype = str(resp.headers.get("content-type") or "").lower()
-                content_length = None
-                bytes_read = len(resp.content or b"")
-                is_text_like = any(t in ctype for t in ("html", "json", "text")) or not ctype
-                body_head = (resp.content or b"")[:4096].decode("utf-8", errors="ignore").lower() if is_text_like else ""
+                active_client = httpx.AsyncClient(
+                    proxy=proxy_url,
+                    timeout=timeout,
+                    follow_redirects=False,
+                    verify=verify_tls,
+                    trust_env=False,
+                )
+        assert active_client is not None
+        # Start timer after client/SSLContext setup so CA bundle load isn't billed as network latency.
+        t0 = time.perf_counter()
+        async with active_client.stream("GET", target_url, headers=headers) as resp:
+            ttfb_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            status_code = int(resp.status_code)
+            loc = str(resp.headers.get("location") or "").lower()
+            ctype = str(resp.headers.get("content-type") or "").lower()
+            cl_raw = str(resp.headers.get("content-length") or "").strip()
+            content_length = int(cl_raw) if cl_raw.isdigit() else None
+            sample = bytearray()
+            read_limit = min_bytes if min_bytes > 0 else 8192
+            try:
+                async for chunk in resp.aiter_bytes():
+                    bytes_read += len(chunk)
+                    if len(sample) < 4096:
+                        sample.extend(chunk[: 4096 - len(sample)])
+                    if bytes_read >= read_limit:
+                        break
+            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError, OSError):
+                if min_bytes > 0:
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    return {
+                        "domain": clean_dom,
+                        "service_group": group,
+                        "url": target_url,
+                        "ok": False,
+                        "status_code": status_code,
+                        "latency_ms": elapsed_ms,
+                        "stage": "throttle_16kb",
+                        "error": f"Обрыв/троттлинг потока ({bytes_read} из {min_bytes} байт)",
+                    }
+            is_text_like = any(t in ctype for t in ("html", "json", "text")) or not ctype
+            body_head = bytes(sample).decode("utf-8", errors="ignore").lower() if is_text_like else ""
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        reported_ms = ttfb_ms if (min_bytes <= 0 and ttfb_ms is not None) else elapsed_ms
         # Reject obvious Russian ISP DPI redirect/HTML block pages
         if any(marker in loc for marker in ("warning.rt.ru", "block.", "rkn", "forbidden", "eais")) or (
             body_head and any(marker in body_head for marker in _ISP_BLOCK_MARKERS)
@@ -1743,7 +1753,7 @@ async def probe_domain_connectivity(
                 "url": target_url,
                 "ok": False,
                 "status_code": status_code,
-                "latency_ms": elapsed_ms,
+                "latency_ms": reported_ms,
                 "stage": "dpi_redirect",
                 "error": f"ISP block page -> {loc[:80] or clean_dom}",
             }
@@ -1767,7 +1777,7 @@ async def probe_domain_connectivity(
                 "url": target_url,
                 "ok": False,
                 "status_code": status_code,
-                "latency_ms": elapsed_ms,
+                "latency_ms": reported_ms,
                 "stage": "geo_block",
                 "error": f"Geo-block HTTP {status_code}",
             }
@@ -1795,7 +1805,7 @@ async def probe_domain_connectivity(
             "url": target_url,
             "ok": ok,
             "status_code": status_code,
-            "latency_ms": elapsed_ms,
+            "latency_ms": reported_ms,
             "stage": "https" if ok else f"http_{status_code}",
             "error": "" if ok else f"HTTP {status_code}",
         }
@@ -1857,6 +1867,9 @@ async def probe_domain_connectivity(
             "stage": "error",
             "error": str(exc)[:120],
         }
+    finally:
+        if owns_client and active_client is not None:
+            await active_client.aclose()
 
 
 async def discover_stream_shard(

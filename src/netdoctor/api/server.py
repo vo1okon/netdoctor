@@ -55,6 +55,7 @@ class ApiContext:
         self._ws_clients: set[WebSocket] = set()
         self._status_event: asyncio.Event | None = None
         self._ws_lock = threading.Lock()
+        self.last_diagnostics_check: Any | None = None
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -127,6 +128,8 @@ def create_app(
         path = request.url.path
         if path.startswith("/api/") and request.method != "OPTIONS":
             provided = request.headers.get("X-Netdoctor-Token", "")
+            if not provided and path == "/api/v1/apps/icon" and request.method == "GET":
+                provided = request.query_params.get("token", "")
             if not provided or not secrets.compare_digest(provided, ctx.api_token):
                 return JSONResponse({"detail": "Unauthorized"}, status_code=401)
         return await call_next(request)

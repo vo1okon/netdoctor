@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api/client";
+import { useEffect, useState } from "react";
 import { AppShell } from "./components/AppShell";
 import { ToastStack } from "./components/Toast";
-import { useEventStream } from "./hooks/useEventStream";
+import { AppStateProvider, useAppState } from "./context/AppStateContext";
 import { AppsPage } from "./pages/AppsPage";
 import { HomePage } from "./pages/HomePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { VpnPage } from "./pages/VpnPage";
-import type { NavTab, StatusResponse, ToastMessage } from "./types";
+import type { NavTab } from "./types";
 
 const EXPERT_STUBS: Record<string, { title: string; desc: string }> = {
   routing: {
@@ -24,37 +23,9 @@ const EXPERT_STUBS: Record<string, { title: string; desc: string }> = {
   },
 };
 
-export default function App() {
+function AppContent() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
-  const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const nextToastId = useRef(1);
-
-  const pushToast = useCallback((level: ToastMessage["level"], message: string) => {
-    const id = nextToastId.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, level, message }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
-  }, []);
-
-  const refreshStatus = useCallback(async () => {
-    try {
-      const next = await api.getStatus();
-      setStatus(next);
-    } catch {
-      // handled gracefully via WS reconnect or user actions
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
-
-  useEventStream({
-    onStatus: (next) => setStatus(next),
-    onToast: pushToast,
-  });
+  const { status, toasts, dismissToast } = useAppState();
 
   useEffect(() => {
     if (status && !status.expert_mode && activeTab in EXPERT_STUBS) {
@@ -64,23 +35,16 @@ export default function App() {
 
   const renderContent = () => {
     if (activeTab === "home") {
-      return (
-        <HomePage
-          status={status}
-          onRefreshStatus={refreshStatus}
-          onNavigate={setActiveTab}
-          onToast={pushToast}
-        />
-      );
+      return <HomePage onNavigate={setActiveTab} />;
     }
     if (activeTab === "apps") {
-      return <AppsPage status={status} onToast={pushToast} />;
+      return <AppsPage />;
     }
     if (activeTab === "vpn") {
-      return <VpnPage onRefreshStatus={refreshStatus} onToast={pushToast} />;
+      return <VpnPage />;
     }
     if (activeTab === "settings") {
-      return <SettingsPage onRefreshStatus={refreshStatus} onToast={pushToast} />;
+      return <SettingsPage />;
     }
     const stub = EXPERT_STUBS[activeTab];
     return (
@@ -97,12 +61,19 @@ export default function App() {
   return (
     <>
       <AppShell activeTab={activeTab} onSelectTab={setActiveTab} status={status}>
-        {renderContent()}
+        <div key={activeTab} className="animate-fade-slide-in">
+          {renderContent()}
+        </div>
       </AppShell>
-      <ToastStack
-        toasts={toasts}
-        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
-      />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </>
+  );
+}
+
+export default function App() {
+  return (
+    <AppStateProvider>
+      <AppContent />
+    </AppStateProvider>
   );
 }

@@ -1,0 +1,62 @@
+interface SwitchProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+  label?: string;
+  accent?: "emerald" | "purple" | "blue";
+  size?: "sm" | "md";
+}
+
+const ACCENT_BG: Record<NonNullable<SwitchProps["accent"]>, string> = {
+  emerald: "bg-[#10B981]",
+  purple: "bg-[#A855F7]",
+  blue: "bg-[#3B82F6]",
+};
+
+export function Switch({
+  checked,
+  onChange,
+  disabled = false,
+  label,
+  accent = "emerald",
+  size = "md",
+}: SwitchProps) {
+  const trackSize = size === "sm" ? "h-4 w-7" : "h-5 w-9";
+  const thumbSize = size === "sm" ? "h-3 w-3" : "h-3.5 w-3.5";
+  const thumbShift = size === "sm" ? "translate-x-3.5" : "translate-x-4";
+
+  const button = (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 ease-out focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
+        checked ? ACCENT_BG[accent] : "bg-zinc-700"
+      }`}
+    >
+      <span
+        className={`pointer-events-none inline-block rounded-full bg-white shadow transition-transform duration-150 ease-out ${thumbSize} ${
+          checked ? thumbShift : "translate-x-0.5"
+        }`}
+      />
+    </button>
+  );
+
+  if (!label) return button;
+
+  return (
+    <span
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className={`inline-flex items-center gap-2 text-xs text-zinc-300 select-none ${
+        disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+      }`}
+    >
+      {button}
+      <span>{label}</span>
+    </span>
+  );
+}

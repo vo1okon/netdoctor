@@ -4,11 +4,13 @@ import type {
   AppRouteMode,
   DiagnosticBundleResponse,
   DiagnosticCheckResponse,
+  DomainFixMode,
   DomainFixResponse,
   SettingsResponse,
   StackMode,
   StatusResponse,
   UpdatesInfo,
+  UserDomainRuleItem,
   VpnOverviewResponse,
 } from "../types";
 
@@ -61,6 +63,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await resp.json()) as T;
 }
 
+export function getAppIconUrl(appKey: string): string {
+  const token = encodeURIComponent(getApiToken());
+  return `${getApiBaseUrl()}/api/v1/apps/icon?app_key=${encodeURIComponent(appKey)}&token=${token}`;
+}
+
 export const api = {
   getStatus: () => request<StatusResponse>("/api/v1/status"),
   startStack: () => request<ActionResult>("/api/v1/stack/start", { method: "POST" }),
@@ -70,6 +77,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ mode }),
     }),
+  getLastDiagnosticsCheck: () =>
+    request<DiagnosticCheckResponse | null>("/api/v1/diagnostics/last"),
   runDiagnosticsCheck: () =>
     request<DiagnosticCheckResponse>("/api/v1/diagnostics/check", { method: "POST" }),
   createDiagnosticsBundle: (comment: string) =>
@@ -77,10 +86,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ comment }),
     }),
-  fixDomain: (domain: string) =>
+  fixDomain: (domain: string, mode: DomainFixMode = "auto") =>
     request<DomainFixResponse>("/api/v1/domains/fix", {
       method: "POST",
-      body: JSON.stringify({ domain }),
+      body: JSON.stringify({ domain, mode }),
+    }),
+  getUserDomainRules: () => request<UserDomainRuleItem[]>("/api/v1/domains/user-rules"),
+  deleteUserDomainRule: (domain: string) =>
+    request<ActionResult>(`/api/v1/domains/user-rules/${encodeURIComponent(domain)}`, {
+      method: "DELETE",
     }),
   getApps: () => request<AppGroupItem[]>("/api/v1/apps"),
   setAppRoute: (appKey: string, mode: AppRouteMode) =>
@@ -112,7 +126,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ target, node_tag: nodeTag }),
     }),
-  testVpnNodes: () => request<ActionResult>("/api/v1/vpn/test", { method: "POST" }),
+  testVpnNodes: (opts?: { node_tag?: string; reset_quarantine?: boolean }) =>
+    request<ActionResult>("/api/v1/vpn/test", {
+      method: "POST",
+      body: opts ? JSON.stringify(opts) : undefined,
+    }),
+  resetVpnQuarantine: (nodeTag?: string) =>
+    request<ActionResult>("/api/v1/vpn/quarantine/reset", {
+      method: "POST",
+      body: JSON.stringify({ node_tag: nodeTag ?? null }),
+    }),
   getSettings: () => request<SettingsResponse>("/api/v1/settings"),
   patchSettings: (patch: Partial<SettingsResponse>) =>
     request<SettingsResponse>("/api/v1/settings", {
