@@ -353,3 +353,216 @@ def test_flush_windows_dns_cache_invoked_on_policy_change(tmp_path: Path) -> Non
         pe.upsert_policy("domain", "auto.example.com", "dpi", source="adaptive")
         assert mock_flush.call_count == 2
     st.close()
+
+
+# ---------------------------------------------------------------- v0.6.1 hotfix regressions
+
+
+def test_engine_apply_configs_includes_geoip_local_and_passes_singbox_check(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from netdoctor.core.engine import NetdoctorEngine
+
+    db_path = tmp_path / "netdoctor.db"
+    cfg_dir = tmp_path / "configs"
+    lists_dir = tmp_path / "lists"
+    logs_dir = tmp_path / "logs"
+    net_key = "AS8402:home:test"
+
+    engine = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=cfg_dir,
+        lists_dir=lists_dir,
+        logs_dir=logs_dir,
+        bin_dir=REPO_ROOT / "bin",
+    )
+    try:
+        st = Storage(db_path)
+        try:
+            st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="TestISP"))
+            st.set_setting(
+                f"direct_country_cache:{net_key}",
+                json.dumps({"cc": "ru", "ts": time.time()}),
+            )
+        finally:
+            st.close()
+
+        with patch.object(engine, "_resolve_network_info", return_value=(net_key, "TestISP", 8402, "home")):
+            applied = engine.trigger_apply_configs()
+            assert applied.get("singbox_valid") is True, applied.get("singbox_check_error")
+            sb_path = cfg_dir / "sing-box.json"
+            assert sb_path.is_file()
+            sb_cfg = json.loads(sb_path.read_text(encoding="utf-8"))
+            rs_tags = {rs["tag"]: rs for rs in sb_cfg["route"]["rule_set"]}
+            assert "geoip-local" in rs_tags
+            assert rs_tags["geoip-local"]["type"] == "local"
+            assert is_valid_geoip_srs(rs_tags["geoip-local"]["path"])
+            assert any("geoip-local" in (r.get("rule_set") or ()) for r in sb_cfg["route"]["rules"])
+
+            if SING_BOX_EXE.is_file():
+                res = subprocess.run([str(SING_BOX_EXE), "check", "-c", str(sb_path)], capture_output=True, text=True)
+                assert res.returncode == 0, f"sing-box check failed: {res.stderr or res.stdout}"
+
+            # Cold-start auto-detection: clear cache, trigger_apply_configs schedules background detection
+            # which populates cache and regenerates sing-box.json with geoip-local.
+            st2 = Storage(db_path)
+            try:
+                st2.conn.execute("DELETE FROM settings WHERE key = ?", (f"direct_country_cache:{net_key}",))
+                st2.conn.commit()
+            finally:
+                st2.close()
+
+            reapplied_evt = threading.Event()
+            orig_on_detected = engine.geo_region.on_country_detected
+
+            def _wrapped_detected(nk: str, cc: str) -> None:
+                if orig_on_detected is not None:
+                    orig_on_detected(nk, cc)
+                reapplied_evt.set()
+
+            engine.geo_region.on_country_detected = _wrapped_detected
+
+            async def _fake_detect(nk: str, *, storage=None, force: bool = False, timeout: float = 3.0, now=None):
+                if storage is not None:
+                    engine.geo_region._write_country_cache(storage, nk, "ru")
+                return "ru"
+
+            with patch.object(engine.geo_region, "detect_direct_country", side_effect=_fake_detect):
+                engine.trigger_apply_configs()
+                assert reapplied_evt.wait(timeout=5.0), "Background country detection did not fire callback"
+
+            sb_cfg_after = json.loads(sb_path.read_text(encoding="utf-8"))
+            rs_tags_after = {rs["tag"] for rs in sb_cfg_after["route"]["rule_set"]}
+            assert "geoip-local" in rs_tags_after
+    finally:
+        engine._shutting_down = True
+
+
+def test_ewma_normalization_in_storage_and_ranker(tmp_path: Path) -> None:
+    db_path = tmp_path / "ewma.db"
+    st = Storage(db_path)
+    st.conn.execute(
+        """
+        INSERT INTO strategy_stats (
+            network_key, strategy_family, strategy_id,
+            ewma_wins, ewma_fails, consecutive_fails,
+            ewma_ttfb_ms, cooldown_until, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("net1", "general", "bloated_strat", 162.0, 14.0, 0, None, 0.0, "2026-12-25T00:00:00+03:00"),
+    )
+    st.conn.commit()
+    st.close()
+
+    # Reopen Storage to trigger idempotent init cleanup
+    st2 = Storage(db_path)
+    try:
+        row = st2.conn.execute(
+            "SELECT ewma_wins, ewma_fails FROM strategy_stats WHERE strategy_id = 'bloated_strat'"
+        ).fetchone()
+        assert row is not None
+        ew_w = float(row["ewma_wins"])
+        ew_f = float(row["ewma_fails"])
+        assert ew_w + ew_f <= 6.0 + 1e-9
+        assert abs((ew_w / (ew_w + ew_f)) - (162.0 / 176.0)) < 1e-6
+
+        # Also simulate an unnormalized bloated row directly when calling StrategyRanker
+        st2.conn.execute(
+            """
+            INSERT INTO strategy_stats (
+                network_key, strategy_family, strategy_id,
+                ewma_wins, ewma_fails, consecutive_fails,
+                ewma_ttfb_ms, cooldown_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("net2", "general", "bloated_live", 162.0, 14.0, 0, None, 0.0, "2026-12-25T00:00:00+03:00"),
+        )
+        st2.conn.commit()
+
+        ranker = StrategyRanker(st2)
+        assert ranker.record_outcome("net2", "general", "fresh_alt", True, ttfb_ms=100.0, now=1000.0)
+        assert ranker.record_outcome("net2", "general", "fresh_alt", True, ttfb_ms=100.0, now=1001.0)
+        assert ranker.record_outcome("net2", "general", "bloated_live", False, stage="tls", error="rst", now=1002.0)
+        assert ranker.record_outcome("net2", "general", "bloated_live", False, stage="tls", error="timeout", now=1003.0)
+
+        live_row = st2.conn.execute(
+            "SELECT ewma_wins, ewma_fails FROM strategy_stats WHERE network_key = 'net2' AND strategy_id = 'bloated_live'"
+        ).fetchone()
+        assert float(live_row["ewma_wins"]) + float(live_row["ewma_fails"]) <= 6.0 + 1e-9
+        # Even after cooldown expires, bloated_live should have dropped sharply and sit behind fresh_alt
+        ranked_during_cd = ranker.rank_candidates("net2", "general", ["bloated_live", "fresh_alt"], now=1010.0)
+        assert ranked_during_cd == ["fresh_alt", "bloated_live"]
+        ranked_after_cd = ranker.rank_candidates("net2", "general", ["bloated_live", "fresh_alt"], now=5000.0)
+        assert ranked_after_cd == ["fresh_alt", "bloated_live"]
+    finally:
+        st2.close()
+
+
+def test_active_connection_displays_dpi_for_direct_outbound_with_dpi_routes(tmp_path: Path) -> None:
+    from netdoctor.core.engine import NetdoctorEngine
+    from netdoctor.gui import format_connection_route_display
+
+    assert (
+        format_connection_route_display(
+            {
+                "outbound": "direct",
+                "route_display": "direct",
+                "effective_layer": "dpi",
+                "strategy_id": "tls_hostfakesplit_ozon",
+            }
+        )
+        == "dpi"
+    )
+    assert (
+        format_connection_route_display(
+            {
+                "outbound": "vpn-select",
+                "route_display": "vpn-select (NL-1)",
+                "effective_layer": "vpn",
+            }
+        )
+        == "vpn-select (NL-1)"
+    )
+
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "dpi_routes.tsv").write_text("googlevideo.com\t1\n", encoding="ascii")
+
+    engine = NetdoctorEngine(
+        db_path=tmp_path / "conns.db",
+        configs_dir=cfg_dir,
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=REPO_ROOT / "bin",
+    )
+    engine._dpi_palette_index = {"tls_hostfakesplit_ozon": 1}
+    mock_active = [
+        {
+            "process": "chrome.exe",
+            "domain": "rr1---sn.googlevideo.com",
+            "matched_domain": "googlevideo.com",
+            "remote": "142.250.74.14:443",
+            "protocol": "tls",
+            "socket_status": "ESTABLISHED",
+            "layer": "direct",
+            "route_display": "direct",
+            "outbound": "direct",
+            "health": "direct",
+            "strategy_id": "",
+        }
+    ]
+    with (
+        patch.object(engine, "_collect_processes_state", return_value={}),
+        patch.object(engine, "_resolve_network_info", return_value=("net1", "TestISP", 1234, "home")),
+        patch.object(engine.orchestrator.monitor, "scan_active_connections", return_value=mock_active),
+    ):
+        snap = engine.get_connections_snapshot(include_live=True)
+    conns = snap["active_connections"]
+    assert len(conns) == 1
+    conn = conns[0]
+    assert conn["effective_layer"] == "dpi"
+    assert conn["route_display"] == "dpi"
+    assert conn["health"] == "protected"
+    assert conn["strategy_id"] == "tls_hostfakesplit_ozon"
+    assert format_connection_route_display(conn) == "dpi"

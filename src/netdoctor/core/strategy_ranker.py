@@ -10,6 +10,7 @@ from typing import Any, Iterable, Sequence
 logger = logging.getLogger(__name__)
 
 DECAY = 0.85
+EWMA_MAX_WEIGHT = 6.0
 PRIOR_ALPHA = 2.0
 FAIL_STREAK_COOLDOWN_SEC = 1800.0
 FAIL_STREAK_THRESHOLD = 2
@@ -19,6 +20,22 @@ _PRIOR_UNLISTED = 0.25
 _TTFB_TIE_WEIGHT = 1e-6
 
 _NON_DPI_STAGES: frozenset[str] = frozenset({"http_400", "http_403", "http_404"})
+
+
+def normalize_ewma_weights(
+    ewma_wins: float,
+    ewma_fails: float,
+    max_weight: float = EWMA_MAX_WEIGHT,
+) -> tuple[float, float]:
+    """Scale (ewma_wins, ewma_fails) down proportionally when their sum exceeds max_weight."""
+    w = max(0.0, float(ewma_wins or 0.0))
+    f = max(0.0, float(ewma_fails or 0.0))
+    total = w + f
+    if total > max_weight:
+        scale = max_weight / total
+        w *= scale
+        f *= scale
+    return w, f
 
 
 def is_non_dpi_failure(*, stage: str | None = None, error: str | None = None) -> bool:
@@ -81,8 +98,8 @@ class StrategyRanker:
                 new_ttfb = float(ttfb_ms) if (ok and ttfb_ms is not None and ttfb_ms >= 0) else None
                 new_cooldown = 0.0
             else:
-                new_wins = float(row["ewma_wins"] or 0.0) * DECAY + win_add
-                new_fails = float(row["ewma_fails"] or 0.0) * DECAY + fail_add
+                prev_wins, prev_fails = normalize_ewma_weights(row["ewma_wins"], row["ewma_fails"])
+                new_wins, new_fails = normalize_ewma_weights(prev_wins * DECAY + win_add, prev_fails * DECAY + fail_add)
                 if ok:
                     new_streak = 0
                     new_cooldown = 0.0
@@ -140,16 +157,17 @@ class StrategyRanker:
                 """,
                 (nk, fam),
             ).fetchall()
-        return {
-            str(r["strategy_id"]): {
-                "ewma_wins": float(r["ewma_wins"] or 0.0),
-                "ewma_fails": float(r["ewma_fails"] or 0.0),
+        result: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            ew_w, ew_f = normalize_ewma_weights(r["ewma_wins"], r["ewma_fails"])
+            result[str(r["strategy_id"])] = {
+                "ewma_wins": ew_w,
+                "ewma_fails": ew_f,
                 "consecutive_fails": int(r["consecutive_fails"] or 0),
                 "ewma_ttfb_ms": (float(r["ewma_ttfb_ms"]) if r["ewma_ttfb_ms"] is not None else None),
                 "cooldown_until": float(r["cooldown_until"] or 0.0),
             }
-            for r in rows
-        }
+        return result
 
     def rank_candidates(
         self,

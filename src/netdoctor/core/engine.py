@@ -826,7 +826,8 @@ class NetdoctorEngine:
 
         self.geo_region = GeoRegionManager(
             rules_dir=(self.configs_dir / "rules").resolve(),
-            on_srs_updated=lambda _cc, _p: self.trigger_apply_configs(),
+            on_srs_updated=lambda _cc, _p: (None if self._shutting_down else self.trigger_apply_configs()),
+            on_country_detected=lambda _nk, _cc: (None if self._shutting_down else self.trigger_apply_configs()),
         )
         self.orchestrator = MasterRoutingOrchestrator()
         self.orchestrator.monitor.app_graph = self.app_graph
@@ -1790,7 +1791,8 @@ class NetdoctorEngine:
                 if include_live
                 else []
             )
-            if active_connections and self._dpi_routes_cache:
+            dpi_routes_map = self._dpi_routes_cache or self._read_current_dpi_routes_map()[0]
+            if active_connections:
                 try:
                     from netdoctor.core.policy_engine import PolicyEngine
 
@@ -1799,22 +1801,38 @@ class NetdoctorEngine:
                     country_cc = self.geo_region.get_effective_country(resolved_key, storage=storage)
                     for conn in active_connections:
                         cur_layer = str(conn.get("layer") or "").strip().lower()
+                        raw_route = str(conn.get("route_display") or "").strip().lower()
                         dom = str(conn.get("domain") or conn.get("matched_domain") or "").strip()
-                        if cur_layer == "direct" and dom and dom != "—":
+                        if (
+                            dpi_routes_map
+                            and (cur_layer == "direct" or raw_route in ("", "direct", "direct-out"))
+                            and dom
+                            and dom != "—"
+                        ):
                             eff = pe.resolve_effective_route(
                                 dom,
                                 process_name=conn.get("process"),
-                                active_dpi_routes=self._dpi_routes_cache,
+                                active_dpi_routes=dpi_routes_map,
                                 country_cc=country_cc,
                                 network_key=resolved_key,
-                                singbox_outbound="direct",
+                                singbox_outbound=("direct" if raw_route in ("", "direct", "direct-out") else raw_route),
                                 strategy_palette=slot_to_sid,
                             )
                             if eff.layer == "dpi":
                                 conn["layer"] = "dpi"
                                 conn["effective_layer"] = "dpi"
+                                if raw_route in ("", "direct", "direct-out"):
+                                    conn["route_display"] = "dpi"
                                 if eff.strategy_id and not conn.get("strategy_id"):
                                     conn["strategy_id"] = eff.strategy_id
+                                if conn.get("health") == "direct":
+                                    conn["health"] = "protected"
+                        if not conn.get("effective_layer"):
+                            if cur_layer == "dpi" and raw_route in ("", "direct", "direct-out"):
+                                conn["effective_layer"] = "dpi"
+                                conn["route_display"] = "dpi"
+                            else:
+                                conn["effective_layer"] = cur_layer or (raw_route or "direct")
                 except Exception:  # noqa: BLE001
                     pass
         finally:
@@ -6614,6 +6632,7 @@ class NetdoctorEngine:
             routing_mode = "vpn_first" if has_real_vpn else "no_vpn"
             smartdns_available = False if has_real_vpn else smartdns_state["available"]
             eff_country_cc = None
+            eff_local_country_setting = "auto"
             eff_local_country_action = "direct"
             eff_default_policy_action = None
             eff_geoip_srs_path = None
@@ -6623,15 +6642,22 @@ class NetdoctorEngine:
                     from netdoctor.core.policy_engine import PolicyEngine
 
                     _pe = PolicyEngine(_st_pol)
+                    eff_local_country_setting = self.geo_region.get_local_country_setting(_st_pol)
                     eff_country_cc = self.geo_region.get_effective_country(net_key, storage=_st_pol)
                     eff_local_country_action = _pe.get_country_local_action()
                     eff_default_policy_action = _pe.get_default_policy().action
                 finally:
                     _st_pol.close()
-                if eff_country_cc and eff_local_country_action != "off":
+                _proxy = f"http://127.0.0.1:{self._mixed_port}" if has_real_vpn else None
+                if eff_country_cc is None and eff_local_country_setting == "auto" and eff_local_country_action != "off":
+                    self.geo_region.schedule_detect_direct_country(
+                        net_key,
+                        db_path=self.db_path,
+                        proxy_url=_proxy,
+                    )
+                elif eff_country_cc and eff_local_country_action != "off":
                     eff_geoip_srs_path = self.geo_region.get_valid_geoip_srs_path(eff_country_cc)
                     if eff_geoip_srs_path is None:
-                        _proxy = f"http://127.0.0.1:{self._mixed_port}" if has_real_vpn else None
                         self.geo_region.schedule_ensure_geoip_srs(eff_country_cc, proxy_url=_proxy)
             except Exception:  # noqa: BLE001
                 pass
@@ -7705,6 +7731,17 @@ class NetdoctorEngine:
                             for r in active_states
                         ):
                             st_heal.reset_protocol_block_health_to_half_open(real_tags)
+                    try:
+                        nk_boot, _, _, _ = self._resolve_network_info(st_heal)
+                        if (
+                            self.geo_region.get_local_country_setting(st_heal) == "auto"
+                            and self.geo_region.get_effective_country(nk_boot, storage=st_heal) is None
+                        ):
+                            _run_coro_sync(
+                                self.geo_region.detect_direct_country(nk_boot, storage=st_heal, timeout=2.0)
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
                 finally:
                     st_heal.close()
             except Exception:  # noqa: BLE001

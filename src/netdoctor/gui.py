@@ -153,6 +153,22 @@ from netdoctor.vpn import (
 GuiBackend = NetdoctorEngine
 
 
+def format_connection_route_display(conn: dict[str, Any]) -> str:
+    """Return effective display route for active connection, preferring 'dpi' over raw 'direct'."""
+    eff = str(conn.get("effective_layer") or "").strip()
+    raw_route = str(conn.get("route_display") or "").strip()
+    layer = str(conn.get("layer") or conn.get("outbound") or "").strip()
+    if eff:
+        if eff.lower() == "dpi":
+            return "dpi"
+        if raw_route and raw_route.lower() not in ("direct", "direct-out"):
+            return raw_route
+        return eff
+    if raw_route and not (raw_route.lower() in ("direct", "direct-out") and layer.lower() == "dpi"):
+        return raw_route
+    return layer or "direct"
+
+
 class NetdoctorController:
     """Controller bridging GUI actions and the underlying netdoctor storage/config/supervisor API."""
 
@@ -3690,7 +3706,7 @@ class NetdoctorGuiApp(tk.Tk):
                 badge_text = "🛡 Анлокер / hosts"
             else:
                 badge_text = health_labels.get(health, health)
-            route_disp = str(c.get("route_display") or c.get("layer") or "direct")
+            route_disp = format_connection_route_display(c)
             rule_disp = str(c.get("rule_display") or "—")
             net_ip_disp = str(
                 c.get("net_ip_display")

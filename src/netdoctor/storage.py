@@ -746,6 +746,15 @@ class Storage:
                     );
                     """
                 )
+            with self.conn:
+                self.conn.execute(
+                    """
+                    UPDATE strategy_stats
+                    SET ewma_wins = ewma_wins * (6.0 / (ewma_wins + ewma_fails)),
+                        ewma_fails = ewma_fails * (6.0 / (ewma_wins + ewma_fails))
+                    WHERE (ewma_wins + ewma_fails) > 6.0
+                    """
+                )
             self.conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS routing_policies (
@@ -2759,8 +2768,20 @@ class Storage:
                 new_streak = 0 if won else 1
                 new_ttfb = float(ttfb_ms) if (won and ttfb_ms is not None and ttfb_ms >= 0) else None
             else:
-                new_wins = float(row["ewma_wins"] or 0.0) * decay + win_add
-                new_fails = float(row["ewma_fails"] or 0.0) * decay + fail_add
+                prev_wins = max(0.0, float(row["ewma_wins"] or 0.0))
+                prev_fails = max(0.0, float(row["ewma_fails"] or 0.0))
+                prev_total = prev_wins + prev_fails
+                if prev_total > 6.0:
+                    scale = 6.0 / prev_total
+                    prev_wins *= scale
+                    prev_fails *= scale
+                new_wins = prev_wins * decay + win_add
+                new_fails = prev_fails * decay + fail_add
+                new_total = new_wins + new_fails
+                if new_total > 6.0:
+                    scale = 6.0 / new_total
+                    new_wins *= scale
+                    new_fails *= scale
                 new_streak = 0 if won else int(row["consecutive_fails"] or 0) + 1
                 prev_ttfb = row["ewma_ttfb_ms"]
                 if won and ttfb_ms is not None and ttfb_ms >= 0:

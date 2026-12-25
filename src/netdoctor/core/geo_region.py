@@ -134,12 +134,16 @@ class GeoRegionManager:
         rules_dir: str | Path = "configs/rules",
         storage: Any | None = None,
         on_srs_updated: Callable[[str, Path], Any] | None = None,
+        on_country_detected: Callable[[str, str], Any] | None = None,
     ) -> None:
         self.rules_dir = Path(rules_dir)
         self.storage = storage
         self.on_srs_updated = on_srs_updated
+        self.on_country_detected = on_country_detected
         self._bg_lock = threading.Lock()
         self._bg_inflight: set[str] = set()
+        self._country_inflight: set[str] = set()
+        self._country_last_attempt: dict[str, float] = {}
 
     def _srs_path(self, cc: str) -> Path:
         return self.rules_dir / f"geoip-{cc}.srs"
@@ -423,4 +427,81 @@ class GeoRegionManager:
                 _done()
 
         t = threading.Thread(target=_thread_main, name=f"geoip-srs-{norm}", daemon=True)
+        t.start()
+
+    def schedule_detect_direct_country(
+        self,
+        network_key: str,
+        *,
+        db_path: str | Path | None = None,
+        storage: Any | None = None,
+        proxy_url: str | None = None,
+        timeout: float = 3.0,
+        retry_cooldown_sec: float = 300.0,
+    ) -> None:
+        """Kick off deduplicated background detection of physical-ISP country code without blocking."""
+        nk = (network_key or "").strip()
+        if not nk:
+            return
+        now_mono = time.monotonic()
+        with self._bg_lock:
+            if nk in self._country_inflight:
+                return
+            last_ts = self._country_last_attempt.get(nk, 0.0)
+            if last_ts > 0.0 and (now_mono - last_ts) < retry_cooldown_sec:
+                return
+            self._country_inflight.add(nk)
+            self._country_last_attempt[nk] = now_mono
+
+        async def _run() -> None:
+            own_storage = None
+            try:
+                if db_path is not None:
+                    from netdoctor.storage import Storage
+
+                    own_storage = Storage(db_path)
+                    st = own_storage
+                else:
+                    st = self._eff_storage(storage)
+                cc = await self.detect_direct_country(nk, storage=st, timeout=timeout)
+                if cc:
+                    srs = self.get_valid_geoip_srs_path(cc)
+                    written = None
+                    if srs is None:
+                        written = await self.ensure_geoip_srs(cc, proxy_url=proxy_url)
+                    if self.on_country_detected is not None and (
+                        srs is not None or written is None or self.on_srs_updated is None
+                    ):
+                        try:
+                            self.on_country_detected(nk, cc)
+                        except Exception as cb_exc:
+                            logger.warning("on_country_detected callback failed for %s (%s): %s", nk, cc, cb_exc)
+            except Exception as exc:
+                logger.debug("Background detect_direct_country failed for %s: %s", nk, exc)
+            finally:
+                if own_storage is not None:
+                    try:
+                        own_storage.close()
+                    except Exception:
+                        pass
+                with self._bg_lock:
+                    self._country_inflight.discard(nk)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is not None and loop.is_running():
+            loop.create_task(_run())
+            return
+
+        def _thread_main() -> None:
+            try:
+                asyncio.run(_run())
+            except Exception as exc:
+                logger.debug("Background geoip-country thread failed for %s: %s", nk, exc)
+
+        safe_nk = re.sub(r"[^A-Za-z0-9_.-]+", "_", nk)[:16]
+        t = threading.Thread(target=_thread_main, name=f"geoip-country-{safe_nk}", daemon=True)
         t.start()
