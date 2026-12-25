@@ -23,6 +23,7 @@ from netdoctor.api.routes_core import build_status_response, create_core_router
 from netdoctor.api.routes_expert import create_expert_router
 from netdoctor.api.routes_settings import create_settings_router
 from netdoctor.api.routes_vpn import create_vpn_router
+from netdoctor.clash_api import classify_clash_connection
 
 logger = logging.getLogger(__name__)
 
@@ -81,29 +82,13 @@ class ApiContext:
             self.conn_bytes_seen = {}
 
     @staticmethod
-    def _classify_clash_layer(conn: dict[str, Any]) -> str:
-        chains_low = " ".join(str(x).lower() for x in (conn.get("chains") or []))
-        rule_low = str(conn.get("rule") or "").lower()
-        payload_low = str(conn.get("rulePayload") or "").lower()
-        if (
-            "vpn-ai" in chains_low
-            or "ai-proxy" in chains_low
-            or "ai-vpn" in chains_low
-            or "rs-ai" in rule_low
-            or "rs-ai" in payload_low
-            or payload_low.startswith("ai")
-        ):
-            return "ai"
-        if any(tok in chains_low for tok in ("xray", "proxy", "vpn", "vless", "vmess", "trojan", "ss-", "shadowsocks", "selector")):
-            if "direct" not in chains_low.split(" ")[0]:
-                return "vpn"
-        if any(tok in chains_low for tok in ("dpi", "winws")) or "dpi" in rule_low:
-            return "dpi"
-        if "direct" in chains_low:
-            return "direct"
-        if rule_low and any(tok in chains_low for tok in ("proxy", "vpn", "xray")):
-            return "vpn"
-        return "direct"
+    def _classify_clash_layer(
+        conn: dict[str, Any],
+        dpi_domains: set[str] | frozenset[str] | None = None,
+        ai_domains: set[str] | frozenset[str] | None = None,
+    ) -> str:
+        layer, _ = classify_clash_connection(conn, dpi_domains=dpi_domains, ai_domains=ai_domains)
+        return layer
 
     def _resolve_session_started_ts(self, snap: dict[str, Any], now_wall: float) -> float:
         sup = getattr(self.engine, "supervisor", None)
@@ -172,11 +157,22 @@ class ApiContext:
                     down_total = max(0, int(payload.get("downloadTotal") or 0))
                     conns = payload.get("connections") or []
                     if isinstance(conns, list):
+                        dpi_map = getattr(self.engine, "_dpi_routes_cache", None)
+                        if not dpi_map and hasattr(self.engine, "_read_current_dpi_routes_map"):
+                            try:
+                                dpi_map = self.engine._read_current_dpi_routes_map()[0]
+                            except Exception:  # noqa: BLE001
+                                dpi_map = {}
+                        dpi_domains = {
+                            str(d).strip().lower().rstrip(".")
+                            for d in (dpi_map or {}).keys()
+                            if str(d).strip()
+                        }
                         live_sockets = len(conns)
                         for c in conns:
                             if not isinstance(c, dict):
                                 continue
-                            bucket = self._classify_clash_layer(c)
+                            bucket = self._classify_clash_layer(c, dpi_domains=dpi_domains)
                             layers[bucket] += 1
                             cid = str(c.get("id") or "").strip()
                             if cid:
@@ -194,6 +190,12 @@ class ApiContext:
                             try:
                                 demotion_mgr.record_clash_connections(conns)
                                 demotion_mgr.flush_to_storage(force=False)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        sched_demotion = getattr(self.engine, "schedule_demotion_tick_if_due", None)
+                        if callable(sched_demotion):
+                            try:
+                                sched_demotion()
                             except Exception:  # noqa: BLE001
                                 pass
                     clash_ok = True

@@ -1852,4 +1852,105 @@ def test_v072_api_demoted_count_and_monitor_source(tmp_path: Path) -> None:
     assert det["vpn_bytes_total"] == 8 * 1024 * 1024
 
 
+def test_monitor_and_telemetry_classify_vpn_node_and_dpi_consistently(tmp_path: Path) -> None:
+    from netdoctor.api.server import ApiContext
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+    ctx: ApiContext = client.app.state.ctx
+    ctx.reset_session_traffic()
+
+    class _FakeClash:
+        def get_connections_sync(self, timeout=None):
+            return {
+                "uploadTotal": 1000,
+                "downloadTotal": 9000,
+                "connections": [
+                    {
+                        "id": "c-fi-node",
+                        "chains": ["FIхельс...", "vpn-select"],
+                        "rule": "protocol=[tls http] => vpn-select",
+                        "upload": 100,
+                        "download": 5000,
+                        "metadata": {"host": "v.redd.it"},
+                    },
+                    {
+                        "id": "c-dpi",
+                        "chains": ["direct"],
+                        "rule": "final",
+                        "upload": 200,
+                        "download": 3000,
+                        "metadata": {"host": "rr1.googlevideo.com"},
+                    },
+                    {
+                        "id": "c-dir",
+                        "chains": ["direct"],
+                        "rule": "rule_set=[geosite-ru] => direct",
+                        "upload": 50,
+                        "download": 950,
+                        "metadata": {"host": "ya.ru"},
+                    },
+                ],
+            }
+
+    orig_clash = engine.clash_api
+    orig_dpi_cache = engine._dpi_routes_cache
+    try:
+        engine.clash_api = _FakeClash()
+        engine._dpi_routes_cache = {"googlevideo.com": 1}
+        sampled = ctx.sample_traffic(running=True, snap={"processes": {}})
+        assert sampled["layer_bytes"]["vpn"] == 5100
+        assert sampled["layer_bytes"]["dpi"] == 3200
+        assert sampled["layer_bytes"]["direct"] == 1000
+        assert sampled["layers"]["vpn"] == 1
+        assert sampled["layers"]["dpi"] == 1
+        assert sampled["layers"]["direct"] == 1
+
+        fake_snap = {
+            "active_connections": [
+                {
+                    "id": "1",
+                    "process": "chrome.exe",
+                    "domain": "v.redd.it",
+                    "effective_layer": "direct",
+                    "layer": "direct",
+                    "route_display": "FIхельс... (vpn-select)",
+                    "clash_chains": ["FIхельс...", "vpn-select"],
+                    "clash_rule": "protocol=[tls http] => vpn-select",
+                },
+                {
+                    "id": "2",
+                    "process": "chrome.exe",
+                    "domain": "emoji.redditmedia.com",
+                    "effective_layer": "direct",
+                    "layer": "direct",
+                    "strategy_id": "FIхельс...",
+                    "clash_chains": ["direct"],
+                    "clash_rule": "final",
+                },
+                {
+                    "id": "3",
+                    "process": "chrome.exe",
+                    "domain": "rr1.googlevideo.com",
+                    "effective_layer": "direct",
+                    "layer": "direct",
+                    "clash_chains": ["direct"],
+                    "clash_rule": "final",
+                },
+            ]
+        }
+        with patch.object(engine, "get_connections_snapshot", return_value=fake_snap):
+            r = client.get("/api/v1/monitor/connections", headers=headers)
+        assert r.status_code == 200
+        by_host = {it["host"]: it for it in r.json()["items"]}
+        assert by_host["v.redd.it"]["effective_layer"] == "vpn"
+        assert by_host["emoji.redditmedia.com"]["effective_layer"] == "direct"
+        assert by_host["emoji.redditmedia.com"]["strategy_id"] == "direct"
+        assert by_host["rr1.googlevideo.com"]["effective_layer"] == "dpi"
+    finally:
+        engine.clash_api = orig_clash
+        engine._dpi_routes_cache = orig_dpi_cache
+
+
+
 

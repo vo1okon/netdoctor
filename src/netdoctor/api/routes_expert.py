@@ -39,6 +39,7 @@ from netdoctor.api.schemas import (
     RoutingConfigPatchRequest,
     RoutingConfigResponse,
 )
+from netdoctor.clash_api import classify_clash_connection
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
@@ -637,6 +638,17 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
 def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = "") -> MonitorConnectionsResponse:
     snap = engine.get_connections_snapshot(include_live=True)
     raw_conns = snap.get("active_connections") or []
+    dpi_map = getattr(engine, "_dpi_routes_cache", None)
+    if not dpi_map and hasattr(engine, "_read_current_dpi_routes_map"):
+        try:
+            dpi_map = engine._read_current_dpi_routes_map()[0]
+        except Exception:  # noqa: BLE001
+            dpi_map = {}
+    dpi_domains = {
+        str(d).strip().lower().rstrip(".")
+        for d in (dpi_map or {}).keys()
+        if str(d).strip()
+    }
     clean_q = q.strip().lower()
     clean_layer = layer.strip().lower()
     clean_proc = process.strip().lower()
@@ -646,21 +658,19 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         if not isinstance(c, dict):
             continue
         eff_layer = str(c.get("effective_layer") or c.get("layer") or "direct").strip().lower()
-        c_chains_low = " ".join(str(x).lower() for x in (c.get("clash_chains") or c.get("chains") or []))
-        c_outbound_low = str(c.get("outbound") or "").strip().lower()
-        c_rule_low = " ".join(
-            str(c.get(k) or "").lower()
-            for k in ("rule", "rule_display", "clash_rule", "clash_rule_payload")
-        )
-        if (
-            "vpn-ai" in c_chains_low
-            or "vpn-ai" in c_outbound_low
-            or "ai-proxy" in c_chains_low
-            or "ai-vpn" in c_chains_low
-            or "rs-ai" in c_rule_low
-        ):
-            eff_layer = "ai"
         host = str(c.get("domain") or c.get("host") or c.get("matched_domain") or "").strip()
+        raw_chains = c.get("clash_chains") or c.get("chains") or []
+        strat = str(c.get("strategy_id") or c.get("node") or c.get("route_display") or "").strip()
+        if (raw_chains or c.get("clash_rule") or c.get("rule")) and eff_layer != "unlocker":
+            c_layer, matched_outbound = classify_clash_connection(c, dpi_domains=dpi_domains)
+            if raw_chains or c_layer in ("ai", "vpn", "dpi"):
+                eff_layer = c_layer
+                if c_layer in ("vpn", "ai") and (not strat or strat.lower() in ("direct", "direct-out", "auto_demotion")):
+                    strat = matched_outbound
+                elif c_layer == "direct":
+                    # Never show a VPN node tag in Strategy for DIRECT rows.
+                    if strat and strat.lower() not in ("direct", "direct-out", "auto_demotion"):
+                        strat = "direct"
         proc = str(c.get("process") or c.get("process_name") or "").strip()
         if proc:
             procs_set.add(proc)
@@ -670,7 +680,6 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
             dst_port = int(raw_port or 0)
         except (TypeError, ValueError):
             dst_port = 0
-        strat = str(c.get("strategy_id") or c.get("node") or c.get("route_display") or "").strip()
         raw_rule = str(c.get("rule") or c.get("rule_display") or c.get("clash_rule") or c.get("reason") or "").strip()
         raw_payload = str(c.get("clash_rule_payload") or c.get("rulePayload") or "").strip()
         if raw_rule and raw_payload and raw_payload not in raw_rule and "=" not in raw_rule:
@@ -1154,6 +1163,55 @@ def create_expert_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await ctx.push_status_now()
         return ActionResult(ok=True, message=f"Маршрут для {clean} обновлён", data=data)
+
+    @router.post("/monitor/demotion/recheck", response_model=ActionResult)
+    async def recheck_demotion(
+        request: Request,
+        domain: str | None = Query(default=None),
+    ) -> ActionResult:
+        ctx = request.app.state.ctx
+
+        def _do() -> dict[str, Any]:
+            clean_dom = _clean_domain_input(domain) if domain and domain.strip() else ""
+            st = Storage(ctx.engine.db_path)
+            try:
+                with st._lock, st.conn:
+                    if clean_dom:
+                        cur = st.conn.execute(
+                            """
+                            UPDATE domain_vpn_usage
+                            SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
+                            WHERE host = ? AND status IN ('vpn_verified', 'cooldown')
+                            """,
+                            (clean_dom,),
+                        )
+                    else:
+                        cur = st.conn.execute(
+                            """
+                            UPDATE domain_vpn_usage
+                            SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
+                            WHERE status IN ('vpn_verified', 'cooldown')
+                            """
+                        )
+                    reset_count = int(cur.rowcount or 0)
+            finally:
+                st.close()
+            dem_mgr = getattr(ctx.engine, "demotion", None)
+            if dem_mgr is not None:
+                with dem_mgr._lock:
+                    dem_mgr._last_tick_ts = 0.0
+            scheduled = False
+            sched_fn = getattr(ctx.engine, "schedule_demotion_tick_if_due", None)
+            if callable(sched_fn):
+                scheduled = bool(sched_fn())
+            return {"reset_count": reset_count, "domain": clean_dom or None, "scheduled": scheduled}
+
+        data = await asyncio.to_thread(_do)
+        msg = (
+            f"Перепроверка разгрузки сброшена ({data['reset_count']})"
+            + (" и запланирована" if data["scheduled"] else "")
+        )
+        return ActionResult(ok=True, message=msg, data=data)
 
     @router.get("/monitor/connections", response_model=MonitorConnectionsResponse)
     async def get_monitor_connections(

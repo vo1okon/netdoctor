@@ -15,6 +15,110 @@ import httpx
 
 from netdoctor.paths import hidden_subprocess_kwargs
 
+_NON_VPN_OUTBOUND_TAGS: frozenset[str] = frozenset(
+    {
+        "direct",
+        "direct-out",
+        "block",
+        "reject",
+        "dns",
+        "dns-out",
+        "dns-local",
+        "dns-remote",
+        "dns-vpn",
+        "dns-ai",
+        "bypass",
+        "compatible",
+        "pass",
+    }
+)
+_DPI_OUTBOUND_PREFIXES: tuple[str, ...] = ("dpi", "winws", "byedpi")
+
+
+def _host_matches_any_suffix(host: str, domains: Iterable[str] | None) -> bool:
+    if not host or not domains:
+        return False
+    for raw in domains:
+        d = str(raw or "").strip().lower().rstrip(".")
+        if not d:
+            continue
+        if host == d or host.endswith("." + d):
+            return True
+    return False
+
+
+def classify_clash_connection(
+    conn: dict[str, Any],
+    dpi_domains: Iterable[str] | None = None,
+    ai_domains: Iterable[str] | None = None,
+) -> tuple[str, str]:
+    """Classify a Clash API `/connections` object into `(effective_layer, matched_outbound)`.
+
+    Priority order:
+      1) AI: `vpn-ai`/`ai-vpn`/`ai-proxy` in chains OR `rs-ai` in rule/payload -> `"ai"`
+      2) VPN: `vpn-select`/`vpn-auto` OR any real VPN node tag (not direct/block/dns-out/dpi*)
+         in chains -> `"vpn"` (or `"ai"` if `host` matches `ai_domains`)
+      3) DPI: `dpi*`/`winws*`/`byedpi*` outbound OR `rs-dpi`/`dpi` in rule OR host matches
+         active `dpi_domains` -> `"dpi"`
+      4) DIRECT: everything else -> `"direct"`
+    """
+    raw_chains = [
+        str(x).strip()
+        for x in (conn.get("chains") or conn.get("clash_chains") or [])
+        if str(x).strip()
+    ]
+    chains_low = [c.lower() for c in raw_chains]
+    rule_low = " ".join(
+        str(conn.get(k) or "").lower()
+        for k in ("rule", "clash_rule", "rule_display", "rulePayload", "clash_rule_payload")
+    )
+    meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
+    host = (
+        str(
+            meta.get("host")
+            or meta.get("sniffHost")
+            or conn.get("host")
+            or conn.get("domain")
+            or conn.get("matched_domain")
+            or ""
+        )
+        .strip()
+        .lower()
+        .rstrip(".")
+    )
+    if host == "—":
+        host = ""
+
+    # 1) AI layer
+    if (
+        any(tok in c for c in chains_low for tok in ("vpn-ai", "ai-vpn", "ai-proxy"))
+        or "rs-ai" in rule_low
+    ):
+        return "ai", (raw_chains[0] if raw_chains else "vpn-ai")
+
+    # 2) VPN layer (any selector or real VPN node tag — never demote to direct)
+    has_vpn_chain = any(
+        tag in ("vpn-select", "vpn-auto")
+        or (tag not in _NON_VPN_OUTBOUND_TAGS and not tag.startswith(_DPI_OUTBOUND_PREFIXES))
+        for tag in chains_low
+    )
+    if has_vpn_chain:
+        if _host_matches_any_suffix(host, ai_domains):
+            return "ai", (raw_chains[0] if raw_chains else "vpn-ai")
+        return "vpn", (raw_chains[0] if raw_chains else "vpn-select")
+
+    # 3) DPI layer
+    if (
+        any(tag.startswith(_DPI_OUTBOUND_PREFIXES) for tag in chains_low)
+        or "rs-dpi" in rule_low
+        or "dpi" in rule_low
+        or _host_matches_any_suffix(host, dpi_domains)
+    ):
+        return "dpi", (raw_chains[0] if raw_chains else "dpi")
+
+    # 4) Direct layer
+    return "direct", (raw_chains[0] if raw_chains else "direct")
+
 
 def _flush_windows_dns_cache_quiet() -> None:
     """Silently flush Windows DNS cache after switching active vpn-select node."""

@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
+from netdoctor.clash_api import classify_clash_connection
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.core.services import (
     get_ai_cluster_domains,
@@ -26,6 +27,7 @@ from netdoctor.storage import Storage, normalize_domain_etld1
 logger = logging.getLogger(__name__)
 
 CLEAN_HTTP_STATUSES: frozenset[int] = frozenset({200, 204, 301, 302, 304, 307, 308})
+CDN_COMPARABLE_STATUSES: frozenset[int] = frozenset({400, 403, 404})
 BYTES_THRESHOLD: int = 5 * 1024 * 1024  # 5 MB
 VISITS_THRESHOLD: int = 3
 MIN_VISIT_BYTES: int = 256 * 1024  # 256 KB
@@ -93,29 +95,14 @@ def _matches_suffix(host: str, suffixes: set[str] | frozenset[str]) -> bool:
 
 def _extract_clash_host(conn: dict[str, Any]) -> str:
     meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
-    raw_host = meta.get("host") or conn.get("host") or meta.get("sniffHost") or ""
+    raw_host = meta.get("host") or meta.get("sniffHost") or conn.get("host") or ""
     return normalize_fqdn(str(raw_host))
 
 
 def _is_vpn_select_only_conn(conn: dict[str, Any]) -> bool:
-    """Return True strictly for connections routed via `vpn-select` (NOT `vpn-ai`, `direct`, or `dpi`)."""
-    chains_low = [str(x).strip().lower() for x in (conn.get("chains") or []) if str(x).strip()]
-    chains_joined = " ".join(chains_low)
-    rule_low = str(conn.get("rule") or "").lower()
-    payload_low = str(conn.get("rulePayload") or "").lower()
-
-    # Never track AI, direct, or DPI connections.
-    if (
-        "vpn-ai" in chains_joined
-        or "ai-proxy" in chains_joined
-        or "ai-vpn" in chains_joined
-        or "rs-ai" in rule_low
-        or "rs-ai" in payload_low
-    ):
-        return False
-    if any(tok in chains_joined for tok in ("direct", "dpi", "winws", "byedpi")):
-        return False
-    return any(tag in chains_low for tag in ("vpn-select", "vpn-auto"))
+    """Return True strictly for connections classified as `"vpn"` (NOT `"ai"`, `"dpi"`, or `"direct"`)."""
+    layer, _ = classify_clash_connection(conn)
+    return layer == "vpn"
 
 
 def _compute_root_domain(host: str) -> str:
@@ -155,16 +142,94 @@ def _is_clean_probe_result(res: dict[str, Any] | None, *, max_latency_ms: float)
     return bool(res.get("ok", True))
 
 
-async def _default_direct_http_probe(host: str, *, timeout: float = 2.5) -> dict[str, Any]:
-    """Perform a clean HTTPS GET probe for `host` directly without proxies."""
+def _is_fast_non_waf_probe(res: dict[str, Any] | None, *, max_latency_ms: float) -> bool:
+    """Return True if probe completed quickly without timeouts or WAF/geo-block 403 signatures."""
+    if not isinstance(res, dict):
+        return False
+    if res.get("timeout") or res.get("body_timeout"):
+        return False
+    status_code = res.get("status_code")
+    if not isinstance(status_code, int):
+        return False
+    if res.get("is_waf_or_geo_403") or res.get("waf_403"):
+        return False
+    body = str(res.get("body") or res.get("body_head") or "")
+    location = str(res.get("location") or "")
+    if is_waf_or_geo_403(status_code, body, location):
+        return False
+    latency_ms = res.get("latency_ms")
+    if latency_ms is None:
+        return False
+    try:
+        lat = float(latency_ms)
+    except (TypeError, ValueError):
+        return False
+    return 0.0 <= lat <= max_latency_ms
+
+
+def _fmt_probe(res: dict[str, Any] | None) -> str:
+    if not isinstance(res, dict):
+        return "none"
+    sc = res.get("status_code")
+    if res.get("timeout"):
+        return "timeout"
+    if sc is None:
+        return f"err({str(res.get('error') or 'fail')[:24]})"
+    lat = res.get("latency_ms")
+    if isinstance(lat, (int, float)):
+        return f"{sc}/{lat:.0f}ms"
+    return str(sc)
+
+
+def _evaluate_probe_with_vpn_ref(
+    res: dict[str, Any] | None,
+    *,
+    max_latency_ms: float,
+    get_vpn_ref: Callable[[], dict[str, Any] | None],
+) -> tuple[bool, bool]:
+    """Evaluate a probe result, using differential `vpn_ref` comparison for media-CDN 400/403/404.
+
+    Returns `(accepted, used_vpn_ref_match)`.
+    """
+    if _is_clean_probe_result(res, max_latency_ms=max_latency_ms):
+        return True, False
+    if (
+        isinstance(res, dict)
+        and res.get("status_code") in CDN_COMPARABLE_STATUSES
+        and _is_fast_non_waf_probe(res, max_latency_ms=max_latency_ms)
+    ):
+        vpn_ref = get_vpn_ref()
+        if (
+            isinstance(vpn_ref, dict)
+            and not vpn_ref.get("timeout")
+            and not vpn_ref.get("is_waf_or_geo_403")
+            and vpn_ref.get("status_code") == res.get("status_code")
+        ):
+            v_body = str(vpn_ref.get("body") or vpn_ref.get("body_head") or "")
+            v_loc = str(vpn_ref.get("location") or "")
+            if not is_waf_or_geo_403(vpn_ref.get("status_code"), v_body, v_loc):
+                return True, True
+    return False, False
+
+
+async def _default_http_probe(
+    host: str,
+    *,
+    timeout: float = 2.5,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Perform an HTTPS GET probe for `host` either directly or through `proxy_url`."""
     url = f"https://{host}/"
     t0 = time.perf_counter()
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, read=timeout),
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(timeout, read=timeout),
+            "follow_redirects": False,
+            "trust_env": False,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**client_kwargs) as client:
             async with client.stream(
                 "GET",
                 url,
@@ -193,6 +258,16 @@ async def _default_direct_http_probe(host: str, *, timeout: float = 2.5) -> dict
         return {"ok": False, "status_code": None, "latency_ms": None, "timeout": True}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status_code": None, "latency_ms": None, "error": str(exc)[:120]}
+
+
+async def _default_direct_http_probe(host: str, *, timeout: float = 2.5) -> dict[str, Any]:
+    """Perform a clean HTTPS GET probe for `host` directly without proxies."""
+    return await _default_http_probe(host, timeout=timeout, proxy_url=None)
+
+
+async def _default_vpn_http_probe(host: str, *, proxy_url: str, timeout: float = 3.0) -> dict[str, Any]:
+    """Perform a reference HTTPS GET probe for `host` through the local VPN proxy."""
+    return await _default_http_probe(host, timeout=timeout, proxy_url=proxy_url)
 
 
 class AdaptiveDemotionManager:
@@ -227,15 +302,47 @@ class AdaptiveDemotionManager:
         with self._lock:
             self._conn_bytes_seen.clear()
 
+    def record_vpn_traffic(
+        self,
+        host: str,
+        delta_bytes: int,
+        conn_id: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, int]:
+        """Accumulate VPN byte delta and debounced visit count for a single non-AI/non-DPI host."""
+        clean = normalize_fqdn(host)
+        if is_ip_or_local_host(clean):
+            return {"bytes_delta": 0, "visits_delta": 0}
+        ai_domains = set(get_ai_cluster_domains())
+        if _matches_suffix(clean, ai_domains):
+            return {"bytes_delta": 0, "visits_delta": 0}
+        eff_now = float(now if now is not None else time.time())
+        b_delta = max(0, int(delta_bytes or 0))
+        v_delta = 0
+        with self._lock:
+            if conn_id:
+                self._conn_bytes_seen[str(conn_id).strip()] = max(
+                    self._conn_bytes_seen.get(str(conn_id).strip(), 0), b_delta
+                )
+            if b_delta > 0:
+                self._pending_bytes[clean] = self._pending_bytes.get(clean, 0) + b_delta
+            last_v = self._last_visit_ts.get(clean, 0.0)
+            if last_v <= 0.0 or (eff_now - last_v) >= self.visit_debounce_sec:
+                self._last_visit_ts[clean] = eff_now
+                self._pending_visits[clean] = self._pending_visits.get(clean, 0) + 1
+                v_delta = 1
+        return {"bytes_delta": b_delta, "visits_delta": v_delta}
+
     def record_clash_connections(
         self,
         connections: list[dict[str, Any]],
         *,
         now: float | None = None,
     ) -> dict[str, dict[str, int]]:
-        """Accumulate byte deltas and debounced visits for active `vpn-select` connections.
+        """Accumulate byte deltas and debounced visits for active VPN connections.
 
-        Strictly ignores `vpn-ai`, `direct`, `dpi`, raw IPs, local hosts, and `rs-ai` domains.
+        Strictly ignores `ai`, `direct`, `dpi`, raw IPs, local hosts, and `rs-ai` domains.
         """
         eff_now = float(now if now is not None else time.time())
         ai_domains = set(get_ai_cluster_domains())
@@ -418,6 +525,32 @@ class AdaptiveDemotionManager:
         except Exception:  # noqa: BLE001
             return all_strats[:limit]
 
+    def reset_legacy_vpn_verified_once(self, storage: Storage) -> int:
+        """One-time reset of pre-v0.7.3 `vpn_verified` rows that lacked differential media-CDN probing."""
+        flag_key = "demotion_vpn_verified_reset_v073"
+        try:
+            if storage.get_setting(flag_key, "") == "1":
+                return 0
+            with storage._lock, storage.conn:
+                cur = storage.conn.execute(
+                    """
+                    UPDATE domain_vpn_usage
+                    SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
+                    WHERE status = 'vpn_verified'
+                    """
+                )
+                reset_count = int(cur.rowcount or 0)
+            storage.set_setting(flag_key, "1")
+            if reset_count > 0:
+                logger.info(
+                    "AdaptiveDemotion: reset %d legacy vpn_verified rows for v0.7.3 differential re-check",
+                    reset_count,
+                )
+            return reset_count
+        except Exception:  # noqa: BLE001
+            logger.debug("reset_legacy_vpn_verified_once failed", exc_info=True)
+            return 0
+
     def probe_and_demote_host(
         self,
         host: str,
@@ -426,16 +559,48 @@ class AdaptiveDemotionManager:
         network_key: str,
         direct_probe_fn: Callable[[str], dict[str, Any]] | None = None,
         dpi_probe_fn: Callable[[str, str], dict[str, Any]] | None = None,
+        vpn_probe_fn: Callable[[str], dict[str, Any]] | None = None,
+        vpn_proxy_url: str | None = None,
         apply_configs_cb: Callable[[], Any] | None = None,
         update_dpi_routes_cb: Callable[[str, str], Any] | None = None,
+        post_demote_cb: Callable[[str, str, str], Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Test a single FQDN bottom-up: Direct -> top-3 DPI strategies -> mark `vpn_verified` (7d)."""
+        """Test a single FQDN bottom-up: Direct -> top-3 DPI strategies -> mark `vpn_verified` (7d).
+
+        For media-CDN roots returning fast clean `400`/`403` (non-WAF)/`404`, performs a differential
+        reference probe via VPN (`vpn_ref`). If VPN returns the same status code, counts as success.
+        """
         clean = normalize_fqdn(host)
         eff_now = float(now if now is not None else time.time())
         eligible, reason = self.is_eligible_for_demotion(clean, storage, network_key, now=eff_now)
         if not eligible:
             return {"host": clean, "action": "skipped", "reason": reason}
+
+        usage_row = storage.get_vpn_usage(clean) or {}
+        logger.info(
+            "Demotion candidate picked: %s (bytes=%d, visits=%d)",
+            clean,
+            int(usage_row.get("vpn_bytes_total") or 0),
+            int(usage_row.get("vpn_visits") or 0),
+        )
+
+        vpn_ref_state: dict[str, Any] = {"fetched": False, "result": None}
+
+        def _get_vpn_ref() -> dict[str, Any] | None:
+            if vpn_ref_state["fetched"]:
+                return vpn_ref_state["result"]
+            vpn_ref_state["fetched"] = True
+            try:
+                if vpn_probe_fn is not None:
+                    vpn_ref_state["result"] = vpn_probe_fn(clean)
+                elif vpn_proxy_url:
+                    vpn_ref_state["result"] = asyncio.run(
+                        _default_vpn_http_probe(clean, proxy_url=vpn_proxy_url, timeout=3.0)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                vpn_ref_state["result"] = {"ok": False, "status_code": None, "error": str(exc)[:120]}
+            return vpn_ref_state["result"]
 
         # Step 1: Probe Direct
         try:
@@ -446,7 +611,12 @@ class AdaptiveDemotionManager:
         except Exception as exc:  # noqa: BLE001
             d_res = {"ok": False, "error": str(exc)[:120]}
 
-        if _is_clean_probe_result(d_res, max_latency_ms=DIRECT_MAX_LATENCY_MS):
+        direct_ok, direct_used_ref = _evaluate_probe_with_vpn_ref(
+            d_res,
+            max_latency_ms=DIRECT_MAX_LATENCY_MS,
+            get_vpn_ref=_get_vpn_ref,
+        )
+        if direct_ok:
             lat = float(d_res.get("latency_ms") or 0.0)
             dec = Decision(
                 network_key=network_key,
@@ -469,18 +639,29 @@ class AdaptiveDemotionManager:
                 cooldown_until=0.0,
                 updated_at=eff_now,
             )
+            logger.info(
+                "Demotion probe result: %s direct=%s dpi=skip vpn_ref=%s -> demoted_direct%s",
+                clean,
+                _fmt_probe(d_res),
+                _fmt_probe(vpn_ref_state["result"]),
+                " (cdn_match)" if direct_used_ref else "",
+            )
+            if callable(post_demote_cb):
+                post_demote_cb(clean, "direct", DEMOTION_SOURCE)
             if callable(apply_configs_cb):
                 apply_configs_cb()
-            logger.info("AdaptiveDemotion: %s demoted VPN -> Direct (%.0fms)", clean, lat)
+            logger.info("Demotion applied: %s -> direct (configs reloaded)", clean)
             return {
                 "host": clean,
                 "action": "demoted_direct",
                 "layer": "direct",
                 "strategy_id": DEMOTION_SOURCE,
                 "latency_ms": lat,
+                "vpn_ref_status": (vpn_ref_state["result"] or {}).get("status_code"),
             }
 
         # Step 2: Probe top-3 DPI TLS strategies from StrategyRanker
+        last_dpi_res: dict[str, Any] | None = None
         if dpi_probe_fn is not None:
             top_strats = self._get_top_dpi_strategies(storage, network_key, limit=3)
             for strat_id in top_strats:
@@ -488,7 +669,13 @@ class AdaptiveDemotionManager:
                     p_res = dpi_probe_fn(clean, strat_id)
                 except Exception:  # noqa: BLE001
                     p_res = {"ok": False}
-                if _is_clean_probe_result(p_res, max_latency_ms=DPI_MAX_LATENCY_MS):
+                last_dpi_res = p_res
+                dpi_ok, dpi_used_ref = _evaluate_probe_with_vpn_ref(
+                    p_res,
+                    max_latency_ms=DPI_MAX_LATENCY_MS,
+                    get_vpn_ref=_get_vpn_ref,
+                )
+                if dpi_ok:
                     lat = float(p_res.get("latency_ms") or 0.0)
                     dec = Decision(
                         network_key=network_key,
@@ -511,22 +698,29 @@ class AdaptiveDemotionManager:
                         cooldown_until=0.0,
                         updated_at=eff_now,
                     )
+                    logger.info(
+                        "Demotion probe result: %s direct=%s dpi=%s(%s) vpn_ref=%s -> demoted_dpi%s",
+                        clean,
+                        _fmt_probe(d_res),
+                        _fmt_probe(p_res),
+                        strat_id,
+                        _fmt_probe(vpn_ref_state["result"]),
+                        " (cdn_match)" if dpi_used_ref else "",
+                    )
                     if callable(update_dpi_routes_cb):
                         update_dpi_routes_cb(clean, strat_id)
+                    if callable(post_demote_cb):
+                        post_demote_cb(clean, "dpi", strat_id)
                     if callable(apply_configs_cb):
                         apply_configs_cb()
-                    logger.info(
-                        "AdaptiveDemotion: %s demoted VPN -> DPI (%s, %.0fms)",
-                        clean,
-                        strat_id,
-                        lat,
-                    )
+                    logger.info("Demotion applied: %s -> dpi (configs reloaded)", clean)
                     return {
                         "host": clean,
                         "action": "demoted_dpi",
                         "layer": "dpi",
                         "strategy_id": strat_id,
                         "latency_ms": lat,
+                        "vpn_ref_status": (vpn_ref_state["result"] or {}).get("status_code"),
                     }
 
         # Step 3: Both Direct and DPI failed -> mark vpn_verified for 7 days
@@ -539,11 +733,18 @@ class AdaptiveDemotionManager:
             cooldown_until=cd_until,
             updated_at=eff_now,
         )
-        logger.info("AdaptiveDemotion: %s marked vpn_verified (7d cooldown)", clean)
+        logger.info(
+            "Demotion probe result: %s direct=%s dpi=%s vpn_ref=%s -> vpn_verified",
+            clean,
+            _fmt_probe(d_res),
+            _fmt_probe(last_dpi_res),
+            _fmt_probe(vpn_ref_state["result"]),
+        )
         return {
             "host": clean,
             "action": "vpn_verified",
             "cooldown_until": cd_until,
+            "vpn_ref_status": (vpn_ref_state["result"] or {}).get("status_code"),
         }
 
     def rollback_host(
@@ -631,8 +832,11 @@ class AdaptiveDemotionManager:
         running: bool,
         direct_probe_fn: Callable[[str], dict[str, Any]] | None = None,
         dpi_probe_fn: Callable[[str, str], dict[str, Any]] | None = None,
+        vpn_probe_fn: Callable[[str], dict[str, Any]] | None = None,
+        vpn_proxy_url: str | None = None,
         apply_configs_cb: Callable[[], Any] | None = None,
         update_dpi_routes_cb: Callable[[str, str], Any] | None = None,
+        post_demote_cb: Callable[[str, str, str], Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any] | None:
         """Process at most 1 eligible candidate per `rate_limit_sec` (default 20s)."""
@@ -643,6 +847,8 @@ class AdaptiveDemotionManager:
             if self._last_tick_ts > 0.0 and (eff_now - self._last_tick_ts) < self.rate_limit_sec:
                 return None
             self._last_tick_ts = eff_now
+
+        self.reset_legacy_vpn_verified_once(storage)
 
         candidates = storage.list_demotion_candidates(
             min_bytes=BYTES_THRESHOLD,
@@ -662,8 +868,11 @@ class AdaptiveDemotionManager:
                 network_key=network_key,
                 direct_probe_fn=direct_probe_fn,
                 dpi_probe_fn=dpi_probe_fn,
+                vpn_probe_fn=vpn_probe_fn,
+                vpn_proxy_url=vpn_proxy_url,
                 apply_configs_cb=apply_configs_cb,
                 update_dpi_routes_cb=update_dpi_routes_cb,
+                post_demote_cb=post_demote_cb,
                 now=eff_now,
             )
         return None
@@ -675,8 +884,13 @@ class AdaptiveDemotionManager:
         stack_mode: str,
         offload_enabled: bool,
         running: bool,
+        direct_probe_fn: Callable[[str], dict[str, Any]] | None = None,
+        dpi_probe_fn: Callable[[str, str], dict[str, Any]] | None = None,
+        vpn_probe_fn: Callable[[str], dict[str, Any]] | None = None,
+        vpn_proxy_url: str | None = None,
         apply_configs_cb: Callable[[], Any] | None = None,
         update_dpi_routes_cb: Callable[[str, str], Any] | None = None,
+        post_demote_cb: Callable[[str, str, str], Any] | None = None,
     ) -> bool:
         """Spawn a non-blocking daemon thread to flush & run one demotion tick when due."""
         if not running or stack_mode != "hybrid" or not offload_enabled or not self.db_path:
@@ -700,8 +914,13 @@ class AdaptiveDemotionManager:
                         stack_mode=stack_mode,
                         offload_enabled=offload_enabled,
                         running=running,
+                        direct_probe_fn=direct_probe_fn,
+                        dpi_probe_fn=dpi_probe_fn,
+                        vpn_probe_fn=vpn_probe_fn,
+                        vpn_proxy_url=vpn_proxy_url,
                         apply_configs_cb=apply_configs_cb,
                         update_dpi_routes_cb=update_dpi_routes_cb,
+                        post_demote_cb=post_demote_cb,
                     )
                 finally:
                     st.close()

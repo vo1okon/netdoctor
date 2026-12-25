@@ -2290,13 +2290,39 @@ def _collect_singbox_domain_buckets(
             if not _is_bypassed(yt_dom):
                 vpn_select_set.add(yt_dom)
 
+    demoted_direct_domains = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.layer == "direct"
+        and d.status in ("active", "offloaded")
+        and str(d.strategy_id or "").strip().lower() == "auto_demotion"
+        and _norm_domain(d.domain)
+        and not _is_bypassed(d.domain)
+        and (not is_vpn_first or offload_enabled)
+    }
+    demoted_dpi_domains = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.layer == "dpi"
+        and d.protocol != Protocol.QUIC
+        and d.status == "offloaded"
+        and bool(d.strategy_id)
+        and _norm_domain(d.domain)
+        and not _is_bypassed(d.domain)
+        and (not is_vpn_first or offload_enabled)
+        and resolve_offload_target(_norm_domain(d.domain), country_cc=country_cc).policy != "never"
+    }
     direct_domains_set = {
         _norm_domain(d.domain)
         for d in decisions
         if d.layer == "direct"
         and d.status in ("active", "offloaded")
         and _norm_domain(d.domain)
-        and (not is_vpn_first or bool(getattr(d, "pinned", False)))
+        and (
+            not is_vpn_first
+            or bool(getattr(d, "pinned", False))
+            or (offload_enabled and str(d.strategy_id or "").strip().lower() == "auto_demotion")
+        )
     }
     eff_geo_mode = str(geo_services_mode or "auto_region").strip().lower()
     if eff_geo_mode not in ("auto_region", "always_vpn", "direct"):
@@ -2479,6 +2505,8 @@ def _collect_singbox_domain_buckets(
         "dpi_domains_set": dpi_domains_set,
         "pinned_direct_domains": pinned_direct_domains,
         "pinned_vpn_domains": pinned_vpn_domains,
+        "demoted_direct_domains": demoted_direct_domains,
+        "demoted_dpi_domains": demoted_dpi_domains,
         "doh_domains": sorted(doh_set),
         "quic_reject_set": quic_reject_set,
     }
@@ -3258,6 +3286,15 @@ def generate_singbox_config(
     ai_doms_inline = sorted(
         d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=eff_country_cc))
         if d and not _is_bypassed(d) and d not in pinned_override_ai_inline
+    )
+    ai_doms_inline_set_all = set(ai_doms_inline)
+    exact_demoted_hosts = sorted(
+        (
+            set(buckets.get("demoted_direct_domains") or ())
+            | set(buckets.get("demoted_dpi_domains") or ())
+        )
+        - pinned_vpn_inline
+        - ai_doms_inline_set_all
     )
     def _select_smartdns_entry(cat_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
         def _is_smart_cand_ok(cand: Any) -> bool:
@@ -4110,6 +4147,8 @@ def generate_singbox_config(
                 rs_apps_vpn_rule["inbound"] = ["tun-in"]
             route_rules.append(rs_apps_vpn_rule)
             _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
+            if exact_demoted_hosts:
+                route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if reject_quic:
                 route_rules.append({"protocol": "quic", "action": "reject"})
@@ -4207,6 +4246,8 @@ def generate_singbox_config(
                     ),
                 }
             )
+            if exact_demoted_hosts:
+                route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:
                 route_rules.append({"domain_suffix": ru_direct_inline, "outbound": "direct"})
             if reject_quic:
@@ -4229,6 +4270,8 @@ def generate_singbox_config(
                 route_rules.append(tg_dc_fallback_inline)
         else:
             ru_direct_inline = sorted({*ru_direct_list, *br_direct_doms})
+            if exact_demoted_hosts:
+                route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:
                 route_rules.append({"domain_suffix": ru_direct_inline, "outbound": "direct"})
 

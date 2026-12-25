@@ -387,3 +387,247 @@ def test_adaptive_demotion_dpi_fallback_verified_and_rollback(tmp_path: Path) ->
         assert dec is not None and dec.layer == "vpn" and dec.strategy_id == "vpn-select"
     finally:
         st.close()
+
+
+def test_classify_clash_connection_vpn_node_and_dpi_and_ai() -> None:
+    """Real VPN node chains are NEVER classified as direct; DPI hosts on direct outbound become dpi."""
+    from netdoctor.clash_api import classify_clash_connection
+
+    # VPN node chain with protocol=[tls http] => vpn-select rule -> MUST be "vpn"
+    layer, out = classify_clash_connection(
+        {
+            "chains": ["FIхельс...", "vpn-select"],
+            "rule": "protocol=[tls http] => vpn-select",
+            "metadata": {"host": "v.redd.it"},
+        }
+    )
+    assert layer == "vpn"
+    assert out == "FIхельс..."
+
+    # Direct outbound whose host is in active dpi_domains -> "dpi"
+    layer_dpi, out_dpi = classify_clash_connection(
+        {
+            "chains": ["direct"],
+            "rule": "final",
+            "metadata": {"host": "rr1.googlevideo.com"},
+        },
+        dpi_domains={"googlevideo.com"},
+    )
+    assert layer_dpi == "dpi"
+    assert out_dpi == "direct"
+
+    # AI chain / rs-ai rule -> "ai"
+    layer_ai, _ = classify_clash_connection(
+        {
+            "chains": ["FIхельс...", "vpn-ai"],
+            "rule": "rule_set=[rs-ai] => vpn-ai",
+            "metadata": {"host": "chatgpt.com"},
+        }
+    )
+    assert layer_ai == "ai"
+
+    layer_ai2, _ = classify_clash_connection(
+        {
+            "chains": ["direct"],
+            "rule": "rule_set",
+            "rulePayload": "rs-ai",
+            "metadata": {"host": "claude.ai"},
+        }
+    )
+    assert layer_ai2 == "ai"
+
+    # Plain direct non-DPI -> "direct"
+    layer_dir, out_dir = classify_clash_connection(
+        {
+            "chains": ["direct"],
+            "rule": "rule_set=[geosite-ru] => direct",
+            "metadata": {"host": "ya.ru"},
+        },
+        dpi_domains={"googlevideo.com"},
+    )
+    assert layer_dir == "direct"
+    assert out_dir == "direct"
+
+
+def test_adaptive_demotion_media_cdn_differential_probe(tmp_path: Path) -> None:
+    """v.redd.it: Direct 404 (120ms) + VPN 404 -> demoted_direct; Direct 403 + VPN 200 -> vpn_verified."""
+    db_path = str(tmp_path / "demotion_cdn.db")
+    st = Storage(db_path)
+    mgr = AdaptiveDemotionManager(db_path=db_path)
+    nk = "AS1:home"
+    t0 = 1_700_000_000.0
+    try:
+        for h in ("v.redd.it", "blocked.example.com", "akamai.example.com"):
+            st.upsert_vpn_usage_batch(
+                [{"host": h, "bytes_delta": BYTES_THRESHOLD + 1024, "visits_delta": 3, "updated_at": t0}]
+            )
+
+        # 1) Media CDN root returns 404 both Direct and VPN -> safe to demote to direct
+        r_cdn = mgr.probe_and_demote_host(
+            "v.redd.it",
+            storage=st,
+            network_key=nk,
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 120.0},
+            vpn_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 200.0},
+            now=t0,
+        )
+        assert r_cdn["action"] == "demoted_direct"
+        assert r_cdn["vpn_ref_status"] == 404
+        assert st.get_vpn_usage("v.redd.it")["status"] == "demoted_direct"
+
+        # 2) Geo-blocked host: Direct returns 403, VPN returns 200 -> DO NOT demote
+        r_geo = mgr.probe_and_demote_host(
+            "blocked.example.com",
+            storage=st,
+            network_key=nk,
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 100.0},
+            vpn_probe_fn=lambda _h: {"ok": True, "status_code": 200, "latency_ms": 180.0},
+            now=t0,
+        )
+        assert r_geo["action"] == "vpn_verified"
+        assert r_geo["vpn_ref_status"] == 200
+
+        # 3) Akamai WAF 403 Reference # -> never demote even if VPN probe returned 403
+        r_waf = mgr.probe_and_demote_host(
+            "akamai.example.com",
+            storage=st,
+            network_key=nk,
+            direct_probe_fn=lambda _h: {
+                "ok": False,
+                "status_code": 403,
+                "latency_ms": 90.0,
+                "body": "Access Denied Reference #18.abc",
+            },
+            vpn_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 180.0},
+            now=t0,
+        )
+        assert r_waf["action"] == "vpn_verified"
+    finally:
+        st.close()
+
+
+def test_demoted_hosts_priority_above_tls_http_in_singbox_and_check(tmp_path: Path) -> None:
+    """Demoted direct and DPI hosts emit exact domain -> direct strictly ABOVE protocol=[tls, http] => vpn-select."""
+    cfg_path = tmp_path / "sing-box.json"
+    rules_dir = tmp_path / "rules"
+    decisions = [
+        Decision(
+            network_key="AS1:home",
+            domain="v.redd.it",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id=DEMOTION_SOURCE,
+            status="active",
+            pinned=False,
+        ),
+        Decision(
+            network_key="AS1:home",
+            domain="media.example.com",
+            protocol=Protocol.TLS,
+            layer="dpi",
+            strategy_id="tls_syndata_multisplit_seqovl",
+            status="offloaded",
+            pinned=False,
+        ),
+    ]
+    vpn_node = VpnNode(
+        tag="fi-helsinki",
+        protocol="vless",
+        server="198.51.100.20",
+        server_port=443,
+        raw_outbound={
+            "type": "vless",
+            "tag": "fi-helsinki",
+            "server": "198.51.100.20",
+            "server_port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "tls": {"enabled": True, "server_name": "example.com"},
+        },
+        region="eu",
+    )
+    sb_cfg = generate_singbox_config(
+        decisions=decisions,
+        vpn_nodes=[vpn_node],
+        output_path=cfg_path,
+        ruleset_dir=rules_dir,
+        write_rulesets=True,
+        routing_mode="vpn_first",
+        offload_enabled=True,
+    )
+    route_rules = sb_cfg["route"]["rules"]
+    demoted_idx = next(
+        (
+            i
+            for i, r in enumerate(route_rules)
+            if r.get("outbound") == "direct"
+            and set(r.get("domain") or []) >= {"v.redd.it", "media.example.com"}
+        ),
+        -1,
+    )
+    tls_http_idx = next(
+        (
+            i
+            for i, r in enumerate(route_rules)
+            if r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select"
+        ),
+        -1,
+    )
+    assert demoted_idx >= 0, f"Missing exact demoted domain rule in {route_rules}"
+    assert tls_http_idx >= 0, "Missing protocol=[tls, http] => vpn-select rule"
+    assert demoted_idx < tls_http_idx
+
+    rs_direct = json.loads((rules_dir / "rs-direct.json").read_text(encoding="utf-8"))
+    rs_direct_doms = set(rs_direct["rules"][0]["domain_suffix"])
+    assert "v.redd.it" in rs_direct_doms
+    assert "media.example.com" in rs_direct_doms
+
+    sb_exe = BIN_DIR / "sing-box.exe"
+    if sb_exe.is_file():
+        chk = subprocess.run(
+            [str(sb_exe), "check", "-c", str(cfg_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert chk.returncode == 0, chk.stderr
+
+
+def test_demotion_calls_apply_configs_cb_and_resets_legacy_vpn_verified_once(tmp_path: Path) -> None:
+    """AdaptiveDemotion invokes apply_configs_cb/post_demote_cb and resets legacy vpn_verified rows once."""
+    db_path = str(tmp_path / "demotion_cb.db")
+    st = Storage(db_path)
+    mgr = AdaptiveDemotionManager(db_path=db_path)
+    nk = "AS1:home"
+    t0 = 1_700_000_000.0
+    applied_calls: list[str] = []
+    post_calls: list[tuple[str, str, str]] = []
+    try:
+        st.upsert_vpn_usage_batch(
+            [{"host": "v.redd.it", "bytes_delta": BYTES_THRESHOLD + 500, "visits_delta": 3, "updated_at": t0}]
+        )
+        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+
+        assert mgr.reset_legacy_vpn_verified_once(st) == 1
+        assert st.get_vpn_usage("v.redd.it")["status"] == "tracking"
+        assert st.get_vpn_usage("v.redd.it")["cooldown_until"] == 0.0
+        # Calling again is a no-op because flag is persisted
+        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        assert mgr.reset_legacy_vpn_verified_once(st) == 0
+
+        # Manually re-open for demotion callback test
+        st.update_vpn_usage_status("v.redd.it", "tracking", cooldown_until=0.0, updated_at=t0)
+        res = mgr.probe_and_demote_host(
+            "v.redd.it",
+            storage=st,
+            network_key=nk,
+            direct_probe_fn=lambda _h: {"ok": True, "status_code": 200, "latency_ms": 95.0},
+            apply_configs_cb=lambda: applied_calls.append("reloaded"),
+            post_demote_cb=lambda h, l, s: post_calls.append((h, l, s)),
+            now=t0,
+        )
+        assert res["action"] == "demoted_direct"
+        assert applied_calls == ["reloaded"]
+        assert post_calls == [("v.redd.it", "direct", DEMOTION_SOURCE)]
+    finally:
+        st.close()

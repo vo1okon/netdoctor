@@ -840,6 +840,8 @@ class NetdoctorEngine:
         from netdoctor.core.demotion import AdaptiveDemotionManager
 
         self.demotion = AdaptiveDemotionManager(db_path=self.db_path)
+        self._demotion_stop_event = threading.Event()
+        self._demotion_thread: threading.Thread | None = None
         self.orchestrator = MasterRoutingOrchestrator()
         self.orchestrator.monitor.app_graph = self.app_graph
 
@@ -1936,6 +1938,7 @@ class NetdoctorEngine:
         try:
             resolved_key, _, _, _ = self._resolve_network_info(storage, net_key=net_key)
             decision_rows = self._query_domain_rows(storage, resolved_key)
+            dpi_routes_map = self._dpi_routes_cache or self._read_current_dpi_routes_map()[0]
             active_connections = (
                 self.orchestrator.monitor.scan_active_connections(
                     storage=storage,
@@ -1944,42 +1947,41 @@ class NetdoctorEngine:
                     hosts_path=self.hosts_path,
                     clash_client=None,
                     clash_connections=shared_clash_conns,
+                    dpi_domains=set(dpi_routes_map.keys()),
                 )
                 if include_live
                 else []
             )
-            dpi_routes_map = self._dpi_routes_cache or self._read_current_dpi_routes_map()[0]
             if active_connections:
                 try:
+                    from netdoctor.clash_api import classify_clash_connection
                     from netdoctor.core.policy_engine import PolicyEngine
 
                     pe = PolicyEngine(storage)
                     slot_to_sid = {int(v): str(k) for k, v in (self._dpi_palette_index or {}).items()}
                     country_cc = self.geo_region.get_effective_country(resolved_key, storage=storage)
+                    dpi_domains_set = {str(d).strip().lower().rstrip(".") for d in dpi_routes_map.keys() if str(d).strip()}
                     for conn in active_connections:
                         cur_layer = str(conn.get("layer") or "").strip().lower()
                         raw_route = str(conn.get("route_display") or "").strip().lower()
                         dom = str(conn.get("domain") or conn.get("matched_domain") or "").strip()
-                        c_chains_low = " ".join(str(x).lower() for x in (conn.get("clash_chains") or conn.get("chains") or []))
-                        c_rule_low = " ".join(
-                            str(conn.get(k) or "").lower()
-                            for k in ("clash_rule", "clash_rule_payload", "rule_display", "rule")
-                        )
-                        is_ai_flow = (
-                            "vpn-ai" in c_chains_low
-                            or "ai-proxy" in c_chains_low
-                            or "ai-vpn" in c_chains_low
-                            or "rs-ai" in c_rule_low
-                        )
-                        if is_ai_flow and cur_layer != "unlocker":
-                            conn["layer"] = "ai"
-                            conn["effective_layer"] = "ai"
-                            if conn.get("health") == "direct":
-                                conn["health"] = "protected"
-                            continue
+                        c_chains = conn.get("clash_chains") or conn.get("chains") or []
+                        if (c_chains or conn.get("clash_rule")) and cur_layer != "unlocker":
+                            c_layer, matched_outbound = classify_clash_connection(conn, dpi_domains=dpi_domains_set)
+                            if c_layer in ("ai", "vpn"):
+                                conn["layer"] = c_layer
+                                conn["effective_layer"] = c_layer
+                                if not conn.get("strategy_id"):
+                                    conn["strategy_id"] = matched_outbound
+                                if conn.get("health") == "direct":
+                                    conn["health"] = "protected"
+                                continue
+                            cur_layer = c_layer
+                            conn["layer"] = c_layer
+                            conn["effective_layer"] = c_layer
                         if (
                             dpi_routes_map
-                            and (cur_layer == "direct" or raw_route in ("", "direct", "direct-out"))
+                            and (cur_layer in ("direct", "dpi") or raw_route in ("", "direct", "direct-out"))
                             and dom
                             and dom != "—"
                         ):
@@ -8443,6 +8445,7 @@ class NetdoctorEngine:
                 ).start()
             self._schedule_stale_subscription_refresh()
             self._schedule_clock_drift_check()
+            self._start_demotion_loop()
             logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
             start_res: dict[str, Any] = {
                 "ok": True,
@@ -8457,12 +8460,134 @@ class NetdoctorEngine:
                 start_res["tg_port_warning"] = self._tg_port_warning
             return start_res
 
+    def _start_demotion_loop(self) -> None:
+        """Start background AdaptiveDemotion polling loop (works even when UI v2 is minimized to tray)."""
+        if self._demotion_thread is not None and self._demotion_thread.is_alive():
+            return
+        self._demotion_stop_event.clear()
+
+        def _loop() -> None:
+            while not self._demotion_stop_event.wait(15.0):
+                if self._shutting_down or self._stopping or not self._desired_running:
+                    continue
+                try:
+                    clash_api = getattr(self, "clash_api", None)
+                    if clash_api is not None:
+                        payload = clash_api.get_connections_sync(timeout=1.5)
+                        conns = (payload.get("connections") or []) if isinstance(payload, dict) else []
+                        if conns:
+                            self.demotion.record_clash_connections(conns)
+                            self.demotion.flush_to_storage(force=False)
+                    self.schedule_demotion_tick_if_due()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Background AdaptiveDemotion loop tick failed", exc_info=True)
+
+        self._demotion_thread = threading.Thread(
+            target=_loop,
+            name="netdoctor-demotion-loop",
+            daemon=True,
+        )
+        self._demotion_thread.start()
+
+    def _stop_demotion_loop(self) -> None:
+        self._demotion_stop_event.set()
+        self._demotion_thread = None
+
+    def schedule_demotion_tick_if_due(self) -> bool:
+        """Schedule a non-blocking AdaptiveDemotion tick with live DPI/VPN differential probes and reload."""
+        if self._shutting_down or self._stopping:
+            return False
+        try:
+            procs = self._collect_processes_state()
+            if not bool((procs.get("sing-box") or {}).get("running")):
+                return False
+            st = Storage(self.db_path)
+            try:
+                from netdoctor.orchestrators import VpnToDpiOffloadManager
+
+                stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+                if stack_mode != "hybrid":
+                    return False
+                offload_enabled = VpnToDpiOffloadManager.is_enabled(st)
+                if not offload_enabled:
+                    return False
+                net_key = self._resolve_network_info(st)[0]
+            finally:
+                st.close()
+        except Exception:  # noqa: BLE001
+            return False
+
+        from netdoctor.core.demotion import _default_direct_http_probe, _default_vpn_http_probe
+
+        def _dpi_probe(host: str, strat_id: str) -> dict[str, Any]:
+            snap = self.stage_dpi_routes_temporary([host], strat_id)
+            if not snap.get("ok"):
+                return {"ok": False, "error": str(snap.get("error") or "stage_failed")}
+            try:
+                time.sleep(0.15)
+                return asyncio.run(_default_direct_http_probe(host, timeout=2.5))
+            finally:
+                try:
+                    self.restore_dpi_routes_snapshot(snap)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def _vpn_probe(host: str) -> dict[str, Any]:
+            if not _is_tcp_port_open(self._mixed_port):
+                return {"ok": False, "status_code": None, "error": "vpn_proxy_closed"}
+            return asyncio.run(
+                _default_vpn_http_probe(
+                    host,
+                    proxy_url=f"http://127.0.0.1:{self._mixed_port}",
+                    timeout=3.0,
+                )
+            )
+
+        def _update_dpi_routes(host: str, strat_id: str) -> None:
+            try:
+                self.stage_dpi_routes_temporary([host], strat_id)
+            except Exception:  # noqa: BLE001
+                logger.debug("update_dpi_routes failed for %s", host, exc_info=True)
+
+        def _post_demote(host: str, _layer: str, _strat_id: str) -> None:
+            try:
+                clash = getattr(self, "clash_api", None)
+                if clash is not None:
+                    clash.close_vpn_connections_for_domains_sync([host])
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _apply_and_reload() -> None:
+            if self._shutting_down:
+                return
+            try:
+                self.reload_singbox_if_changed(
+                    min_interval_sec=15.0,
+                    defer_if_active=False,
+                    reason="auto_demotion",
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("AdaptiveDemotion reload_singbox_if_changed failed", exc_info=True)
+
+        return self.demotion.schedule_tick_if_due(
+            network_key=net_key,
+            stack_mode="hybrid",
+            offload_enabled=True,
+            running=True,
+            dpi_probe_fn=_dpi_probe,
+            vpn_probe_fn=_vpn_probe,
+            update_dpi_routes_cb=_update_dpi_routes,
+            post_demote_cb=_post_demote,
+            apply_configs_cb=_apply_and_reload,
+        )
+
     def stop_services(self) -> list[str]:
         """Stop all active processes held by ProcessSupervisor and any persisted PIDs."""
         self._stop_epoch += 1
         self._stopping = True
         self._shutting_down = True
         self._desired_running = False
+        self._stop_demotion_loop()
         logger.info("Stopping services")
         try:
             with self._lock:
@@ -9219,24 +9344,7 @@ class NetdoctorEngine:
                     if not has_vpn_now or stack_mode == "dpi_only":
                         self._schedule_smartdns_failover_check()
                 if sb_running and stack_mode == "hybrid":
-                    try:
-                        _st_dm = Storage(self.db_path)
-                        try:
-                            from netdoctor.orchestrators import VpnToDpiOffloadManager
-
-                            _dm_nk = self._resolve_network_info(_st_dm)[0]
-                            _dm_offload = VpnToDpiOffloadManager.is_enabled(_st_dm)
-                        finally:
-                            _st_dm.close()
-                        self.demotion.schedule_tick_if_due(
-                            network_key=_dm_nk,
-                            stack_mode=stack_mode,
-                            offload_enabled=_dm_offload,
-                            running=True,
-                            apply_configs_cb=lambda: (None if self._shutting_down else self.trigger_apply_configs()),
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
+                    self.schedule_demotion_tick_if_due()
                 now_sub_chk = time.monotonic()
                 if (now_sub_chk - self._last_sub_auto_check_ts) >= 300.0:
                     self._last_sub_auto_check_ts = now_sub_chk

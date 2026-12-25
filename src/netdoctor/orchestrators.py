@@ -27,7 +27,7 @@ import dns.rdatatype
 import httpx
 import psutil
 
-from netdoctor.clash_api import ClashApiClient
+from netdoctor.clash_api import ClashApiClient, classify_clash_connection
 from netdoctor.classifier import (
     build_empirical_verdict_report,
     classify_probes,
@@ -6259,6 +6259,7 @@ class RealtimeConnectionMonitor:
         hosts_path: str | Path | None = None,
         clash_client: ClashApiClient | None = None,
         clash_connections: list[dict[str, Any]] | None = None,
+        dpi_domains: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Inspect active outbound sockets & Clash flows, resolve process/domain/strategy, and classify health."""
         clash_conns: list[dict[str, Any]] = []
@@ -6293,6 +6294,16 @@ class RealtimeConnectionMonitor:
         decisions_map: dict[tuple[str, str], Decision] = {
             (d.domain.lower(), d.protocol.value): d for d in decisions
         }
+        eff_dpi_domains: set[str] = {
+            str(d).strip().lower().rstrip(".")
+            for d in (dpi_domains or ())
+            if str(d).strip()
+        }
+        eff_dpi_domains.update(
+            d.domain.lower()
+            for d in decisions
+            if d.layer == "dpi" and d.status in ("active", "offloaded") and d.domain
+        )
         raw_vpn_procs = storage.get_setting(f"vpn_processes:{resolved_key}", "")
         if not raw_vpn_procs:
             raw_vpn_procs = storage.get_setting("vpn_processes", "")
@@ -6641,21 +6652,41 @@ class RealtimeConnectionMonitor:
             row_route_disp = str(cmeta.get("route_display") or layer)
             row_rule_disp = str(cmeta.get("rule_display") or "—")
             row_net_ip_disp = str(cmeta.get("net_ip_display") or f"{proto.upper()} {rip}:{rport}")
-            c_chains_low = " ".join(str(x).lower() for x in (cmeta.get("clash_chains") or []))
-            c_rule_low = " ".join(
-                str(cmeta.get(k) or "").lower()
-                for k in ("clash_rule", "clash_rule_payload", "rule_display")
-            )
-            is_ai_flow = (
-                "vpn-ai" in c_chains_low
-                or "ai-proxy" in c_chains_low
-                or "ai-vpn" in c_chains_low
-                or "rs-ai" in c_rule_low
-            )
-            if is_ai_flow and not is_unlocker_conn:
-                layer = "ai"
-                if health == "direct":
-                    health = "protected"
+            clash_chains = cmeta.get("clash_chains") or []
+            clash_rule = str(cmeta.get("clash_rule") or "")
+            clash_rule_payload = str(cmeta.get("clash_rule_payload") or "")
+            has_clash_meta = bool(clash_chains or clash_rule)
+            eff_layer = layer
+            if has_clash_meta and not is_unlocker_conn:
+                clash_layer, matched_outbound = classify_clash_connection(
+                    {
+                        "chains": clash_chains,
+                        "rule": clash_rule,
+                        "rulePayload": clash_rule_payload,
+                        "metadata": {"host": display_domain if display_domain != "—" else ""},
+                    },
+                    dpi_domains=eff_dpi_domains,
+                )
+                layer = clash_layer
+                eff_layer = clash_layer
+                if clash_layer in ("vpn", "ai"):
+                    if health == "direct":
+                        health = "protected"
+                    if not strategy_id or strategy_id.lower() in ("direct", "direct-out", "auto_demotion"):
+                        strategy_id = matched_outbound
+                elif clash_layer == "dpi":
+                    if health == "direct":
+                        health = "protected"
+                    if row_route_disp.lower() in ("", "direct", "direct-out"):
+                        row_route_disp = "dpi"
+                else:
+                    # Direct connection must never display a VPN node tag as strategy/route.
+                    if strategy_id and (
+                        strategy_id.lower() in ("vpn-select", "vpn-auto", "vpn-ai")
+                        or any(str(ch).strip().lower() == strategy_id.lower() for ch in clash_chains if str(ch).strip().lower() not in ("direct", "direct-out"))
+                    ):
+                        strategy_id = None
+                    row_route_disp = "direct"
             up_b = int(upload_bytes if upload_bytes is not None else (cmeta.get("upload_bytes") or 0))
             dn_b = int(download_bytes if download_bytes is not None else (cmeta.get("download_bytes") or 0))
             return {
@@ -6669,11 +6700,11 @@ class RealtimeConnectionMonitor:
                 "domain": display_domain,
                 "matched_domain": matched_domain or "",
                 "layer": layer,
-                "effective_layer": "ai" if (is_ai_flow and not is_unlocker_conn) else layer,
+                "effective_layer": eff_layer,
                 "strategy_id": strategy_id,
-                "clash_chains": cmeta.get("clash_chains") or [],
-                "clash_rule": cmeta.get("clash_rule") or "",
-                "clash_rule_payload": cmeta.get("clash_rule_payload") or "",
+                "clash_chains": clash_chains,
+                "clash_rule": clash_rule,
+                "clash_rule_payload": clash_rule_payload,
                 "route_display": row_route_disp,
                 "rule_display": row_rule_disp,
                 "net_ip_display": row_net_ip_disp,
