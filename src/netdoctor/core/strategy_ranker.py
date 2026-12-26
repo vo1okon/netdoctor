@@ -79,68 +79,19 @@ class StrategyRanker:
 
         eff_now = time.time() if now is None else float(now)
         ts_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        win_add = 1.0 if ok else 0.0
-        fail_add = 0.0 if ok else 1.0
-
-        with self.storage._lock, self.storage.conn:
-            row = self.storage.conn.execute(
-                """
-                SELECT ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms, cooldown_until
-                FROM strategy_stats
-                WHERE network_key = ? AND strategy_family = ? AND strategy_id = ?
-                """,
-                (nk, fam, sid),
-            ).fetchone()
-            if row is None:
-                new_wins = win_add
-                new_fails = fail_add
-                new_streak = 0 if ok else 1
-                new_ttfb = float(ttfb_ms) if (ok and ttfb_ms is not None and ttfb_ms >= 0) else None
-                new_cooldown = 0.0
-            else:
-                prev_wins, prev_fails = normalize_ewma_weights(row["ewma_wins"], row["ewma_fails"])
-                new_wins, new_fails = normalize_ewma_weights(prev_wins * DECAY + win_add, prev_fails * DECAY + fail_add)
-                if ok:
-                    new_streak = 0
-                    new_cooldown = 0.0
-                else:
-                    new_streak = int(row["consecutive_fails"] or 0) + 1
-                    new_cooldown = (
-                        eff_now + FAIL_STREAK_COOLDOWN_SEC
-                        if new_streak >= FAIL_STREAK_THRESHOLD
-                        else float(row["cooldown_until"] or 0.0)
-                    )
-                prev_ttfb = row["ewma_ttfb_ms"]
-                if ok and ttfb_ms is not None and ttfb_ms >= 0:
-                    new_ttfb = (
-                        float(ttfb_ms)
-                        if prev_ttfb is None
-                        else float(prev_ttfb) * 0.7 + float(ttfb_ms) * 0.3
-                    )
-                else:
-                    new_ttfb = float(prev_ttfb) if prev_ttfb is not None else None
-
-            if not ok and new_streak >= FAIL_STREAK_THRESHOLD:
-                new_cooldown = eff_now + FAIL_STREAK_COOLDOWN_SEC
-
-            self.storage.conn.execute(
-                """
-                INSERT INTO strategy_stats (
-                    network_key, strategy_family, strategy_id,
-                    ewma_wins, ewma_fails, consecutive_fails,
-                    ewma_ttfb_ms, cooldown_until, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(network_key, strategy_family, strategy_id) DO UPDATE SET
-                    ewma_wins = excluded.ewma_wins,
-                    ewma_fails = excluded.ewma_fails,
-                    consecutive_fails = excluded.consecutive_fails,
-                    ewma_ttfb_ms = excluded.ewma_ttfb_ms,
-                    cooldown_until = excluded.cooldown_until,
-                    updated_at = excluded.updated_at
-                """,
-                (nk, fam, sid, new_wins, new_fails, new_streak, new_ttfb, new_cooldown, ts_iso),
-            )
+        self.storage.record_strategy_stat_outcome(
+            nk,
+            fam,
+            sid,
+            ok=ok,
+            ttfb_ms=ttfb_ms,
+            now=eff_now,
+            ts_iso=ts_iso,
+            decay=DECAY,
+            fail_streak_threshold=FAIL_STREAK_THRESHOLD,
+            fail_streak_cooldown_sec=FAIL_STREAK_COOLDOWN_SEC,
+            normalize_weights_fn=normalize_ewma_weights,
+        )
         return True
 
     def _load_stats(self, network_key: str, strategy_family: str) -> dict[str, dict[str, Any]]:
@@ -148,15 +99,7 @@ class StrategyRanker:
         fam = str(strategy_family or "general").strip().lower() or "general"
         if not nk:
             return {}
-        with self.storage._lock:
-            rows = self.storage.conn.execute(
-                """
-                SELECT strategy_id, ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms, cooldown_until
-                FROM strategy_stats
-                WHERE network_key = ? AND strategy_family = ?
-                """,
-                (nk, fam),
-            ).fetchall()
+        rows = self.storage.list_strategy_stats_for_family(nk, fam)
         result: dict[str, dict[str, Any]] = {}
         for r in rows:
             ew_w, ew_f = normalize_ewma_weights(r["ewma_wins"], r["ewma_fails"])

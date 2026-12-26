@@ -11,7 +11,6 @@ import httpx
 import pytest
 
 from netdoctor.core.engine import NetdoctorEngine, _recover_xray_bridge_ports_from_disk
-from netdoctor.gui import format_active_route_header, format_clean_egress_status
 from netdoctor.orchestrators import VpnLayerOrchestrator, is_clean_egress_verified
 from netdoctor.storage import Storage
 from netdoctor.vpn import CLEAN_EGRESS_PROBE_VERSION, probe_clean_egress_detailed_via_proxy
@@ -141,7 +140,7 @@ def test_probe_vpn_nodes_mass_failure_preserves_healthy_db_rows(tmp_path: Path) 
 def test_probe_clean_egress_fail_closed_and_zz_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
     import netdoctor.vpn as vpn_mod
 
-    async def fake_geo(proxy_url: str, *, timeout: float = 3.5) -> str:
+    async def fake_geo(proxy_url: str, *, timeout: float = 3.5, client: Any = None) -> str:
         return "PL"
 
     payloads = {
@@ -171,7 +170,10 @@ def test_probe_clean_egress_fail_closed_and_zz_blocked(monkeypatch: pytest.Monke
         async def __aexit__(self, *args: Any) -> None:
             return None
 
-        async def get(self, url: str, headers: dict[str, str] | None = None) -> FakeResp:
+        async def aclose(self) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> FakeResp:
             assert url == "https://gemini.google.com/app"
             return FakeResp()
 
@@ -200,10 +202,6 @@ def test_clean_egress_cache_expiry_and_honest_ui_labels() -> None:
     assert is_clean_egress_verified(stale_rec) is False
     assert VpnLayerOrchestrator._is_geo_check_needed(stale_rec, force=False) is True
 
-    st, rsn = format_clean_egress_status(stale_rec)
-    assert st == "AI не проверен"
-    assert "перепроверка" in rsn
-
     verified_rec = {
         "effective_geo": "NL",
         "geo_checked_at": "2026-12-20T17:00:00+03:00",
@@ -215,74 +213,6 @@ def test_clean_egress_cache_expiry_and_honest_ui_labels() -> None:
         },
     }
     assert is_clean_egress_verified(verified_rec) is True
-    assert format_clean_egress_status(verified_rec) == ("Gemini OK", "vXmutd=AU")
-
-    snap = {
-        "vpn_policy": {"mode": "auto", "ai_node": ""},
-        "orchestrators": {
-            "vpn": {
-                "best_node": "Auto 2 EU",
-                "best_ping_ms": 190.0,
-                "ai_node": "Auto 2 EU",
-                "ai_mode": "auto",
-            }
-        },
-        "vpn_nodes": [
-            {
-                "tag": "Auto 2 EU",
-                "effective_geo": "PL",
-                "ping_ms": 190.0,
-                "is_active": True,
-                "is_ai_active": True,
-                "clean_egress": True,
-                "target_caps": {"clean_egress": True},
-            }
-        ],
-    }
-    header = format_active_route_header(snap)
-    assert "[авто • фолбэк]" in header
-    assert "AI не проверен" in header
-
-
-def test_vpn_subs_tree_select_does_not_reenter(tmp_path: Path) -> None:
-    import tkinter as tk
-    from netdoctor.gui import NetdoctorGuiApp
-
-    eng = _make_engine(tmp_path)
-    try:
-        app = NetdoctorGuiApp(backend=eng, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        subs_meta = [
-            {"id": "sub_1", "name": "Sub 1", "nodes_count": 2, "updated_at": "", "last_status": "ok"},
-            {"id": "sub_2", "name": "Sub 2", "nodes_count": 1, "updated_at": "", "last_status": "ok"},
-        ]
-        app.last_snapshot = {
-            "vpn_policy": {"mode": "auto", "priority_node": "", "ai_node": ""},
-            "orchestrators": {"vpn": {"best_node": "", "ai_node": "", "ai_mode": "auto"}},
-            "vpn_nodes": [],
-            "subscriptions_meta": subs_meta,
-        }
-        calls = 0
-        orig_pop = app.populate_vpn_table
-
-        def counting_pop(nodes: list[dict[str, Any]]) -> None:
-            nonlocal calls
-            calls += 1
-            assert calls < 5, "Re-entrant <<TreeviewSelect>> loop detected"
-            orig_pop(nodes)
-
-        app.populate_vpn_table = counting_pop  # type: ignore[method-assign]
-        app.populate_vpn_table([])
-        app.vpn_subs_tree.selection_set("sub_1")
-        app.update()
-        assert app._vpn_filter_sub_id == "sub_1"
-        assert calls <= 2
-    finally:
-        app.on_close()
 
 
 def test_rs_ai_priority_over_rs_vpn_and_bundle_google_domains(tmp_path: Path) -> None:
@@ -304,7 +234,7 @@ def test_rs_ai_priority_over_rs_vpn_and_bundle_google_domains(tmp_path: Path) ->
         has_usable_vpn=True,
     )
     ai_doms = set(rs_payload["rs-ai"][0]["domain_suffix"])
-    for d in ("accounts.google.com", "ogs.google.com", "apis.google.com", "play.googleapis.com", "gemini.google.com"):
+    for d in ("gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com", "notebooklm.google.com"):
         assert d in ai_doms
 
     tcp_vpn_doms = set(rs_payload["rs-bundles-tcp-vpn"][0]["domain_suffix"])
@@ -315,7 +245,7 @@ def test_rs_ai_priority_over_rs_vpn_and_bundle_google_domains(tmp_path: Path) ->
 
     direct_doms = set(rs_payload["rs-direct"][0]["domain_suffix"])
     assert "example.local" in direct_doms
-    assert "play.googleapis.com" not in direct_doms
+    assert "play.googleapis.com" in direct_doms
     assert "accounts.google.com" not in direct_doms
 
     cfg = generate_singbox_config(
@@ -354,7 +284,7 @@ def test_rs_ai_priority_over_rs_vpn_and_bundle_google_domains(tmp_path: Path) ->
 def test_vxmutd_parser_takes_first_country_au_ignores_second_zz(monkeypatch: pytest.MonkeyPatch) -> None:
     import netdoctor.vpn as vpn_mod
 
-    async def fake_geo(proxy_url: str, *, timeout: float = 3.5) -> str:
+    async def fake_geo(proxy_url: str, *, timeout: float = 3.5, client: Any = None) -> str:
         return "NL"
 
     class FakeResp:
@@ -374,7 +304,10 @@ def test_vxmutd_parser_takes_first_country_au_ignores_second_zz(monkeypatch: pyt
         async def __aexit__(self, *args: Any) -> None:
             return None
 
-        async def get(self, url: str, headers: dict[str, str] | None = None) -> FakeResp:
+        async def aclose(self) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> FakeResp:
             return FakeResp()
 
     monkeypatch.setattr(vpn_mod, "probe_egress_country_via_proxy", fake_geo)
@@ -453,13 +386,14 @@ def test_set_vpn_ai_node_reset_to_auto_and_closes_stale_connections(
         lambda doms, chain_tags=("vpn-ai",): closed_calls.append((list(doms), tuple(chain_tags))) or 3,
     )
 
+    # v0.7.10: unified vpn-select shim clears ai_node without touching removed vpn-ai selector
     res = eng.set_vpn_ai_node("")
     assert res["ok"] is True
     assert res["ai_node"] == ""
-    assert res["closed_ai_connections"] == 3
+    assert res["closed_ai_connections"] == 0
     assert eng.get_vpn_selection_policy()["ai_node"] == ""
-    assert ("vpn-ai", "EU-AI") in selected
-    assert closed_calls and "gemini.google.com" in closed_calls[0][0]
+    assert not any(grp == "vpn-ai" for grp, _ in selected)
+    assert not closed_calls
 
 
 def test_probe_vpn_nodes_prioritizes_ai_nodes_in_geo_and_e2e(tmp_path: Path) -> None:

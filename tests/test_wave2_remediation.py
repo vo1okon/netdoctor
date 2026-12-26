@@ -22,7 +22,6 @@ from netdoctor.config_gen import generate_singbox_config, write_singbox_rulesets
 from netdoctor.core.bundles import clear_bundles_cache, load_bundles
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.dynamics import is_decision_expired, resolve_winws2_log_path
-from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import (
     Decision,
     NetworkFingerprint,
@@ -36,7 +35,6 @@ from netdoctor.orchestrators import VpnLayerOrchestrator
 from netdoctor.probes import clear_bypass_active_cache, detect_bypass_active
 from netdoctor.storage import Storage
 from netdoctor.supervisor import ProcessSupervisor, verify_binary_before_launch
-from netdoctor.ui.theme import DARK_PALETTE, LIGHT_PALETTE
 from netdoctor.updater import _parse_expected_sha256, apply_app_update
 from netdoctor.vpn import (
     _is_non_public_ip,
@@ -93,7 +91,6 @@ def test_part_a1_x509_hard_rejected_from_singbox_and_sub_auto_update(
             hard_blocked_tags=hard_blocked,
         )
         sel = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
-        assert any(o["tag"] == "vpn-ai" for o in cfg["outbounds"])
         assert not any(o["tag"] == "vpn-ai-auto" for o in cfg["outbounds"])
         assert "api-mcp-pol.kaneki.cfd" not in sel["outbounds"]
         assert "good-nl" in sel["outbounds"]
@@ -385,25 +382,3 @@ def test_items16_17_caches_hmac_ssrf_and_theme_polish(
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: (_ for _ in ()).throw(OSError("dns failed")))
     with pytest.raises(ValueError):
         _validate_remote_subscription_url("https://unresolvable.invalid/sub", resolve_dns=True)
-
-    # 5. Light/Dark palettes aligned & GUI theme roundtrip + persistence
-    assert set(LIGHT_PALETTE.keys()) >= set(DARK_PALETTE.keys())
-    backend = NetdoctorEngine(
-        db_path=tmp_path / "theme.db",
-        configs_dir=tmp_path / "cfg_t",
-        lists_dir=tmp_path / "lists_t",
-        logs_dir=tmp_path / "logs_t",
-        bin_dir=tmp_path / "bin_t",
-    )
-    app = NetdoctorGuiApp(backend, auto_start=False)
-    try:
-        app.theme_mode_var.set("Светлая")
-        app.on_toggle_theme(persist=True)
-        assert app._theme_is_light is True
-        assert app.domain_tree.tag_configure("dpi")["foreground"] == LIGHT_PALETTE["ACCENT"]
-        app.theme_mode_var.set("Тёмная")
-        app.on_toggle_theme(persist=False)
-        assert app._theme_is_light is False
-        assert app.domain_tree.tag_configure("dpi")["foreground"] == DARK_PALETTE["ACCENT"]
-    finally:
-        app.on_close()

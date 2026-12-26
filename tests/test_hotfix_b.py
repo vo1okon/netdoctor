@@ -683,30 +683,6 @@ def test_h6_structural_app_graph_barriers_and_gui_dispatch(tmp_path: Path, monke
     finally:
         st.close()
 
-    # gui.py: on_find_best_bypass_bundle calls find_best_bypass_for_app for exe/app, bundle only for explicit bundle_id
-    from unittest.mock import MagicMock
-    from netdoctor.gui import NetdoctorGuiApp
-
-    called: list[tuple[str, str]] = []
-    mock_backend = MagicMock(spec=NetdoctorEngine)
-    mock_backend.get_bundles_status.return_value = {"bundles": [{"id": "discord", "name": "Discord"}]}
-    mock_backend.find_best_bypass_for_app.side_effect = (
-        lambda target, allow_downshift=True, **_kw: called.append(("app", target)) or {"ok": True, "route_mode": "auto"}
-    )
-    mock_backend.find_best_bypass_for_bundle.side_effect = (
-        lambda target, allow_downshift=True, **_kw: called.append(("bundle", target)) or {"ok": True, "mode": "direct_dpi"}
-    )
-    fake_gui = SimpleNamespace(
-        backend=mock_backend,
-        run_bg=lambda _title, fn, cb: cb(fn()),
-        set_status=lambda *_a: None,
-        log_console=lambda *_a: None,
-        _after_change=lambda: None,
-    )
-    NetdoctorGuiApp.on_find_best_bypass_bundle(fake_gui, r"C:\Games\RainbowSix\RainbowSix.exe")
-    NetdoctorGuiApp.on_find_best_bypass_bundle(fake_gui, "discord")
-    assert called == [("app", r"C:\Games\RainbowSix\RainbowSix.exe"), ("bundle", "discord")]
-
 
 def test_regression_split_winws2_cleanup_does_not_kill_sibling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
@@ -759,49 +735,6 @@ def test_regression_split_winws2_cleanup_does_not_kill_sibling(tmp_path: Path, m
     assert cleaned == ["winws2-udp"]
     assert killed == [stale_udp_pid]
     assert tcp_pid not in killed
-
-
-def test_regression_gui_dpi_led_split_processes_and_log_files(tmp_path: Path) -> None:
-    import tkinter as tk
-    from netdoctor.gui import GuiBackend, NetdoctorGuiApp
-    from netdoctor.ui.theme import ERR, LOG_FILES, OK
-
-    assert "winws2-tcp.log" in LOG_FILES and "winws2-udp.log" in LOG_FILES
-
-    backend = GuiBackend(
-        db_path=tmp_path / "led.db",
-        configs_dir=tmp_path / "configs",
-        lists_dir=tmp_path / "lists",
-        logs_dir=tmp_path / "logs",
-        bin_dir=tmp_path / "bin",
-    )
-    try:
-        app = NetdoctorGuiApp(backend=backend, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-    try:
-        app.withdraw()
-        snap_base = backend.get_status_snapshot()
-        snap_up = dict(snap_base)
-        snap_up["processes"] = {
-            "winws2-tcp": {"running": True, "pid": 11},
-            "winws2-udp": {"running": True, "pid": 12},
-            "sing-box": {"running": True, "pid": 13},
-            "tg-ws-proxy": {"running": False, "pid": None},
-        }
-        app.apply_snapshot(snap_up)
-        canvas, oval, _lbl = app.leds["winws2"]
-        assert canvas.itemcget(oval, "fill") == OK
-
-        snap_half = dict(snap_base)
-        snap_half["processes"] = {
-            "winws2-tcp": {"running": False, "pid": None},
-            "winws2-udp": {"running": True, "pid": 12},
-        }
-        app.apply_snapshot(snap_half)
-        assert canvas.itemcget(oval, "fill") == ERR
-    finally:
-        app.on_close()
 
 
 def test_regression_smartdns_live_comss_ips_and_ai_403_proxy(monkeypatch: pytest.MonkeyPatch) -> None:

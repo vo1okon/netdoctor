@@ -2,19 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import time
-import tkinter as tk
-import webbrowser
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import netdoctor.core.engine as engine_mod
-import netdoctor.gui as gui_mod
 import netdoctor.selector as sel_mod
 from netdoctor.classifier import classify_probes
-from netdoctor.gui import NetdoctorGuiApp
-from netdoctor.gui_backend import GuiBackend, merge_domain_and_live_rows
+from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 from netdoctor.models import (
     Decision,
     DiagnosticReport,
@@ -186,7 +182,12 @@ def test_c1_find_best_bypass_domain_app_bundle_and_background_guard(tmp_path: Pa
     monkeypatch.setattr(eng, "trigger_apply_configs", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(eng, "_reload_running_services", lambda *a, **kw: {"ok": True})
 
-    # Domain bypass via unified pipeline (interactive) -> smartdns:<id>
+    # Domain bypass via unified pipeline (interactive) in dpi_only mode -> smartdns:<id>
+    st_mode = Storage(db_path)
+    try:
+        st_mode.set_setting("stack_mode", "dpi_only")
+    finally:
+        st_mode.close()
     res_dom = eng.find_best_bypass_for_domain(
         "claude.ai",
         probe_fn=lambda dom, proxy_url=None, timeout=3.0: {"ok": bool(proxy_url), "latency_ms": 22.0, "stage": "geo_block" if not proxy_url else "ok"},
@@ -197,6 +198,12 @@ def test_c1_find_best_bypass_domain_app_bundle_and_background_guard(tmp_path: Pa
     assert res_dom["budget"] == "interactive"
     assert res_dom["winner"]["layer"] == "dns"
     assert res_dom["winner"]["strategy_id"] == "smartdns:comss_dns"
+
+    st_mode = Storage(db_path)
+    try:
+        st_mode.set_setting("stack_mode", "hybrid")
+    finally:
+        st_mode.close()
 
     # Background budget MUST forbid app route_mode escalation to vpn
     res_app_bg = eng.find_best_bypass_for_app(
@@ -315,167 +322,6 @@ def test_c2_unified_connections_snapshot_preserves_all_layers_and_merges_live(
     scan = eng.scan_live_connections()
     assert scan["connections"] == snap["active_connections"]
     assert len(scan["all_connections"]) == len(snap["all_connections"])
-
-
-def test_c2_and_c3_headless_gui_buttons_unified_pipeline_errors_and_github(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_path = tmp_path / "c2_gui.db"
-    _seed_c_db(db_path)
-    backend = GuiBackend(
-        db_path=db_path,
-        configs_dir=tmp_path / "configs",
-        lists_dir=tmp_path / "lists",
-        logs_dir=tmp_path / "logs",
-        bin_dir=tmp_path / "bin",
-    )
-
-    try:
-        app = NetdoctorGuiApp(backend=backend, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        snap = backend.get_status_snapshot()
-        app.apply_snapshot(snap)
-
-        # C3: GitHub button visible in Basic and Expert modes & calls webbrowser.open
-        opened_urls: list[str] = []
-        monkeypatch.setattr(webbrowser, "open", lambda url, **_kw: opened_urls.append(str(url)) or True)
-        app.set_expert_mode(False, persist=False)
-        assert hasattr(app, "github_btn")
-        assert app.github_btn.cget("text") == "GitHub"
-        assert bool(app.github_btn.winfo_manager())
-        app.set_expert_mode(True, persist=False)
-        assert bool(app.github_btn.winfo_manager())
-        app.github_btn.invoke()
-        assert opened_urls == ["https://github.com/vo1okon/netdoctor"]
-
-        # C2: Verify run_bg surfaces worker exceptions to status & console
-        def _boom() -> None:
-            raise RuntimeError("boom_test_err")
-
-        app.run_bg("Тест ошибки", _boom)
-        deadline = time.monotonic() + 2.0
-        while "Тест ошибки" in app._active_bg_labels and time.monotonic() < deadline:
-            app._drain_post_queue()
-            app.update()
-            time.sleep(0.02)
-        app._drain_post_queue()
-        assert "boom_test_err" in str(app.status_var.get())
-        assert "[ERROR] Тест ошибки: boom_test_err" in app.console.get("1.0", "end-1c")
-
-        # C2: Verify all interactive buttons invoke unified pipeline with budget="interactive"
-        calls: list[tuple[str, dict[str, Any]]] = []
-
-        def _fake_find_dom(domain: str, **kw: Any) -> dict[str, Any]:
-            calls.append(("domain", {"domain": domain, **kw}))
-            return {
-                "ok": True,
-                "domain": domain,
-                "winner": {"layer": "dns", "strategy_id": "smartdns:comss_dns", "latency_ms": 15.0},
-                "tried": [{"layer": "dns", "strategy_id": "smartdns:comss_dns", "ok": True}],
-                "hot_reloaded": False,
-                "requires_admin": False,
-                "rows": backend.get_domain_rows(),
-            }
-
-        def _fake_find_app(exe_path: str, **kw: Any) -> dict[str, Any]:
-            calls.append(("app", {"exe_path": exe_path, **kw}))
-            return {"ok": True, "exe_path": exe_path, "mode": "vpn", "winner": {"layer": "vpn", "mode": "vpn"}}
-
-        def _fake_diag(domains: Any = None, **kw: Any) -> list[dict[str, Any]]:
-            calls.append(("diag", {"domains": domains, **kw}))
-            return backend.get_domain_rows()
-
-        def _fake_auto_tune(**kw: Any) -> dict[str, Any]:
-            calls.append(("auto_tune", kw))
-            return {"ok": True, "reset": {}, "base_dns": None, "vpn_alive": 0, "diagnosed_count": 0}
-
-        monkeypatch.setattr(backend, "find_best_bypass_for_domain", _fake_find_dom)
-        monkeypatch.setattr(backend, "find_best_bypass_for_app", _fake_find_app)
-        monkeypatch.setattr(backend, "run_diag_sync", _fake_diag)
-        monkeypatch.setattr(backend, "auto_tune_all_sync", _fake_auto_tune)
-        monkeypatch.setattr(app, "run_bg", lambda label, work, on_ok=None, on_err=None: (res := work(), on_ok(res) if on_ok else None))
-
-        app.new_domain_var.set("chatgpt.com")
-        app.on_check_new_domain()
-
-        app.domain_tree.selection_set("discord.com|tls")
-        app.on_domain_select()
-        app.on_recheck_selected()
-        app.on_find_best_bypass_selected()
-
-        app.on_diag_all()
-        app.on_auto_tune_all()
-
-        app.set_home_fix_kind("domain")
-        app.home_fix_domain_var.set("youtube.com")
-        app.on_home_fix_target()
-
-        # Monitor Active Connections: domain conn + raw-IP non-bundle app conn + _open_selected_conn_domain
-        live_conns = [
-            {
-                "process": "chrome.exe",
-                "pid": 300,
-                "remote_ip": "203.0.113.88",
-                "remote_port": 443,
-                "remote": "203.0.113.88:443",
-                "protocol": "tls",
-                "socket_status": "SYN_SENT",
-                "domain": "live-only.example",
-                "matched_domain": "",
-                "layer": "direct",
-                "strategy_id": None,
-                "health": "needs_fix",
-            },
-            {
-                "process": "custom_raw.exe",
-                "pid": 301,
-                "remote_ip": "203.0.113.99",
-                "remote_port": 7777,
-                "remote": "203.0.113.99:7777",
-                "protocol": "udp",
-                "socket_status": "NONE",
-                "domain": "—",
-                "matched_domain": "",
-                "layer": "direct",
-                "strategy_id": None,
-                "health": "needs_fix",
-            },
-        ]
-        app.populate_connections_table(live_conns, events=[])
-        app.populate_domain_table(merge_domain_and_live_rows(app._db_domain_rows, live_conns))
-
-        # Verify all 4 decision layers + live-only appear in domain_tree without drops
-        iids = set(app.domain_tree.get_children())
-        assert {"github.com|tls", "claude.ai|tls", "discord.com|tls", "blocked-ip.example|tls", "live-only.example|tls"} <= iids
-
-        # Show live-only connection in Sites table
-        app.selected_conn = live_conns[0]
-        app._open_selected_conn_domain()
-        assert app.selected_row is not None
-        assert app.selected_row["domain"] == "live-only.example"
-
-        # Heal domain connection & raw-IP app connection
-        app.selected_conn = live_conns[0]
-        app.on_heal_selected_connection()
-        app.selected_conn = live_conns[1]
-        app.on_heal_selected_connection()
-
-        dom_calls = [c for kind, c in calls if kind == "domain"]
-        app_calls = [c for kind, c in calls if kind == "app"]
-        diag_calls = [c for kind, c in calls if kind == "diag"]
-        assert len(dom_calls) == 5
-        assert all(c.get("budget") == "interactive" for c in dom_calls)
-        assert any(c["domain"] == "discord.com" and c.get("layers") == ("dpi",) for c in dom_calls)
-        assert len(app_calls) == 1 and app_calls[0]["exe_path"] == "custom_raw.exe" and app_calls[0].get("budget") == "interactive"
-        assert len(diag_calls) == 1 and diag_calls[0].get("budget") == "interactive"
-        assert any(kind == "auto_tune" for kind, _ in calls)
-    finally:
-        app.destroy()
 
 
 def test_c1_diagnostic_report_ip_block_no_summary_attr_error(

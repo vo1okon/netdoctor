@@ -51,7 +51,7 @@ def test_multisub_merge_dedup_refresh_and_delete(tmp_path: Path, monkeypatch: py
         ),
     }
 
-    async def fake_fetch(url: str, subscription_id: str = "default", timeout: float = 10.0) -> list[Any]:
+    async def fake_fetch(url: str, subscription_id: str = "default", timeout: float = 10.0, proxy_url: str | None = None) -> list[Any]:
         return parse_subscription_payload(payloads[url], subscription_id=subscription_id)
 
     monkeypatch.setattr(engine_mod, "fetch_subscription", fake_fetch)

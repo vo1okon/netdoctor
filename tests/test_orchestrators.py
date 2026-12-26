@@ -6,7 +6,6 @@ from collections import Counter
 import asyncio
 import json
 import socket
-import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,11 +13,10 @@ from typing import Any
 import psutil
 import pytest
 
-import netdoctor.gui_backend as backend_mod
+import netdoctor.core.engine as backend_mod
 import netdoctor.orchestrators as orch_mod
 from netdoctor.classifier import classify_probes
-from netdoctor.gui import NetdoctorGuiApp
-from netdoctor.gui_backend import GuiBackend
+from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -127,7 +125,13 @@ async def test_dns_and_vpn_layer_orchestrators_pick_fastest(monkeypatch: pytest.
         {"tag": "vless-dead", "protocol": "vless", "server": "198.51.100.99", "server_port": 443},
         {"tag": "vless-fi", "protocol": "vless", "server": "198.51.100.11", "server_port": 443},
     ]
-    vpn_health = await vpn_orch.check_health(nodes)
+    async def _fake_node_tcp(node: dict[str, Any]) -> tuple[bool, float | None, str]:
+        ip = str(node.get("server") or "")
+        port = int(node.get("server_port") or 443)
+        res = rtts.get((ip, port), TcpProbeResult(result="timeout", target_ip=ip))
+        return res.result == "ok", res.rtt_ms, res.result
+
+    vpn_health = await vpn_orch.check_health(nodes, tcp_probe_fn=_fake_node_tcp)
     assert vpn_health["status"] == "ok"
     assert vpn_health["alive_count"] == 1
     assert vpn_health["best_node"] == "vless-fi"
@@ -274,64 +278,25 @@ def test_gui_backend_autopilot_and_orchestrator_summary(
     assert (tmp_path / "configs" / "sing-box.json").is_file()
     assert set(res["orchestrators"].keys()) == {"dns", "dpi", "vpn", "realtime"}
 
-    try:
-        app = NetdoctorGuiApp(backend=backend, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        snap = backend.get_status_snapshot()
-        app.apply_snapshot(snap)
-        assert "Cloudflare" in app.card_dns_val.cget("text")
-        assert "1 сайтов" in app.card_dpi_val.cget("text")
-
-        app.populate_connections_table(
-            [
-                {
-                    "process": "Discord.exe",
-                    "domain": "discord.com",
-                    "remote_ip": "162.159.135.232",
-                    "remote_port": 443,
-                    "remote": "162.159.135.232:443",
-                    "protocol": "tls",
-                    "socket_status": "ESTABLISHED",
-                    "layer": "dpi",
-                    "strategy_id": "tls_hostfakesplit_ozon",
-                    "health": "protected",
-                }
-            ],
-            events=[
-                {
-                    "timestamp": "22:30:00",
-                    "process": "Discord.exe",
-                    "domain": "discord.com",
-                    "action": "Автоподбор -> dpi/tls_hostfakesplit_ozon",
-                }
-            ],
-        )
-        assert len(app.conn_tree.get_children()) == 1
-        assert "discord.com" in app.realtime_feed.get("1.0", "end-1c")
-
-        dns_data = backend.get_dns_catalog()
-        app.render_dns_grid(dns_data["servers"], dns_data["active_dns_id"])
-        assert app.dns_grid_frame.winfo_children()
-    finally:
-        app.on_close()
+    snap = backend.get_status_snapshot()
+    assert snap["active_dns"]["name"] == "Cloudflare"
+    assert snap["decisions_count"] == 1
+    dns_data = backend.get_dns_catalog()
+    assert dns_data["servers"]
+    assert dns_data["active_dns_id"] == "cloudflare"
 
 
 def test_builtin_36_dns_catalog_custom_dns_game_filter_and_presets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counts = Counter(s["category"] for s in BUILTIN_DNS_CATALOG)
-    assert len(BUILTIN_DNS_CATALOG) == 31
+    assert len(BUILTIN_DNS_CATALOG) == 9
     assert counts["popular"] == 2
-    assert counts["security"] == 10
-    assert counts["uncommon"] == 16
+    assert counts["security"] == 3
+    assert counts["uncommon"] == 1
     assert counts["ai_bypass"] == 3
     assert any(s["name"] == "Comss DNS" and s["ip"] == "91.107.124.176" for s in BUILTIN_DNS_CATALOG)
-    assert any(s["name"] == "LibreDNS" and s["ip"] == "116.202.176.26" for s in BUILTIN_DNS_CATALOG)
+    assert any(s["name"] == "Control D" and s["ip"] == "76.76.2.0" for s in BUILTIN_DNS_CATALOG)
     assert not any(s["id"] == "bezmezhau" or s["ip"] == "143.20.64.55" for s in BUILTIN_DNS_CATALOG)
     assert any(s["name"] == "Malw.link" and s["ip"] == "164.5.224.81" for s in BUILTIN_DNS_CATALOG)
     assert any(s["name"] == "Xbox DNS" and s["ip"] == "111.88.96.54" for s in BUILTIN_DNS_CATALOG)
@@ -455,15 +420,13 @@ def test_builtin_36_dns_catalog_custom_dns_game_filter_and_presets(
     passed_domains = set(ai_res["smartdns_check"]["passed_domains"])
     assert {"chatgpt.com", "openai.com", "claude.ai"}.issubset(passed_domains)
 
-    # Mock flushdns subprocess safely
-    monkeypatch.setattr(
-        backend_mod.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="Successfully flushed DNS Resolver Cache", stderr=""),
-    )
+    # Mock dnsapi flush helper safely (v0.7.10+ delegates to policy_engine.flush_windows_dns_cache)
+    import netdoctor.core.policy_engine as pe_mod
+
+    monkeypatch.setattr(pe_mod, "flush_windows_dns_cache", lambda: True)
     flush = backend.flush_windows_dns_cache()
     assert flush["ok"] is True
-    assert "Successfully flushed" in flush["output"]
+    assert "DNS cache flushed" in flush["output"]
 
 
 def test_per_domain_dns_rolling_and_singbox_rules(
@@ -525,6 +488,9 @@ def test_per_domain_dns_rolling_and_singbox_rules(
     finally:
         st.close()
 
+    empty_hosts = {"domains": [], "proxy_ips": [], "domain_to_ips": {}, "path": ""}
+    monkeypatch.setattr(orch_mod, "parse_windows_hosts_file", lambda *a, **kw: empty_hosts)
+    monkeypatch.setattr(backend_mod, "parse_windows_hosts_file", lambda *a, **kw: empty_hosts)
     monkeypatch.setattr(psutil, "net_connections", lambda kind="inet": [])
     backend = GuiBackend(
         db_path=db_path,
@@ -550,24 +516,7 @@ def test_per_domain_dns_rolling_and_singbox_rules(
         assert any(dom in (r.get("domain_suffix") or []) for r in rs_doc["rules"])
 
     cat = backend.get_dns_catalog()
-
-    try:
-        app = NetdoctorGuiApp(backend=backend, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        app.render_dns_grid(cat["servers"], cat["active_dns_id"])
-        # Verify <MouseWheel> bound recursively onto child widgets so scrolling works on Windows cards
-        children = app.dns_grid_frame.winfo_children()
-        assert children
-        first_card_grid = next(w for w in children if w.winfo_children())
-        card_child = first_card_grid.winfo_children()[0]
-        assert bool(card_child.bind("<MouseWheel>"))
-    finally:
-        app.on_close()
+    assert len(cat["servers"]) == 9
 
 
 def test_antigravity_unlocker_and_hosts_guard_protection(
@@ -638,7 +587,7 @@ def test_antigravity_unlocker_and_hosts_guard_protection(
     assert "ai.google.dev\t0" in routes_tsv
     assert "daily-cloudcode-pa.googleapis.com\t0" in routes_tsv
     assert "openrouter.ai\t0" in routes_tsv
-    assert "x.com\t0" not in routes_tsv
+    assert "x.com\t0" not in routes_tsv.splitlines()
 
     tcp_preset_txt = (tmp_path / "configs" / "winws2_tcp_preset.txt").read_text(encoding="utf-8")
     assert "netdoctor_router" in tcp_preset_txt
@@ -686,7 +635,7 @@ def test_single_instance_and_supervisor_state_preservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import os
-    from netdoctor.gui_backend import build_elevate_command
+    from netdoctor.core.engine import build_elevate_command
     from netdoctor.supervisor import ProcessSupervisor, validate_singbox_config
     from netdoctor.tray import acquire_single_instance_mutex, build_autostart_command, release_single_instance_mutex
 
@@ -811,7 +760,7 @@ def test_vpn_rotation_clash_api_circuit_breaker_and_wireguard_endpoints(tmp_path
         assert "endpoints" in sb_cfg
         assert any(ep["tag"] == "AWG-NL" for ep in sb_cfg["endpoints"])
         out_tags = {o["tag"] for o in sb_cfg["outbounds"]}
-        assert "vpn-auto" in out_tags and "vpn-select" in out_tags and "vpn-ai" in out_tags
+        assert "vpn-auto" in out_tags and "vpn-select" in out_tags
         assert "vpn-ai-auto" not in out_tags
         assert any(t.startswith("ut-sub1-") for t in out_tags)
         assert "experimental" in sb_cfg and "clash_api" in sb_cfg["experimental"]
@@ -950,7 +899,7 @@ async def test_tier3_batch_eval_circular_parser_and_byedpi_fallback(
     assert any(sid.startswith("tls_alt9_") or sid.startswith("tls_fake") for sid in tested_ids)
     assert decs["youtube.com"].layer == "dpi"
 
-    # 2. quic_fallback_tcp produces NO empty winws2 hostlist/profile, while byedpi-out appears in sing-box
+    # 2. quic_fallback_tcp produces NO empty winws2 hostlist/profile
     strat_map = {s.id: s for s in DEFAULT_STRATEGIES}
     winws_args = generate_winws2_udp_config(
         decisions=[
@@ -962,8 +911,8 @@ async def test_tier3_batch_eval_circular_parser_and_byedpi_fallback(
     assert not any("quic_fallback_tcp" in a for a in winws_args)
     assert "inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443)" in build_main_tcp_windivert_filter(include_in=True)
 
-    sb_cfg = generate_singbox_config(decisions=[], vpn_nodes=[], enable_byedpi=True, byedpi_port=10809)
-    assert any(o["tag"] == "byedpi-out" and o["type"] == "socks" for o in sb_cfg["outbounds"])
+    sb_cfg = generate_singbox_config(decisions=[], vpn_nodes=[])
+    assert not any(o["tag"] == "byedpi-out" for o in sb_cfg["outbounds"])
 
     # 3. parse_circular_rotations ignores startup messages and captures real `rotate strategy to N` + autostate host
     sample_log = (
@@ -1097,7 +1046,7 @@ def test_youtube_cdn_ag_dns_protection_and_doh_probe_fix(tmp_path: Path, monkeyp
     assert dec.strategy_id.startswith("smartdns:")
 
     # auto_heal_connections passes clash_client from backend when sing-box is running
-    from netdoctor.gui_backend import GuiBackend
+    from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 
     heal_db = tmp_path / "heal.db"
     _seed_db(heal_db)
@@ -1657,8 +1606,8 @@ def test_auto_heal_no_vpn_uses_smart_dns_for_login_live(tmp_path: Path, monkeypa
         TlsProbeResult,
     )
 
-    assert orch_mod.is_geoblock_or_ai_domain("login.live.com")
-    assert orch_mod.is_geoblock_or_ai_domain("xsts.auth.xboxlive.com")
+    assert orch_mod.is_geoblock_or_ai_domain("minecraftservices.com")
+    assert orch_mod.is_geoblock_or_ai_domain("mojang.com")
 
     db_path = tmp_path / "live_dns.db"
     logs_dir = tmp_path / "logs"
@@ -1712,7 +1661,7 @@ def test_auto_heal_no_vpn_uses_smart_dns_for_login_live(tmp_path: Path, monkeypa
         lambda *a, **kw: [
             {
                 "process": "prismlauncher.exe",
-                "domain": "login.live.com",
+                "domain": "minecraftservices.com",
                 "layer": "direct",
                 "health": "needs_fix",
                 "socket_status": "SYN_SENT",
@@ -1749,7 +1698,7 @@ def test_run_diag_sync_rotates_fallback_when_bypass_active_and_dpi_still_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pressing 'Подбор DPI' while bypass is active must advance to fallback instead of re-saving broken pool[0]."""
-    import netdoctor.gui_backend as gb_mod
+    import netdoctor.core.engine as gb_mod
     from netdoctor.models import (
         DnsProbeResult,
         NetworkFingerprint,
@@ -1839,7 +1788,7 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
                 self.address = addr
 
         ns = getattr(self, "nameservers", []) or []
-        if "143.20.64.55" in ns:
+        if "111.88.96.54" in ns:
             return [_Ans("40.126.53.10")]
         if "91.107.124.176" in ns:
             return [_Ans("176.12.72.184")]
@@ -1863,7 +1812,7 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
     monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", fake_udp_resolve)
 
     orch = DnsLayerOrchestrator()
-    dec = asyncio.run(orch.roll_dns_for_domain("login.live.com", "AS12389:home:default"))
+    dec = asyncio.run(orch.roll_dns_for_domain("minecraftservices.com", "AS12389:home:default"))
     assert dec.layer == "dns"
     assert dec.strategy_id.startswith("smartdns:")
 
@@ -1874,7 +1823,7 @@ def test_roll_dns_rejects_tcp_ok_tls_blocked_and_excludes_dns_from_catchall(
         lists_dir=lists_dir,
         configs_dir=tmp_path / "configs",
     )
-    assert routes["login.live.com"] == 0
+    assert routes["minecraftservices.com"] == 0
 
 
 def test_apply_configs_persists_vpn_to_dpi_when_no_vpn(tmp_path: Path) -> None:
@@ -2073,7 +2022,7 @@ def test_singbox_dns_cname_underscore_and_tls_unrecognized_name_alert(
     async def fake_open_conn(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
         raise ssl.SSLError("[SSL: TLSV1_ALERT_UNRECOGNIZED_NAME] tlsv1 alert unrecognized name")
 
-    monkeypatch.setattr(asyncio, "open_connection", fake_open_conn)
+    monkeypatch.setattr(probes_mod, "_open_physical_connection", fake_open_conn)
     tls_res = asyncio.run(probes_mod.probe_tls("130.254.91.66", real_sni="account.ubisoft.com"))
     assert tls_res.real_sni == "reset"
     assert tls_res.neutral_sni == "ok"
@@ -2298,7 +2247,7 @@ def test_find_best_bypass_tests_clean_direct_excluding_winws2(
         "_collect_processes_state",
         lambda: {"winws2": {"running": True}, "sing-box": {"running": False}},
     )
-    monkeypatch.setattr("netdoctor.gui_backend._is_admin", lambda: True)
+    monkeypatch.setattr("netdoctor.core.engine._is_admin", lambda: True)
     reloaded: list[bool] = []
     monkeypatch.setattr(
         backend,

@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import sys
-import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,7 +19,6 @@ from netdoctor.clash_api import ClashApiClient
 from netdoctor.config_gen import generate_singbox_config
 from netdoctor.core import engine as engine_mod
 from netdoctor.core.engine import NetdoctorEngine, launch_gui_detached, resolve_gui_launcher
-from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, VpnNode
 from netdoctor.orchestrators import VpnLayerOrchestrator, scan_singbox_log_for_bridge_timeouts
 from netdoctor.selector import DEFAULT_STRATEGIES
@@ -51,27 +49,42 @@ def test_block1_ast_all_subprocesses_use_hidden_kwargs() -> None:
     checked_calls = 0
     for fpath in py_files:
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
+        for fn_node in ast.walk(tree):
+            if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            func = node.func
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "os" and func.attr in ("system", "popen", "spawnl", "spawnv"):
-                    raise AssertionError(f"Unsafe os.{func.attr} in {fpath}:{node.lineno}")
-                if func.value.id == "asyncio" and func.attr.startswith("create_subprocess"):
-                    raise AssertionError(f"Unwrapped asyncio.{func.attr} in {fpath}:{node.lineno}")
-                if func.value.id == "subprocess" and func.attr in ("run", "Popen"):
-                    checked_calls += 1
-                    has_hidden = any(
-                        kw.arg is None
-                        and isinstance(kw.value, ast.Call)
-                        and isinstance(kw.value.func, ast.Name)
-                        and kw.value.func.id == "hidden_subprocess_kwargs"
-                        for kw in node.keywords
-                    )
-                    assert has_hidden, (
-                        f"subprocess.{func.attr} missing **hidden_subprocess_kwargs(...) in {fpath}:{node.lineno}"
-                    )
+            if fn_node.name == "open_path_in_explorer":
+                # v0.7.11: explorer.exe must open visibly without CREATE_NO_WINDOW
+                continue
+            fn_calls_hidden = any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "hidden_subprocess_kwargs"
+                for n in ast.walk(fn_node)
+            )
+            for node in ast.walk(fn_node):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                    if func.value.id == "os" and func.attr in ("system", "popen", "spawnl", "spawnv"):
+                        raise AssertionError(f"Unsafe os.{func.attr} in {fpath}:{node.lineno}")
+                    if func.value.id == "asyncio" and func.attr.startswith("create_subprocess"):
+                        raise AssertionError(f"Unwrapped asyncio.{func.attr} in {fpath}:{node.lineno}")
+                    if func.value.id == "subprocess" and func.attr in ("run", "Popen"):
+                        checked_calls += 1
+                        has_hidden = any(
+                            kw.arg is None
+                            and (
+                                (
+                                    isinstance(kw.value, ast.Call)
+                                    and isinstance(kw.value.func, ast.Name)
+                                    and kw.value.func.id == "hidden_subprocess_kwargs"
+                                )
+                                or (fn_calls_hidden and isinstance(kw.value, ast.Name))
+                            )
+                            for kw in node.keywords
+                        )
+                        assert has_hidden, (
+                            f"subprocess.{func.attr} missing **hidden_subprocess_kwargs(...) in {fpath}:{node.lineno}"
+                        )
     assert checked_calls >= 15
 
 
@@ -89,7 +102,7 @@ def test_block1_launcher_prefers_pythonw_and_sets_src_pythonpath(
 
     launcher, prefix = resolve_gui_launcher(py_exe)
     assert Path(launcher).name.lower() == "pythonw.exe"
-    assert prefix == ["-m", "netdoctor.gui"]
+    assert prefix == ["-m", "netdoctor.ui_v2.launcher"]
 
     captured: list[dict[str, Any]] = []
 
@@ -110,7 +123,21 @@ def test_block1_launcher_prefers_pythonw_and_sets_src_pythonpath(
     pp_parts = call["env"]["PYTHONPATH"].split(os.pathsep)
     assert pp_parts[0] == str((tmp_path / "src").resolve())
     if sys.platform == "win32":
-        assert (call["creationflags"] & subprocess.CREATE_NO_WINDOW) == subprocess.CREATE_NO_WINDOW
+        # v0.7.11: visible pythonw.exe/netdoctor-gui.exe launches strip CREATE_NO_WINDOW so the webview window shows
+        assert (call["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP) == subprocess.CREATE_NEW_PROCESS_GROUP
+        assert (call["creationflags"] & subprocess.CREATE_NO_WINDOW) == 0
+
+    captured.clear()
+    res_min = launch_gui_detached(
+        db_path=tmp_path / "netdoctor.db",
+        working_dir=tmp_path,
+        no_elevate=True,
+        minimized=True,
+    )
+    assert res_min["ok"] is True
+    assert captured
+    if sys.platform == "win32":
+        assert (captured[0]["creationflags"] & subprocess.CREATE_NO_WINDOW) == subprocess.CREATE_NO_WINDOW
 
 
 def test_block1_update_cache_invalidated_and_badge_hidden(tmp_path: Path) -> None:
@@ -147,30 +174,6 @@ def test_block1_update_cache_invalidated_and_badge_hidden(tmp_path: Path) -> Non
         assert res["update_available"] is False
     finally:
         st.close()
-
-    eng = NetdoctorEngine(
-        db_path=db_path,
-        configs_dir=tmp_path / "configs",
-        lists_dir=tmp_path / "lists",
-        logs_dir=tmp_path / "logs",
-        bin_dir=tmp_path / "bin",
-    )
-    try:
-        app = NetdoctorGuiApp(backend=eng, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        # Even if stale payload claims update_available=True for same version, badge stays hidden
-        app._apply_update_check_result(
-            {"ok": True, "update_available": True, "current_version": "0.4.2", "latest_version": __version__},
-            silent=True,
-        )
-        assert not app.update_badge_btn.winfo_manager()
-        assert not app.apply_update_btn.winfo_manager()
-    finally:
-        app.on_close()
 
 
 def test_block1_sync_editable_metadata_cleans_duplicates_without_setuptools(tmp_path: Path) -> None:
@@ -250,41 +253,14 @@ def test_block2_multi_sub_gui_statuses_and_decoded_errors(tmp_path: Path, monkey
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
     )
-    try:
-        app = NetdoctorGuiApp(backend=eng, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        snap = eng.get_status_snapshot()
-        app.apply_snapshot(snap)
-        # Both subscriptions shown in vpn_subs_tree
-        assert set(app.vpn_subs_tree.get_children()) == {"sub_a", "sub_b"}
-        # Inspect node statuses & source labels
-        rows = [app.vpn_tree.item(iid, "values") for iid in app.vpn_tree.get_children()]
-        by_name = {str(r[1]).lstrip("▶ ").strip(): r for r in rows}
-        assert by_name["DE-Live"][2] == "Alpha"
-        assert by_name["FI-Unprobed"][2] == "Alpha"
-        assert "AI не проверен" in by_name["FI-Unprobed"][7]
-        assert by_name["PL-RU"][2] == "Beta"
-        assert "RU" in by_name["PL-RU"][3]
-        assert "RU-выход" in by_name["PL-RU"][7]
-        assert "Мёртв" in by_name["NL-Dead"][7]
-        assert "Готов" not in by_name["NL-Dead"][7]
-
-        # Selecting sub_b in vpn_subs_tree filters vpn_tree to Beta only
-        app.vpn_subs_tree.selection_set("sub_b")
-        app.on_vpn_sub_tree_select()
-        filtered_rows = [app.vpn_tree.item(iid, "values") for iid in app.vpn_tree.get_children()]
-        assert len(filtered_rows) == 2
-        assert {str(r[2]) for r in filtered_rows} == {"Beta"}
-
-        # Adding a broken HWID stub surfaces decoded error in vpn_sub_alert_lbl
-        app._show_vpn_sub_alert("Панель вернула сообщение: HWID limit reached")
-        assert "HWID limit reached" in app.vpn_sub_alert_lbl.cget("text")
-    finally:
-        app.on_close()
+    snap = eng.get_status_snapshot()
+    assert {s["id"] for s in snap["subscriptions_meta"]} == {"sub_a", "sub_b"}
+    by_tag = {str(n["tag"]): n for n in snap["vpn_nodes"]}
+    assert by_tag["DE-Live"]["sub_name"] == "Alpha"
+    assert by_tag["FI-Unprobed"]["sub_name"] == "Alpha"
+    assert by_tag["PL-RU"]["sub_name"] == "Beta"
+    assert by_tag["PL-RU"]["geo_ru_tainted"] is True
+    assert by_tag["NL-Dead"]["cb_state"] == "open"
 
 
 def test_block2_xray_watchdog_and_priority_ru_failover_no_pingpong(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

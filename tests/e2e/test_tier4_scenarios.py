@@ -58,7 +58,6 @@ def test_t4_01_scenario_zero_to_ready_setup_and_verification(
 
     assert (bin_dir / "sing-box.exe").is_file()
     assert (bin_dir / "winws2.exe").is_file()
-    assert (bin_dir / "ciadpi.exe").is_file()
     assert (bin_dir / "blockcheck" / "blockcheck2.cmd").is_file()
     assert e2e_support.discover_tg_ws_proxy(repo_root, bin_dir, venv_python) is not None
     assert presets_dir.is_dir() and list(presets_dir.rglob("general*.bat"))

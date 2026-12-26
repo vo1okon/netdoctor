@@ -144,7 +144,7 @@ def test_block2_soft_fail_opens_cb_at_3_and_zero_alive_degrades_vpn_first(tmp_pa
     assert healthy_cfg["dns"]["final"] == "dns-vpn"
     assert any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in healthy_cfg["route"]["rules"])
     vpn_sel_ok = next(ob for ob in healthy_cfg["outbounds"] if ob.get("tag") == "vpn-select")
-    assert vpn_sel_ok["default"] == "vpn-auto"
+    assert vpn_sel_ok["default"] == "NODE-X"
 
 
 def test_block3_vless_xhttp_parsing_xray_gen_and_clock_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

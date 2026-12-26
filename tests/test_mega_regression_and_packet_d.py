@@ -139,14 +139,14 @@ def test_block1_game_protection_hysteresis_ordering_and_safe_flush(
             bundle_rules=c_final,
             ruleset_dir=tmp_path / "rules",
         )
-        # Real Gemini DNS & route rules present
+        # Real Gemini DNS & route rules present (unified in rs-ai -> vpn-select)
         rs_payload = build_singbox_rulesets_payload(gemini_decs, bundle_rules=c_final)
-        vpn_doms = {d for r in rs_payload["rs-vpn"] for d in r.get("domain_suffix", [])}
-        assert {"gemini.google.com", "generativelanguage.googleapis.com"}.issubset(vpn_doms)
+        ai_doms = {d for r in rs_payload["rs-ai"] for d in r.get("domain_suffix", [])}
+        assert {"gemini.google.com", "generativelanguage.googleapis.com"}.issubset(ai_doms)
+        assert cfg["dns"]["strategy"] == "ipv4_only"
         assert any(
             set(r.get("rule_set") or ()) >= {"rs-vpn", "rs-apps-vpn"}
             and r.get("server") == "dns-vpn"
-            and r.get("strategy") == "ipv4_only"
             for r in cfg["dns"]["rules"]
         )
         quic_doms = {d for r in rs_payload["rs-quic-reject"] for d in r.get("domain_suffix", [])}
@@ -286,7 +286,7 @@ def test_block2_multisub_same_relay_preserved_and_ua_max_nodes(
         "https://sub2.example.org/b": "vless://bbbbbbbb-2222-2222-2222-222222222222@fi.example.org:443#FI-Sub2",
     }
 
-    async def _fake_fetch(url: str, subscription_id: str = "default", timeout: float = 10.0) -> list[Any]:
+    async def _fake_fetch(url: str, subscription_id: str = "default", timeout: float = 10.0, proxy_url: str | None = None) -> list[Any]:
         return vpn.parse_subscription_payload(sub_data[url], subscription_id=subscription_id)
 
     monkeypatch.setattr(engine_mod, "fetch_subscription", _fake_fetch)

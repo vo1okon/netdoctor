@@ -1941,8 +1941,8 @@ class DnsLayerOrchestrator:
                 domain=clean_domain,
                 protocol=Protocol.TLS,
                 layer="dns",
-                strategy_id="dns:dnssb",
-                fallback_strategies=["dns:gcore", "dns:cloudflare"],
+                strategy_id="dns:quad9",
+                fallback_strategies=["dns:controld_free", "dns:cloudflare"],
                 ttfb_ms=None,
             )
 
@@ -1951,8 +1951,8 @@ class DnsLayerOrchestrator:
             domain=clean_domain,
             protocol=Protocol.TLS,
             layer="dns",
-            strategy_id="dns:dnssb",
-            fallback_strategies=["dns:gcore", "dns:cloudflare"],
+            strategy_id="dns:quad9",
+            fallback_strategies=["dns:controld_free", "dns:cloudflare"],
         )
 
     async def validate_and_select_smartdns(

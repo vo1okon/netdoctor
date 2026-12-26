@@ -80,6 +80,18 @@ def test_reload_running_services_skips_restart_when_hashes_unchanged(
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
     )
+
+    async def _fake_doh(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "id": "quad9",
+            "name": "Quad9",
+            "ip": "9.9.9.9",
+            "doh_url": "https://dns.quad9.net/dns-query",
+            "alive": True,
+            "ping_ms": 15.0,
+        }
+
+    monkeypatch.setattr(eng.orchestrator.dns, "select_live_doh_server", _fake_doh)
     applied = eng.trigger_apply_configs()
     eng._last_winws2_hash = eng._winws2_split_hash(applied)
     sb_path = Path(applied["singbox_config"]).resolve()
@@ -730,9 +742,10 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
         routing_mode="no_vpn",
     )
     assert "rs-vpn-ai" not in rs
-    vpn_doms = set(rs["rs-vpn"][0]["domain_suffix"])
+    ai_doms = set(rs["rs-ai"][0]["domain_suffix"])
+    vpn_doms = set(rs["rs-vpn"][0]["domain_suffix"]) if rs["rs-vpn"] else set()
     smart_doms = set(rs["rs-smartdns"][0]["domain_suffix"])
-    assert {"gemini.google.com", "aistudio.google.com"}.issubset(vpn_doms)
+    assert {"gemini.google.com", "aistudio.google.com"}.issubset(ai_doms)
     assert "clients6.google.com" not in vpn_doms
     assert "clients6.google.com" not in smart_doms
     assert "claude.ai" in smart_doms
@@ -740,7 +753,7 @@ def test_empirical_smartdns_fallback_to_unified_vpn(
     cfg = generate_singbox_config(decisions=stale_decs, vpn_nodes=vpn_nodes, output_path=tmp_path / "sb.json", smartdns_domains=["chatgpt.com", "claude.ai", "gemini.google.com"])
     assert not any(s.get("tag") == "dns-stormycloud" for s in cfg["dns"]["servers"])
     out_tags = {o["tag"] for o in cfg["outbounds"]}
-    assert "vpn-ai" in out_tags
+    assert "vpn-ai" not in out_tags
     assert "vpn-ai-auto" not in out_tags
     vpn_sel_ob = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
     assert vpn_sel_ob["type"] == "selector"

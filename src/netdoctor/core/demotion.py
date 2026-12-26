@@ -578,15 +578,7 @@ class AdaptiveDemotionManager:
         try:
             if storage.get_setting(flag_key, "") == "1":
                 return 0
-            with storage._lock, storage.conn:
-                cur = storage.conn.execute(
-                    """
-                    UPDATE domain_vpn_usage
-                    SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
-                    WHERE status = 'vpn_verified'
-                    """
-                )
-                reset_count = int(cur.rowcount or 0)
+            reset_count = storage.reset_vpn_verified_usage()
             storage.set_setting(flag_key, "1")
             if reset_count > 0:
                 logger.info(
@@ -604,15 +596,7 @@ class AdaptiveDemotionManager:
         try:
             if storage.get_setting(flag_key, "") == "1":
                 return 0
-            with storage._lock, storage.conn:
-                cur = storage.conn.execute(
-                    """
-                    UPDATE domain_vpn_usage
-                    SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
-                    WHERE status = 'vpn_verified'
-                    """
-                )
-                reset_count = int(cur.rowcount or 0)
+            reset_count = storage.reset_vpn_verified_usage()
             storage.set_setting(flag_key, "1")
             if reset_count > 0:
                 logger.info(
@@ -636,45 +620,12 @@ class AdaptiveDemotionManager:
                 load_service_catalog(),
                 ai_route_active=ai_route_active,
             )
-            cleaned = 0
-            with storage._lock, storage.conn:
-                usage_rows = storage.conn.execute(
-                    "SELECT host, status FROM domain_vpn_usage"
-                ).fetchall()
-                locked_usage_hosts: list[str] = []
-                demoted_locked_hosts: set[str] = set()
-                for row in usage_rows:
-                    u_host = normalize_fqdn(str(row[0] or ""))
-                    u_status = str(row[1] or "")
-                    if u_host and _compute_root_domain(u_host) in locked_roots:
-                        locked_usage_hosts.append(str(row[0]))
-                        if u_status in ("demoted_direct", "demoted_dpi"):
-                            demoted_locked_hosts.add(u_host)
-                for raw_h in locked_usage_hosts:
-                    cur = storage.conn.execute(
-                        "DELETE FROM domain_vpn_usage WHERE host = ?",
-                        (raw_h,),
-                    )
-                    cleaned += int(cur.rowcount or 0)
-
-                dec_rows = storage.conn.execute(
-                    "SELECT network_key, domain, protocol, strategy_id FROM decisions WHERE pinned = 0"
-                ).fetchall()
-                for d_row in dec_rows:
-                    d_nk, d_dom, d_proto, d_strat = d_row[0], d_row[1], d_row[2], d_row[3]
-                    norm_dom = normalize_fqdn(str(d_dom or ""))
-                    if not norm_dom or _compute_root_domain(norm_dom) not in locked_roots:
-                        continue
-                    strat_low = str(d_strat or "").strip().lower()
-                    if strat_low == DEMOTION_SOURCE or norm_dom in demoted_locked_hosts:
-                        cur = storage.conn.execute(
-                            """
-                            DELETE FROM decisions
-                            WHERE network_key = ? AND domain = ? AND protocol = ? AND pinned = 0
-                            """,
-                            (d_nk, d_dom, d_proto),
-                        )
-                        cleaned += int(cur.rowcount or 0)
+            cleaned = storage.cleanup_locked_root_demotions(
+                locked_roots,
+                normalize_fqdn,
+                _compute_root_domain,
+                DEMOTION_SOURCE,
+            )
             storage.set_setting(flag_key, "1")
             if cleaned > 0:
                 logger.info(

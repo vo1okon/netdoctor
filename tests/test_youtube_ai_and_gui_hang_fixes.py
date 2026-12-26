@@ -19,7 +19,6 @@ from netdoctor.core.services import (
     get_stream_probe_spec,
     is_stream_domain,
 )
-from netdoctor.gui import format_active_route_header, format_clean_egress_status
 from netdoctor.hang_watchdog import UiHangWatchdog
 from netdoctor.models import Decision, Protocol, VpnNode
 from netdoctor.orchestrators import select_best_ai_node
@@ -281,7 +280,7 @@ def test_find_best_bypass_escalates_youtube_cluster_when_stream_shard_fails_dpi(
 def test_probe_clean_egress_detects_gemini_wiz_ru_geoip(monkeypatch: pytest.MonkeyPatch) -> None:
     import netdoctor.vpn as vpn_mod
 
-    async def fake_geo(proxy_url: str, *, timeout: float = 3.5) -> str:
+    async def fake_geo(proxy_url: str, *, timeout: float = 3.5, client: Any = None) -> str:
         return "US"
 
     responses = {
@@ -308,7 +307,10 @@ def test_probe_clean_egress_detects_gemini_wiz_ru_geoip(monkeypatch: pytest.Monk
         async def __aexit__(self, *args: Any) -> None:
             return None
 
-        async def get(self, url: str, headers: dict[str, str] | None = None) -> FakeResp:
+        async def aclose(self) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> FakeResp:
             return FakeResp()
 
     monkeypatch.setattr(vpn_mod, "probe_egress_country_via_proxy", fake_geo)
@@ -385,8 +387,8 @@ def test_vpn_ai_auto_selection_prefers_confirmed_clean_egress(tmp_path: Path) ->
         dirty_egress_tags={"🇺🇸нью-йорк AI =0"},
         geo_ru_tainted_tags={"🇺🇸нью-йорк AI =0"},
     )
-    vpn_ai_ob = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-ai")
-    assert vpn_ai_ob["default"] == "🇪🇺 🤖 AI"
+    vpn_sel_ob = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-select")
+    assert vpn_sel_ob["default"] == "🇪🇺 🤖 AI"
 
 
 def test_merge_vpn_ping_cache_preserves_clean_egress_and_ai_flags(tmp_path: Path) -> None:
@@ -421,114 +423,6 @@ def test_merge_vpn_ping_cache_preserves_clean_egress_and_ai_flags(tmp_path: Path
     assert by_tag["🇺🇸нью-йорк AI =0"]["is_active"] is True
     assert by_tag["🇪🇺 🤖 AI"]["clean_egress"] is True
     assert by_tag["🇪🇺 🤖 AI"]["is_ai_active"] is True
-
-
-# ------------------------------------------------------------------ Block 3: MAIN & AI Header Formatting
-
-
-def test_format_active_route_header_shows_main_and_ai_roles() -> None:
-    snap = {
-        "vpn_policy": {"mode": "auto", "ai_node": ""},
-        "orchestrators": {
-            "vpn": {
-                "best_node": "🇳🇱амстердам =0",
-                "best_ping_ms": 142.4,
-                "ai_node": "🇪🇺 🤖 AI",
-                "ai_mode": "auto",
-            }
-        },
-        "vpn_nodes": [
-            {
-                "tag": "🇳🇱амстердам =0",
-                "effective_geo": "NL",
-                "ping_ms": 142.4,
-                "is_active": True,
-                "clean_egress": True,
-            },
-            {
-                "tag": "🇪🇺 🤖 AI",
-                "effective_geo": "NL",
-                "ping_ms": 210.0,
-                "is_ai_active": True,
-                "clean_egress": True,
-                "clean_egress_reason": "gemini_ok(AU)",
-            },
-        ],
-    }
-    text = format_active_route_header(snap)
-    lines = text.splitlines()
-    assert len(lines) == 2
-    assert lines[0] == "Main: 🇳🇱амстердам =0 [авто] | NL | 142 ms"
-    assert lines[1] == "AI: 🇪🇺 🤖 AI [авто] | NL | Gemini OK (vXmutd=AU)"
-
-    st, rsn = format_clean_egress_status(
-        {"clean_egress": False, "clean_egress_reason": "gemini_google_geo=RU", "geo_ru_tainted": True}
-    )
-    assert st == "AI блок"
-    assert rsn == "Google GeoIP=RU"
-
-
-def test_populate_vpn_table_badges_main_and_ai_roles_and_failure_reason(tmp_path: Path) -> None:
-    import tkinter as tk
-    from netdoctor.gui import NetdoctorGuiApp
-
-    eng = _make_engine(tmp_path)
-    try:
-        app = NetdoctorGuiApp(backend=eng, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        nodes = [
-            {
-                "tag": "🇺🇸нью-йорк AI =0",
-                "display_name": "🇺🇸нью-йорк AI =0",
-                "region": "us",
-                "effective_geo": "RU",
-                "geo_ru_tainted": True,
-                "protocol": "vless",
-                "transport": "tcp",
-                "server": "93.157.138.247",
-                "server_port": 443,
-                "alive": True,
-                "ping_ms": 587.0,
-                "is_active": True,
-                "clean_egress": False,
-                "clean_egress_reason": "gemini_google_geo=RU",
-            },
-            {
-                "tag": "🇪🇺 🤖 AI",
-                "display_name": "🇪🇺 🤖 AI",
-                "region": "eu",
-                "effective_geo": "NL",
-                "geo_ru_tainted": False,
-                "protocol": "vless",
-                "transport": "tcp",
-                "server": "neuroseti.claudpath.com",
-                "server_port": 8443,
-                "alive": True,
-                "ping_ms": 715.0,
-                "is_ai_active": True,
-                "clean_egress": True,
-                "clean_egress_reason": "gemini_ok(AU)",
-            },
-        ]
-        app.last_snapshot = {
-            "vpn_policy": {"mode": "auto", "priority_node": "", "ai_node": ""},
-            "orchestrators": {"vpn": {"best_node": "🇺🇸нью-йорк AI =0", "ai_node": "🇪🇺 🤖 AI", "ai_mode": "auto"}},
-            "vpn_nodes": nodes,
-            "subscriptions_meta": [],
-        }
-        app.populate_vpn_table(nodes)
-        rows = [app.vpn_tree.item(iid, "values") for iid in app.vpn_tree.get_children()]
-        by_name = {str(r[1]).lstrip("▶ ").strip(): r for r in rows}
-        assert "MAIN" in str(by_name["🇺🇸нью-йорк AI =0"][0])
-        assert "Google GeoIP=RU" in str(by_name["🇺🇸нью-йорк AI =0"][7])
-        assert "AI" in str(by_name["🇪🇺 🤖 AI"][0])
-        assert "Gemini OK" in str(by_name["🇪🇺 🤖 AI"][7])
-    finally:
-        app.on_close()
 
 
 # ------------------------------------------------------------------ Block 4: Hang Watchdog

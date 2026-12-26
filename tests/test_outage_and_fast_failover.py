@@ -250,8 +250,8 @@ def test_fast_a5_single_domain_204_alive_and_cached_dead_failover_with_35s_coold
 
     res1 = eng_alive.notify_active_vpn_stalls(3, hosts=["single-site.example"])
     assert res1["ok"] is True
-    assert res1["action"] == "keep_auto"
-    assert selects_1 == []
+    assert res1["action"] == "keep_sticky"
+    assert selects_1 == [("vpn-select", "NL-1")]
     assert eng_alive.notify_active_vpn_stalls(3, hosts=["single-site.example"])["skipped"] == "alive_cooldown"
 
     # Part 2: 1 domain >= 3 stalls + dead 204 + live local internet + cached healthy neighbors ->

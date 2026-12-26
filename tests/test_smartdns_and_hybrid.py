@@ -303,31 +303,31 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     orch = orch_mod.DnsLayerOrchestrator()
 
     async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
-        # Even if filtered cf_security responds faster, auto-selection must skip filtered servers and pick unfiltered DoH.
-        if "security.cloudflare-dns.com" in doh_url:
+        # Even if filtered controld_adblock responds faster, auto-selection must skip filtered servers and pick unfiltered DoH.
+        if "freedns.controld.com/p2" in doh_url:
             return True, 5.0
-        if "doh.dns.sb" in doh_url:
+        if "freedns.controld.com/p0" in doh_url:
             return True, 18.0
         return False, None
 
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
     chosen = asyncio.run(orch.select_live_doh_server(preferred=None, timeout=2.0))
-    assert chosen["id"] == "dnssb"
-    assert chosen["ip"] == "185.222.222.222"
+    assert chosen["id"] == "controld_free"
+    assert chosen["ip"] == "76.76.2.0"
     assert chosen["alive"] is True
 
     # Auto mode must also reject filtered base_dns (e.g. adguard), while manual mode (allow_filtered_preferred=True) permits it.
     async def fake_probe_both_alive(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
         if "dns.adguard-dns.com" in doh_url:
             return True, 8.0
-        if "doh.dns.sb" in doh_url:
+        if "freedns.controld.com/p0" in doh_url:
             return True, 18.0
         return False, None
 
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_both_alive)
     adguard_dns = next(s for s in orch.get_all_dns_servers() if s["id"] == "adguard")
     chosen_auto = asyncio.run(orch.select_live_doh_server(preferred=adguard_dns, base_dns=adguard_dns, timeout=2.0))
-    assert chosen_auto["id"] == "dnssb"
+    assert chosen_auto["id"] == "controld_free"
     chosen_manual = asyncio.run(
         orch.select_live_doh_server(preferred=adguard_dns, base_dns=adguard_dns, timeout=2.0, allow_filtered_preferred=True)
     )
@@ -362,7 +362,7 @@ def test_live_doh_failover_independent_cache_and_gstatic_preserved(
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     assert "independent_cache" not in sb_cfg["dns"]
     assert sb_cfg["dns"]["servers"][0]["tag"] == "dns-doh"
-    assert sb_cfg["dns"]["servers"][0]["server"] == "185.222.222.222"
+    assert sb_cfg["dns"]["servers"][0]["server"] == "76.76.2.0"
 
     # dns-smartdns / rs-smartdns rule must precede ordinary per-domain dns-google rule
     dns_rules = sb_cfg["dns"]["rules"]

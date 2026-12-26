@@ -115,7 +115,7 @@ def test_trigger_apply_configs_isolates_single_bad_xray_node(
     assert "good-1" in socks_tags
     assert "good-2" in socks_tags
     assert "bad-node" not in socks_tags
-    for grp_tag in ("vpn-select", "vpn-ai", "vpn-probe"):
+    for grp_tag in ("vpn-select", "vpn-probe"):
         grp = next(o for o in sbcfg["outbounds"] if o["tag"] == grp_tag)
         assert "good-1" in grp["outbounds"]
         assert "good-2" in grp["outbounds"]
@@ -134,8 +134,21 @@ def test_phase1_uses_tcp_probe_for_reality_non_tls_and_ws_nodes(monkeypatch: pyt
         tcp_calls.append(host)
         return SimpleNamespace(result="ok", rtt_ms=42.0)
 
+    async def _fake_open_conn(host: str, port: int = 443) -> tuple[Any, Any]:
+        tcp_calls.append(host)
+
+        class _DummyWriter:
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        return object(), _DummyWriter()
+
     monkeypatch.setattr(orch_mod, "_probe_node_tls_handshake", _fake_tls)
     monkeypatch.setattr(orch_mod, "probe_tcp", _fake_tcp)
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_conn)
 
     nodes = [
         {
@@ -194,6 +207,7 @@ def test_phase1_uses_tcp_probe_for_reality_non_tls_and_ws_nodes(monkeypatch: pyt
         "r2.example.com",
         "ws-plain.example.com",
         "ws-tls.example.com",
+        "tcp-tls.example.com",
     }
     assert tls_calls == ["tcp-tls.example.com"]
 

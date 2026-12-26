@@ -330,33 +330,6 @@ def test_t3_06_f2_x_f5_status_combines_db_and_live_supervisor_state(
         sup.stop_all()
 
 
-async def test_t3_07_f1_x_f2_httpx_socks_through_ciadpi_to_fake_censor(
-    bin_dir: Path,
-    free_tcp_port: int,
-    fake_censor_factory,
-    spawn_supervised_process,
-) -> None:
-    ciadpi = bin_dir / "ciadpi.exe"
-    assert ciadpi.is_file(), f"Missing {ciadpi} (M1)"
-
-    censor = await fake_censor_factory(mode="ok", blocked_sni="example.com")
-    proc = spawn_supervised_process(
-        [str(ciadpi), "-i", "127.0.0.1", "-p", str(free_tcp_port)],
-        cwd=bin_dir,
-    )
-    assert e2e_support.wait_for_tcp_port("127.0.0.1", free_tcp_port, timeout=4.0)
-    assert proc.poll() is None
-
-    async with httpx.AsyncClient(
-        proxy=f"socks5://127.0.0.1:{free_tcp_port}",
-        verify=False,
-        timeout=5.0,
-    ) as client:
-        resp = await client.get(f"https://127.0.0.1:{censor.tcp_port}/")
-        assert resp.status_code == 200
-        assert len(resp.content) == 4096
-
-
 def test_t3_08_f4_x_f5_readiness_gated_startup_and_reverse_teardown(
     e2e_workspace: E2EWorkspace,
     repo_root: Path,

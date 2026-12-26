@@ -299,8 +299,9 @@ def test_atomic_offload_and_canary_rollback_with_60m_cooldown(tmp_path: Path) ->
             ruleset_dir=tmp_path / "rules",
             enable_tun=False,
         )
+        assert sb_cfg["dns"]["strategy"] == "ipv4_only"
         doh_rules = [r for r in sb_cfg["dns"]["rules"] if r.get("server") == "dns-doh"]
-        assert doh_rules and all(r.get("strategy") == "ipv4_only" for r in doh_rules)
+        assert doh_rules
 
         # Simulate 3 short 16KB failures closing in canary -> instant atomic rollback + 60m cooldown.
         for i in range(3):
@@ -654,59 +655,6 @@ def test_v057_connectivity_tests_use_valid_probe_urls_for_headless_cdns(tmp_path
     by_dom = {r["domain"]: r for r in res["results"]}
     assert by_dom["googlevideo.com"]["probe_host"] == "www.youtube.com"
     assert by_dom["ytimg.com"]["probe_host"] == "i.ytimg.com"
-
-
-def test_v057_override_layer_changed_auto_picks_dpi_strategy() -> None:
-    from netdoctor.gui import NetdoctorGuiApp
-
-    class _Var:
-        def __init__(self, val: str = "") -> None:
-            self.val = val
-
-        def get(self) -> str:
-            return self.val
-
-        def set(self, val: str) -> None:
-            self.val = val
-
-    class _Widget:
-        def __init__(self) -> None:
-            self.cfg: dict[str, Any] = {}
-
-        def configure(self, **kw: Any) -> None:
-            self.cfg.update(kw)
-
-    app = NetdoctorGuiApp.__new__(NetdoctorGuiApp)
-    app.override_layer_var = _Var("dpi")
-    app.override_strategy_var = _Var("vpn-select")
-    app._override_layer_hint_lbl = _Widget()
-    app.override_strategy_cb = _Widget()
-    app.dns_catalog = []
-    app.catalog = [
-        {"id": "tls_first", "protocol": "tls"},
-        {"id": "tls_best", "protocol": "tls"},
-        {"id": "tls_cluster", "protocol": "tls"},
-    ]
-    app.selected_row = {"domain": "googlevideo.com", "protocol": "tls"}
-    app.all_rows = [{"domain": "youtube.com", "layer": "dpi", "strategy_id": "tls_cluster"}]
-    app.rows_by_iid = {}
-    app.last_snapshot = {"best_tls_strategy": "tls_best"}
-
-    # 1) Cluster DPI strategy wins over vpn-select.
-    app._on_override_layer_changed()
-    assert app.override_strategy_var.get() == "tls_cluster"
-
-    # 2) Without cluster DPI peer and empty strategy -> best_tls_strategy.
-    app.all_rows = []
-    app.override_strategy_var.set("")
-    app._on_override_layer_changed()
-    assert app.override_strategy_var.get() == "tls_best"
-
-    # 3) Without best_tls_strategy -> first valid catalog DPI strategy.
-    app.last_snapshot = {}
-    app.override_strategy_var.set("vpn-select")
-    app._on_override_layer_changed()
-    assert app.override_strategy_var.get() == "tls_first"
 
 
 def test_v058_discover_local_stream_host_gzip_and_chunked() -> None:

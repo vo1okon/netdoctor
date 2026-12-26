@@ -731,11 +731,11 @@ def test_a5_multi_host_errors_with_alive_204_probe_sets_60s_cooldown(
 
     res = eng.notify_active_vpn_stalls(3, hosts=["site-a.example", "site-b.example"])
     assert res["ok"] is True
-    assert res["action"] == "keep_auto"
+    assert res["action"] == "keep_sticky"
     assert res["selected"] == "NL-Alive"
     assert ("NL-Alive", "https://www.gstatic.com/generate_204") in probed_urls
     assert ("NL-Alive", "https://cp.cloudflare.com/generate_204") in probed_urls
-    assert select_calls == []
+    assert select_calls == [("vpn-select", "NL-Alive")]
 
     # Second reactive trigger within 60s alive-probe cooldown is skipped without re-probing
     calls_before = len(probed_urls)
@@ -1085,9 +1085,9 @@ def test_ai_smartdns_http_403_rejected_and_falls_back_to_unified_vpn(tmp_path: P
         routing_mode="no_vpn",
     )
     assert "rs-vpn-ai" not in payload
-    rs_vpn = payload["rs-vpn"][0]["domain_suffix"]
-    assert "chatgpt.com" in rs_vpn
-    assert "claude.ai" in rs_vpn
+    rs_ai = payload["rs-ai"][0]["domain_suffix"]
+    assert "chatgpt.com" in rs_ai
+    assert "claude.ai" in rs_ai
     rs_smartdns = payload["rs-smartdns"][0]["domain_suffix"]
     assert "chatgpt.com" not in rs_smartdns
     assert "claude.ai" not in rs_smartdns

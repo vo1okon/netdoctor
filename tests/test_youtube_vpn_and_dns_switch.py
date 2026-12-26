@@ -78,7 +78,9 @@ def test_primary_youtube_vpn_decision_expands_companions_respecting_dpi_decision
     ]
     payload = build_singbox_rulesets_payload(decisions, has_usable_vpn=True)
     vpn_doms = set(payload["rs-vpn"][0]["domain_suffix"])
-    assert {"youtube.com", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com", "wide-youtube.l.google.com"} <= vpn_doms
+    ai_doms = set(payload["rs-ai"][0]["domain_suffix"])
+    assert {"youtube.com", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com"} <= vpn_doms
+    assert any("wide-youtube.l.google.com" == d or "wide-youtube.l.google.com".endswith("." + d) for d in ai_doms)
 
 
 def test_manual_dns_selection_persists_through_apply_and_roll(

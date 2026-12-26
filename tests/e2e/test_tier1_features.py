@@ -97,7 +97,7 @@ def _make_supervisor(ws: E2EWorkspace, bin_dir: Path) -> ProcessSupervisor:
 # ===========================================================================
 
 
-def test_t1_f1_01_singbox_version_and_check(repo_root: Path, bin_dir: Path) -> None:
+def test_t1_f1_01_singbox_version_and_check(repo_root: Path, bin_dir: Path, tmp_path: Path) -> None:
     singbox = bin_dir / "sing-box.exe"
     assert singbox.is_file(), f"Missing {singbox}"
 
@@ -115,7 +115,13 @@ def test_t1_f1_01_singbox_version_and_check(repo_root: Path, bin_dir: Path) -> N
     assert "with_gvisor" in ver.stdout
     assert "with_quic" in ver.stdout
 
-    chk = e2e_support.run_singbox_check(singbox, repo_root / "configs" / "sing-box.json")
+    cfg_path = repo_root / "configs" / "sing-box.json"
+    if not cfg_path.is_file():
+        from netdoctor.config_gen import generate_singbox_config
+
+        cfg_path = tmp_path / "sing-box.json"
+        generate_singbox_config(decisions=[], output_path=cfg_path, ruleset_dir=tmp_path / "rules")
+    chk = e2e_support.run_singbox_check(singbox, cfg_path)
     assert chk.returncode == 0, f"sing-box check failed: {chk.stdout} {chk.stderr}"
 
 
@@ -168,25 +174,6 @@ def test_t1_f1_03_blockcheck2_bundle_present(bin_dir: Path) -> None:
 
     bin_blobs = list(bc_dir.rglob("*.bin"))
     assert bin_blobs and all(p.stat().st_size > 0 for p in bin_blobs), "No non-empty blockcheck .bin blobs"
-
-
-def test_t1_f1_04_ciadpi_help_runs(bin_dir: Path) -> None:
-    ciadpi = bin_dir / "ciadpi.exe"
-    assert ciadpi.is_file(), f"Missing {ciadpi}"
-    res = subprocess.run(
-        [str(ciadpi), "--help"],
-        cwd=str(bin_dir),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=5.0,
-    )
-    assert res.returncode == 0, f"ciadpi --help exited {res.returncode}: {res.stderr}"
-    out = (res.stdout or "") + (res.stderr or "")
-    assert "-i" in out and "-p" in out
-    assert any(flag in out for flag in ("-s", "-d", "-f"))
 
 
 def test_t1_f1_05_tg_ws_proxy_bundle_and_help(

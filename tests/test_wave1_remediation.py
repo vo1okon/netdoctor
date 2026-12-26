@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -27,7 +26,6 @@ from netdoctor.core.services import (
     get_geo_sensitive_domains,
     load_service_catalog,
 )
-from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -74,26 +72,6 @@ def _make_engine(tmp_path: Path) -> tuple[NetdoctorEngine, str]:
 
 
 def test_gui_bundle_dispatch_uses_real_engine_spec_and_empty_app_fails_closed(tmp_path: Path) -> None:
-    called: list[tuple[str, str]] = []
-    mock_backend = MagicMock(spec=NetdoctorEngine)
-    mock_backend.get_bundles_status.return_value = {"bundles": [{"id": "discord", "name": "Discord"}]}
-    mock_backend.find_best_bypass_for_app.side_effect = (
-        lambda target, allow_downshift=True, **_kw: called.append(("app", target)) or {"ok": True, "route_mode": "auto"}
-    )
-    mock_backend.find_best_bypass_for_bundle.side_effect = (
-        lambda target, allow_downshift=True, **_kw: called.append(("bundle", target)) or {"ok": True, "mode": "direct_dpi"}
-    )
-    fake_gui = SimpleNamespace(
-        backend=mock_backend,
-        run_bg=lambda _title, fn, cb: cb(fn()),
-        set_status=lambda *_a: None,
-        log_console=lambda *_a: None,
-        _after_change=lambda: None,
-    )
-    NetdoctorGuiApp.on_find_best_bypass_bundle(fake_gui, "discord")
-    NetdoctorGuiApp.on_find_best_bypass_bundle(fake_gui, r"C:\Apps\Unknown\tool.exe")
-    assert called == [("bundle", "discord"), ("app", r"C:\Apps\Unknown\tool.exe")]
-
     eng, _nk = _make_engine(tmp_path)
     res_empty = eng.find_best_bypass_for_app(r"C:\Apps\EmptyApp\empty.exe")
     assert res_empty["ok"] is False
@@ -275,7 +253,7 @@ def test_unlocker_guard_process_scoped_dns_ipv4_only_and_no_controld_free(tmp_pa
 
     decs = [
         Decision(network_key="AS1:home", domain="gemini.google.com", protocol=Protocol.TLS, layer="dns", strategy_id="smartdns"),
-        Decision(network_key="AS1:home", domain="claude.ai", protocol=Protocol.TLS, layer="dns", strategy_id="dns:dns4eu"),
+        Decision(network_key="AS1:home", domain="claude.ai", protocol=Protocol.TLS, layer="dns", strategy_id="dns:quad9"),
     ]
     rs = build_singbox_rulesets_payload(decs, smartdns_domains=["chatgpt.com"])
     assert "gemini.google.com" in rs["rs-quic-reject"][0]["domain_suffix"]
@@ -285,10 +263,8 @@ def test_unlocker_guard_process_scoped_dns_ipv4_only_and_no_controld_free(tmp_pa
         decisions=decs,
         extra_bypass_processes=list(PROTECTED_UNLOCKER_PROCESSES[:3]),
         output_path=tmp_path / "sb_w1.json",
+        enable_ipv6_tun=False,
     )
-    dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
-    assert "dns-controld_free" not in dns_tags
-
     proc_dns_rule = next(
         (r for r in cfg["dns"]["rules"] if r.get("server") == "dns-local" and r.get("process_name")),
         None,
@@ -296,9 +272,9 @@ def test_unlocker_guard_process_scoped_dns_ipv4_only_and_no_controld_free(tmp_pa
     assert proc_dns_rule is not None
     assert "Antigravity.exe" in proc_dns_rule["process_name"]
 
-    smart_dns_rules = [r for r in cfg["dns"]["rules"] if r.get("server") in ("dns-smartdns", "dns-dns4eu")]
+    assert cfg["dns"]["strategy"] == "ipv4_only"
+    smart_dns_rules = [r for r in cfg["dns"]["rules"] if r.get("server") in ("dns-smartdns", "dns-quad9")]
     assert smart_dns_rules
-    assert all(r.get("strategy") == "ipv4_only" for r in smart_dns_rules)
 
 
 def test_auto_heal_no_nameerror_and_probe_host_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -423,7 +399,7 @@ def test_progressive_remaining_failing_and_domain_finally_cleanup(
     res = eng.find_best_bypass_for_app(
         r"c:\apps\mixed\mixed.exe",
         probe_fn=mixed_probe,
-        dns_roll_fn=lambda d, n: Decision(network_key=n, domain=d, protocol=Protocol.TLS, layer="dns", strategy_id="dns:dns4eu", ttfb_ms=20.0),
+        dns_roll_fn=lambda d, n: Decision(network_key=n, domain=d, protocol=Protocol.TLS, layer="dns", strategy_id="dns:quad9", ttfb_ms=20.0),
         dpi_wave_fn=lambda d, _ip, n, **_kw: Decision(network_key=n, domain=d, protocol=Protocol.TLS, layer="dpi", strategy_id=DEFAULT_STRATEGIES[0].id),
     )
     assert res["ok"] is True
@@ -494,7 +470,7 @@ def test_smartdns_never_degrades_to_dns_doh_and_falls_back_to_vpn_select(tmp_pat
     )
     dns_srv_tags = {s["tag"]: s for s in cfg_primary["dns"]["servers"]}
     assert "dns-smartdns" in dns_srv_tags
-    assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns", "strategy": "ipv4_only"} in cfg_primary["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns"} in cfg_primary["dns"]["rules"]
     assert not any(
         r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-doh"
         for r in cfg_primary["dns"]["rules"]
