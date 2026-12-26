@@ -69,8 +69,25 @@ class ApiContext:
         self._session_started_ts: float | None = None
         self.session_layer_bytes: dict[str, int] = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
         self.conn_bytes_seen: dict[str, tuple[str, int]] = {}
+        self.host_last_seen: dict[str, float] = {}
         self._smartdns_domains_cache_ts: float = 0.0
         self._smartdns_domains_cache: set[str] = set()
+
+    def record_host_last_seen(self, host: str, ts: float | None = None) -> None:
+        clean = str(host or "").strip().lower().rstrip(".")
+        if not clean or clean == "—":
+            return
+        eff_ts = float(ts if ts is not None else time.time())
+        with self._traffic_lock:
+            self.host_last_seen[clean] = eff_ts
+            if len(self.host_last_seen) > 5000:
+                oldest = sorted(self.host_last_seen.items(), key=lambda kv: kv[1])[:500]
+                for k, _ in oldest:
+                    self.host_last_seen.pop(k, None)
+
+    def get_host_last_seen_map(self) -> dict[str, float]:
+        with self._traffic_lock:
+            return dict(self.host_last_seen)
 
     def reset_session_traffic(self) -> None:
         with self._traffic_lock:
@@ -208,15 +225,39 @@ class ApiContext:
                     ai_domains: set[str] | None = None
                     if not is_dpi_only:
                         try:
-                            from netdoctor.core.services import get_ai_cluster_domains
+                            from netdoctor.core.services import (
+                                get_ai_cluster_domains,
+                                get_locked_session_roots,
+                                load_service_catalog,
+                            )
+                            from netdoctor.storage import Storage as _Storage
 
+                            _ai_route = "vpn_ai"
+                            try:
+                                _db_p = getattr(self.engine, "db_path", None)
+                                if _db_p:
+                                    _st = _Storage(_db_p)
+                                    try:
+                                        _ai_route = _st.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
+                                    finally:
+                                        _st.close()
+                            except Exception:  # noqa: BLE001
+                                pass
                             ai_domains = set(get_ai_cluster_domains())
+                            if _ai_route == "vpn_ai":
+                                _locked = get_locked_session_roots(load_service_catalog(), ai_route_active=True)
+                                ai_domains.update(r for r, kind in _locked.items() if kind == "ai")
                         except Exception:  # noqa: BLE001
                             ai_domains = None
                     live_sockets = len(conns)
+                    seen_hosts_batch: list[str] = []
                     for c in conns:
                         if not isinstance(c, dict):
                             continue
+                        meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+                        raw_h = str(meta.get("host") or meta.get("sniffHost") or c.get("host") or "").strip().lower().rstrip(".")
+                        if raw_h and raw_h != "—":
+                            seen_hosts_batch.append(raw_h)
                         bucket = self._classify_clash_layer(
                             c,
                             dpi_domains=dpi_domains,
@@ -256,6 +297,13 @@ class ApiContext:
                 clash_ok = False
 
         with self._traffic_lock:
+            if clash_ok and seen_hosts_batch:
+                for h in seen_hosts_batch:
+                    self.host_last_seen[h] = now_wall
+                if len(self.host_last_seen) > 5000:
+                    oldest = sorted(self.host_last_seen.items(), key=lambda kv: kv[1])[:500]
+                    for k, _ in oldest:
+                        self.host_last_seen.pop(k, None)
             if self._session_started_ts is None:
                 self._session_started_ts = self._resolve_session_started_ts(snap, now_wall)
             started_at = self._session_started_ts
@@ -517,7 +565,13 @@ def create_app(
 
         index_path = ctx.dist_dir / "index.html"
         raw_html = index_path.read_text(encoding="utf-8") if index_path.is_file() else _FALLBACK_HTML
-        return HTMLResponse(content=_inject_meta_token(raw_html, ctx.api_token))
+        return HTMLResponse(
+            content=_inject_meta_token(raw_html, ctx.api_token),
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+            },
+        )
 
     return app
 

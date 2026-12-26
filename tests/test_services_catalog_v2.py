@@ -258,3 +258,43 @@ def test_ensure_services_catalog_synced_upgrades_v1_and_creates_backup(tmp_path:
     assert ensure_services_catalog_synced(missing_yaml) is True
     assert missing_yaml.is_file()
     assert load_service_catalog(missing_yaml)["catalog_version"] >= 2
+
+
+def test_v076_locked_session_roots_and_domain_groups() -> None:
+    from netdoctor.core.services import (
+        SHARED_ROOT_DOMAINS,
+        get_direct_cdn_domains,
+        get_domain_group,
+        get_locked_session_roots,
+        load_service_catalog,
+    )
+
+    cat = load_service_catalog()
+    assert cat["catalog_version"] >= 5
+
+    # dl.google.com is declared in direct_cdn
+    assert "dl.google.com" in get_direct_cdn_domains()
+
+    # Dynamic session root lock (no hardcode)
+    locked = get_locked_session_roots(cat, ai_route_active=True)
+    assert locked.get("google.com") == "ai"
+    assert locked.get("openai.com") == "ai"
+    assert locked.get("anthropic.com") == "ai"
+    assert locked.get("instagram.com") == "geo_vpn"
+    assert "reddit.com" not in locked
+    for shared in ("googleapis.com", "googleusercontent.com", "gstatic.com", "cloudfront.net", "amazonaws.com"):
+        assert shared in SHARED_ROOT_DOMAINS
+        assert shared not in locked
+
+    # When ai_route_active=False, AI roots are omitted while geo_vpn remains locked
+    locked_no_ai = get_locked_session_roots(cat, ai_route_active=False)
+    assert "google.com" not in locked_no_ai
+    assert "openai.com" not in locked_no_ai
+    assert locked_no_ai.get("instagram.com") == "geo_vpn"
+
+    # Domain grouping for Monitor
+    assert get_domain_group("www.youtube.com", cat) == ("svc:youtube", "YouTube")
+    assert get_domain_group("youtubei.googleapis.com", cat) == ("svc:youtube", "YouTube")
+    assert get_domain_group("www.reddit.com", cat) == ("root:reddit.com", "reddit.com")
+    assert get_domain_group("d123.cloudfront.net", cat) == ("host:d123.cloudfront.net", "d123.cloudfront.net")
+    assert get_domain_group("1.1.1.1", cat) == ("host:1.1.1.1", "1.1.1.1")

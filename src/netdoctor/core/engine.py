@@ -3116,6 +3116,7 @@ class NetdoctorEngine:
             routing_mode = "vpn_first" if has_real_vpn else "no_vpn"
             effective_smartdns_avail = False if has_real_vpn else smartdns_state["available"]
             eff_country_cc = self.geo_region.get_effective_country(net_key, storage=st)
+            routing_ai_route = st.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
             payload = build_singbox_rulesets_payload(
                 sb_decs,
                 bypass_domains=bypass_domains,
@@ -3130,6 +3131,7 @@ class NetdoctorEngine:
                 has_usable_vpn=has_real_vpn,
                 routing_mode=routing_mode,
                 country_cc=eff_country_cc,
+                ai_route=routing_ai_route,
             )
         finally:
             if own_st:
@@ -7223,6 +7225,7 @@ class NetdoctorEngine:
                 geo_services_mode=routing_geo_services_mode,
                 telegram_route=routing_telegram_route,
                 quic_policy=routing_quic_policy,
+                ai_route=routing_ai_route,
             )
             rules_dir = (self.configs_dir / "rules").resolve()
             _, rs_hashes, _ = write_singbox_rulesets_atomic(

@@ -352,7 +352,13 @@ export interface MonitorSiteItem {
   source?: string | null;
   source_label?: string | null;
   vpn_bytes_total?: number | null;
+  group_key?: string;
+  group_label?: string;
+  last_seen_at?: number | null;
 }
+
+export type MonitorSitesSort = "recent" | "traffic" | "name";
+export type MonitorSitesView = "grouped" | "flat";
 
 export interface MonitorSiteProbeResponse {
   ok: boolean;

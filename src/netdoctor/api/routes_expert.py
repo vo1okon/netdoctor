@@ -42,7 +42,14 @@ from netdoctor.api.schemas import (
 from netdoctor.clash_api import classify_clash_connection
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
-from netdoctor.core.services import get_ai_cluster_domains
+from netdoctor.core.services import (
+    get_ai_cluster_domains,
+    get_direct_cdn_domains,
+    get_domain_group,
+    get_locked_session_roots,
+    load_service_catalog,
+)
+from netdoctor.models import parse_iso_utc
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.selector import DEFAULT_STRATEGIES
 from netdoctor.storage import Storage
@@ -286,12 +293,27 @@ def _matches_domain_suffix(domain: str, suffixes: set[str] | frozenset[str]) -> 
     return any(domain == s or domain.endswith("." + s) for s in suffixes if s)
 
 
+def _parse_ts_safe(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        dt = parse_iso_utc(raw)
+        if dt is None:
+            return None
+        ts = float(dt.timestamp())
+        return ts if ts > 0.0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _list_monitor_sites(
     engine: Any,
     q: str,
     layer: str,
     limit: int,
     problems_only: bool = False,
+    sort: str = "recent",
+    host_last_seen: dict[str, float] | None = None,
 ) -> MonitorSitesResponse:
     rows = engine.get_domain_rows()
     st = Storage(engine.db_path)
@@ -300,11 +322,37 @@ def _list_monitor_sites(
         pols = pe.list_policies(scope="domain", enabled_only=True)
         usage_map = st.get_vpn_usage_map()
         stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+        ai_route = st.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
     finally:
         st.close()
 
     is_dpi_only = stack_mode == "dpi_only"
+    catalog = load_service_catalog()
     ai_domains = set(get_ai_cluster_domains())
+    ai_roots: set[str] = set()
+    if not is_dpi_only and ai_route == "vpn_ai":
+        locked = get_locked_session_roots(catalog, ai_route_active=True)
+        ai_roots = {r for r, kind in locked.items() if kind == "ai"}
+    ai_match_set = ai_domains | ai_roots
+    direct_cdn_set = {str(d).strip().lower().rstrip(".") for d in get_direct_cdn_domains() if str(d).strip()}
+    last_seen_map = host_last_seen or {}
+
+    def _compute_last_seen(dom: str, updated_at_iso: str, u_row: dict[str, Any] | None) -> float | None:
+        cands: list[float] = []
+        ls_mem = last_seen_map.get(dom)
+        if isinstance(ls_mem, (int, float)) and ls_mem > 0.0:
+            cands.append(float(ls_mem))
+        if u_row:
+            u_upd = u_row.get("updated_at")
+            if isinstance(u_upd, (int, float)) and u_upd > 0.0:
+                cands.append(float(u_upd))
+            u_vis = u_row.get("last_visit_at")
+            if isinstance(u_vis, (int, float)) and u_vis > 0.0:
+                cands.append(float(u_vis))
+        ts_iso = _parse_ts_safe(updated_at_iso)
+        if ts_iso is not None:
+            cands.append(ts_iso)
+        return max(cands) if cands else None
 
     by_domain: dict[str, MonitorSiteItem] = {}
     for r in rows:
@@ -319,11 +367,15 @@ def _list_monitor_sites(
             for k in ("rule", "rule_display", "clash_rule", "clash_rule_payload")
         )
         r_pinned = bool(r.get("pinned"))
+        is_direct_cdn = _matches_domain_suffix(dom, direct_cdn_set)
         if r_strat_low == "vpn-ai" or "rs-ai" in r_rule_low:
             eff_layer = "ai"
         elif (
             not is_dpi_only
-            and _matches_domain_suffix(dom, ai_domains)
+            and ai_route == "vpn_ai"
+            and not is_direct_cdn
+            and eff_layer != "dpi"
+            and _matches_domain_suffix(dom, ai_match_set)
             and (not r_pinned or eff_layer in ("vpn", "ai"))
         ):
             eff_layer = "ai"
@@ -332,12 +384,23 @@ def _list_monitor_sites(
         ttfb = r.get("ttfb_ms")
         diag, diag_label, has_problem = _classify_site_diagnosis(r)
         u_row = usage_map.get(dom)
-        is_demoted_row = bool(
-            u_row and str(u_row.get("status") or "") in ("demoted_direct", "demoted_dpi")
-        ) or r_strat_low == "auto_demotion"
-        item_source = "auto_demotion" if is_demoted_row else None
-        item_source_label = "Авто-разгрузка" if is_demoted_row else None
+        u_status = str(u_row.get("status") or "") if u_row else ""
+        is_demoted_row = u_status in ("demoted_direct", "demoted_dpi") or r_strat_low == "auto_demotion"
+        if r_pinned:
+            item_source: str | None = "manual"
+            item_source_label: str | None = "Вручную"
+        elif is_demoted_row:
+            item_source = "auto_demotion"
+            item_source_label = "Авто-разгрузка"
+        elif u_status == "vpn_verified":
+            item_source = "vpn_verified"
+            item_source_label = "Проверено: VPN"
+        else:
+            item_source = None
+            item_source_label = None
         item_vpn_bytes = int(u_row.get("vpn_bytes_total") or 0) if u_row else None
+        upd_iso = str(r.get("updated_at") or "")
+        grp_key, grp_label = get_domain_group(dom, catalog)
         by_domain[dom] = MonitorSiteItem(
             domain=dom,
             effective_layer=eff_layer,
@@ -346,13 +409,16 @@ def _list_monitor_sites(
             pinned=r_pinned,
             ttfb_ms=round(float(ttfb), 1) if isinstance(ttfb, (int, float)) else None,
             consecutive_fails=int(r.get("consecutive_fails") or 0),
-            updated_at=str(r.get("updated_at") or ""),
+            updated_at=upd_iso,
             diagnosis=diag,  # type: ignore[arg-type]
             diagnosis_label=diag_label,
             has_problem=has_problem,
             source=item_source,
             source_label=item_source_label,
             vpn_bytes_total=item_vpn_bytes,
+            group_key=grp_key,
+            group_label=grp_label,
+            last_seen_at=_compute_last_seen(dom, upd_iso, u_row),
         )
 
     for p in pols:
@@ -361,16 +427,23 @@ def _list_monitor_sites(
             continue
         p_action = str(p.action or "direct").strip().lower()
         p_strat = str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else None
+        is_direct_cdn = _matches_domain_suffix(dom, direct_cdn_set)
         if (
             not is_dpi_only
-            and _matches_domain_suffix(dom, ai_domains)
+            and ai_route == "vpn_ai"
+            and not is_direct_cdn
+            and p_action != "dpi"
+            and _matches_domain_suffix(dom, ai_match_set)
             and (p.source != "user" or p_action in ("vpn", "ai"))
         ):
             p_action = "ai"
             if p_strat in (None, "", "vpn-select"):
                 p_strat = "vpn-ai"
         existing = by_domain.get(dom)
+        p_upd = str(p.updated_at or "")
+        u_row = usage_map.get(dom)
         if existing is None:
+            grp_key, grp_label = get_domain_group(dom, catalog)
             by_domain[dom] = MonitorSiteItem(
                 domain=dom,
                 effective_layer=p_action,
@@ -379,19 +452,28 @@ def _list_monitor_sites(
                 pinned=(p.source == "user"),
                 ttfb_ms=None,
                 consecutive_fails=0,
-                updated_at=str(p.updated_at or ""),
+                updated_at=p_upd,
                 diagnosis="ok",
                 diagnosis_label="OK",
                 has_problem=False,
+                source="manual" if p.source == "user" else None,
+                source_label="Вручную" if p.source == "user" else None,
+                group_key=grp_key,
+                group_label=grp_label,
+                last_seen_at=_compute_last_seen(dom, p_upd, u_row),
             )
         elif p.source == "user":
+            eff_upd = p_upd or existing.updated_at or ""
             by_domain[dom] = existing.model_copy(
                 update={
                     "effective_layer": p_action or existing.effective_layer,
                     "pinned": True,
                     "status": "pinned",
-                    "updated_at": str(p.updated_at or existing.updated_at or ""),
+                    "updated_at": eff_upd,
                     "strategy_id": p_strat if p_strat else existing.strategy_id,
+                    "source": "manual",
+                    "source_label": "Вручную",
+                    "last_seen_at": _compute_last_seen(dom, eff_upd, u_row),
                 }
             )
 
@@ -406,13 +488,19 @@ def _list_monitor_sites(
             and (it.strategy_id or "").strip().lower() not in ("vpn-select", "vpn-ai")
         ]
     if clean_q:
-        items = [it for it in items if clean_q in it.domain or clean_q in (it.strategy_id or "").lower()]
+        items = [it for it in items if clean_q in it.domain or clean_q in (it.strategy_id or "").lower() or clean_q in it.group_label.lower()]
     if clean_layer and clean_layer != "all":
         items = [it for it in items if it.effective_layer == clean_layer]
     if problems_only:
         items = [it for it in items if it.has_problem]
 
-    items.sort(key=lambda it: (0 if it.has_problem else 1, 0 if it.pinned else 1, it.domain))
+    clean_sort = str(sort or "recent").strip().lower()
+    if clean_sort == "traffic":
+        items.sort(key=lambda it: (-(it.vpn_bytes_total or 0), -(it.last_seen_at or 0.0), it.domain))
+    elif clean_sort == "name":
+        items.sort(key=lambda it: (it.domain,))
+    else:
+        items.sort(key=lambda it: (-(it.last_seen_at or 0.0), 0 if it.has_problem else 1, it.domain))
     total = len(items)
     items = items[:limit]
 
@@ -685,6 +773,21 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         for d in (dpi_map or {}).keys()
         if str(d).strip()
     }
+    ai_domains_conn: set[str] | None = None
+    try:
+        st_c = Storage(engine.db_path)
+        try:
+            _sm = st_c.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            _ar = st_c.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
+        finally:
+            st_c.close()
+        if _sm != "dpi_only":
+            ai_domains_conn = set(get_ai_cluster_domains())
+            if _ar == "vpn_ai":
+                _locked_c = get_locked_session_roots(load_service_catalog(), ai_route_active=True)
+                ai_domains_conn.update(r for r, k in _locked_c.items() if k == "ai")
+    except Exception:  # noqa: BLE001
+        ai_domains_conn = None
     clean_q = q.strip().lower()
     clean_layer = layer.strip().lower()
     clean_proc = process.strip().lower()
@@ -698,7 +801,11 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         raw_chains = c.get("clash_chains") or c.get("chains") or []
         strat = str(c.get("strategy_id") or c.get("node") or c.get("route_display") or "").strip()
         if (raw_chains or c.get("clash_rule") or c.get("rule")) and eff_layer != "unlocker":
-            c_layer, matched_outbound = classify_clash_connection(c, dpi_domains=dpi_domains)
+            c_layer, matched_outbound = classify_clash_connection(
+                c,
+                dpi_domains=dpi_domains,
+                ai_domains=ai_domains_conn,
+            )
             if raw_chains or c_layer in ("ai", "vpn", "dpi"):
                 eff_layer = c_layer
                 if c_layer in ("vpn", "ai") and (not strat or strat.lower() in ("direct", "direct-out", "auto_demotion")):
@@ -997,9 +1104,20 @@ def create_expert_router() -> APIRouter:
         layer: str = Query(default="all"),
         limit: int = Query(default=200, ge=1, le=1000),
         problems_only: bool = Query(default=False),
+        sort: str = Query(default="recent"),
     ) -> MonitorSitesResponse:
         ctx = request.app.state.ctx
-        return await asyncio.to_thread(_list_monitor_sites, ctx.engine, q, layer, limit, problems_only)
+        last_seen_map = ctx.get_host_last_seen_map()
+        return await asyncio.to_thread(
+            _list_monitor_sites,
+            ctx.engine,
+            q,
+            layer,
+            limit,
+            problems_only,
+            sort,
+            last_seen_map,
+        )
 
     @router.post("/monitor/sites/maintenance", response_model=ActionResult)
     async def maintain_monitor_sites(

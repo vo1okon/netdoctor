@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 4
+catalog_version: 5
 
 archetypes:
   direct_cdn:
@@ -261,6 +261,13 @@ clusters:
       - api.nuget.org
       - production.cloudflare.docker.com
       - repo1.maven.org
+    companion_domains: []
+
+  - id: google_cdn
+    title: "Google Download CDN"
+    archetype: direct_cdn
+    domains:
+      - dl.google.com
     companion_domains: []
 
   # ---- dpi_realtime: chats, voice, interactive clients (low offload threshold) ----

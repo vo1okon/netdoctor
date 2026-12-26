@@ -15,9 +15,13 @@ import httpx
 from netdoctor.clash_api import classify_clash_connection
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.core.services import (
+    SHARED_ROOT_DOMAINS,
+    _extract_etld1,
     get_ai_cluster_domains,
     get_geo_vpn_domains,
+    get_locked_session_roots,
     get_multi_tenant_cdn_suffixes,
+    load_service_catalog,
 )
 from netdoctor.core.strategy_ranker import StrategyRanker
 from netdoctor.models import Decision, Protocol
@@ -44,22 +48,7 @@ VPN_REF_PROBE_TIMEOUT_SEC: float = 3.5
 CANDIDATE_PROBE_BUDGET_SEC: float = 16.0
 DEMOTION_SOURCE: str = "auto_demotion"
 
-SHARED_CLOUD_ROOTS: frozenset[str] = frozenset(
-    {
-        "cloudfront.net",
-        "amazonaws.com",
-        "googleapis.com",
-        "googleusercontent.com",
-        "akamaized.net",
-        "fastly.net",
-        "azureedge.net",
-        "workers.dev",
-        "pages.dev",
-        "github.io",
-        "vercel.app",
-        "netlify.app",
-    }
-)
+SHARED_CLOUD_ROOTS: frozenset[str] = SHARED_ROOT_DOMAINS
 
 
 def _now_iso() -> str:
@@ -118,7 +107,7 @@ def _compute_root_domain(host: str) -> str:
     shared_all = SHARED_CLOUD_ROOTS | set(get_multi_tenant_cdn_suffixes())
     if _matches_suffix(norm, shared_all):
         return norm
-    return normalize_domain_etld1(norm)
+    return _extract_etld1(norm)
 
 
 def _is_clean_probe_result(res: dict[str, Any] | None, *, max_latency_ms: float) -> bool:
@@ -476,6 +465,16 @@ class AdaptiveDemotionManager:
         if _matches_suffix(clean, geo_vpn_domains):
             return False, "geo_vpn"
 
+        ai_route_raw = storage.get_setting("routing_ai_route", "vpn_ai").strip().lower()
+        ai_route_active = ai_route_raw in ("", "vpn_ai", "vpn_main")
+        locked_roots = get_locked_session_roots(
+            load_service_catalog(),
+            ai_route_active=ai_route_active,
+        )
+        root_domain = _compute_root_domain(clean)
+        if root_domain in locked_roots:
+            return False, f"session_root_lock:{locked_roots[root_domain]}"
+
         pinned = storage.get_pinned_domains(network_key)
         if clean in pinned or _matches_suffix(clean, pinned):
             return False, "pinned"
@@ -590,6 +589,69 @@ class AdaptiveDemotionManager:
             return reset_count
         except Exception:  # noqa: BLE001
             logger.debug("reset_vpn_ref_bug_v074_once failed", exc_info=True)
+            return 0
+
+    def cleanup_locked_roots_v076_once(self, storage: Storage) -> int:
+        """One-time dynamic cleanup of unpinned auto_demotion rows under locked session roots."""
+        flag_key = "demotion_root_lock_cleanup_v076"
+        try:
+            if storage.get_setting(flag_key, "") == "1":
+                return 0
+            ai_route_raw = storage.get_setting("routing_ai_route", "vpn_ai").strip().lower()
+            ai_route_active = ai_route_raw in ("", "vpn_ai", "vpn_main")
+            locked_roots = get_locked_session_roots(
+                load_service_catalog(),
+                ai_route_active=ai_route_active,
+            )
+            cleaned = 0
+            with storage._lock, storage.conn:
+                usage_rows = storage.conn.execute(
+                    "SELECT host, status FROM domain_vpn_usage"
+                ).fetchall()
+                locked_usage_hosts: list[str] = []
+                demoted_locked_hosts: set[str] = set()
+                for row in usage_rows:
+                    u_host = normalize_fqdn(str(row[0] or ""))
+                    u_status = str(row[1] or "")
+                    if u_host and _compute_root_domain(u_host) in locked_roots:
+                        locked_usage_hosts.append(str(row[0]))
+                        if u_status in ("demoted_direct", "demoted_dpi"):
+                            demoted_locked_hosts.add(u_host)
+                for raw_h in locked_usage_hosts:
+                    cur = storage.conn.execute(
+                        "DELETE FROM domain_vpn_usage WHERE host = ?",
+                        (raw_h,),
+                    )
+                    cleaned += int(cur.rowcount or 0)
+
+                dec_rows = storage.conn.execute(
+                    "SELECT network_key, domain, protocol, strategy_id FROM decisions WHERE pinned = 0"
+                ).fetchall()
+                for d_row in dec_rows:
+                    d_nk, d_dom, d_proto, d_strat = d_row[0], d_row[1], d_row[2], d_row[3]
+                    norm_dom = normalize_fqdn(str(d_dom or ""))
+                    if not norm_dom or _compute_root_domain(norm_dom) not in locked_roots:
+                        continue
+                    strat_low = str(d_strat or "").strip().lower()
+                    if strat_low == DEMOTION_SOURCE or norm_dom in demoted_locked_hosts:
+                        cur = storage.conn.execute(
+                            """
+                            DELETE FROM decisions
+                            WHERE network_key = ? AND domain = ? AND protocol = ? AND pinned = 0
+                            """,
+                            (d_nk, d_dom, d_proto),
+                        )
+                        cleaned += int(cur.rowcount or 0)
+            storage.set_setting(flag_key, "1")
+            if cleaned > 0:
+                logger.info(
+                    "AdaptiveDemotion: v0.7.6 session root lock cleanup removed %d unpinned rows across %d locked roots",
+                    cleaned,
+                    len(locked_roots),
+                )
+            return cleaned
+        except Exception:  # noqa: BLE001
+            logger.debug("cleanup_locked_roots_v076_once failed", exc_info=True)
             return 0
 
     def probe_and_demote_host(
@@ -934,6 +996,9 @@ class AdaptiveDemotionManager:
 
         self.reset_legacy_vpn_verified_once(storage)
         self.reset_vpn_ref_bug_v074_once(storage)
+        cleaned_v076 = self.cleanup_locked_roots_v076_once(storage)
+        if cleaned_v076 > 0 and callable(apply_configs_cb):
+            apply_configs_cb()
 
         candidates = storage.list_demotion_candidates(
             min_bytes=BYTES_THRESHOLD,

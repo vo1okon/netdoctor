@@ -2173,6 +2173,70 @@ def test_v075_null_connections_monitor_ai_dns_fix_and_quarantine(tmp_path: Path)
         st.close()
 
 
+def test_v076_monitor_grouping_recent_sort_and_index_no_cache(tmp_path: Path) -> None:
+    """GET / sets no-store headers; /monitor/sites returns group_key/group_label/last_seen_at sorted by recent."""
+    import time as _time
+
+    from netdoctor.models import Decision, Protocol
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "no-store" in (r_index.headers.get("cache-control") or "").lower()
+    assert "no-cache" in (r_index.headers.get("pragma") or "").lower()
+
+    st = Storage(engine.db_path)
+    now = _time.time()
+    try:
+        st.set_setting("stack_mode", "hybrid")
+        st.set_setting("routing_ai_route", "vpn_ai")
+        nk = engine._resolve_network_info(st)[0]
+        for dom in ("www.youtube.com", "accounts.google.com", "older.example.com", "newest.example.com"):
+            st.save_decision(
+                Decision(
+                    network_key=nk,
+                    domain=dom,
+                    protocol=Protocol.TLS,
+                    layer="vpn",
+                    strategy_id="vpn-select",
+                    status="active",
+                    updated_at="2026-01-01T00:00:00+00:00",
+                ),
+                preserve_subdomain=True,
+            )
+        st.upsert_vpn_usage_batch(
+            [
+                {"host": "older.example.com", "bytes_delta": 5000, "visits_delta": 1, "updated_at": now - 600},
+                {"host": "www.youtube.com", "bytes_delta": 2000, "visits_delta": 1, "updated_at": now - 120},
+                {"host": "newest.example.com", "bytes_delta": 1000, "visits_delta": 1, "updated_at": now - 10},
+            ]
+        )
+    finally:
+        st.close()
+
+    # Record even newer live timestamp in ApiContext
+    client.app.state.ctx.record_host_last_seen("accounts.google.com", now + 5.0)
+
+    r_sites = client.get("/api/v1/monitor/sites", params={"sort": "recent", "limit": 100}, headers=headers)
+    assert r_sites.status_code == 200
+    items = r_sites.json()["items"]
+    assert items[0]["domain"] == "accounts.google.com"
+    assert items[0]["effective_layer"] == "ai"
+    assert items[0]["strategy_id"] == "vpn-ai"
+    assert items[0]["last_seen_at"] is not None
+
+    by_dom = {it["domain"]: it for it in items}
+    assert by_dom["www.youtube.com"]["group_key"] == "svc:youtube"
+    assert by_dom["www.youtube.com"]["group_label"] == "YouTube"
+    assert by_dom["newest.example.com"]["last_seen_at"] > by_dom["older.example.com"]["last_seen_at"]
+
+    # Traffic sort puts older.example.com (5000 bytes) first
+    r_traffic = client.get("/api/v1/monitor/sites", params={"sort": "traffic", "limit": 100}, headers=headers)
+    assert r_traffic.status_code == 200
+    assert r_traffic.json()["items"][0]["domain"] == "older.example.com"
+
+
 
 
 

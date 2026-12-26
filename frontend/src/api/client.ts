@@ -204,12 +204,19 @@ export const api = {
     }),
 
   // Expert mode: Monitor
-  getMonitorSites: (params?: { q?: string; layer?: string; limit?: number; problems_only?: boolean }) => {
+  getMonitorSites: (params?: {
+    q?: string;
+    layer?: string;
+    limit?: number;
+    problems_only?: boolean;
+    sort?: "recent" | "traffic" | "name";
+  }) => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
     if (params?.layer) qs.set("layer", params.layer);
     if (params?.limit) qs.set("limit", String(params.limit));
     if (params?.problems_only) qs.set("problems_only", "true");
+    if (params?.sort) qs.set("sort", params.sort);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return request<MonitorSitesResponse>(`/api/v1/monitor/sites${suffix}`);
   },

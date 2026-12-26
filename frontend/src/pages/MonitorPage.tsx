@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bug,
+  ChevronDown,
   ChevronRight,
   Copy,
   FolderOpen,
@@ -29,6 +30,8 @@ import type {
   MonitorSiteDetailsResponse,
   MonitorSiteItem,
   MonitorSiteProbeResponse,
+  MonitorSitesSort,
+  MonitorSitesView,
   SiteDiagnosis,
 } from "../types";
 
@@ -94,6 +97,38 @@ const DIAGNOSIS_BADGE: Record<SiteDiagnosis, string> = {
   unknown: "border-zinc-600/40 bg-zinc-700/30 text-zinc-400",
 };
 
+const VIEW_MODE_OPTS: Array<{ value: MonitorSitesView; label: string; activeClass: string }> = [
+  { value: "grouped", label: "По группам", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "flat", label: "Списком", activeClass: "bg-zinc-700/70 text-zinc-100" },
+];
+
+const SITE_SOURCE_BADGE: Record<string, string> = {
+  auto_demotion: "border-[#10B981]/30 bg-[#10B981]/10 text-[#34D399]",
+  vpn_verified: "border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#60A5FA]",
+  manual: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+};
+
+interface SiteGroup {
+  key: string;
+  label: string;
+  items: MonitorSiteItem[];
+  totalBytes: number;
+  maxLastSeen: number;
+  summaryLayer: string;
+  summaryLabel: string;
+  summaryCls: string;
+  hasProblem: boolean;
+}
+
+function formatRelativeTime(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return "—";
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diffSec < 60) return `${diffSec}с`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}м`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}ч`;
+  return `${Math.floor(diffSec / 86400)}д`;
+}
+
 function formatBytes(n: number): string {
   if (!n || n < 0) return "0 B";
   if (n < 1024) return `${n} B`;
@@ -124,6 +159,10 @@ export function MonitorPage() {
   const [sitesLoading, setSitesLoading] = useState(false);
   const [siteQuery, setSiteQuery] = useState("");
   const [siteLayer, setSiteLayer] = useState<LayerFilter>("all");
+  const [siteView, setSiteView] = useState<MonitorSitesView>("grouped");
+  const [siteSort, setSiteSort] = useState<MonitorSitesSort>("recent");
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [quickBusyKey, setQuickBusyKey] = useState<string | null>(null);
   const [problemsOnly, setProblemsOnly] = useState(false);
   const [maintOpen, setMaintOpen] = useState(false);
   const [maintBusy, setMaintBusy] = useState(false);
@@ -164,6 +203,7 @@ export function MonitorPage() {
           layer: siteLayer,
           limit: 300,
           problems_only: problemsOnly,
+          sort: siteSort,
         });
         setSites(res.items);
         setAvailableStrategies(res.available_strategies);
@@ -175,7 +215,7 @@ export function MonitorPage() {
         setSitesLoading(false);
       }
     },
-    [problemsOnly, pushToast, siteLayer, siteQuery]
+    [problemsOnly, pushToast, siteLayer, siteQuery, siteSort]
   );
 
   const loadConnections = useCallback(
@@ -243,6 +283,142 @@ export function MonitorPage() {
   useEffect(() => {
     if (tab === "logs") void loadLogs();
   }, [tab, loadLogs]);
+
+  const siteGroups = useMemo<SiteGroup[]>(() => {
+    const map = new Map<string, MonitorSiteItem[]>();
+    const labels = new Map<string, string>();
+    for (const s of sites) {
+      const k = s.group_key || `host:${s.domain}`;
+      const lbl = s.group_label || s.domain;
+      if (!map.has(k)) {
+        map.set(k, []);
+        labels.set(k, lbl);
+      }
+      map.get(k)!.push(s);
+    }
+
+    const compareItems = (a: MonitorSiteItem, b: MonitorSiteItem): number => {
+      if (siteSort === "traffic") {
+        const diff = (b.vpn_bytes_total || 0) - (a.vpn_bytes_total || 0);
+        if (diff !== 0) return diff;
+        const tDiff = (b.last_seen_at || 0) - (a.last_seen_at || 0);
+        if (tDiff !== 0) return tDiff;
+        return a.domain.localeCompare(b.domain);
+      }
+      if (siteSort === "name") {
+        return a.domain.localeCompare(b.domain);
+      }
+      const tDiff = (b.last_seen_at || 0) - (a.last_seen_at || 0);
+      if (tDiff !== 0) return tDiff;
+      return a.domain.localeCompare(b.domain);
+    };
+
+    const groups: SiteGroup[] = [];
+    for (const [key, rawItems] of map.entries()) {
+      const sortedItems = [...rawItems].sort(compareItems);
+      const totalBytes = sortedItems.reduce((acc, it) => acc + (it.vpn_bytes_total || 0), 0);
+      const maxLastSeen = sortedItems.reduce((acc, it) => Math.max(acc, it.last_seen_at || 0), 0);
+      const uniqueLayers = new Set(sortedItems.map((it) => it.effective_layer.toLowerCase()));
+      let summaryLayer = "mixed";
+      let summaryLabel = "Смешанный";
+      let summaryCls = "border-amber-500/30 bg-amber-500/15 text-amber-300";
+      if (uniqueLayers.size === 1) {
+        const only = sortedItems[0].effective_layer.toLowerCase();
+        const badge = LAYER_BADGE[only];
+        summaryLayer = only;
+        summaryLabel = badge?.label ?? only;
+        summaryCls = badge?.cls ?? "border-[#27272A] bg-[#18181B] text-zinc-300";
+      }
+      groups.push({
+        key,
+        label: labels.get(key) || sortedItems[0].domain,
+        items: sortedItems,
+        totalBytes,
+        maxLastSeen,
+        summaryLayer,
+        summaryLabel,
+        summaryCls,
+        hasProblem: sortedItems.some((it) => it.has_problem),
+      });
+    }
+
+    groups.sort((a, b) => {
+      if (siteSort === "traffic") {
+        const diff = b.totalBytes - a.totalBytes;
+        if (diff !== 0) return diff;
+        const tDiff = b.maxLastSeen - a.maxLastSeen;
+        if (tDiff !== 0) return tDiff;
+        return a.label.localeCompare(b.label);
+      }
+      if (siteSort === "name") {
+        return a.label.localeCompare(b.label);
+      }
+      const tDiff = b.maxLastSeen - a.maxLastSeen;
+      if (tDiff !== 0) return tDiff;
+      return a.label.localeCompare(b.label);
+    });
+    return groups;
+  }, [sites, siteSort]);
+
+  const inlineRouteOpts = useMemo<Array<{ value: SiteRouteMode; label: string }>>(() => {
+    const base: Array<{ value: SiteRouteMode; label: string }> = [
+      { value: "auto", label: "Авто" },
+      { value: "direct", label: "Direct" },
+      { value: "dpi", label: "DPI" },
+      { value: "dns", label: "DNS" },
+    ];
+    if (!isDpiOnly) {
+      base.push({ value: "vpn", label: "VPN" }, { value: "ai", label: "AI" });
+    }
+    return base;
+  }, [isDpiOnly]);
+
+  const toggleGroupExpanded = useCallback((groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  }, []);
+
+  const quickUpdateSiteMode = useCallback(
+    async (site: MonitorSiteItem, mode: SiteRouteMode) => {
+      setQuickBusyKey(`host:${site.domain}`);
+      try {
+        await api.updateMonitorSite(site.domain, {
+          mode,
+          strategy_id: mode === "dpi" ? site.strategy_id || availableStrategies[0] || null : null,
+        });
+        pushToast("info", `${site.domain}: режим ${mode === "auto" ? "Авто" : mode.toUpperCase()}`);
+        await loadSites(true);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения маршрута");
+      } finally {
+        setQuickBusyKey(null);
+      }
+    },
+    [availableStrategies, loadSites, pushToast]
+  );
+
+  const quickUpdateGroupMode = useCallback(
+    async (group: SiteGroup, mode: SiteRouteMode) => {
+      setQuickBusyKey(`group:${group.key}`);
+      try {
+        for (const site of group.items) {
+          await api.updateMonitorSite(site.domain, {
+            mode,
+            strategy_id: mode === "dpi" ? site.strategy_id || availableStrategies[0] || null : null,
+          });
+        }
+        pushToast(
+          "info",
+          `${group.label} (${group.items.length}): режим ${mode === "auto" ? "Авто" : mode.toUpperCase()}`
+        );
+        await loadSites(true);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : "Ошибка обновления группы");
+      } finally {
+        setQuickBusyKey(null);
+      }
+    },
+    [availableStrategies, loadSites, pushToast]
+  );
 
   const visibleLogs = useMemo(() => {
     const lines = logData?.lines ?? [];
@@ -562,6 +738,17 @@ export function MonitorPage() {
               />
             </div>
             <SegmentedControl value={siteLayer} options={layerOpts} onChange={setSiteLayer} />
+            <SegmentedControl value={siteView} options={VIEW_MODE_OPTS} onChange={setSiteView} />
+            <select
+              value={siteSort}
+              onChange={(e) => setSiteSort(e.target.value as MonitorSitesSort)}
+              aria-label="Сортировка сайтов"
+              className="rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
+            >
+              <option value="recent">Недавние</option>
+              <option value="traffic">По трафику</option>
+              <option value="name">По имени</option>
+            </select>
             <button
               type="button"
               onClick={() => setProblemsOnly((v) => !v)}
@@ -628,67 +815,303 @@ export function MonitorPage() {
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
                   <tr>
-                    <th className="px-3.5 py-2 font-medium">Домен</th>
+                    <th className="px-3.5 py-2 font-medium">Домен / группа</th>
                     <th className="px-3 py-2 font-medium">Слой</th>
-                    <th className="px-3 py-2 font-medium">Диагноз</th>
-                    <th className="px-3 py-2 font-medium">Стратегия</th>
-                    <th className="px-3 py-2 text-right font-medium">TTFB</th>
-                    <th className="px-3 py-2 text-right font-medium">Статус</th>
+                    <th className="px-3 py-2 font-medium">Источник / статус</th>
+                    <th className="px-3 py-2 text-right font-medium">Трафик</th>
+                    <th className="px-3 py-2 text-right font-medium">Недавно</th>
+                    <th className="px-3 py-2 text-right font-medium">Действие</th>
                     <th className="w-8 px-2 py-2" aria-hidden="true" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#27272A]">
-                  {sites.map((site) => {
-                    const badge = LAYER_BADGE[site.effective_layer] ?? {
-                      label: site.effective_layer,
-                      cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
-                    };
-                    const diagCls = DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown;
-                    return (
-                      <tr
-                        key={site.domain}
-                        onClick={() => openInspector(site)}
-                        className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
-                      >
-                        <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
-                        <td className="px-3 py-2">
-                          <span
-                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                  {siteView === "grouped"
+                    ? siteGroups.flatMap((group) => {
+                        if (group.items.length === 1) {
+                          const site = group.items[0];
+                          const badge = LAYER_BADGE[site.effective_layer] ?? {
+                            label: site.effective_layer,
+                            cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                          };
+                          const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
+                          const curMode: SiteRouteMode = site.pinned
+                            ? ((["direct", "dpi", "dns", "vpn", "ai"].includes(site.effective_layer.toLowerCase())
+                                ? site.effective_layer.toLowerCase()
+                                : "auto") as SiteRouteMode)
+                            : "auto";
+                          return [
+                            <tr
+                              key={site.domain}
+                              onClick={() => openInspector(site)}
+                              className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
+                            >
+                              <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
+                              <td className="px-3 py-2">
+                                <span
+                                  className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2">
+                                {site.source_label ? (
+                                  <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${srcCls}`}>
+                                    {site.pinned && <Pin className="h-2.5 w-2.5" />}
+                                    {site.source_label}
+                                  </span>
+                                ) : site.has_problem ? (
+                                  <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                    {site.diagnosis_label}
+                                  </span>
+                                ) : (
+                                  <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                {site.vpn_bytes_total ? formatBytes(site.vpn_bytes_total) : "—"}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                {formatRelativeTime(site.last_seen_at)}
+                              </td>
+                              <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                                <select
+                                  value={curMode}
+                                  disabled={quickBusyKey === `host:${site.domain}`}
+                                  onChange={(e) => void quickUpdateSiteMode(site, e.target.value as SiteRouteMode)}
+                                  className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                                >
+                                  {inlineRouteOpts.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+                              <td className="w-8 px-2 py-2 text-right">
+                                <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                              </td>
+                            </tr>,
+                          ];
+                        }
+
+                        const isExpanded = Boolean(expandedGroups[group.key]);
+                        const groupRows = [
+                          <tr
+                            key={`grp:${group.key}`}
+                            onClick={() => toggleGroupExpanded(group.key)}
+                            className="group cursor-pointer bg-[#141418]/80 transition-colors hover:bg-[#18181B]"
                           >
-                            {badge.label}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2">
-                          <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${diagCls}`}>
-                            {site.diagnosis_label}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
-                          {site.strategy_id || "—"}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono text-zinc-400 tabular-nums">
-                          {site.ttfb_ms !== null ? `${Math.round(site.ttfb_ms)} ms` : "—"}
-                        </td>
-                        <td className="px-3 py-2 text-right">
-                          {site.pinned ? (
-                            <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                              <Pin className="h-2.5 w-2.5" />
-                              pin
-                            </span>
-                          ) : site.status === "offloaded" ? (
-                            <span className="rounded border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#34D399]">
-                              offloaded
-                            </span>
-                          ) : (
-                            <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
-                          )}
-                        </td>
-                        <td className="w-8 px-2 py-2 text-right">
-                          <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
-                        </td>
-                      </tr>
-                    );
-                  })}
+                            <td className="px-3.5 py-2.5">
+                              <div className="flex items-center gap-2">
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                                )}
+                                <span className="font-medium text-zinc-100">{group.label}</span>
+                                <span className="rounded-full border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                                  {group.items.length}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <span
+                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${group.summaryCls}`}
+                              >
+                                {group.summaryLabel}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5 text-[11px] text-zinc-500">
+                              {group.hasProblem ? (
+                                <span className="rounded border border-[#EF4444]/30 bg-[#EF4444]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#F87171]">
+                                  Есть сбои
+                                </span>
+                              ) : (
+                                <span>Группа доменов</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                              {group.totalBytes > 0 ? formatBytes(group.totalBytes) : "—"}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                              {formatRelativeTime(group.maxLastSeen || null)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                              <div className="inline-flex items-center gap-1">
+                                <select
+                                  defaultValue=""
+                                  disabled={quickBusyKey === `group:${group.key}`}
+                                  onChange={(e) => {
+                                    const val = e.target.value as SiteRouteMode | "";
+                                    e.target.value = "";
+                                    if (val) void quickUpdateGroupMode(group, val);
+                                  }}
+                                  className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                                >
+                                  <option value="" disabled>
+                                    Вся группа…
+                                  </option>
+                                  {inlineRouteOpts.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={quickBusyKey === `group:${group.key}`}
+                                  onClick={() => void quickUpdateGroupMode(group, "auto")}
+                                  className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                                  title="Сбросить всю группу в Авто"
+                                >
+                                  Авто
+                                </button>
+                              </div>
+                            </td>
+                            <td className="w-8 px-2 py-2.5 text-right">
+                              {quickBusyKey === `group:${group.key}` && (
+                                <Loader2 className="ml-auto h-3.5 w-3.5 animate-spin text-zinc-400" />
+                              )}
+                            </td>
+                          </tr>,
+                        ];
+
+                        if (isExpanded) {
+                          for (const site of group.items) {
+                            const badge = LAYER_BADGE[site.effective_layer] ?? {
+                              label: site.effective_layer,
+                              cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                            };
+                            const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
+                            const curMode: SiteRouteMode = site.pinned
+                              ? ((["direct", "dpi", "dns", "vpn", "ai"].includes(site.effective_layer.toLowerCase())
+                                  ? site.effective_layer.toLowerCase()
+                                  : "auto") as SiteRouteMode)
+                              : "auto";
+                            groupRows.push(
+                              <tr
+                                key={`sub:${group.key}:${site.domain}`}
+                                onClick={() => openInspector(site)}
+                                className="group cursor-pointer bg-[#0E0E11] transition-colors hover:bg-[#18181B]/70"
+                              >
+                                <td className="py-2 pl-9 pr-3.5 font-mono text-[11px] text-zinc-200">
+                                  {site.domain}
+                                </td>
+                                <td className="px-3 py-2">
+                                  <span
+                                    className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2">
+                                  {site.source_label ? (
+                                    <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${srcCls}`}>
+                                      {site.pinned && <Pin className="h-2.5 w-2.5" />}
+                                      {site.source_label}
+                                    </span>
+                                  ) : site.has_problem ? (
+                                    <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                      {site.diagnosis_label}
+                                    </span>
+                                  ) : (
+                                    <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                  {site.vpn_bytes_total ? formatBytes(site.vpn_bytes_total) : "—"}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                  {formatRelativeTime(site.last_seen_at)}
+                                </td>
+                                <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                                  <select
+                                    value={curMode}
+                                    disabled={quickBusyKey === `host:${site.domain}`}
+                                    onChange={(e) => void quickUpdateSiteMode(site, e.target.value as SiteRouteMode)}
+                                    className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                                  >
+                                    {inlineRouteOpts.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </td>
+                                <td className="w-8 px-2 py-2 text-right">
+                                  <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                                </td>
+                              </tr>
+                            );
+                          }
+                        }
+                        return groupRows;
+                      })
+                    : sites.map((site) => {
+                        const badge = LAYER_BADGE[site.effective_layer] ?? {
+                          label: site.effective_layer,
+                          cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                        };
+                        const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
+                        const curMode: SiteRouteMode = site.pinned
+                          ? ((["direct", "dpi", "dns", "vpn", "ai"].includes(site.effective_layer.toLowerCase())
+                              ? site.effective_layer.toLowerCase()
+                              : "auto") as SiteRouteMode)
+                          : "auto";
+                        return (
+                          <tr
+                            key={site.domain}
+                            onClick={() => openInspector(site)}
+                            className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
+                          >
+                            <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                              >
+                                {badge.label}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2">
+                              {site.source_label ? (
+                                <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${srcCls}`}>
+                                  {site.pinned && <Pin className="h-2.5 w-2.5" />}
+                                  {site.source_label}
+                                </span>
+                              ) : site.has_problem ? (
+                                <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                  {site.diagnosis_label}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                              {site.vpn_bytes_total ? formatBytes(site.vpn_bytes_total) : "—"}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                              {formatRelativeTime(site.last_seen_at)}
+                            </td>
+                            <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                              <select
+                                value={curMode}
+                                disabled={quickBusyKey === `host:${site.domain}`}
+                                onChange={(e) => void quickUpdateSiteMode(site, e.target.value as SiteRouteMode)}
+                                className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                              >
+                                {inlineRouteOpts.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="w-8 px-2 py-2 text-right">
+                              <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                            </td>
+                          </tr>
+                        );
+                      })}
                 </tbody>
               </table>
             </div>

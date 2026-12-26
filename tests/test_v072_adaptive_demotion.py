@@ -839,3 +839,142 @@ def test_v075_demotion_single_apply_and_probe_budget(tmp_path: Path) -> None:
     finally:
         st.close()
 
+
+def test_v076_session_root_lock_and_cleanup_migration(tmp_path: Path) -> None:
+    """AdaptiveDemotion blocks all subdomains of locked session roots and cleans legacy auto_demotion rows."""
+    db_path = str(tmp_path / "demotion_v076.db")
+    st = Storage(db_path)
+    mgr = AdaptiveDemotionManager(db_path=db_path)
+    nk = "AS1:home"
+    t0 = 1_700_000_000.0
+    try:
+        st.set_setting("routing_ai_route", "vpn_ai")
+        for h in ("accounts.google.com", "www.google.com", "play.google.com", "www.reddit.com"):
+            st.upsert_vpn_usage_batch(
+                [{"host": h, "bytes_delta": BYTES_THRESHOLD + 1000, "visits_delta": 5, "updated_at": t0}]
+            )
+
+        for g_host in ("accounts.google.com", "www.google.com", "play.google.com"):
+            ok, reason = mgr.is_eligible_for_demotion(g_host, st, nk, now=t0)
+            assert ok is False, f"{g_host} must be locked"
+            assert reason == "session_root_lock:ai"
+
+        # Neutral host remains eligible
+        assert mgr.is_eligible_for_demotion("www.reddit.com", st, nk, now=t0) == (True, "eligible")
+
+        # Seed legacy auto_demotion rows for locked roots + a manual pinned=1 row + unrelated reddit row
+        for h, pinned, strat in (
+            ("www.google.com", False, DEMOTION_SOURCE),
+            ("accounts.google.com", False, DEMOTION_SOURCE),
+            ("play.google.com", False, DEMOTION_SOURCE),
+            ("docs.google.com", True, "direct"),
+            ("www.reddit.com", False, DEMOTION_SOURCE),
+        ):
+            st.save_decision(
+                Decision(
+                    network_key=nk,
+                    domain=h,
+                    protocol=Protocol.TLS,
+                    layer="direct",
+                    strategy_id=strat,
+                    status="active",
+                    pinned=pinned,
+                ),
+                preserve_subdomain=True,
+            )
+
+        cleaned = mgr.cleanup_locked_roots_v076_once(st)
+        assert cleaned >= 6
+        assert st.get_setting("demotion_root_lock_cleanup_v076", "") == "1"
+
+        # Calling again is a no-op
+        assert mgr.cleanup_locked_roots_v076_once(st) == 0
+
+        decs = {d.domain: d for d in st.get_decisions(nk)}
+        for removed in ("www.google.com", "accounts.google.com", "play.google.com"):
+            assert removed not in decs, f"{removed} should have been cleaned"
+            assert st.get_vpn_usage(removed) is None
+
+        # Pinned row and unrelated reddit row are preserved
+        assert "docs.google.com" in decs and decs["docs.google.com"].pinned is True
+        assert "www.reddit.com" in decs
+        assert st.get_vpn_usage("www.reddit.com") is not None
+    finally:
+        st.close()
+
+
+def test_v076_bundle_affinity_priority_and_quic_reject(tmp_path: Path) -> None:
+    """In hybrid vpn_ai mode, AI roots go to rs-ai + QUIC reject while DPI YouTube and dl.google.com stay prioritized."""
+    from netdoctor.config_gen import build_singbox_rulesets_payload, generate_singbox_config
+
+    decisions = [
+        # Tier 3 DPI YouTube cluster (offloaded to winws2)
+        Decision(network_key="k", domain="youtube.com", protocol=Protocol.TLS, layer="dpi", strategy_id="s1", status="offloaded"),
+        Decision(network_key="k", domain="youtubei.googleapis.com", protocol=Protocol.TLS, layer="dpi", strategy_id="s1", status="offloaded"),
+        # Stale conflicting vpn decision under AI root
+        Decision(network_key="k", domain="signaler-pa.clients6.google.com", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-select", status="active"),
+        # Manual pinned=1 override for a specific Google host
+        Decision(network_key="k", domain="manual.google.com", protocol=Protocol.TLS, layer="direct", strategy_id="manual", status="active", pinned=True),
+    ]
+    payload = build_singbox_rulesets_payload(
+        decisions,
+        has_usable_vpn=True,
+        routing_mode="vpn_first",
+        country_cc="ru",
+        ai_route="vpn_ai",
+        cdn_games_direct=True,
+        quic_policy="reject",
+    )
+    rs_ai = set(payload["rs-ai"][0]["domain_suffix"])
+    rs_direct = set(payload["rs-direct"][0]["domain_suffix"])
+    rs_vpn = set(payload["rs-vpn"][0]["domain_suffix"]) if payload["rs-vpn"] and "domain_suffix" in payload["rs-vpn"][0] else set()
+    rs_quic = set(payload["rs-quic-reject"][0]["domain_suffix"])
+
+    assert "google.com" in rs_ai
+    assert "openai.com" in rs_ai
+    assert "google.com" in rs_quic
+    assert "openai.com" in rs_quic
+    assert "signaler-pa.clients6.google.com" not in rs_vpn
+
+    # Tier 1 pinned, Tier 2 direct_cdn, Tier 3 DPI preserved in rs-direct
+    assert "manual.google.com" in rs_direct
+    assert "dl.google.com" in rs_direct
+    assert "youtube.com" in rs_direct
+    assert "youtubei.googleapis.com" in rs_direct
+
+    rules_dir = tmp_path / "rules"
+    cfg_path = tmp_path / "sing-box.json"
+    node = VpnNode(
+        tag="nl-1",
+        protocol="vless",
+        server="198.51.100.10",
+        server_port=443,
+        raw_outbound={"type": "vless", "tag": "nl-1", "server": "198.51.100.10", "server_port": 443},
+    )
+    cfg = generate_singbox_config(
+        decisions=decisions,
+        vpn_nodes=[node],
+        output_path=cfg_path,
+        ruleset_dir=rules_dir,
+        write_rulesets=True,
+        routing_mode="vpn_first",
+        country_cc="ru",
+        ai_route="vpn_ai",
+        cdn_games_direct=True,
+        quic_policy="reject",
+    )
+    route_rules = cfg["route"]["rules"]
+    i_direct = next(i for i, r in enumerate(route_rules) if r.get("outbound") == "direct" and "rs-direct" in (r.get("rule_set") or []))
+    i_ai = next(i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-ai")
+    i_vpn = next(i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select")
+    assert i_direct < i_ai < i_vpn
+    assert any(r.get("rule_set") == ["rs-quic-reject"] and r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in route_rules)
+
+    # DNS order: rs-doh -> rs-direct -> rs-ai -> rs-vpn
+    dns_rules = cfg["dns"]["rules"]
+    d_doh = next(i for i, r in enumerate(dns_rules) if r.get("rule_set") == ["rs-doh"])
+    d_dir = next(i for i, r in enumerate(dns_rules) if "rs-direct" in (r.get("rule_set") or []))
+    d_ai = next(i for i, r in enumerate(dns_rules) if r.get("rule_set") == ["rs-ai"])
+    d_vpn = next(i for i, r in enumerate(dns_rules) if "rs-vpn" in (r.get("rule_set") or []))
+    assert d_doh < d_dir < d_ai < d_vpn
+

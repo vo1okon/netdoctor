@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -22,7 +23,7 @@ DEFAULT_SERVICES_PATH = (
     else (Path("configs") / "services.yaml")
 )
 BUILTIN_SERVICES_PATH = Path(__file__).resolve().parent / "default_services.yaml"
-BUILTIN_CATALOG_VERSION = 4
+BUILTIN_CATALOG_VERSION = 5
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
@@ -55,6 +56,58 @@ DEFAULT_SHARED_CDN_ROOTS: tuple[str, ...] = (
     "edgekey.net",
     "edgesuite.net",
 )
+
+SHARED_ROOT_DOMAINS: frozenset[str] = frozenset(
+    {
+        "googleapis.com",
+        "googleusercontent.com",
+        "gstatic.com",
+        "cloudfront.net",
+        "amazonaws.com",
+        "akamaized.net",
+        "akamaihd.net",
+        "akamai.net",
+        "akamaiedge.net",
+        "akamaitechnologies.com",
+        "fastly.net",
+        "fastlylb.net",
+        "azureedge.net",
+        "edgekey.net",
+        "edgesuite.net",
+        "cloudflare.net",
+        "msedge.net",
+        "trafficmanager.net",
+        "1e100.net",
+        "jsdelivr.net",
+        "unpkg.com",
+        "cdnjs.com",
+        "workers.dev",
+        "pages.dev",
+        "r2.dev",
+        "github.io",
+        "vercel.app",
+        "netlify.app",
+        "livekit.cloud",
+    }
+)
+
+_GROUP_LABEL_OVERRIDES: dict[str, str] = {
+    "youtube": "YouTube",
+    "discord": "Discord",
+    "telegram": "Telegram",
+    "twitch": "Twitch",
+    "spotify": "Spotify",
+    "ai_google": "Google AI",
+    "ai_openai": "OpenAI",
+    "ai_anthropic": "Anthropic",
+    "ai_xai": "xAI",
+    "ai_ide": "AI IDE",
+    "ai_other": "AI Services",
+    "geo_meta": "Meta / Instagram",
+    "geo_x": "X / Twitter",
+}
+
+_LEADING_NON_WORD_RE = re.compile(r"^[^\wА-Яа-яЁё]+", re.UNICODE)
 
 _MULTI_LABEL_TLDS: frozenset[str] = frozenset(
     {
@@ -925,6 +978,104 @@ def get_cluster_raw_tcp_rules(
             }
         )
     return rules
+
+
+def _excluded_shared_roots(cat: Mapping[str, Any]) -> set[str]:
+    excluded: set[str] = set(SHARED_ROOT_DOMAINS)
+    for raw in (*((cat.get("shared_cdn_roots") or ())), *((cat.get("multi_tenant_cdn_suffixes") or ()))):
+        etld = _extract_etld1(str(raw or ""))
+        if etld:
+            excluded.add(etld)
+    return excluded
+
+
+def get_locked_session_roots(
+    catalog: Mapping[str, Any] | None = None,
+    ai_route_active: bool = True,
+    *,
+    country_cc: str | None = None,
+) -> dict[str, str]:
+    """Dynamically compute `{root_domain: 'ai' | 'geo_vpn'}` from service catalog clusters.
+
+    Shared multi-tenant cloud/CDN/hosting roots (`SHARED_ROOT_DOMAINS` + catalog shared roots)
+    are strictly excluded so unrelated services are never locked together.
+    """
+    cat = catalog if catalog is not None else load_service_catalog()
+    excluded = _excluded_shared_roots(cat)
+    locked: dict[str, str] = {}
+    for cl in cat.get("clusters") or ():
+        if not isinstance(cl, Mapping):
+            continue
+        if country_cc is not None and not is_service_active_for_country(cl, country_cc):
+            continue
+        cid = str(cl.get("id") or "").strip().lower()
+        is_ai = cid.startswith("ai_")
+        is_geo_vpn = (
+            not is_ai
+            and (
+                cl.get("archetype") == "geo_vpn"
+                or cl.get("default_layer_vpn_first") == "vpn"
+            )
+        )
+        if not is_ai and not is_geo_vpn:
+            continue
+        if is_ai and not ai_route_active:
+            continue
+        for dom in (*(cl.get("domains") or ()), *(cl.get("companion_domains") or ())):
+            root = _extract_etld1(str(dom or ""))
+            if not root or "." not in root or root in excluded:
+                continue
+            if is_ai:
+                locked[root] = "ai"
+            else:
+                locked.setdefault(root, "geo_vpn")
+    return locked
+
+
+def _clean_group_label(cid: str, raw_title: str) -> str:
+    if cid in _GROUP_LABEL_OVERRIDES:
+        return _GROUP_LABEL_OVERRIDES[cid]
+    title = str(raw_title or cid).strip()
+    stripped = _LEADING_NON_WORD_RE.sub("", title).strip()
+    return stripped or title or cid
+
+
+def get_domain_group(
+    host: str,
+    catalog: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Return `(group_key, group_label)` for UI Monitor grouping."""
+    low = _clean_dom(host)
+    if not low:
+        return ("host:", "")
+    try:
+        ipaddress.ip_address(low.strip("[]"))
+        return (f"host:{low}", low)
+    except ValueError:
+        pass
+
+    cat = catalog if catalog is not None else load_service_catalog()
+    shared_cdn = frozenset(cat.get("shared_cdn_roots") or DEFAULT_SHARED_CDN_ROOTS)
+    excluded = _excluded_shared_roots(cat)
+
+    for cl in cat.get("clusters") or ():
+        if not isinstance(cl, Mapping):
+            continue
+        cid = str(cl.get("id") or "").strip().lower()
+        if not cid:
+            continue
+        members = [
+            _clean_dom(d)
+            for d in (*(cl.get("domains") or ()), *(cl.get("companion_domains") or ()))
+            if _clean_dom(d) and _clean_dom(d) not in shared_cdn
+        ]
+        if any(low == d or low.endswith("." + d) for d in members):
+            return (f"svc:{cid}", _clean_group_label(cid, str(cl.get("title") or cid)))
+
+    etld1 = _extract_etld1(low)
+    if not etld1 or low in excluded or etld1 in excluded:
+        return (f"host:{low}", low)
+    return (f"root:{etld1}", etld1)
 
 
 def get_auto_tune_seed_domains(path: str | Path | None = None) -> list[str]:

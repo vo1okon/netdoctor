@@ -32,8 +32,10 @@ from netdoctor.core.services import (
     get_companion_domains,
     get_direct_cdn_domains,
     get_geo_vpn_domains,
+    get_locked_session_roots,
     get_quic_reject_domains,
     get_ru_direct_domains,
+    load_service_catalog,
     resolve_offload_target,
 )
 from netdoctor.self_exclusion import (
@@ -2645,6 +2647,7 @@ def build_singbox_rulesets_payload(
     geo_services_mode: str = "auto_region",
     telegram_route: str | None = None,
     quic_policy: str = "reject",
+    ai_route: str = "vpn_ai",
 ) -> dict[str, list[dict[str, Any]]]:
     """Build JSON rule lists for sing-box local source rule_set files (fsnotify zero-downtime updates)."""
     bypass_list = sorted({_norm_domain(d) for d in (bypass_domains or []) if _norm_domain(d)})
@@ -2741,13 +2744,41 @@ def build_singbox_rulesets_payload(
     pinned_direct_only = set(buckets.get("pinned_direct_domains") or ())
     pinned_vpn_only = set(buckets.get("pinned_vpn_domains") or ()) - pinned_direct_only
     pinned_override_ai = pinned_direct_only | pinned_vpn_only
-    ai_doms = sorted(
+    eff_ai_route = str(ai_route or "vpn_ai").strip().lower()
+    ai_root_affinity_active = bool(is_vpn_first and eff_ai_route == "vpn_ai")
+    ai_doms_base = [
         d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=country_cc))
         if d
         and not any(d == b or d.endswith("." + b) for b in bypass_list)
         and d not in pinned_override_ai
-    )
+    ]
+    ai_root_doms: list[str] = []
+    if ai_root_affinity_active:
+        locked_roots = get_locked_session_roots(
+            load_service_catalog(),
+            ai_route_active=True,
+            country_cc=country_cc,
+        )
+        ai_root_doms = sorted(
+            r
+            for r, kind in locked_roots.items()
+            if kind == "ai"
+            and not any(r == b or r.endswith("." + b) for b in bypass_list)
+            and r not in pinned_override_ai
+        )
+    ai_doms = sorted(set(ai_doms_base) | set(ai_root_doms))
     ai_doms_set = set(ai_doms)
+    if ai_root_affinity_active and ai_doms:
+        for ai_d in ai_doms:
+            if not any(ai_d == b or ai_d.endswith("." + b) for b in bypass_list):
+                quic_reject_set.add(ai_d)
+
+    direct_cdn_set: set[str] = (
+        {_norm_domain(d) for d in get_direct_cdn_domains(country_cc=country_cc) if _norm_domain(d)}
+        if cdn_games_direct
+        else set()
+    )
+    direct_preserve_set = pinned_direct_only | direct_cdn_set | dpi_domains_set
 
     tcp_vpn_procs = _filter_bundle_procs(br.get("tcp_vpn_processes") or [])
     tcp_vpn_regexes = list(br.get("tcp_vpn_path_regexes") or [])
@@ -2771,7 +2802,7 @@ def build_singbox_rulesets_payload(
         rs_direct_doms |= (dpi_domains_set - vpn_select_set)
     rs_direct_doms = {
         d for d in rs_direct_doms
-        if (d in pinned_direct_only) or not _conflicts_with_ai_domains(d, ai_doms_set)
+        if (d in direct_preserve_set) or not _conflicts_with_ai_domains(d, ai_doms_set)
     }
 
     eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or []))
@@ -2781,8 +2812,12 @@ def build_singbox_rulesets_payload(
                 eff_vpn_doms.add(yt_dom)
     rs_direct_doms -= pinned_vpn_only
     eff_vpn_doms -= rs_direct_doms
-    # Keep unpinned AI domains exclusively in rs-ai so they never get shadowed by rs-vpn.
-    eff_vpn_doms -= ai_doms_set
+    # Keep unpinned AI domains and AI-root subdomains exclusively in rs-ai so they never get shadowed by rs-vpn.
+    eff_vpn_doms = {
+        d
+        for d in eff_vpn_doms
+        if (d in pinned_vpn_only) or not any(d == a or d.endswith("." + a) for a in ai_doms_set)
+    }
     rs_direct_rules: list[dict[str, Any]] = (
         [{"domain_suffix": sorted(rs_direct_doms)}] if rs_direct_doms else []
     )
@@ -3283,18 +3318,44 @@ def generate_singbox_config(
     pinned_direct_inline = set(buckets.get("pinned_direct_domains") or ())
     pinned_vpn_inline = set(buckets.get("pinned_vpn_domains") or ()) - pinned_direct_inline
     pinned_override_ai_inline = pinned_direct_inline | pinned_vpn_inline
-    ai_doms_inline = sorted(
+    ai_root_affinity_inline = bool(is_vpn_first and eff_ai_route == "vpn_ai")
+    ai_doms_inline_base = [
         d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=eff_country_cc))
         if d and not _is_bypassed(d) and d not in pinned_override_ai_inline
-    )
-    ai_doms_inline_set_all = set(ai_doms_inline)
-    exact_demoted_hosts = sorted(
-        (
-            set(buckets.get("demoted_direct_domains") or ())
-            | set(buckets.get("demoted_dpi_domains") or ())
+    ]
+    ai_root_doms_inline: list[str] = []
+    if ai_root_affinity_inline:
+        locked_roots_inline = get_locked_session_roots(
+            load_service_catalog(),
+            ai_route_active=True,
+            country_cc=eff_country_cc,
         )
-        - pinned_vpn_inline
-        - ai_doms_inline_set_all
+        ai_root_doms_inline = sorted(
+            r
+            for r, kind in locked_roots_inline.items()
+            if kind == "ai" and not _is_bypassed(r) and r not in pinned_override_ai_inline
+        )
+    ai_doms_inline = sorted(set(ai_doms_inline_base) | set(ai_root_doms_inline))
+    ai_doms_inline_set_all = set(ai_doms_inline)
+    if ai_root_affinity_inline and ai_doms_inline:
+        quic_reject_domains = sorted(set(quic_reject_domains) | ai_doms_inline_set_all)
+    direct_cdn_inline = (
+        {_norm_domain(d) for d in get_direct_cdn_domains(country_cc=eff_country_cc) if _norm_domain(d)}
+        if cdn_games_direct
+        else set()
+    )
+    direct_preserve_inline = pinned_direct_inline | direct_cdn_inline | dpi_domains_set
+    exact_demoted_hosts = sorted(
+        h
+        for h in (
+            (
+                set(buckets.get("demoted_direct_domains") or ())
+                | set(buckets.get("demoted_dpi_domains") or ())
+            )
+            - pinned_vpn_inline
+        )
+        if (h in direct_preserve_inline)
+        or not any(h == a or h.endswith("." + a) for a in ai_doms_inline_set_all)
     )
     def _select_smartdns_entry(cat_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
         def _is_smart_cand_ok(cand: Any) -> bool:
@@ -3352,14 +3413,14 @@ def generate_singbox_config(
         return _with_vpn_dns_strategy(rule) if ai_dns_tag in ("dns-ai", "dns-vpn") else rule
 
     if is_vpn_first:
-        # Mode «С VPN»: RU/direct -> dns-local; AI follows ai_route; explicit pinned DPI -> dns-doh; final -> dns-vpn.
+        # Mode «С VPN»: explicit DPI -> dns-doh; RU/direct/direct_cdn -> dns-local; AI (+ AI roots) -> ai_dns_tag; final -> dns-vpn.
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
             dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh", "strategy": "ipv4_only"})
-            if ai_dns_tag != "dns-local":
-                dns_rules.append(_ai_dns_rule({"rule_set": ["rs-ai"], "server": ai_dns_tag}))
             direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
             dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
+            if ai_dns_tag != "dns-local":
+                dns_rules.append(_ai_dns_rule({"rule_set": ["rs-ai"], "server": ai_dns_tag}))
             dns_rules.append(
                 _with_vpn_dns_strategy({"rule_set": ["rs-vpn", "rs-apps-vpn"], "server": vpn_dns_tag})
             )
@@ -4091,6 +4152,7 @@ def generate_singbox_config(
                 geo_services_mode=geo_services_mode,
                 telegram_route=eff_tg_route,
                 quic_policy=quic_policy,
+                ai_route=eff_ai_route,
             )
             write_singbox_rulesets_atomic(rs_dir, payload_local)
         else:
@@ -4147,6 +4209,8 @@ def generate_singbox_config(
                 rs_apps_vpn_rule["inbound"] = ["tun-in"]
             route_rules.append(rs_apps_vpn_rule)
             _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
+            if pinned_vpn_inline:
+                route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
@@ -4242,10 +4306,12 @@ def generate_singbox_config(
                     *ru_direct_list,
                     *(
                         d for d in (*br_direct_doms, *dpi_direct_inline)
-                        if not _conflicts_with_ai_domains(d, ai_doms_inline_set)
+                        if (d in direct_preserve_inline) or not _conflicts_with_ai_domains(d, ai_doms_inline_set)
                     ),
                 }
             )
+            if pinned_vpn_inline:
+                route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:

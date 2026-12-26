@@ -457,6 +457,9 @@ class MonitorSiteItem(BaseModel):
     source: str | None = None
     source_label: str | None = None
     vpn_bytes_total: int | None = None
+    group_key: str = ""
+    group_label: str = ""
+    last_seen_at: float | None = None
 
 
 class MonitorSitesResponse(BaseModel):
