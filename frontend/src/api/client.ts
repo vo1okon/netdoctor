@@ -205,6 +205,7 @@ export const api = {
     limit?: number;
     problems_only?: boolean;
     sort?: "recent" | "traffic" | "name";
+    include_catalog?: boolean;
   }) => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
@@ -212,6 +213,7 @@ export const api = {
     if (params?.limit) qs.set("limit", String(params.limit));
     if (params?.problems_only) qs.set("problems_only", "true");
     if (params?.sort) qs.set("sort", params.sort);
+    if (params?.include_catalog) qs.set("include_catalog", "true");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return request<MonitorSitesResponse>(`/api/v1/monitor/sites${suffix}`);
   },

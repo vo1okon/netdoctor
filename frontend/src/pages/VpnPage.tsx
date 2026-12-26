@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -76,9 +76,12 @@ export function VpnPage() {
   const [filter, setFilter] = useState<NodeFilter>("alive");
   const [query, setQuery] = useState("");
 
+  const hasDataRef = useRef(data !== null);
+  hasDataRef.current = data !== null;
+
   useEffect(() => {
-    void refreshVpnOverview({ silent: data !== null });
-  }, [data, refreshVpnOverview]);
+    void refreshVpnOverview({ silent: hasDataRef.current });
+  }, [refreshVpnOverview]);
 
   const subsCount = data?.subscriptions.length ?? 0;
   const effectiveSubsOpen = subsCount === 0 || subsOpen;
@@ -221,8 +224,9 @@ export function VpnPage() {
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
     return visibleNodes.filter((node) => {
-      if (filter === "alive" && node.status !== "alive") return false;
-      if (filter === "ai" && (node.ru_tainted || !node.clean_egress)) return false;
+      const isLiveNode = Boolean(node.alive && !node.quarantined && node.status === "alive");
+      if (filter === "alive" && !isLiveNode) return false;
+      if (filter === "ai" && (!isLiveNode || node.ru_tainted || !node.clean_egress)) return false;
       if (!q) return true;
       const cleanName = cleanNodeName(node.display_name, node.tag).toLowerCase();
       const cc = extractCountryCode(node.display_name, node.region).toLowerCase();

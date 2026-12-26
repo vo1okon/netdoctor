@@ -68,8 +68,9 @@ class ApiContext:
         self._traffic_cache: dict[str, Any] | None = None
         self._session_started_ts: float | None = None
         self.session_layer_bytes: dict[str, int] = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
-        self.conn_bytes_seen: dict[str, tuple[str, int]] = {}
+        self.conn_bytes_seen: dict[str, tuple[str, int, str]] = {}
         self.host_last_seen: dict[str, float] = {}
+        self.host_session_bytes: dict[str, int] = {}
         self._smartdns_domains_cache_ts: float = 0.0
         self._smartdns_domains_cache: set[str] = set()
 
@@ -89,6 +90,10 @@ class ApiContext:
         with self._traffic_lock:
             return dict(self.host_last_seen)
 
+    def get_host_session_bytes_map(self) -> dict[str, int]:
+        with self._traffic_lock:
+            return dict(self.host_session_bytes)
+
     def reset_session_traffic(self) -> None:
         with self._traffic_lock:
             self._traffic_last_ts = None
@@ -99,6 +104,7 @@ class ApiContext:
             self._session_started_ts = None
             self.session_layer_bytes = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
             self.conn_bytes_seen = {}
+            self.host_session_bytes = {}
 
     def _read_smartdns_domains_cached(self) -> set[str]:
         now_mono = time.monotonic()
@@ -197,7 +203,7 @@ class ApiContext:
         layers = {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
         live_sockets = 0
         clash_ok = False
-        conn_totals: dict[str, tuple[str, int]] = {}
+        conn_totals: dict[str, tuple[str, int, str]] = {}
         clash_client = getattr(self.engine, "clash_api", None)
         get_conns_fn = getattr(clash_client, "get_connections_sync", None) if clash_client is not None else None
         if callable(get_conns_fn):
@@ -277,7 +283,8 @@ class ApiContext:
                                 c_dn = max(0, int(c.get("download") or 0))
                             except (TypeError, ValueError):
                                 c_dn = 0
-                            conn_totals[cid] = (bucket, c_up + c_dn)
+                            clean_h = raw_h if (raw_h and raw_h != "—") else ""
+                            conn_totals[cid] = (bucket, c_up + c_dn, clean_h)
                     if not is_dpi_only:
                         demotion_mgr = getattr(self.engine, "demotion", None)
                         if demotion_mgr is not None:
@@ -325,15 +332,21 @@ class ApiContext:
                 self._traffic_last_up = up_total
                 self._traffic_last_down = down_total
 
-                new_seen: dict[str, tuple[str, int]] = {}
-                for cid, (bucket, cur_total) in conn_totals.items():
+                new_seen: dict[str, tuple[str, int, str]] = {}
+                for cid, (bucket, cur_total, host_h) in conn_totals.items():
                     prev_entry = self.conn_bytes_seen.get(cid)
                     prev_total = prev_entry[1] if prev_entry is not None else 0
                     delta = max(0, cur_total - prev_total)
                     if bucket not in self.session_layer_bytes:
                         self.session_layer_bytes[bucket] = 0
                     self.session_layer_bytes[bucket] += delta
-                    new_seen[cid] = (bucket, cur_total)
+                    if host_h and delta > 0:
+                        self.host_session_bytes[host_h] = self.host_session_bytes.get(host_h, 0) + delta
+                    new_seen[cid] = (bucket, cur_total, host_h)
+                if len(self.host_session_bytes) > 5000:
+                    smallest = sorted(self.host_session_bytes.items(), key=lambda kv: kv[1])[:500]
+                    for k, _ in smallest:
+                        self.host_session_bytes.pop(k, None)
                 self.conn_bytes_seen = new_seen
             elif self._traffic_cache is not None:
                 up_total = int(self._traffic_cache.get("session_up_bytes") or 0)

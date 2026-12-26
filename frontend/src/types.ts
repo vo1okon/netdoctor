@@ -352,6 +352,7 @@ export interface MonitorSiteItem {
   source?: string | null;
   source_label?: string | null;
   vpn_bytes_total?: number | null;
+  traffic_bytes?: number | null;
   group_key?: string;
   group_label?: string;
   last_seen_at?: number | null;
@@ -523,6 +524,9 @@ export interface DpiStatItem {
 
 export interface DpiStatsResponse {
   network_key: string;
+  total_pool_size?: number;
+  tcp_pool_size?: number;
+  tested_count?: number;
   processes: Record<string, ProcessState>;
   items: DpiStatItem[];
 }

@@ -129,6 +129,19 @@ interface SiteGroup {
   hasProblem: boolean;
 }
 
+interface ConnectionProcessGroup {
+  process: string;
+  items: MonitorConnectionItem[];
+  totalUpload: number;
+  totalDownload: number;
+  summaryLabel: string;
+  summaryCls: string;
+}
+
+function siteTrafficBytes(site: MonitorSiteItem): number {
+  return site.traffic_bytes ?? site.vpn_bytes_total ?? 0;
+}
+
 function formatRelativeTime(ts?: number | null): string {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return "—";
   const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
@@ -181,6 +194,7 @@ export function MonitorPage() {
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [problemsOnly, setProblemsOnly] = useState(false);
+  const [includeCatalog, setIncludeCatalog] = useState(false);
   const [maintOpen, setMaintOpen] = useState(false);
   const [maintBusy, setMaintBusy] = useState(false);
   const [selectedSite, setSelectedSite] = useState<MonitorSiteItem | null>(null);
@@ -198,15 +212,12 @@ export function MonitorPage() {
   const [groupInspectorBusy, setGroupInspectorBusy] = useState(false);
   const detailsReqRef = useRef(0);
   const sortMenuRef = useRef<HTMLDivElement | null>(null);
-  const processMenuRef = useRef<HTMLDivElement | null>(null);
   const inspectorStratRef = useRef<HTMLDivElement | null>(null);
   const groupStratRef = useRef<HTMLDivElement | null>(null);
 
   // Connections state
   const [connections, setConnections] = useState<MonitorConnectionItem[]>([]);
-  const [processes, setProcesses] = useState<string[]>([]);
-  const [connProcess, setConnProcess] = useState("");
-  const [processMenuOpen, setProcessMenuOpen] = useState(false);
+  const [expandedProcesses, setExpandedProcesses] = useState<Record<string, boolean>>({});
   const [connLoading, setConnLoading] = useState(false);
   const [connPaused, setConnPaused] = useState(false);
   const [connQuery, setConnQuery] = useState("");
@@ -232,6 +243,7 @@ export function MonitorPage() {
           limit: 300,
           problems_only: problemsOnly,
           sort: siteSort,
+          include_catalog: includeCatalog,
         });
         setSites(res.items);
         setAvailableStrategies(res.available_strategies);
@@ -240,10 +252,10 @@ export function MonitorPage() {
           pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить домены");
         }
       } finally {
-        setSitesLoading(false);
+        if (!silent) setSitesLoading(false);
       }
     },
-    [problemsOnly, pushToast, siteLayer, siteQuery, siteSort]
+    [includeCatalog, problemsOnly, pushToast, siteLayer, siteQuery, siteSort]
   );
 
   const loadConnections = useCallback(
@@ -253,19 +265,17 @@ export function MonitorPage() {
         const res = await api.getMonitorConnections({
           q: connQuery.trim(),
           layer: connLayer,
-          process: connProcess || undefined,
         });
         setConnections(res.items);
-        setProcesses(res.processes);
       } catch (err) {
         if (!silent) {
           pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить подключения");
         }
       } finally {
-        setConnLoading(false);
+        if (!silent) setConnLoading(false);
       }
     },
-    [connLayer, connProcess, connQuery, pushToast]
+    [connLayer, connQuery, pushToast]
   );
 
   const loadLogs = useCallback(
@@ -295,7 +305,12 @@ export function MonitorPage() {
   }, [isDpiOnly, siteLayer, connLayer]);
 
   useEffect(() => {
-    if (tab === "sites") void loadSites();
+    if (tab !== "sites") return;
+    void loadSites();
+    const id = window.setInterval(() => {
+      void loadSites(true);
+    }, 3000);
+    return () => window.clearInterval(id);
   }, [tab, loadSites]);
 
   useEffect(() => {
@@ -327,7 +342,7 @@ export function MonitorPage() {
 
     const compareItems = (a: MonitorSiteItem, b: MonitorSiteItem): number => {
       if (siteSort === "traffic") {
-        const diff = (b.vpn_bytes_total || 0) - (a.vpn_bytes_total || 0);
+        const diff = siteTrafficBytes(b) - siteTrafficBytes(a);
         if (diff !== 0) return diff;
         const tDiff = (b.last_seen_at || 0) - (a.last_seen_at || 0);
         if (tDiff !== 0) return tDiff;
@@ -344,7 +359,7 @@ export function MonitorPage() {
     const groups: SiteGroup[] = [];
     for (const [key, rawItems] of map.entries()) {
       const sortedItems = [...rawItems].sort(compareItems);
-      const totalBytes = sortedItems.reduce((acc, it) => acc + (it.vpn_bytes_total || 0), 0);
+      const totalBytes = sortedItems.reduce((acc, it) => acc + siteTrafficBytes(it), 0);
       const maxLastSeen = sortedItems.reduce((acc, it) => Math.max(acc, it.last_seen_at || 0), 0);
       const uniqueLayers = new Set(sortedItems.map((it) => it.effective_layer.toLowerCase()));
       let summaryLayer = "mixed";
@@ -388,14 +403,61 @@ export function MonitorPage() {
     return groups;
   }, [sites, siteSort]);
 
+  const connectionGroups = useMemo<ConnectionProcessGroup[]>(() => {
+    const map = new Map<string, MonitorConnectionItem[]>();
+    for (const c of connections) {
+      const proc = c.process || "—";
+      if (!map.has(proc)) map.set(proc, []);
+      map.get(proc)!.push(c);
+    }
+
+    const groups: ConnectionProcessGroup[] = [];
+    for (const [proc, rawItems] of map.entries()) {
+      const sortedItems = [...rawItems].sort((a, b) => {
+        const ha = (a.host || a.dst_ip || "").toLowerCase();
+        const hb = (b.host || b.dst_ip || "").toLowerCase();
+        const hCmp = ha.localeCompare(hb);
+        if (hCmp !== 0) return hCmp;
+        const pCmp = (a.dst_port || 0) - (b.dst_port || 0);
+        if (pCmp !== 0) return pCmp;
+        const nCmp = (a.network || "").toLowerCase().localeCompare((b.network || "").toLowerCase());
+        if (nCmp !== 0) return nCmp;
+        return (a.id || "").localeCompare(b.id || "");
+      });
+      const totalUpload = sortedItems.reduce((acc, it) => acc + (it.upload_bytes || 0), 0);
+      const totalDownload = sortedItems.reduce((acc, it) => acc + (it.download_bytes || 0), 0);
+      const uniqueLayers = new Set(sortedItems.map((it) => it.effective_layer.toLowerCase()));
+      let summaryLabel = "Смешанный";
+      let summaryCls = "border-amber-500/30 bg-amber-500/15 text-amber-300";
+      if (uniqueLayers.size === 1) {
+        const only = sortedItems[0].effective_layer.toLowerCase();
+        const badge = LAYER_BADGE[only];
+        summaryLabel = badge?.label ?? only;
+        summaryCls = badge?.cls ?? "border-[#27272A] bg-[#18181B] text-zinc-300";
+      }
+      groups.push({
+        process: proc,
+        items: sortedItems,
+        totalUpload,
+        totalDownload,
+        summaryLabel,
+        summaryCls,
+      });
+    }
+
+    groups.sort((a, b) => a.process.toLowerCase().localeCompare(b.process.toLowerCase()));
+    return groups;
+  }, [connections]);
+
+  const toggleProcessExpanded = useCallback((proc: string) => {
+    setExpandedProcesses((prev) => ({ ...prev, [proc]: !prev[proc] }));
+  }, []);
+
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (sortMenuOpen && sortMenuRef.current && !sortMenuRef.current.contains(target)) {
         setSortMenuOpen(false);
-      }
-      if (processMenuOpen && processMenuRef.current && !processMenuRef.current.contains(target)) {
-        setProcessMenuOpen(false);
       }
       if (inspectorStratOpen && inspectorStratRef.current && !inspectorStratRef.current.contains(target)) {
         setInspectorStratOpen(false);
@@ -406,7 +468,7 @@ export function MonitorPage() {
     };
     document.addEventListener("mousedown", onMouseDown);
     return () => document.removeEventListener("mousedown", onMouseDown);
-  }, [groupStratOpen, inspectorStratOpen, processMenuOpen, sortMenuOpen]);
+  }, [groupStratOpen, inspectorStratOpen, sortMenuOpen]);
 
   const selectedGroup = useMemo<SiteGroup | null>(
     () => (selectedGroupKey ? siteGroups.find((g) => g.key === selectedGroupKey) ?? null : null),
@@ -858,6 +920,18 @@ export function MonitorPage() {
             >
               Только проблемные
             </button>
+            <button
+              type="button"
+              onClick={() => setIncludeCatalog((v) => !v)}
+              title="Показать непосещённые записи из каталога и калибровки"
+              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                includeCatalog
+                  ? "border-[#3B82F6]/40 bg-[#3B82F6]/15 text-[#60A5FA]"
+                  : "border-[#27272A] bg-[#18181B] text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              Каталог
+            </button>
             <div className="relative">
               <button
                 type="button"
@@ -965,7 +1039,7 @@ export function MonitorPage() {
                                 )}
                               </td>
                               <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
-                                {site.vpn_bytes_total ? formatBytes(site.vpn_bytes_total) : "—"}
+                                {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
                               </td>
                               <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                                 {formatRelativeTime(site.last_seen_at)}
@@ -1075,7 +1149,7 @@ export function MonitorPage() {
                                   )}
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
-                                  {site.vpn_bytes_total ? formatBytes(site.vpn_bytes_total) : "—"}
+                                  {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                                   {formatRelativeTime(site.last_seen_at)}
@@ -1129,7 +1203,7 @@ export function MonitorPage() {
                               )}
                             </td>
                             <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
-                              {site.vpn_bytes_total ? formatBytes(site.vpn_bytes_total) : "—"}
+                              {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
                             </td>
                             <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                               {formatRelativeTime(site.last_seen_at)}
@@ -1161,62 +1235,18 @@ export function MonitorPage() {
                 className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
               />
             </div>
-            <div ref={processMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setProcessMenuOpen((v) => !v)}
-                aria-label="Фильтр по процессу"
-                aria-expanded={processMenuOpen}
-                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-[#18181B] focus:border-[#3B82F6] focus:outline-none"
-              >
-                <span className="truncate">{connProcess || "Все процессы"}</span>
-                <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform ${processMenuOpen ? "rotate-180" : ""}`} />
-              </button>
-              {processMenuOpen && (
-                <div className="absolute right-0 z-20 mt-1 max-h-60 w-52 overflow-y-auto rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConnProcess("");
-                      setProcessMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-[#18181B] ${
-                      !connProcess ? "font-medium text-zinc-100" : "text-zinc-300"
-                    }`}
-                  >
-                    <span>Все процессы</span>
-                    {!connProcess && <Check className="h-3.5 w-3.5 shrink-0 text-[#3B82F6]" />}
-                  </button>
-                  {processes.map((proc) => {
-                    const active = connProcess === proc;
-                    return (
-                      <button
-                        key={proc}
-                        type="button"
-                        onClick={() => {
-                          setConnProcess(proc);
-                          setProcessMenuOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[11px] transition-colors hover:bg-[#18181B] ${
-                          active ? "font-medium text-zinc-100" : "text-zinc-300"
-                        }`}
-                      >
-                        <span className="truncate">{proc}</span>
-                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#3B82F6]" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
             <SegmentedControl value={connLayer} options={layerOpts} onChange={setConnLayer} />
             <button
               type="button"
               onClick={() => setConnPaused((p) => !p)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                connPaused
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                  : "border-[#27272A] bg-[#18181B] text-zinc-200 hover:bg-zinc-800"
+              }`}
             >
-              {connPaused ? <Play className="h-3.5 w-3.5 text-[#10B981]" /> : <Pause className="h-3.5 w-3.5 text-amber-300" />}
-              <span>{connPaused ? "Старт" : "Пауза"}</span>
+              {connPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5 text-amber-300" />}
+              <span>{connPaused ? "На паузе · Продолжить" : "Пауза"}</span>
             </button>
             <button
               type="button"
@@ -1233,16 +1263,15 @@ export function MonitorPage() {
               <span>
                 {connLoading
                   ? "Загрузка подключений..."
-                  : connLayer !== "all" || connProcess || connQuery.trim()
+                  : connLayer !== "all" || connQuery.trim()
                     ? `Нет активных подключений по текущему фильтру${connLayer !== "all" ? ` (слой: ${connLayer.toUpperCase()})` : ""}. Попробуйте переключить слой на «Все» или сбросить фильтры.`
                     : "Активных подключений не обнаружено. Убедитесь, что защита запущена."}
               </span>
-              {(connLayer !== "all" || connProcess || connQuery.trim()) && (
+              {(connLayer !== "all" || connQuery.trim()) && (
                 <button
                   type="button"
                   onClick={() => {
                     setConnLayer("all");
-                    setConnProcess("");
                     setConnQuery("");
                   }}
                   className="rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1 text-[11px] text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
@@ -1256,8 +1285,7 @@ export function MonitorPage() {
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 z-10 border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
                   <tr>
-                    <th className="px-3 py-2 font-medium">Процесс</th>
-                    <th className="px-3 py-2 font-medium">Хост / IP:порт</th>
+                    <th className="px-3.5 py-2 font-medium">Процесс / хост</th>
                     <th className="px-3 py-2 font-medium">Слой</th>
                     <th className="px-3 py-2 font-medium">Правило</th>
                     <th className="px-3 py-2 font-medium">Стратегия / Нода</th>
@@ -1266,69 +1294,97 @@ export function MonitorPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#27272A]">
-                  {connections.map((c) => {
-                    const badge = LAYER_BADGE[c.effective_layer] ?? {
-                      label: c.effective_layer,
-                      cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
-                    };
-                    const endpoint = c.host || (c.dst_ip ? `${c.dst_ip}${c.dst_port ? `:${c.dst_port}` : ""}` : "—");
-                    const canInspect = Boolean(c.host && c.host !== "—");
-                    return (
+                  {connectionGroups.flatMap((group) => {
+                    const isExpanded = Boolean(expandedProcesses[group.process]);
+                    const rows = [
                       <tr
-                        key={c.id}
-                        onClick={() => {
-                          if (canInspect) {
-                            void openInspectorForHost(c.host, c.effective_layer, c.strategy_id);
-                          }
-                        }}
-                        className={`group transition-colors hover:bg-[#18181B]/70 ${canInspect ? "cursor-pointer" : ""}`}
+                        key={`proc:${group.process}`}
+                        onClick={() => toggleProcessExpanded(group.process)}
+                        className="group cursor-pointer bg-[#141418]/80 transition-colors hover:bg-[#18181B]"
                       >
-                        <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
-                          {c.process ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setConnProcess(c.process === connProcess ? "" : c.process);
-                              }}
-                              className="hover:text-[#60A5FA] hover:underline"
-                              title="Фильтровать по процессу"
-                            >
-                              {c.process}
-                            </button>
-                          ) : (
-                            "—"
-                          )}
+                        <td className="px-3.5 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <span className="flex h-4 w-5 shrink-0 items-center justify-center">
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                              )}
+                            </span>
+                            <span className="font-mono font-medium text-zinc-100">{group.process}</span>
+                            <span className="rounded-full border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                              {group.items.length}
+                            </span>
+                          </div>
                         </td>
-                        <td className="max-w-[240px] truncate px-3 py-2 font-mono text-zinc-100" title={endpoint}>
-                          {endpoint}
-                        </td>
-                        <td className="px-3 py-2">
+                        <td className="px-3 py-2.5">
                           <span
-                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${group.summaryCls}`}
                           >
-                            {badge.label}
+                            {group.summaryLabel}
                           </span>
                         </td>
-                        <td
-                          className="max-w-[180px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400"
-                          title={c.rule || undefined}
-                        >
-                          {c.rule || "—"}
+                        <td className="px-3 py-2.5 text-[11px] text-zinc-500">—</td>
+                        <td className="px-3 py-2.5 text-[11px] text-zinc-500">—</td>
+                        <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                          ↓ {formatBytes(group.totalDownload)} / ↑ {formatBytes(group.totalUpload)}
                         </td>
-                        <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
-                          {c.strategy_id || "—"}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
-                          ↑ {formatBytes(c.upload_bytes)} / ↓ {formatBytes(c.download_bytes)}
-                        </td>
-                        <td className="w-8 px-2 py-2 text-right">
-                          {canInspect && (
-                            <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
-                          )}
-                        </td>
-                      </tr>
-                    );
+                        <td className="w-8 px-2 py-2.5" aria-hidden="true" />
+                      </tr>,
+                    ];
+
+                    if (isExpanded) {
+                      for (const c of group.items) {
+                        const badge = LAYER_BADGE[c.effective_layer] ?? {
+                          label: c.effective_layer,
+                          cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                        };
+                        const endpoint = c.host || (c.dst_ip ? `${c.dst_ip}${c.dst_port ? `:${c.dst_port}` : ""}` : "—");
+                        const canInspect = Boolean(c.host && c.host !== "—");
+                        rows.push(
+                          <tr
+                            key={`conn:${group.process}:${c.id}`}
+                            onClick={() => {
+                              if (canInspect) {
+                                void openInspectorForHost(c.host, c.effective_layer, c.strategy_id);
+                              }
+                            }}
+                            className={`group bg-[#0D0D10]/80 transition-colors hover:bg-[#18181B]/70 ${canInspect ? "cursor-pointer" : ""}`}
+                          >
+                            <td className="max-w-[280px] py-2 pl-8 pr-3.5" title={endpoint}>
+                              <div className="truncate border-l border-zinc-800 pl-3 font-mono text-[11px] text-zinc-300 transition-colors group-hover:text-zinc-100">
+                                {endpoint}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                              >
+                                {badge.label}
+                              </span>
+                            </td>
+                            <td
+                              className="max-w-[180px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400"
+                              title={c.rule || undefined}
+                            >
+                              {c.rule || "—"}
+                            </td>
+                            <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
+                              {c.strategy_id || "—"}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                              ↑ {formatBytes(c.upload_bytes)} / ↓ {formatBytes(c.download_bytes)}
+                            </td>
+                            <td className="w-8 px-2 py-2 text-right">
+                              {canInspect && (
+                                <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      }
+                    }
+                    return rows;
                   })}
                 </tbody>
               </table>

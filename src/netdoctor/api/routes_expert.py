@@ -322,6 +322,8 @@ def _list_monitor_sites(
     problems_only: bool = False,
     sort: str = "recent",
     host_last_seen: dict[str, float] | None = None,
+    host_session_bytes: dict[str, int] | None = None,
+    include_catalog: bool = False,
 ) -> MonitorSitesResponse:
     rows = engine.get_domain_rows()
     st = Storage(engine.db_path)
@@ -344,6 +346,8 @@ def _list_monitor_sites(
     ai_match_set = ai_domains | ai_roots
     direct_cdn_set = {str(d).strip().lower().rstrip(".") for d in get_direct_cdn_domains() if str(d).strip()}
     last_seen_map = host_last_seen or {}
+    session_bytes_map = host_session_bytes or {}
+    unvisited_catalog_domains: set[str] = set()
 
     def _compute_last_seen(
         dom: str,
@@ -413,10 +417,22 @@ def _list_monitor_sites(
         else:
             item_source = None
             item_source_label = None
-        item_vpn_bytes = int(u_row.get("vpn_bytes_total") or 0) if u_row else None
+        sess_b = int(session_bytes_map.get(dom, 0))
+        vpn_b = int(u_row.get("vpn_bytes_total") or 0) if u_row else 0
+        eff_traffic = max(sess_b, vpn_b)
+        item_traffic_bytes = eff_traffic if eff_traffic > 0 else None
+        item_vpn_bytes = eff_traffic if eff_traffic > 0 else (vpn_b if u_row else None)
         upd_iso = str(r.get("updated_at") or "")
         grp_key, grp_label = get_domain_group(dom, catalog)
         dec_source = str(r.get("source") or "runtime").strip().lower() or "runtime"
+        last_seen_val = _compute_last_seen(dom, upd_iso, u_row, decision_source=dec_source)
+        if (
+            not r_pinned
+            and dec_source in ("calibration", "catalog", "policy")
+            and last_seen_val is None
+            and eff_traffic == 0
+        ):
+            unvisited_catalog_domains.add(dom)
         by_domain[dom] = MonitorSiteItem(
             domain=dom,
             effective_layer=eff_layer,
@@ -432,9 +448,10 @@ def _list_monitor_sites(
             source=item_source,
             source_label=item_source_label,
             vpn_bytes_total=item_vpn_bytes,
+            traffic_bytes=item_traffic_bytes,
             group_key=grp_key,
             group_label=grp_label,
-            last_seen_at=_compute_last_seen(dom, upd_iso, u_row, decision_source=dec_source),
+            last_seen_at=last_seen_val,
         )
 
     for p in pols:
@@ -458,8 +475,22 @@ def _list_monitor_sites(
         existing = by_domain.get(dom)
         p_upd = str(p.updated_at or "")
         u_row = usage_map.get(dom)
+        sess_b = int(session_bytes_map.get(dom, 0))
+        vpn_b = int(u_row.get("vpn_bytes_total") or 0) if u_row else 0
+        eff_traffic = max(sess_b, vpn_b)
+        p_traffic_bytes = eff_traffic if eff_traffic > 0 else None
+        p_vpn_bytes = eff_traffic if eff_traffic > 0 else (vpn_b if u_row else None)
+        p_src_low = str(p.source or "").strip().lower()
         if existing is None:
             grp_key, grp_label = get_domain_group(dom, catalog)
+            p_last_seen = _compute_last_seen(
+                dom,
+                p_upd,
+                u_row,
+                decision_source=("catalog" if p_src_low != "user" else "user"),
+            )
+            if p_src_low != "user" and p_last_seen is None and eff_traffic == 0:
+                unvisited_catalog_domains.add(dom)
             by_domain[dom] = MonitorSiteItem(
                 domain=dom,
                 effective_layer=p_action,
@@ -474,11 +505,14 @@ def _list_monitor_sites(
                 has_problem=False,
                 source="manual" if p.source == "user" else None,
                 source_label="Вручную" if p.source == "user" else None,
+                vpn_bytes_total=p_vpn_bytes,
+                traffic_bytes=p_traffic_bytes,
                 group_key=grp_key,
                 group_label=grp_label,
-                last_seen_at=_compute_last_seen(dom, p_upd, u_row),
+                last_seen_at=p_last_seen,
             )
         elif p.source == "user":
+            unvisited_catalog_domains.discard(dom)
             eff_upd = p_upd or existing.updated_at or ""
             by_domain[dom] = existing.model_copy(
                 update={
@@ -489,13 +523,17 @@ def _list_monitor_sites(
                     "strategy_id": p_strat if p_strat else existing.strategy_id,
                     "source": "manual",
                     "source_label": "Вручную",
-                    "last_seen_at": _compute_last_seen(dom, eff_upd, u_row),
+                    "vpn_bytes_total": p_vpn_bytes,
+                    "traffic_bytes": p_traffic_bytes,
+                    "last_seen_at": _compute_last_seen(dom, eff_upd, u_row, decision_source="user"),
                 }
             )
 
     clean_q = q.strip().lower()
     clean_layer = layer.strip().lower()
     items = list(by_domain.values())
+    if not include_catalog and unvisited_catalog_domains:
+        items = [it for it in items if it.domain not in unvisited_catalog_domains]
     if is_dpi_only:
         items = [
             it
@@ -512,7 +550,7 @@ def _list_monitor_sites(
 
     clean_sort = str(sort or "recent").strip().lower()
     if clean_sort == "traffic":
-        items.sort(key=lambda it: (-(it.vpn_bytes_total or 0), -(it.last_seen_at or 0.0), it.domain))
+        items.sort(key=lambda it: (-(it.traffic_bytes or it.vpn_bytes_total or 0), -(it.last_seen_at or 0.0), it.domain))
     elif clean_sort == "name":
         items.sort(key=lambda it: (it.domain,))
     else:
@@ -1117,9 +1155,11 @@ def create_expert_router() -> APIRouter:
         limit: int = Query(default=200, ge=1, le=1000),
         problems_only: bool = Query(default=False),
         sort: str = Query(default="recent"),
+        include_catalog: bool = Query(default=False),
     ) -> MonitorSitesResponse:
         ctx = request.app.state.ctx
         last_seen_map = ctx.get_host_last_seen_map()
+        session_bytes_map = ctx.get_host_session_bytes_map()
         return await asyncio.to_thread(
             _list_monitor_sites,
             ctx.engine,
@@ -1129,6 +1169,8 @@ def create_expert_router() -> APIRouter:
             problems_only,
             sort,
             last_seen_map,
+            session_bytes_map,
+            include_catalog,
         )
 
     @router.post("/monitor/sites/maintenance", response_model=ActionResult)

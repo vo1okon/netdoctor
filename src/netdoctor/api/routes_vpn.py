@@ -20,7 +20,7 @@ from netdoctor.api.schemas import (
 )
 from netdoctor.orchestrators import select_best_ai_node
 from netdoctor.storage import Storage
-from netdoctor.vpn import is_egress_ru_tainted, is_placeholder_node
+from netdoctor.vpn import is_ai_ru_tainted, is_placeholder_node
 
 
 def _to_float_or_none(val: object) -> float | None:
@@ -122,7 +122,15 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
         is_main_selected = (not main_is_auto and priority_node == tag) or (main_is_auto and is_active_main_role)
         is_ai_selected = (not ai_is_auto and ai_policy_node == tag) or (ai_is_auto and is_active_ai_role)
 
-        ru_tainted = bool(is_egress_ru_tainted(n))
+        ru_tainted = bool(is_ai_ru_tainted(n)) or str(n.get("region") or "").strip().lower() == "ru"
+        raw_clean_egress = n.get("clean_egress")
+        if ru_tainted or not alive or quarantined:
+            eff_clean_egress = False
+        elif isinstance(raw_clean_egress, bool):
+            eff_clean_egress = raw_clean_egress
+        else:
+            # Live non-RU node that has not yet failed a clean-egress probe stays eligible.
+            eff_clean_egress = True
         nodes.append(
             VpnNodeItem(
                 tag=tag,
@@ -140,7 +148,7 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
                 last_error=last_error,
                 quarantined=quarantined,
                 tunnel_verified=tunnel_verified,
-                clean_egress=bool(n.get("clean_egress", not ru_tainted)),
+                clean_egress=eff_clean_egress,
                 active_main=is_active_main_role,
                 active_ai=is_active_ai_role,
                 is_main_selected=is_main_selected,

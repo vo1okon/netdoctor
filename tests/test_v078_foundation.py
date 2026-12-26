@@ -368,7 +368,9 @@ def test_calibrate_network_vpn_first_skips_geo_seeding_and_dpi_only_preserves_su
             bin_dir=tmp_path / "b",
         )
         try:
-            sites_resp = _list_monitor_sites(eng, q="", layer="all", limit=100, host_last_seen={})
+            sites_resp = _list_monitor_sites(
+                eng, q="", layer="all", limit=100, host_last_seen={}, include_catalog=True
+            )
             sites_by_dom = {it.domain: it for it in sites_resp.items}
             assert sites_by_dom["ftp.hp.com"].last_seen_at is None
             assert sites_by_dom["downloadmirror.intel.com"].last_seen_at is None
@@ -664,3 +666,213 @@ def test_v078_step2_dead_blobs_byedpi_and_blockcheck_sync_cleanup(tmp_path: Path
     ws_bin = Path("bin")
     for dead_name in ("ciadpi.exe", "winws.exe", "killall.exe", "elevator.exe"):
         assert not (ws_bin / dead_name).exists(), f"{dead_name} should be deleted"
+
+
+def test_v078_step3_vpn_clean_egress_and_ai_ru_tainted(tmp_path: Path) -> None:
+    from netdoctor.api.routes_vpn import _build_vpn_overview
+
+    class _FakeVpnEngine:
+        def __init__(self) -> None:
+            self.db_path = tmp_path / "vpn_ui.db"
+            st = Storage(self.db_path)
+            st.close()
+
+        def get_status_snapshot(self) -> dict[str, Any]:
+            return {
+                "subscriptions_meta": [],
+                "vpn_policy": {"mode": "auto", "priority_node": "", "ai_node": ""},
+                "orchestrators": {"vpn": {"best_node": "", "ai_node": ""}},
+                "vpn_nodes": [
+                    {
+                        "tag": "de-untested",
+                        "protocol": "vless",
+                        "region": "eu",
+                        "alive": True,
+                        "cb_state": "closed",
+                        "ping_ms": 45.0,
+                        "clean_egress": None,
+                    },
+                    {
+                        "tag": "de-gemini-ru",
+                        "protocol": "vless",
+                        "region": "eu",
+                        "alive": True,
+                        "cb_state": "closed",
+                        "ping_ms": 50.0,
+                        "clean_egress": False,
+                        "target_caps": {"clean_egress": False, "clean_egress_reason": "gemini_google_geo=RU"},
+                    },
+                    {
+                        "tag": "ru-node",
+                        "protocol": "vless",
+                        "region": "ru",
+                        "alive": True,
+                        "cb_state": "closed",
+                        "ping_ms": 12.0,
+                        "clean_egress": None,
+                    },
+                    {
+                        "tag": "nl-dead",
+                        "protocol": "vless",
+                        "region": "eu",
+                        "alive": False,
+                        "cb_state": "closed",
+                        "consecutive_fails": 2,
+                        "clean_egress": True,
+                    },
+                ],
+            }
+
+    ov = _build_vpn_overview(_FakeVpnEngine())
+    by_tag = {n.tag: n for n in ov.nodes}
+    assert by_tag["de-untested"].alive is True
+    assert by_tag["de-untested"].ru_tainted is False
+    assert by_tag["de-untested"].clean_egress is True
+
+    assert by_tag["de-gemini-ru"].ru_tainted is True
+    assert by_tag["de-gemini-ru"].clean_egress is False
+
+    assert by_tag["ru-node"].ru_tainted is True
+    assert by_tag["ru-node"].clean_egress is False
+
+    assert by_tag["nl-dead"].alive is False
+    assert by_tag["nl-dead"].clean_egress is False
+
+
+def test_v078_step3_host_session_bytes_and_include_catalog(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from netdoctor.api.server import ApiContext
+
+    db_path = tmp_path / "traffic_sites.db"
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "c",
+        lists_dir=tmp_path / "l",
+        logs_dir=tmp_path / "g",
+        bin_dir=tmp_path / "b",
+    )
+    try:
+        st = eng._get_storage()
+        nk = "AS12389:home:default"
+        st.upsert_network(NetworkFingerprint(asn=12389, kind=NetworkKind.HOME, isp="Test"))
+        # Unvisited calibration row
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="ftp.hp.com",
+                protocol=Protocol.TLS,
+                layer="dns",
+                strategy_id="smartdns",
+                source="calibration",
+            ),
+            preserve_subdomain=True,
+            source="calibration",
+        )
+        # Visited direct row
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="direct.example.org",
+                protocol=Protocol.TLS,
+                layer="direct",
+                strategy_id=None,
+                source="calibration",
+            ),
+            preserve_subdomain=True,
+            source="calibration",
+        )
+        # Pinned user row (always visible even with 0 traffic)
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="pinned.example.org",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_multisplit_sni",
+                pinned=True,
+                source="user",
+            ),
+            preserve_subdomain=True,
+            source="user",
+        )
+
+        # Fake clash API returning traffic across direct, dpi, ai, and dns in dpi_only/hybrid
+        eng._dpi_routes_cache = {"dpi.example.org": 2}
+        eng.clash_api = MagicMock()
+        eng.clash_api.get_connections_sync.return_value = {
+            "uploadTotal": 1000,
+            "downloadTotal": 9000,
+            "connections": [
+                {
+                    "id": "c-direct",
+                    "upload": 200,
+                    "download": 800,
+                    "chains": ["direct"],
+                    "metadata": {"host": "direct.example.org"},
+                },
+                {
+                    "id": "c-dpi",
+                    "upload": 300,
+                    "download": 1700,
+                    "chains": ["direct"],
+                    "metadata": {"host": "dpi.example.org"},
+                },
+                {
+                    "id": "c-dns",
+                    "upload": 100,
+                    "download": 900,
+                    "chains": ["direct"],
+                    "rule": "rule_set=rs-smartdns",
+                    "metadata": {"host": "smart.example.org"},
+                },
+                {
+                    "id": "c-ai",
+                    "upload": 400,
+                    "download": 5600,
+                    "chains": ["vpn-ai"],
+                    "rule": "rule_set=rs-ai",
+                    "metadata": {"host": "chatgpt.com"},
+                },
+            ],
+        }
+
+        ctx = ApiContext(eng)
+        ctx.sample_traffic(running=True, snap={"stack_mode": "dpi_only", "processes": {}})
+        sb_map = ctx.get_host_session_bytes_map()
+        assert sb_map["direct.example.org"] == 1000
+        assert sb_map["dpi.example.org"] == 2000
+        assert sb_map["smart.example.org"] == 1000
+        assert sb_map["chatgpt.com"] == 6000
+
+        # include_catalog=False hides unvisited ftp.hp.com, shows visited direct.example.org & pinned.example.org
+        resp_default = _list_monitor_sites(
+            eng,
+            q="",
+            layer="all",
+            limit=100,
+            host_last_seen=ctx.get_host_last_seen_map(),
+            host_session_bytes=sb_map,
+            include_catalog=False,
+        )
+        doms_default = {it.domain: it for it in resp_default.items}
+        assert "ftp.hp.com" not in doms_default
+        assert "pinned.example.org" in doms_default
+        assert "direct.example.org" in doms_default
+        assert doms_default["direct.example.org"].traffic_bytes == 1000
+        assert doms_default["direct.example.org"].vpn_bytes_total == 1000
+
+        # include_catalog=True shows ftp.hp.com as well
+        resp_all = _list_monitor_sites(
+            eng,
+            q="",
+            layer="all",
+            limit=100,
+            host_last_seen=ctx.get_host_last_seen_map(),
+            host_session_bytes=sb_map,
+            include_catalog=True,
+        )
+        doms_all = {it.domain for it in resp_all.items}
+        assert "ftp.hp.com" in doms_all
+    finally:
+        eng.close_storage()

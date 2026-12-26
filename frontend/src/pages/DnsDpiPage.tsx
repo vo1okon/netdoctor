@@ -422,66 +422,88 @@ export function DnsDpiPage() {
                 })}
               </div>
 
-              {/* Collapsible other DNS / Custom DoH URL */}
-              <div className="rounded-md border border-[#27272A] bg-[#09090B]">
-                <button
-                  type="button"
-                  onClick={() => setMoreDnsOpen((v) => !v)}
-                  className="flex w-full items-center justify-between px-3 py-2 text-xs text-zinc-300 transition-colors hover:bg-[#18181B]/60"
-                >
-                  <span className="flex items-center gap-1.5 font-medium">
-                    {moreDnsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                    Ещё DNS / Свой DoH URL
-                  </span>
-                  <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                    {visibleOtherProviders.length}
-                  </span>
-                </button>
+              {/* Custom DoH URL + optional extra DNS (only show accordion when extras exist) */}
+              {visibleOtherProviders.length === 0 ? (
+                <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3">
+                  <div className="mb-2 text-xs font-medium text-zinc-300">Свой DoH URL</div>
+                  <form onSubmit={handleSaveCustomDoh} className="flex flex-wrap gap-2">
+                    <input
+                      type="url"
+                      value={customDoh}
+                      onChange={(e) => setCustomDoh(e.target.value)}
+                      placeholder="https://dns.example.com/dns-query"
+                      className="min-w-[220px] flex-1 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingCustom || !customDoh.trim()}
+                      className="rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      Применить
+                    </button>
+                  </form>
+                </div>
+              ) : (
+                <div className="rounded-md border border-[#27272A] bg-[#09090B]">
+                  <button
+                    type="button"
+                    onClick={() => setMoreDnsOpen((v) => !v)}
+                    className="flex w-full items-center justify-between px-3 py-2 text-xs text-zinc-300 transition-colors hover:bg-[#18181B]/60"
+                  >
+                    <span className="flex items-center gap-1.5 font-medium">
+                      {moreDnsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                      Ещё DNS / Свой DoH URL
+                    </span>
+                    <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                      {visibleOtherProviders.length}
+                    </span>
+                  </button>
 
-                {moreDnsOpen && (
-                  <div className="space-y-3 border-t border-[#27272A] p-3">
-                    <form onSubmit={handleSaveCustomDoh} className="flex flex-wrap gap-2">
-                      <input
-                        type="url"
-                        value={customDoh}
-                        onChange={(e) => setCustomDoh(e.target.value)}
-                        placeholder="https://dns.example.com/dns-query"
-                        className="min-w-[220px] flex-1 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        disabled={savingCustom || !customDoh.trim()}
-                        className="rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-                      >
-                        Применить
-                      </button>
-                    </form>
+                  {moreDnsOpen && (
+                    <div className="space-y-3 border-t border-[#27272A] p-3">
+                      <form onSubmit={handleSaveCustomDoh} className="flex flex-wrap gap-2">
+                        <input
+                          type="url"
+                          value={customDoh}
+                          onChange={(e) => setCustomDoh(e.target.value)}
+                          placeholder="https://dns.example.com/dns-query"
+                          className="min-w-[220px] flex-1 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingCustom || !customDoh.trim()}
+                          className="rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                        >
+                          Применить
+                        </button>
+                      </form>
 
-                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {visibleOtherProviders.map((prov) => {
-                        const active = dns.active_dns_id === prov.id;
-                        return (
-                          <button
-                            key={prov.id}
-                            type="button"
-                            onClick={() => handleSelectDns(prov.id)}
-                            className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left text-xs transition-colors ${
-                              active
-                                ? "border-[#3B82F6]/50 bg-[#3B82F6]/10 text-zinc-100"
-                                : "border-[#27272A] bg-[#111114] text-zinc-300 hover:bg-[#18181B]"
-                            }`}
-                          >
-                            <span className="truncate">{prov.name}</span>
-                            <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                              {formatPing(prov.ping_ms)}
-                            </span>
-                          </button>
-                        );
-                      })}
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {visibleOtherProviders.map((prov) => {
+                          const active = dns.active_dns_id === prov.id;
+                          return (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              onClick={() => handleSelectDns(prov.id)}
+                              className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                active
+                                  ? "border-[#3B82F6]/50 bg-[#3B82F6]/10 text-zinc-100"
+                                  : "border-[#27272A] bg-[#111114] text-zinc-300 hover:bg-[#18181B]"
+                              }`}
+                            >
+                              <span className="truncate">{prov.name}</span>
+                              <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                                {formatPing(prov.ping_ms)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
 
               {/* Separate SmartDNS card */}
               <div
@@ -521,7 +543,7 @@ export function DnsDpiPage() {
                         key={prov.id}
                         type="button"
                         onClick={() => handleSelectSmartDns(prov.id)}
-                        className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                        className={`inline-flex items-center gap-2 rounded-md border px-2.5 py-1 text-xs transition-colors ${
                           active && dns.smartdns_active_in_routing
                             ? "border-[#A855F7]/50 bg-[#A855F7]/20 text-[#C084FC]"
                             : active
@@ -529,7 +551,10 @@ export function DnsDpiPage() {
                             : "border-[#27272A] bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
                         }`}
                       >
-                        {prov.name}
+                        <span>{prov.name}</span>
+                        <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                          {formatPing(prov.ping_ms)}
+                        </span>
                       </button>
                     );
                   })}
@@ -567,6 +592,11 @@ export function DnsDpiPage() {
               >
                 winws2-udp: {udpRunning ? "on" : "off"}
               </span>
+              {(dpi?.tcp_pool_size || dpi?.total_pool_size) ? (
+                <span className="rounded border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-1.5 py-0.5 text-[#60A5FA] tabular-nums">
+                  Проверено {dpi?.tested_count ?? dpi?.items.length ?? 0} из {dpi?.tcp_pool_size || dpi?.total_pool_size} в пуле
+                </span>
+              ) : null}
             </div>
           </div>
 
