@@ -186,6 +186,12 @@ class Storage:
                 elif resolved_key:
                     with _INIT_DB_LOCK:
                         need_init = pre_sig is None or _INITIALIZED_DB_SIGNATURES.get(resolved_key) != pre_sig
+                        if not need_init:
+                            try:
+                                if self.get_schema_version() < CURRENT_DB_VERSION:
+                                    need_init = True
+                            except sqlite3.Error:
+                                need_init = True
                         if need_init:
                             try:
                                 self.conn.execute("PRAGMA journal_mode=WAL")
@@ -1115,6 +1121,10 @@ class Storage:
                     effective_geo = '',
                     geo_ru_tainted = 0,
                     geo_checked_at = '',
+                    https_verified = 0,
+                    verified_country = '',
+                    http_ttfb_ms = NULL,
+                    ru_egress = 0,
                     last_error = ''
                 WHERE node_tag IN ({placeholders})
                 """,

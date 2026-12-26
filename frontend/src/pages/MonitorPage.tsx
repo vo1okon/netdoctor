@@ -826,6 +826,12 @@ export function MonitorPage() {
   const openLogsFolder = async () => {
     try {
       const res = await api.getMonitorLogsDir();
+      try {
+        const opened = await api.openDiagnosticsFolder(res.path);
+        if (opened.ok) return;
+      } catch {
+        // fall through to pywebview bridge
+      }
       if (window.pywebview?.api?.reveal_path) {
         await window.pywebview.api.reveal_path(res.path);
       } else {
@@ -841,8 +847,16 @@ export function MonitorPage() {
     try {
       const res = await api.createDiagnosticsBundle("Из раздела Логи (Монитор сети)");
       pushToast("info", `Баг-репорт создан: ${res.path}`);
-      if (window.pywebview?.api?.reveal_path && res.path) {
-        await window.pywebview.api.reveal_path(res.path);
+      if (res.path) {
+        try {
+          const opened = await api.openDiagnosticsFolder(res.path);
+          if (opened.ok) return;
+        } catch {
+          // fall through to pywebview bridge
+        }
+        if (window.pywebview?.api?.reveal_path) {
+          await window.pywebview.api.reveal_path(res.path);
+        }
       }
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось создать баг-репорт");

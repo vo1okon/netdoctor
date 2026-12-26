@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 6
+catalog_version: 7
 
 archetypes:
   direct_cdn:
@@ -388,6 +388,7 @@ clusters:
       - soundcloud.com
     companion_domains:
       - sndcdn.com
+      - soundcloud.cloud
 
   - id: vimeo
     title: "Vimeo"

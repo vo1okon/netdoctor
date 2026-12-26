@@ -36,6 +36,7 @@ from netdoctor.core.services import (
     get_locked_session_roots,
     get_quic_reject_domains,
     get_ru_direct_domains,
+    is_dpi_primary_domain,
     load_service_catalog,
     resolve_offload_target,
 )
@@ -1067,6 +1068,7 @@ def generate_winws2_tcp_config(
     routes: dict[str, int] = {}
     explicit_pass_doms: set[str] = set()
     targeted_demotion_doms: set[str] = set()
+    stale_dpi_primary_doms: set[str] = set()
     for d in decisions:
         dom = (d.domain or "").strip().lower()
         if not dom or _is_vpn_dom(dom):
@@ -1077,6 +1079,8 @@ def generate_winws2_tcp_config(
                 targeted_demotion_doms.add(dom)
             else:
                 targeted_demotion_doms.discard(dom)
+        elif d.layer == "dpi" and d.status in ("active", "offloaded") and _is_stale_failed_dpi(d) and is_dpi_primary_domain(dom):
+            stale_dpi_primary_doms.add(dom)
         elif d.layer in ("direct", "dns") and d.status in ("active", "offloaded"):
             routes[dom] = 0
             explicit_pass_doms.add(dom)
@@ -1103,6 +1107,9 @@ def generate_winws2_tcp_config(
             continue
         routes.setdefault(b_dom, 0)
     default_dpi_idx = next(iter(palette_index.values()), 1)
+    for dom in stale_dpi_primary_doms:
+        if dom and not _is_vpn_dom(dom) and dom not in explicit_pass_doms:
+            routes.setdefault(dom, default_dpi_idx)
     for dom in bundle_dpi_domains or ():
         d_clean = (dom or "").strip().lower()
         if d_clean and not _is_vpn_dom(d_clean) and d_clean not in explicit_pass_doms:
@@ -3291,8 +3298,7 @@ def generate_singbox_config(
         )
 
     def _with_vpn_dns_strategy(rule: dict[str, Any]) -> dict[str, Any]:
-        if has_usable_vpn and vpn_dns_tag == "dns-vpn":
-            rule["strategy"] = "ipv4_only"
+        # Per-rule `strategy` is deprecated in sing-box 1.14+; global dns.strategy handles IPv4-only.
         return rule
 
     smartdns_server_tag: str | None = None
@@ -3448,7 +3454,7 @@ def generate_singbox_config(
         # Mode «С VPN»: explicit DPI -> dns-doh; RU/direct/direct_cdn -> dns-local; AI (+ AI roots) -> ai_dns_tag; final -> dns-vpn.
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
-            dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh", "strategy": "ipv4_only"})
+            dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
             direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
             dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
             if ai_dns_tag != "dns-local":
@@ -3463,7 +3469,7 @@ def generate_singbox_config(
                 dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
         else:
             if dpi_doh_only:
-                dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh", "strategy": "ipv4_only"})
+                dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh"})
             if ai_doms_inline and ai_dns_tag != "dns-local":
                 dns_rules.append(_ai_dns_rule({"domain_suffix": ai_doms_inline, "server": ai_dns_tag}))
             ru_and_direct = sorted({*ru_direct_list, *br_direct_doms})
@@ -3572,7 +3578,6 @@ def generate_singbox_config(
                     {
                         "domain_suffix": sorted(set(per_dns_domains[dns_id])),
                         "server": tag,
-                        "strategy": "ipv4_only",
                     }
                 )
         if fallback_per_dns_domains:
@@ -3580,20 +3585,19 @@ def generate_singbox_config(
 
         if use_local_rulesets:
             for prov_id, prov_tag in smartdns_provider_tags.items():
-                dns_rules.append({"rule_set": [f"rs-smartdns-{prov_id}"], "server": prov_tag, "strategy": "ipv4_only"})
+                dns_rules.append({"rule_set": [f"rs-smartdns-{prov_id}"], "server": prov_tag})
             if smartdns_server_tag:
-                dns_rules.append({"rule_set": ["rs-smartdns"], "server": smartdns_server_tag, "strategy": "ipv4_only"})
+                dns_rules.append({"rule_set": ["rs-smartdns"], "server": smartdns_server_tag})
         else:
             for prov_id, prov_tag in smartdns_provider_tags.items():
                 prov_doms = smartdns_provider_domains.get(prov_id) or []
                 if prov_doms:
-                    dns_rules.append({"domain_suffix": prov_doms, "server": prov_tag, "strategy": "ipv4_only"})
+                    dns_rules.append({"domain_suffix": prov_doms, "server": prov_tag})
             if effective_smartdns_hosts and smartdns_server_tag:
                 dns_rules.append(
                     {
                         "domain_suffix": effective_smartdns_hosts,
                         "server": smartdns_server_tag,
-                        "strategy": "ipv4_only",
                     }
                 )
 
@@ -3602,7 +3606,6 @@ def generate_singbox_config(
                 {
                     "domain_suffix": sorted(set(dead_smartdns_per_dns_domains)),
                     "server": smartdns_server_tag,
-                    "strategy": "ipv4_only",
                 }
             )
 

@@ -25,7 +25,7 @@ from netdoctor.ui_v2.launcher import _has_console_window, launch_ui_v2
 from netdoctor.models import Protocol, VerdictClass
 from netdoctor.paths import resolve_app_paths
 from netdoctor.probes import detect_bypass_active, detect_network_fingerprint, run_domain_probes
-from netdoctor.tray import terminate_pid_gracefully
+from netdoctor.tray import activate_existing_instance, is_single_instance_running, terminate_pid_gracefully
 from netdoctor.selector import (
     DEFAULT_STRATEGIES,
     evaluate_domains_live_batch,
@@ -702,6 +702,8 @@ def cmd_gui(
     bin_dir: str = typer.Option("bin", "--bin-dir", help="Directory containing external binaries"),
     headless_check: bool = typer.Option(False, "--headless-check", help="Print GUI controller snapshot JSON and exit"),
     minimized: bool = typer.Option(False, "--minimized", help="Start minimized to system tray"),
+    tray: bool = typer.Option(False, "--tray", help="Alias for --minimized"),
+    autostart: bool = typer.Option(False, "--autostart", help="Launched from OS autostart"),
     auto_start_stack: bool = typer.Option(False, "--auto-start", help="Trigger protection autopilot right after GUI startup"),
     replace_pid: int | None = typer.Option(None, "--replace-pid", help="Gracefully stop an older GUI PID (used after UAC relaunch)"),
     no_elevate: bool = typer.Option(False, "--no-elevate", help="Launch GUI without requesting Administrator elevation"),
@@ -719,7 +721,8 @@ def cmd_gui(
     lists_dir = _opt(lists_dir)
     bin_dir = _opt(bin_dir)
     headless_check = bool(_opt(headless_check))
-    minimized = bool(_opt(minimized))
+    minimized = bool(_opt(minimized)) or bool(_opt(tray))
+    autostart = bool(_opt(autostart))
     auto_start_stack = bool(_opt(auto_start_stack))
     replace_pid = _opt(replace_pid)
     no_elevate = bool(_opt(no_elevate))
@@ -734,9 +737,15 @@ def cmd_gui(
             bin_dir=bin_dir,
             headless_check=True,
             minimized=minimized,
+            autostart=autostart,
             auto_start_stack=auto_start_stack,
         )
         typer.echo(json.dumps(snap, indent=2, ensure_ascii=False))
+        return
+
+    if sys.platform == "win32" and replace_pid is None and is_single_instance_running():
+        if not minimized:
+            activate_existing_instance()
         return
 
     app_paths = resolve_app_paths(
@@ -794,7 +803,9 @@ def cmd_gui(
         bin_dir=str(app_paths.bin_dir),
         headless_check=False,
         minimized=minimized,
+        autostart=autostart,
         auto_start_stack=auto_start_stack,
+        replace_pid=replace_pid,
     )
 
 

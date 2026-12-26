@@ -172,11 +172,44 @@ def _fmt_probe(res: dict[str, Any] | None) -> str:
     return str(sc)
 
 
+_PROTECTED_MEDIA_403_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "soundcloud.cloud",
+        "soundcloud.com",
+        "sndcdn.com",
+    }
+)
+
+
+def _is_protected_403_host(host: str) -> bool:
+    """Return True when a bare 403==403 match must NOT demote the host to direct."""
+    clean = normalize_fqdn(host)
+    if not clean:
+        return False
+    if (
+        clean.startswith(("playback.", "media-streaming."))
+        or ".playback." in clean
+        or ".media-streaming." in clean
+    ):
+        return True
+    if _matches_suffix(clean, _PROTECTED_MEDIA_403_SUFFIXES):
+        return True
+    if _matches_suffix(clean, set(get_geo_vpn_domains(ignore_country=True))):
+        return True
+    if _matches_suffix(clean, set(get_ai_cluster_domains())):
+        return True
+    locked_roots = get_locked_session_roots(load_service_catalog(), ai_route_active=True)
+    if _compute_root_domain(clean) in locked_roots:
+        return True
+    return False
+
+
 def _evaluate_probe_with_vpn_ref(
     res: dict[str, Any] | None,
     *,
     max_latency_ms: float,
     get_vpn_ref: Callable[[], dict[str, Any] | None],
+    host: str = "",
 ) -> tuple[bool, bool]:
     """Evaluate a probe result, using differential `vpn_ref` comparison for media-CDN 400/403/404.
 
@@ -189,6 +222,9 @@ def _evaluate_probe_with_vpn_ref(
         and res.get("status_code") in CDN_COMPARABLE_STATUSES
         and _is_fast_non_waf_probe(res, max_latency_ms=max_latency_ms)
     ):
+        # Protected geo/AI/session roots and token-gated streaming endpoints always return 403 on bare GET.
+        if res.get("status_code") == 403 and host and _is_protected_403_host(host):
+            return False, False
         vpn_ref = get_vpn_ref()
         if (
             isinstance(vpn_ref, dict)
@@ -718,6 +754,7 @@ class AdaptiveDemotionManager:
             d_res,
             max_latency_ms=DIRECT_MAX_LATENCY_MS,
             get_vpn_ref=_get_vpn_ref,
+            host=clean,
         )
         if direct_ok:
             lat = float(d_res.get("latency_ms") or 0.0)
@@ -785,6 +822,7 @@ class AdaptiveDemotionManager:
                     p_res,
                     max_latency_ms=DPI_MAX_LATENCY_MS,
                     get_vpn_ref=_get_vpn_ref,
+                    host=clean,
                 )
                 if dpi_ok:
                     lat = float(p_res.get("latency_ms") or 0.0)

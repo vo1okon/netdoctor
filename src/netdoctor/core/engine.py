@@ -564,16 +564,19 @@ def launch_gui_detached(
         ),
     ]
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            **hidden_subprocess_kwargs(new_process_group=True),
-        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(cwd),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if not minimized and Path(launcher).name.lower() in ("pythonw.exe", "netdoctor-gui.exe"):
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs.update(hidden_subprocess_kwargs(new_process_group=True))
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         return {"ok": True, "launched": True, "pid": proc.pid, "command": cmd}
     except OSError as exc:
         return {"ok": False, "launched": False, "error": str(exc), "command": cmd}
@@ -4894,10 +4897,31 @@ class NetdoctorEngine:
                         r["strategy_id"] = ""
                         logger.info("DPI test failed for %s (%s) but direct OK -> switched to direct", dec.domain, r.get("error") or "")
                     elif is_decision_expired(dec):
+                        prof = storage.get_network_profile(net_key)
+                        best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
+                        palette_now = dict(self._dpi_palette_index)
+                        if not palette_now:
+                            strats_now = {s.id: s for s in storage.get_strategies()}
+                            _, palette_now = build_dpi_palette(strats_now, isp_best_tls=best_tls or None)
+                        if best_tls and best_tls in palette_now:
+                            fallback_sid = best_tls
+                        elif palette_now:
+                            fallback_sid = next(iter(palette_now.keys()))
+                        else:
+                            fallback_sid = dec.strategy_id
                         self.apply_dpi_route_hot_reload(
-                            dec.domain, None, layer="direct", save=False, storage=storage, net_key=net_key
+                            dec.domain,
+                            fallback_sid,
+                            layer="dpi",
+                            save=False,
+                            storage=storage,
+                            net_key=net_key,
                         )
-                        logger.info("Expired DPI decision invalidated for %s after test failure", dec.domain)
+                        logger.info(
+                            "Expired DPI decision invalidated for %s after test failure -> fallback to DPI strategy %s",
+                            dec.domain,
+                            fallback_sid,
+                        )
                     else:
                         self.apply_dpi_route_hot_reload(
                             dec.domain, dec.strategy_id, layer="dpi", save=False, storage=storage, net_key=net_key
@@ -5784,7 +5808,9 @@ class NetdoctorEngine:
             with self._lock:
                 prev_routes = dict(self._dpi_routes_cache)
                 routes: dict[str, int] = {
-                    k: v for k, v in prev_routes.items() if not _is_vpn_or_incompat(k) and v == 0
+                    k: v
+                    for k, v in prev_routes.items()
+                    if not _is_vpn_or_incompat(k) and v == 0 and not (layer == "dpi" and k == dom_clean)
                 }
                 explicit_non_dpi = {
                     (d.domain or "").strip().lower()
@@ -5803,8 +5829,11 @@ class NetdoctorEngine:
                                 routes.setdefault(comp, slot_v)
                     elif d.layer in ("direct", "dns"):
                         routes[d_dom] = 0
-                if layer == "dpi" and strategy_id and strategy_id in palette and not _is_vpn_or_incompat(dom_clean):
-                    slot_v = palette[strategy_id]
+                if layer == "dpi" and not _is_vpn_or_incompat(dom_clean):
+                    if strategy_id and strategy_id in palette:
+                        slot_v = palette[strategy_id]
+                    else:
+                        slot_v = next(iter(palette.values()), 1)
                     routes[dom_clean] = slot_v
                     for comp in get_companion_domains(dom_clean):
                         if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
@@ -7671,15 +7700,15 @@ class NetdoctorEngine:
                 self._running_xray_bridge_ports.clear()
                 self._last_xray_hash = ""
                 if _is_admin() and winws_running:
-                    self.reload_winws2()
+                    self.reload_winws2(applied=applied)
                 if _is_admin() and (winws_running or sb_running or self._desired_running):
-                    self.reload_singbox()
+                    self.reload_singbox(pre_applied=applied)
             else:
                 # Reload winws2 with physical --wf-iface BEFORE starting/reloading sing-box TUN
                 if _is_admin() and winws_running:
-                    self.reload_winws2()
+                    self.reload_winws2(applied=applied)
                 if _is_admin() and (winws_running or sb_running or self._desired_running):
-                    self.reload_singbox()
+                    self.reload_singbox(pre_applied=applied)
             self.flush_windows_dns_cache()
             return {"stack_mode": clean, "applied": applied}
 
@@ -8242,9 +8271,10 @@ class NetdoctorEngine:
             )
         ):
             return True
-        has_tun_ctx = any(k in tail for k in ("wintun", "configure tun interface", "create tun"))
+        has_tun_ctx = any(k in tail for k in ("wintun", "configure tun interface", "create tun", "set ipv4 address"))
         has_183 = any(k in tail for k in ("already exists", "уже существует", "error 183", "errno 183", "(183)", "0xb7"))
-        return bool(has_tun_ctx and has_183)
+        has_not_found = any(k in tail for k in ("element not found", "элемент не найден", "error 1168", "(1168)", "0x490"))
+        return bool(has_tun_ctx and (has_183 or has_not_found))
 
     def _retry_singbox_after_wintun_collision(self, sup: ProcessSupervisor, iface: int | None) -> tuple[Any, dict[str, Any]]:
         time.sleep(0.6)
@@ -8331,7 +8361,11 @@ class NetdoctorEngine:
                     "error": "stopping",
                     "processes": self._collect_processes_state(),
                 }
-            self.stop_services()
+            procs_now_start = self._collect_processes_state()
+            any_running_start = any(bool(p.get("running")) for p in procs_now_start.values())
+            state_file_exists = (self.logs_dir / "supervisor_state.json").is_file()
+            if any_running_start or self._supervisor is not None or state_file_exists:
+                self.stop_services()
             self._stopping = False
             self._shutting_down = False
 
@@ -10163,6 +10197,10 @@ class NetdoctorEngine:
                         self._supervisor.stop_process("xray")
                     self._last_xray_hash = ""
 
+                if sb_was_running or "sing-box" in getattr(self._supervisor, "processes", {}):
+                    self._supervisor.stop_process("sing-box")
+                    self._wait_wintun_gone(self._tun_interface_name, timeout=2.0)
+
                 proc = self._supervisor.reload_process("sing-box", cmd, cwd=bin_path)
                 time.sleep(0.35)
                 rc = proc.poll()
@@ -11228,7 +11266,10 @@ class NetdoctorEngine:
 
         eff_sub_id = str(sub_id).strip() if sub_id else derive_subscription_id(clean_input, existing_subs)
         eff_name = derive_subscription_name(clean_input, name)
-        nodes = _run_coro_sync(fetch_subscription(clean_input, subscription_id=eff_sub_id))
+        proxy_url = self._active_proxy_url_for_sub_fetch()
+        nodes = _run_coro_sync(
+            fetch_subscription(clean_input, subscription_id=eff_sub_id, proxy_url=proxy_url)
+        )
         if not nodes:
             return 0
 
@@ -11243,13 +11284,27 @@ class NetdoctorEngine:
         finally:
             pass
 
+        with self._lock:
+            self._cached_vpn_health.clear()
+            self._cached_vpn_nodes.clear()
         if had_nodes_before == 0:
+            self.orchestrator.vpn._active_node_tag = None
             sb_running = bool((self._collect_processes_state().get("sing-box") or {}).get("running"))
             if not sb_running:
                 try:
                     (self.bin_dir.resolve() / "singbox-cache.db").unlink(missing_ok=True)
                 except OSError:
                     pass
+
+        if (
+            any(needs_xray_bridge(n.model_dump(mode="json")) for n in nodes)
+            and not (self.bin_dir.resolve() / "xray.exe").is_file()
+            and _is_admin()
+        ):
+            try:
+                self.ensure_xray_binary()
+            except Exception:  # noqa: BLE001
+                pass
 
         clear_vpn_dns_cache()
         self.trigger_apply_configs()
@@ -11265,9 +11320,15 @@ class NetdoctorEngine:
         storage = self._get_storage()
         try:
             deleted = storage.delete_subscription(clean_id)
+            remaining = len(storage.get_all_subscription_nodes()) if deleted else 1
         finally:
             pass
         if deleted:
+            with self._lock:
+                self._cached_vpn_health.clear()
+                self._cached_vpn_nodes.clear()
+            if remaining == 0:
+                self.orchestrator.vpn._active_node_tag = None
             clear_vpn_dns_cache()
             self.trigger_apply_configs()
             self._reload_running_services(winws2=True, singbox=True)

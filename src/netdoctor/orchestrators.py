@@ -4920,6 +4920,8 @@ class VpnLayerOrchestrator:
         tg_running = bool(((processes or {}).get("tg-ws-proxy") or {}).get("running"))
         real_nodes = [n for n in nodes if not is_placeholder_node(n)]
         placeholder_count = len(nodes) - len(real_nodes)
+        if not nodes:
+            self._active_node_tag = None
         policy = storage.get_vpn_selection_policy() if storage is not None else {"mode": "auto", "priority_node": "", "ai_node": ""}
         health_map = storage.get_vpn_node_health_map() if storage is not None else {}
         ai_pref = str(policy.get("ai_node") or "").strip()
@@ -4937,18 +4939,14 @@ class VpnLayerOrchestrator:
             sel_now, leaf_now, hist_delay = ClashApiClient.resolve_active_proxy(proxies, "vpn-select")
             if sel_now:
                 selector_now = sel_now
+                ai_selector_now = sel_now
             if leaf_now:
                 best_node = leaf_now
+                ai_node = leaf_now
                 self._active_node_tag = leaf_now
             if hist_delay is not None:
                 best_ping_ms = hist_delay
-            ai_sel_now, ai_leaf_now, ai_hist_delay = ClashApiClient.resolve_active_proxy(proxies, "vpn-ai")
-            if ai_sel_now:
-                ai_selector_now = ai_sel_now
-            if ai_leaf_now:
-                ai_node = ai_leaf_now
-            if ai_hist_delay is not None:
-                ai_ping_ms = ai_hist_delay
+                ai_ping_ms = hist_delay
         if not ai_node:
             ai_node, _ = select_best_ai_node(nodes, health_map, preferred_ai_node=ai_pref or None, fallback_tag=best_node)
         return {

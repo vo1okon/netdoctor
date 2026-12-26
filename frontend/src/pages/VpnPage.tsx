@@ -97,6 +97,7 @@ export function VpnPage() {
       await api.addVpnSubscription(subUrl.trim(), subName.trim());
       setSubUrl("");
       setSubName("");
+      setFilter("all");
       await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Ошибка добавления подписки");
@@ -208,6 +209,16 @@ export function VpnPage() {
     () => visibleNodes.filter((n) => n.status === "alive").length,
     [visibleNodes]
   );
+
+  useEffect(() => {
+    if (
+      visibleNodes.length > 0 &&
+      aliveCount === 0 &&
+      visibleNodes.every((n) => n.status === "unknown")
+    ) {
+      setFilter("all");
+    }
+  }, [visibleNodes, aliveCount]);
 
   const mainNodeObj = useMemo(
     () => visibleNodes.find((n) => n.tag === (data?.effective_main_node || data?.active_main)),

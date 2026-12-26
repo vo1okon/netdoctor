@@ -25,6 +25,7 @@ from netdoctor.api.schemas import (
     DpiCalibrateTargetResult,
     DpiHealthCheckResponse,
     DpiHealthItem,
+    OpenFolderRequest,
     ProcessState,
     StackModeRequest,
     StatusCounts,
@@ -37,7 +38,7 @@ from netdoctor.api.schemas import (
     VpnNodeBrief,
 )
 from netdoctor.core.policy_engine import PolicyEngine
-from netdoctor.diagnostics_bundle import build_diagnostics_bundle
+from netdoctor.diagnostics_bundle import build_diagnostics_bundle, open_path_in_explorer
 from netdoctor.storage import Storage
 from netdoctor.vpn import is_egress_ru_tainted
 
@@ -399,6 +400,23 @@ def create_core_router() -> APIRouter:
         p = Path(zip_path).resolve()
         await ctx.broadcast_toast("info", f"Баг-репорт сохранён: {p.name}")
         return DiagnosticBundleResponse(ok=True, path=str(p), filename=p.name, folder=str(p.parent))
+
+    @router.post("/diagnostics/open-folder", response_model=ActionResult)
+    async def diagnostics_open_folder(body: OpenFolderRequest, request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        eng = ctx.engine
+        base_dir = Path(eng.db_path).resolve().parent
+        logs_dir = Path(eng.logs_dir).resolve()
+        configs_dir = Path(eng.configs_dir).resolve()
+        raw = (body.path or "").strip()
+        target = Path(raw).expanduser().resolve() if raw else (base_dir / "reports").resolve()
+        allowed_roots = (base_dir, logs_dir, configs_dir)
+        if not any(target == r or target.is_relative_to(r) for r in allowed_roots):
+            raise HTTPException(status_code=400, detail="Путь вне разрешённой папки Netdoctor")
+        res = await asyncio.to_thread(open_path_in_explorer, target)
+        ok = bool(res.get("ok"))
+        msg = "Папка открыта" if ok else str(res.get("error") or "Не удалось открыть папку")
+        return ActionResult(ok=ok, message=msg, data=res)
 
     @router.post("/dpi/calibrate", response_model=DpiCalibrateResponse)
     async def dpi_calibrate(request: Request) -> DpiCalibrateResponse:

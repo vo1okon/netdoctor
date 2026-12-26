@@ -11,6 +11,7 @@ import platform
 import re
 import sqlite3
 import struct
+import subprocess
 import sys
 import time
 import zipfile
@@ -749,3 +750,26 @@ def copy_file_to_clipboard_windows(file_path: str | Path, *, retries: int = 3) -
         return False, str(exc)
     finally:
         user32.CloseClipboard()
+
+
+def open_path_in_explorer(path: str | Path) -> dict[str, Any]:
+    """Open a folder or select a file in Windows Explorer without suppressing its window."""
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("Path is required")
+    target = Path(raw).expanduser().resolve()
+    if sys.platform != "win32":
+        return {"ok": False, "path": str(target), "command": [], "error": "Windows only"}
+    if target.is_file():
+        norm_path = os.path.normpath(str(target))
+        cmd = ["explorer.exe", f"/select,{norm_path}"]
+    else:
+        folder = target if target.is_dir() else target.parent
+        norm_path = os.path.normpath(str(folder))
+        cmd = ["explorer.exe", norm_path]
+    try:
+        subprocess.Popen(cmd, close_fds=True)
+        return {"ok": True, "path": os.path.normpath(str(target)), "command": cmd}
+    except OSError as exc:
+        logging.getLogger("netdoctor.diagnostics").warning("open_path_in_explorer failed for %s: %s", target, exc)
+        return {"ok": False, "path": os.path.normpath(str(target)), "command": cmd, "error": str(exc)}

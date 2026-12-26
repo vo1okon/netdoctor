@@ -105,6 +105,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ comment }),
     }),
+  openDiagnosticsFolder: (path: string) =>
+    request<ActionResult>("/api/v1/diagnostics/open-folder", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
   fixDomain: (domain: string, mode: DomainFixMode = "auto") =>
     request<DomainFixResponse>("/api/v1/domains/fix", {
       method: "POST",

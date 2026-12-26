@@ -1021,6 +1021,13 @@ async def apply_app_update(
                 "error": f"Синхронизация bin/ не удалась ({bins_err}), выполнен откат к {old_commit or 'исходному коммиту'}",
             }
 
+        try:
+            from netdoctor.tray import ensure_gui_shortcuts
+
+            ensure_gui_shortcuts(root)
+        except Exception:  # noqa: BLE001
+            pass
+
         if storage is not None:
             storage.set_setting(UPDATE_CACHE_SETTING_KEY, "")
         return {
@@ -1157,6 +1164,13 @@ async def apply_app_update(
         return {"ok": False, "mode": "portable", "rolled_back": True, "error": str(exc)}
     finally:
         shutil.rmtree(backup_dir, ignore_errors=True)
+
+    try:
+        from netdoctor.tray import ensure_gui_shortcuts
+
+        ensure_gui_shortcuts(root)
+    except Exception:  # noqa: BLE001
+        pass
 
     if storage is not None:
         storage.set_setting(UPDATE_CACHE_SETTING_KEY, "")

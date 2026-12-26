@@ -1459,6 +1459,8 @@ def test_launcher_passes_storage_path_and_uses_loopback_ip(tmp_path: Path, monke
             pass
 
     monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: True)
+    monkeypatch.setattr(launcher_mod, "acquire_single_instance_mutex", lambda: (True, None))
+    monkeypatch.setattr(launcher_mod, "release_single_instance_mutex", lambda _h: None)
     monkeypatch.setattr(launcher_mod, "NetdoctorTrayIcon", _FakeTray)
     monkeypatch.setitem(__import__("sys").modules, "webview", _FakeWebview)
 
@@ -1533,6 +1535,8 @@ def test_launcher_fallbacks_to_browser_when_webview2_missing(tmp_path: Path, mon
             pass
 
     monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: False)
+    monkeypatch.setattr(launcher_mod, "acquire_single_instance_mutex", lambda: (True, None))
+    monkeypatch.setattr(launcher_mod, "release_single_instance_mutex", lambda _h: None)
     monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
     monkeypatch.setattr(launcher_mod.webbrowser, "open", lambda url: (opened_urls.append(url), True)[1])
     monkeypatch.setitem(__import__("sys").modules, "webview", _FakeWebview)

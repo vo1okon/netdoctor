@@ -19,9 +19,16 @@ from typing import Any
 
 from netdoctor.api.server import ApiServerThread, DEFAULT_DIST_DIR
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.paths import hidden_subprocess_kwargs
+from netdoctor.diagnostics_bundle import open_path_in_explorer
 from netdoctor.storage import Storage
-from netdoctor.tray import NetdoctorTrayIcon, write_app_icon
+from netdoctor.tray import (
+    NetdoctorTrayIcon,
+    acquire_single_instance_mutex,
+    activate_existing_instance,
+    is_single_instance_running,
+    release_single_instance_mutex,
+    write_app_icon,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -332,22 +339,12 @@ class DesktopJsApi:
 
     def reveal_path(self, path: str) -> bool:
         """Reveal a file or open a folder in Windows Explorer."""
-        raw = str(path or "").strip()
-        if not raw:
+        try:
+            res = open_path_in_explorer(path)
+            return bool(res.get("ok"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("reveal_path failed for %s: %s", path, exc)
             return False
-        target = Path(raw).resolve()
-        if sys.platform == "win32":
-            try:
-                if target.is_file():
-                    subprocess.Popen(["explorer.exe", f"/select,{target}"], **hidden_subprocess_kwargs())
-                else:
-                    folder = target if target.is_dir() else target.parent
-                    subprocess.Popen(["explorer.exe", str(folder)], **hidden_subprocess_kwargs())
-                return True
-            except OSError as exc:
-                logger.warning("reveal_path failed for %s: %s", target, exc)
-                return False
-        return False
 
 
 def _has_console_window() -> bool:
@@ -379,7 +376,9 @@ def launch_ui_v2(
     bin_dir: str = "bin",
     headless_check: bool = False,
     minimized: bool = False,
+    autostart: bool = False,
     auto_start_stack: bool = False,
+    replace_pid: int | None = None,
     dist_dir: Path | None = None,
     allow_legacy_fallback: bool = True,
 ) -> dict[str, Any] | None:
@@ -393,6 +392,23 @@ def launch_ui_v2(
     )
     if headless_check:
         return engine.get_status_snapshot()
+
+    mutex_handle: Any = None
+    acquired = False
+    if sys.platform == "win32" or replace_pid is not None:
+        acquired, mutex_handle = acquire_single_instance_mutex()
+        if not acquired and replace_pid is not None:
+            deadline = time.monotonic() + 2.5
+            while not acquired and time.monotonic() < deadline:
+                time.sleep(0.15)
+                acquired, mutex_handle = acquire_single_instance_mutex()
+    else:
+        acquired, mutex_handle = acquire_single_instance_mutex()
+    if not acquired:
+        activated = False
+        if not minimized:
+            activated = bool(activate_existing_instance())
+        return {"already_running": True, "activated": activated}
 
     def _fallback_to_browser(exc: Exception) -> dict[str, Any] | None:
         logger.warning(
@@ -428,7 +444,9 @@ def launch_ui_v2(
         logger.warning(msg)
         exc = RuntimeError("Microsoft Edge WebView2 Runtime is not installed")
         if allow_legacy_fallback:
+            release_single_instance_mutex(mutex_handle)
             return _fallback_to_browser(exc)
+        release_single_instance_mutex(mutex_handle)
         raise exc
 
     stored_start_minimized = False
@@ -442,8 +460,8 @@ def launch_ui_v2(
             _st.close()
     except Exception as exc:  # noqa: BLE001
         logger.debug("Failed to read startup preferences: %s", exc)
-    effective_minimized = bool(minimized or stored_start_minimized)
-    effective_auto_start = bool(auto_start_stack or stored_auto_start_prot)
+    effective_minimized = bool(minimized or (autostart and stored_start_minimized))
+    effective_auto_start = bool(auto_start_stack or (autostart and stored_auto_start_prot))
 
     if sys.platform == "win32":
         try:
@@ -454,6 +472,7 @@ def launch_ui_v2(
     try:
         import webview
     except Exception as exc:  # noqa: BLE001
+        release_single_instance_mutex(mutex_handle)
         if allow_legacy_fallback:
             return _fallback_to_browser(exc)
         raise
@@ -512,7 +531,12 @@ def launch_ui_v2(
 
                     native.Show()
                     native.WindowState = System.Windows.Forms.FormWindowState.Normal
+                    if hasattr(native, "BringToFront"):
+                        native.BringToFront()
+                    prev_top = bool(getattr(native, "TopMost", False))
+                    native.TopMost = True
                     native.Activate()
+                    native.TopMost = prev_top
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("WinForms async show failed: %s", exc)
 
@@ -665,6 +689,8 @@ def launch_ui_v2(
     def _on_shown() -> None:
         logger.info("ui_v2: shown")
         _apply_chrome_async()
+        if not effective_minimized:
+            _show_window()
 
     window.events.shown += _on_shown
     window.events.loaded += _apply_chrome_async
@@ -741,6 +767,7 @@ def launch_ui_v2(
                 pass
         server.stop()
         _destroy_icons()
+        release_single_instance_mutex(mutex_handle)
     if fallback_exc is not None:
         return _fallback_to_browser(fallback_exc)
     return None
@@ -762,10 +789,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bin-dir", default="bin")
     parser.add_argument("--headless-check", action="store_true")
     parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--tray", action="store_true")
+    parser.add_argument("--autostart", action="store_true")
     parser.add_argument("--auto-start", action="store_true")
     parser.add_argument("--replace-pid", type=int, default=None)
     parser.add_argument("--no-elevate", action="store_true")
     args = parser.parse_args(argv)
+
+    req_minimized = bool(args.minimized or args.tray)
 
     if args.headless_check:
         snap = launch_ui_v2(
@@ -775,10 +806,16 @@ def main(argv: list[str] | None = None) -> int:
             lists_dir=args.lists_dir,
             bin_dir=args.bin_dir,
             headless_check=True,
-            minimized=args.minimized,
+            minimized=req_minimized,
+            autostart=bool(args.autostart),
             auto_start_stack=args.auto_start,
         )
         print(json.dumps(snap, indent=2, ensure_ascii=False))
+        return 0
+
+    if sys.platform == "win32" and args.replace_pid is None and is_single_instance_running():
+        if not req_minimized:
+            activate_existing_instance()
         return 0
 
     app_paths = resolve_app_paths(
@@ -798,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
             bin_dir=app_paths.bin_dir,
             replace_pid=args.replace_pid,
             auto_start=args.auto_start,
-            minimized=args.minimized,
+            minimized=req_minimized,
         )
         if res.get("ok") or res.get("cancelled"):
             return 0
@@ -815,8 +852,10 @@ def main(argv: list[str] | None = None) -> int:
         lists_dir=str(app_paths.lists_dir),
         bin_dir=str(app_paths.bin_dir),
         headless_check=False,
-        minimized=args.minimized,
+        minimized=req_minimized,
+        autostart=bool(args.autostart),
         auto_start_stack=args.auto_start,
+        replace_pid=args.replace_pid,
     )
     return 0
 

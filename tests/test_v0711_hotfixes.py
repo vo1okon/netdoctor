@@ -1,0 +1,527 @@
+"""Regression tests for v0.7.11 hotfixes:
+1. Clean-DB VPN subscription add/overview/refresh & health column reset.
+2. Launcher normal-launch window visibility, single-instance wake, and Netdoctor.lnk shortcuts.
+3. Diagnostics bug-report open-folder endpoint & Explorer command construction.
+4. SoundCloud streaming cluster (`soundcloud.cloud`) & AdaptiveDemotion 403==403 guard.
+5. Expired DPI invalidation for `youtube.com` never writes slot=0 (direct).
+6. sing-box 1.14+ zero legacy `strategy` WARN in dns.rules, Wintun Element-not-found detection, and single apply on mode switch.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netdoctor.api.server import create_app
+from netdoctor.config_gen import generate_singbox_config, generate_winws2_tcp_config
+from netdoctor.core.demotion import AdaptiveDemotionManager
+from netdoctor.core.engine import NetdoctorEngine
+from netdoctor.core.services import (
+    BUILTIN_CATALOG_VERSION,
+    BUILTIN_SERVICES_PATH,
+    get_companion_domains,
+    is_dpi_primary_domain,
+    load_service_catalog,
+)
+from netdoctor.diagnostics_bundle import open_path_in_explorer
+from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, Strategy, VpnNode
+from netdoctor.storage import CURRENT_DB_VERSION, Storage
+from netdoctor.tray import ensure_gui_shortcuts
+from netdoctor.ui_v2 import launcher as ui_launcher
+
+
+def _make_engine(tmp_path: Path) -> NetdoctorEngine:
+    return NetdoctorEngine(
+        db_path=str(tmp_path / "clean.db"),
+        configs_dir=str(tmp_path / "configs"),
+        lists_dir=str(tmp_path / "lists"),
+        logs_dir=str(tmp_path / "logs"),
+        bin_dir=str(Path("bin").resolve()),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Clean-DB VPN subscription add/parse/overview/refresh & health reset
+# ---------------------------------------------------------------------------
+
+
+def test_clean_db_vpn_subscription_api_and_health_reset(tmp_path: Path) -> None:
+    eng = _make_engine(tmp_path)
+    try:
+        app = create_app(eng)
+        ctx = app.state.ctx
+        client = TestClient(app)
+        headers = {"X-Netdoctor-Token": ctx.api_token}
+
+        uri_payload = "\n".join(
+            [
+                "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&type=tcp#DE-Node1",
+                "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=tls&type=tcp#NL-Node2",
+            ]
+        )
+        r_add = client.post(
+            "/api/v1/vpn/subscriptions",
+            json={"url": uri_payload, "name": "CleanSub"},
+            headers=headers,
+        )
+        assert r_add.status_code == 200, r_add.text
+        assert r_add.json()["data"]["nodes_added"] == 2
+
+        r_ov = client.get("/api/v1/vpn/overview", headers=headers)
+        assert r_ov.status_code == 200, r_ov.text
+        ov = r_ov.json()
+        assert len(ov["subscriptions"]) == 1
+        assert ov["subscriptions"][0]["name"] == "CleanSub"
+        assert ov["subscriptions"][0]["nodes_count"] == 2
+        tags = {n["tag"] for n in ov["nodes"]}
+        assert tags == {"DE-Node1", "NL-Node2"}
+
+        sub_id = ov["subscriptions"][0]["id"]
+        r_ref = client.post(f"/api/v1/vpn/subscriptions/{sub_id}/refresh", headers=headers)
+        assert r_ref.status_code == 200, r_ref.text
+        assert r_ref.json()["data"]["counts"][sub_id] == 2
+
+        # Verify v0.7.10 vpn_node_health columns exist and reset cleanly.
+        st = Storage(eng.db_path)
+        try:
+            assert st.get_schema_version() >= CURRENT_DB_VERSION
+            st.upsert_vpn_node_health(
+                {
+                    "node_tag": "DE-Node1",
+                    "https_verified": True,
+                    "verified_country": "DE",
+                    "http_ttfb_ms": 142,
+                    "ru_egress": True,
+                    "cb_state": "open",
+                    "consecutive_fails": 3,
+                }
+            )
+            st.clear_vpn_node_health_for_tags(["DE-Node1"])
+            rec = st.get_vpn_node_health_map()["DE-Node1"]
+            assert rec["https_verified"] is False
+            assert rec["verified_country"] == ""
+            assert rec["http_ttfb_ms"] is None
+            assert rec["ru_egress"] is False
+            assert rec["cb_state"] == "closed"
+        finally:
+            st.close()
+    finally:
+        eng.close_storage()
+
+
+# ---------------------------------------------------------------------------
+# 2. Launcher normal-launch visibility, single-instance wake & shortcuts
+# ---------------------------------------------------------------------------
+
+
+def _run_launch_with_mocks(
+    tmp_path: Path,
+    *,
+    minimized: bool = False,
+    autostart: bool = False,
+    stored_start_minimized: str = "1",
+    mutex_acquired: bool = True,
+) -> tuple[dict[str, Any] | None, dict[str, Any], MagicMock]:
+    eng = _make_engine(tmp_path)
+    st = Storage(eng.db_path)
+    try:
+        st.set_setting("start_minimized", stored_start_minimized)
+    finally:
+        st.close()
+    eng.close_storage()
+
+    captured: dict[str, Any] = {}
+    fake_window = MagicMock()
+    fake_window.events = MagicMock()
+    fake_window.events.closing = MagicMock()
+    fake_window.events.shown = MagicMock()
+    fake_window.events.loaded = MagicMock()
+
+    fake_webview = MagicMock()
+
+    def _create_window(*args: Any, **kwargs: Any) -> MagicMock:
+        captured["create_window_kwargs"] = kwargs
+        return fake_window
+
+    fake_webview.create_window.side_effect = _create_window
+    fake_webview.start.return_value = None
+
+    fake_server = MagicMock()
+    fake_server.url = "http://127.0.0.1:59999"
+    fake_server.token = "tok"
+    fake_server.ctx = MagicMock()
+
+    fake_tray = MagicMock()
+    fake_tray.is_running = False
+    fake_tray.icon_added = False
+
+    activate_mock = MagicMock(return_value=True)
+
+    with (
+        patch.object(ui_launcher, "is_webview2_runtime_installed", return_value=True),
+        patch.object(ui_launcher, "acquire_single_instance_mutex", return_value=(mutex_acquired, 123 if mutex_acquired else None)),
+        patch.object(ui_launcher, "release_single_instance_mutex"),
+        patch.object(ui_launcher, "activate_existing_instance", activate_mock),
+        patch.object(ui_launcher, "ApiServerThread", return_value=fake_server),
+        patch.object(ui_launcher, "NetdoctorTrayIcon", return_value=fake_tray),
+        patch.dict("sys.modules", {"webview": fake_webview}),
+    ):
+        res = ui_launcher.launch_ui_v2(
+            db_path=str(tmp_path / "clean.db"),
+            configs_dir=str(tmp_path / "configs"),
+            lists_dir=str(tmp_path / "lists"),
+            logs_dir=str(tmp_path / "logs"),
+            bin_dir=str(tmp_path / "bin"),
+            minimized=minimized,
+            autostart=autostart,
+            allow_legacy_fallback=False,
+        )
+    return res, captured, activate_mock
+
+
+def test_launcher_normal_launch_shows_window_even_when_start_minimized_stored(tmp_path: Path) -> None:
+    _res, captured, _act = _run_launch_with_mocks(
+        tmp_path,
+        minimized=False,
+        autostart=False,
+        stored_start_minimized="1",
+    )
+    assert captured["create_window_kwargs"]["hidden"] is False
+
+
+def test_launcher_minimized_and_autostart_hide_window(tmp_path: Path) -> None:
+    _res1, cap1, _ = _run_launch_with_mocks(
+        tmp_path / "m",
+        minimized=True,
+        autostart=False,
+        stored_start_minimized="0",
+    )
+    assert cap1["create_window_kwargs"]["hidden"] is True
+
+    _res2, cap2, _ = _run_launch_with_mocks(
+        tmp_path / "a",
+        minimized=False,
+        autostart=True,
+        stored_start_minimized="1",
+    )
+    assert cap2["create_window_kwargs"]["hidden"] is True
+
+
+def test_launcher_second_instance_wakes_existing_instead_of_opening_window(tmp_path: Path) -> None:
+    res, captured, activate_mock = _run_launch_with_mocks(
+        tmp_path,
+        minimized=False,
+        autostart=False,
+        mutex_acquired=False,
+    )
+    assert res == {"already_running": True, "activated": True}
+    assert "create_window_kwargs" not in captured
+    activate_mock.assert_called_once()
+
+
+def test_ensure_gui_shortcuts_targets_ui_v2_launcher(tmp_path: Path) -> None:
+    pyw = tmp_path / ".venv" / "Scripts" / "pythonw.exe"
+    pyw.parent.mkdir(parents=True)
+    pyw.write_bytes(b"")
+    ico = tmp_path / "src" / "netdoctor" / "netdoctor.ico"
+    ico.parent.mkdir(parents=True)
+    ico.write_bytes(b"")
+
+    with patch("netdoctor.tray.create_gui_shortcut", return_value={"ok": True, "path": str(tmp_path / "Netdoctor.lnk")}) as mock_sc:
+        res = ensure_gui_shortcuts(tmp_path, include_desktop=False)
+    assert res == [{"ok": True, "path": str(tmp_path / "Netdoctor.lnk")}]
+    assert mock_sc.call_count == 1
+    assert mock_sc.call_args.kwargs["arguments"] == "-m netdoctor.ui_v2.launcher"
+    assert mock_sc.call_args.kwargs["run_as_admin"] is True
+    assert Path(mock_sc.call_args.args[1]).resolve() == pyw.resolve()
+
+
+# ---------------------------------------------------------------------------
+# 3. Diagnostics bug-report open-folder endpoint & Explorer command
+# ---------------------------------------------------------------------------
+
+
+def test_open_path_in_explorer_and_endpoint(tmp_path: Path) -> None:
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir(parents=True)
+    zip_file = rep_dir / "netdoctor_report_20261227_010000.zip"
+    zip_file.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    with (
+        patch("netdoctor.diagnostics_bundle.sys.platform", "win32"),
+        patch("netdoctor.diagnostics_bundle.subprocess.Popen") as mock_popen,
+    ):
+        res_file = open_path_in_explorer(zip_file)
+        assert res_file["ok"] is True
+        expected_file_cmd = ["explorer.exe", f"/select,{os.path.normpath(str(zip_file.resolve()))}"]
+        assert mock_popen.call_args_list[0].args[0] == expected_file_cmd
+        assert "startupinfo" not in mock_popen.call_args_list[0].kwargs
+        assert "creationflags" not in mock_popen.call_args_list[0].kwargs
+
+        res_dir = open_path_in_explorer(rep_dir)
+        assert res_dir["ok"] is True
+        expected_dir_cmd = ["explorer.exe", os.path.normpath(str(rep_dir.resolve()))]
+        assert mock_popen.call_args_list[1].args[0] == expected_dir_cmd
+
+    eng = _make_engine(tmp_path)
+    try:
+        app = create_app(eng)
+        ctx = app.state.ctx
+        client = TestClient(app)
+        headers = {"X-Netdoctor-Token": ctx.api_token}
+
+        with patch("netdoctor.api.routes_core.open_path_in_explorer", return_value={"ok": True, "command": ["explorer.exe"]}) as mock_open:
+            r_ok = client.post("/api/v1/diagnostics/open-folder", json={"path": str(zip_file)}, headers=headers)
+            assert r_ok.status_code == 200, r_ok.text
+            assert r_ok.json()["ok"] is True
+            mock_open.assert_called_once()
+
+        outside_path = str(tmp_path.parent / "not_netdoctor_secret.txt")
+        r_bad = client.post("/api/v1/diagnostics/open-folder", json={"path": outside_path}, headers=headers)
+        assert r_bad.status_code == 400
+    finally:
+        eng.close_storage()
+
+
+# ---------------------------------------------------------------------------
+# 4. SoundCloud cluster & AdaptiveDemotion 403==403 guard
+# ---------------------------------------------------------------------------
+
+
+def test_soundcloud_cloud_in_catalog_and_demotion_blocks_403_match(tmp_path: Path) -> None:
+    cfg_path = Path("configs/services.yaml")
+    assert cfg_path.read_text(encoding="utf-8") == BUILTIN_SERVICES_PATH.read_text(encoding="utf-8")
+    cat = load_service_catalog(cfg_path)
+    assert cat["catalog_version"] == 7
+    assert BUILTIN_CATALOG_VERSION == 7
+
+    comps = set(get_companion_domains("soundcloud.com", cfg_path))
+    assert "sndcdn.com" in comps
+    assert "soundcloud.cloud" in comps
+    assert is_dpi_primary_domain("playback.media-streaming.soundcloud.cloud", cfg_path)
+
+    st = Storage(tmp_path / "demotion.db")
+    try:
+        mgr = AdaptiveDemotionManager(db_path=str(tmp_path / "demotion.db"))
+        for host in (
+            "playback.media-streaming.soundcloud.cloud",
+            "media-streaming.example.org",
+            "instagram.com",
+        ):
+            st.upsert_vpn_usage_batch(
+                [
+                    {
+                        "host": host,
+                        "root_domain": host,
+                        "bytes_delta": 10 * 1024 * 1024,
+                        "visits_delta": 5,
+                        "last_visit_at": time.time(),
+                        "updated_at": time.time(),
+                    }
+                ]
+            )
+            res = mgr.probe_and_demote_host(
+                host,
+                storage=st,
+                network_key="AS1:home:aa",
+                direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 120.0},
+                vpn_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 150.0},
+                now=time.time(),
+            )
+            assert res["action"] != "demoted_direct", f"{host} must NOT be demoted via 403==403"
+            assert res["action"] in ("vpn_verified", "skipped")
+    finally:
+        st.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Expired DPI invalidation for youtube.com never writes slot=0
+# ---------------------------------------------------------------------------
+
+
+def test_expired_dpi_invalidation_keeps_youtube_on_dpi_slot(tmp_path: Path) -> None:
+    eng = _make_engine(tmp_path)
+    try:
+        st = eng._get_storage()
+        eng._seed_default_strategies(st)
+        net_key = eng._resolve_network_info(st)[0]
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
+
+        strategies = {s.id: s for s in st.get_strategies()}
+        tls_strat_id = next(
+            sid
+            for sid, s in strategies.items()
+            if s.protocol == Protocol.TLS and sid not in ("direct", "vpn-select", "vpn-ai", "quic_fallback_tcp")
+        )
+        net_key = "AS1:home:00:11:22:33:44:55"
+        st.upsert_network(NetworkFingerprint(asn=1, kind=NetworkKind.HOME, isp="TestISP", gateway_mac="00:11:22:33:44:55"))
+        st.save_network_profile(net_key, base_dns_id="quad9", best_tls_strategy=tls_strat_id)
+        expired_dec = Decision(
+            network_key=net_key,
+            domain="youtube.com",
+            protocol=Protocol.TLS,
+            layer="dpi",
+            strategy_id=tls_strat_id,
+            consecutive_fails=2,
+            status="active",
+            pinned=False,
+            updated_at=old_ts,
+            ttl_sec=60,
+        )
+        st.save_decision(expired_dec)
+
+        async def _always_fail(dom: str, **_kw: Any) -> dict[str, Any]:
+            return {"ok": False, "domain": dom, "status_code": None, "latency_ms": None, "error": "timeout"}
+
+        with patch.object(eng, "_resolve_network_info", return_value=(net_key, 1, "home", "TestISP")):
+            eng.run_connectivity_tests(
+                include_key_services=True,
+                include_picked_domains=False,
+                probe_fn=_always_fail,
+            )
+
+        tsv_path = Path(eng.configs_dir) / "dpi_routes.tsv"
+        assert tsv_path.is_file()
+        routes = {}
+        for line in tsv_path.read_text(encoding="ascii").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                routes[parts[0]] = int(parts[1])
+        assert routes.get("youtube.com", 0) > 0, f"youtube.com must NOT be reset to slot 0, got {routes.get('youtube.com')}"
+
+        # Also verify generate_winws2_tcp_config preserves a DPI slot > 0 for stale failed youtube.com decision.
+        out_cfg = tmp_path / "gen_cfg"
+        out_lists = tmp_path / "gen_lists"
+        generate_winws2_tcp_config(
+            decisions=[expired_dec],
+            strategies=strategies,
+            lists_dir=out_lists,
+            configs_dir=out_cfg,
+            bin_dir=Path("bin").resolve(),
+            isp_best_tls=tls_strat_id,
+        )
+        gen_routes = {}
+        for line in (out_cfg / "dpi_routes.tsv").read_text(encoding="ascii").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                gen_routes[parts[0]] = int(parts[1])
+        assert gen_routes.get("youtube.com", 0) > 0
+    finally:
+        eng.close_storage()
+
+
+# ---------------------------------------------------------------------------
+# 6. sing-box 1.14+ zero legacy `strategy` WARN, Wintun race & single apply
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("routing_mode", ["vpn_first", "no_vpn"])
+def test_singbox_config_has_no_legacy_dns_rule_strategy_warn(tmp_path: Path, routing_mode: str) -> None:
+    vpn_nodes = (
+        [
+            VpnNode(
+                tag="DE-Test",
+                protocol="vless",
+                server="1.2.3.4",
+                server_port=443,
+                raw_outbound={
+                    "type": "vless",
+                    "tag": "DE-Test",
+                    "server": "1.2.3.4",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "tls": {"enabled": True, "server_name": "example.com"},
+                },
+            )
+        ]
+        if routing_mode == "vpn_first"
+        else []
+    )
+    decs = [
+        Decision(
+            network_key="AS1:home:aa",
+            domain="youtube.com",
+            protocol=Protocol.TLS,
+            layer="dpi",
+            strategy_id="tls_multisplit_sni",
+            status="active",
+        )
+    ]
+    cfg = generate_singbox_config(
+        decisions=decs,
+        vpn_nodes=vpn_nodes,
+        routing_mode=routing_mode,
+        enable_tun=False,
+        enable_ipv6_tun=False,
+        ruleset_dir=None,
+    )
+    for idx, rule in enumerate(cfg.get("dns", {}).get("rules", [])):
+        assert "strategy" not in rule, f"dns.rules[{idx}] must not contain deprecated 'strategy': {rule}"
+
+    cfg_file = tmp_path / f"sing-box-{routing_mode}.json"
+    cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    sb_exe = Path("bin/sing-box.exe")
+    if sb_exe.is_file():
+        chk = subprocess.run([str(sb_exe), "check", "-c", str(cfg_file)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"sing-box check failed: {chk.stderr}"
+        assert "legacy" not in chk.stderr.lower()
+        assert "deprecated" not in chk.stderr.lower()
+
+        # Short live run smoke check (no TUN) to capture runtime deprecation warnings.
+        run_cfg = json.loads(json.dumps(cfg))
+        for ib in run_cfg.get("inbounds", []):
+            if ib.get("listen_port"):
+                ib["listen_port"] = 0
+        run_cfg.get("experimental", {}).get("clash_api", {})["external_controller"] = "127.0.0.1:0"
+        run_file = tmp_path / f"sing-box-run-{routing_mode}.json"
+        run_file.write_text(json.dumps(run_cfg), encoding="utf-8")
+        proc = subprocess.Popen(
+            [str(sb_exe), "run", "-c", str(run_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.5)
+        proc.terminate()
+        _out, err = proc.communicate(timeout=3)
+        assert "legacy" not in (err or "").lower(), f"sing-box warned: {err}"
+        assert "deprecated" not in (err or "").lower(), f"sing-box warned: {err}"
+
+
+def test_wintun_element_not_found_and_single_apply_on_mode_switch(tmp_path: Path) -> None:
+    eng = _make_engine(tmp_path)
+    try:
+        log_dir = Path(eng.logs_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "sing-box.log").write_text(
+            "FATAL[0001] start inbound/tun[tun-in]: configure tun interface: set ipv4 address: Element not found.\n",
+            encoding="utf-8",
+        )
+        with patch.object(eng, "_tun_interface_exists", return_value=False):
+            assert eng._is_wintun_exists_error() is True
+
+        fake_applied = {"singbox_config": str(tmp_path / "configs" / "sing-box.json")}
+        with (
+            patch.object(eng, "trigger_apply_configs", return_value=fake_applied) as mock_apply,
+            patch.object(eng, "_collect_processes_state", return_value={"winws2-tcp": {"running": True}, "sing-box": {"running": True}}),
+            patch("netdoctor.core.engine._is_admin", return_value=True),
+            patch.object(eng, "reload_winws2", return_value={"ok": True}) as mock_rw,
+            patch.object(eng, "reload_singbox", return_value={"ok": True}) as mock_rs,
+            patch.object(eng, "flush_windows_dns_cache", return_value={"ok": True}),
+        ):
+            eng.set_stack_mode("dpi_only")
+            assert mock_apply.call_count == 1
+            assert mock_rw.call_args.kwargs.get("applied") == fake_applied
+            assert mock_rs.call_args.kwargs.get("pre_applied") == fake_applied
+    finally:
+        eng.close_storage()

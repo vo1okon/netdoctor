@@ -107,7 +107,7 @@ if errorlevel 1 (
 
 echo.
 echo [4/4] Создание ярлыков запуска от имени Администратора...
-".venv\Scripts\python.exe" -c "import ctypes; from ctypes import wintypes; from pathlib import Path; from netdoctor.tray import create_gui_shortcut; buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH); rc = ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf); desktop = Path(buf.value) if rc == 0 and buf.value else (Path.home() / 'Desktop'); root = Path.cwd(); pyw = root / '.venv' / 'Scripts' / 'pythonw.exe'; exe = pyw if pyw.is_file() else (root / '.venv' / 'Scripts' / 'netdoctor-gui.exe'); args = '-m netdoctor.ui_v2.launcher' if pyw.is_file() else ''; ico = root / 'src' / 'netdoctor' / 'netdoctor.ico'; res = [create_gui_shortcut(p, exe, working_dir=root, icon_path=ico, arguments=args, run_as_admin=True) for p in (root / 'Netdoctor.lnk', desktop / 'Netdoctor.lnk')]; [print('  OK:', x.get('path')) if x.get('ok') else print('  WARN:', x.get('path'), x.get('error')) for x in res]; raise SystemExit(0 if all(x.get('ok') for x in res) else 1)"
+".venv\Scripts\python.exe" -c "from pathlib import Path; from netdoctor.tray import ensure_gui_shortcuts; res = ensure_gui_shortcuts(Path.cwd()); [print('  OK:', x.get('path')) if x.get('ok') else print('  WARN:', x.get('path'), x.get('error')) for x in res]; raise SystemExit(0 if all(x.get('ok') for x in res) else 1)"
 if errorlevel 1 (
     echo [ПРЕДУПРЕЖДЕНИЕ] Не удалось создать один из ярлыков. Вы всегда можете запускать программу через run.bat.
 )

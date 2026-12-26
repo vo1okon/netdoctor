@@ -136,6 +136,10 @@ class DiagnosticBundleResponse(BaseModel):
     folder: str
 
 
+class OpenFolderRequest(BaseModel):
+    path: str = ""
+
+
 DomainFixMode = Literal["auto", "dpi", "dns", "vpn", "direct"]
 
 

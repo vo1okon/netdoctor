@@ -29,7 +29,7 @@ DEFAULT_SERVICES_PATH = (
     else (Path("configs") / "services.yaml")
 )
 BUILTIN_SERVICES_PATH = Path(__file__).resolve().parent / "default_services.yaml"
-BUILTIN_CATALOG_VERSION = 6
+BUILTIN_CATALOG_VERSION = 7
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
@@ -683,6 +683,32 @@ def get_geo_vpn_domains(
 def get_ru_direct_domains(path: str | Path | None = None) -> tuple[str, ...]:
     """Return compact RU/direct domain suffixes from configs/services.yaml."""
     return tuple(load_service_catalog(path).get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS)
+
+
+_DPI_PRIMARY_ARCHETYPES: frozenset[str] = frozenset({"dpi_media", "dpi_realtime", "dpi_web"})
+
+
+def get_dpi_primary_domains(path: str | Path | None = None) -> tuple[str, ...]:
+    """Return primary and companion domains for DPI archetypes (dpi_media/dpi_realtime/dpi_web)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for cl in load_service_catalog(path).get("clusters") or ():
+        if str(cl.get("archetype") or "").strip().lower() not in _DPI_PRIMARY_ARCHETYPES:
+            continue
+        for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
+            clean = _clean_dom(dom)
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+    return tuple(out)
+
+
+def is_dpi_primary_domain(domain: str, path: str | Path | None = None) -> bool:
+    """Return True if `domain` belongs to a DPI-primary cluster (exact or suffix match)."""
+    low = _clean_dom(domain)
+    if not low:
+        return False
+    return any(low == d or low.endswith("." + d) for d in get_dpi_primary_domains(path))
 
 
 def get_ai_cluster_domains(

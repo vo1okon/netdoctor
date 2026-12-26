@@ -22,10 +22,15 @@ from netdoctor.paths import hidden_subprocess_kwargs
 
 __all__ = [
     "NetdoctorTrayIcon",
+    "DEFAULT_ACTIVATE_MESSAGE",
+    "TRAY_HOST_WINDOW_TITLE",
     "acquire_single_instance_mutex",
+    "activate_existing_instance",
     "build_autostart_command",
     "create_gui_shortcut",
+    "ensure_gui_shortcuts",
     "get_autostart_status",
+    "is_single_instance_running",
     "release_single_instance_mutex",
     "set_autostart_enabled",
     "terminate_pid_gracefully",
@@ -36,8 +41,13 @@ logger = logging.getLogger(__name__)
 
 # Single-instance & schtasks defaults
 DEFAULT_MUTEX_NAME = "Local\\NetdoctorGuiMutex"
+DEFAULT_ACTIVATE_MESSAGE = "Netdoctor.ActivateWindow"
+TRAY_HOST_WINDOW_TITLE = "NetdoctorTrayHost"
 DEFAULT_AUTOSTART_TASK_NAME = "NetdoctorAutostart"
 DEFAULT_TRAY_TOOLTIP = "netdoctor — Обход блокировок"
+SYNCHRONIZE = 0x00100000
+SW_RESTORE = 9
+MSGFLT_ALLOW = 1
 
 # Win32 error codes
 ERROR_ALREADY_EXISTS = 183
@@ -209,6 +219,8 @@ class _Win32Api:
 
         k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
         k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenMutexW.restype = wintypes.HANDLE
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
         k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
@@ -296,6 +308,10 @@ class _Win32Api:
         u32.GetCursorPos.restype = wintypes.BOOL
         u32.SetForegroundWindow.argtypes = [wintypes.HWND]
         u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        u32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindowAsync.restype = wintypes.BOOL
         u32.TrackPopupMenu.argtypes = [
             wintypes.HMENU,
             wintypes.UINT,
@@ -393,6 +409,47 @@ def release_single_instance_mutex(handle: Any) -> None:
         api.kernel32.CloseHandle(handle)
     except Exception as exc:
         logger.debug("Failed to close mutex handle cleanly: %s", exc)
+
+
+def is_single_instance_running(name: str = DEFAULT_MUTEX_NAME) -> bool:
+    """Return True if another Netdoctor GUI instance already holds the single-instance mutex."""
+    api = _get_win32()
+    if api is None:
+        return False
+    handle = api.kernel32.OpenMutexW(SYNCHRONIZE, False, name)
+    if handle:
+        try:
+            api.kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+    err = ctypes.get_last_error()
+    return err == ERROR_ACCESS_DENIED
+
+
+def activate_existing_instance(
+    window_title: str = "Netdoctor",
+    tray_title: str = TRAY_HOST_WINDOW_TITLE,
+    message_name: str = DEFAULT_ACTIVATE_MESSAGE,
+) -> bool:
+    """Wake and bring to foreground an already-running Netdoctor instance (including minimized to tray)."""
+    api = _get_win32()
+    if api is None:
+        return False
+    try:
+        msg_id = int(api.user32.RegisterWindowMessageW(message_name) or 0)
+        tray_hwnd = int(api.user32.FindWindowW(None, tray_title) or 0)
+        if tray_hwnd and msg_id:
+            api.user32.PostMessageW(tray_hwnd, msg_id, 0, 0)
+            return True
+        main_hwnd = int(api.user32.FindWindowW(None, window_title) or 0)
+        if main_hwnd:
+            api.user32.ShowWindowAsync(main_hwnd, SW_RESTORE)
+            api.user32.SetForegroundWindow(main_hwnd)
+            return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("activate_existing_instance failed: %s", exc)
+    return False
 
 
 def terminate_pid_gracefully(pid: int, timeout: float = 2.5) -> bool:
@@ -841,6 +898,7 @@ class NetdoctorTrayIcon:
         self._hinstance: int = 0
         self._class_name: str = ""
         self._taskbar_created_msg: int = 0
+        self._wm_activate: int = 0
         self._icon_added: bool = False
         self._delete_pending: bool = False
         self._wndproc_ref: WNDPROC | None = None
@@ -1004,6 +1062,10 @@ class NetdoctorTrayIcon:
                 self._add_tray_icon(api, hwnd)
             return 0
 
+        if self._wm_activate and msg == self._wm_activate:
+            self._invoke_callback(self.on_show, "on_show")
+            return 0
+
         if msg == WM_CLOSE:
             api.user32.DestroyWindow(hwnd)
             return 0
@@ -1037,6 +1099,9 @@ class NetdoctorTrayIcon:
                 self._taskbar_created_msg = int(
                     api.user32.RegisterWindowMessageW("TaskbarCreated") or 0
                 )
+                self._wm_activate = int(
+                    api.user32.RegisterWindowMessageW(DEFAULT_ACTIVATE_MESSAGE) or 0
+                )
 
             wc = WNDCLASSW(
                 style=0,
@@ -1060,7 +1125,7 @@ class NetdoctorTrayIcon:
                 api.user32.CreateWindowExW(
                     0,
                     class_name,
-                    "netdoctor-tray",
+                    TRAY_HOST_WINDOW_TITLE,
                     0,
                     0,
                     0,
@@ -1076,6 +1141,21 @@ class NetdoctorTrayIcon:
             if not hwnd:
                 logger.warning("CreateWindowExW failed with Win32 error %d", ctypes.get_last_error())
                 return
+
+            if self._wm_activate:
+                try:
+                    change_filter = getattr(api.user32, "ChangeWindowMessageFilterEx", None)
+                    if change_filter is not None:
+                        change_filter.argtypes = [
+                            wintypes.HWND,
+                            wintypes.UINT,
+                            wintypes.DWORD,
+                            ctypes.c_void_p,
+                        ]
+                        change_filter.restype = wintypes.BOOL
+                        change_filter(hwnd, self._wm_activate, MSGFLT_ALLOW, None)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("ChangeWindowMessageFilterEx failed: %s", exc)
 
             hmenu = self._create_menu(api)
             with self._lock:
@@ -1438,3 +1518,61 @@ def create_gui_shortcut(
         "target": str(target),
         "run_as_admin": bool(run_as_admin),
     }
+
+
+def _resolve_desktop_dir() -> Path:
+    if os.name == "nt":
+        try:
+            buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+            rc = ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf)
+            if rc == 0 and buf.value:
+                return Path(buf.value)
+        except Exception:  # noqa: BLE001
+            pass
+    return Path.home() / "Desktop"
+
+
+def ensure_gui_shortcuts(
+    root: str | Path | None = None,
+    *,
+    include_desktop: bool = True,
+) -> list[dict[str, Any]]:
+    """Create or overwrite Netdoctor.lnk shortcuts pointing to UI v2 launcher."""
+    app_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+    pyw = app_root / ".venv" / "Scripts" / "pythonw.exe"
+    gui_exe = app_root / ".venv" / "Scripts" / "netdoctor-gui.exe"
+    if pyw.is_file():
+        target = pyw
+        arguments = "-m netdoctor.ui_v2.launcher"
+    elif gui_exe.is_file():
+        target = gui_exe
+        arguments = ""
+    else:
+        target = Path(sys.executable)
+        arguments = "-m netdoctor.ui_v2.launcher"
+
+    ico = app_root / "src" / "netdoctor" / "netdoctor.ico"
+    try:
+        if not ico.is_file():
+            write_app_icon(ico)
+    except Exception:  # noqa: BLE001
+        pass
+
+    shortcut_paths = [app_root / "Netdoctor.lnk"]
+    if include_desktop:
+        desktop = _resolve_desktop_dir()
+        desk_lnk = desktop / "Netdoctor.lnk"
+        if desk_lnk.resolve() != (app_root / "Netdoctor.lnk").resolve():
+            shortcut_paths.append(desk_lnk)
+
+    return [
+        create_gui_shortcut(
+            p,
+            target,
+            working_dir=app_root,
+            icon_path=ico,
+            arguments=arguments,
+            run_as_admin=True,
+        )
+        for p in shortcut_paths
+    ]

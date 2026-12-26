@@ -229,11 +229,20 @@ export function SettingsPage() {
 
   const handleRevealFolder = async (path: string) => {
     if (!path) return;
-    const reveal = window.pywebview?.api?.reveal_path;
-    if (reveal) {
-      await reveal(path);
-    } else {
-      pushToast("info", `Путь: ${path}`);
+    try {
+      const res = await api.openDiagnosticsFolder(path);
+      if (res.ok) return;
+      throw new Error(res.message || "Не удалось открыть папку");
+    } catch (apiErr) {
+      const reveal = window.pywebview?.api?.reveal_path;
+      if (reveal) {
+        const ok = await reveal(path);
+        if (ok) return;
+      }
+      pushToast(
+        "error",
+        apiErr instanceof Error ? apiErr.message : `Не удалось открыть папку: ${path}`
+      );
     }
   };
 
