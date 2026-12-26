@@ -23,7 +23,7 @@ DEFAULT_SERVICES_PATH = (
     else (Path("configs") / "services.yaml")
 )
 BUILTIN_SERVICES_PATH = Path(__file__).resolve().parent / "default_services.yaml"
-BUILTIN_CATALOG_VERSION = 5
+BUILTIN_CATALOG_VERSION = 6
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
@@ -95,6 +95,7 @@ _GROUP_LABEL_OVERRIDES: dict[str, str] = {
     "youtube": "YouTube",
     "discord": "Discord",
     "telegram": "Telegram",
+    "reddit": "Reddit",
     "twitch": "Twitch",
     "spotify": "Spotify",
     "ai_google": "Google AI",

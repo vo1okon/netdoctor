@@ -2192,7 +2192,7 @@ def test_v076_monitor_grouping_recent_sort_and_index_no_cache(tmp_path: Path) ->
         st.set_setting("stack_mode", "hybrid")
         st.set_setting("routing_ai_route", "vpn_ai")
         nk = engine._resolve_network_info(st)[0]
-        for dom in ("www.youtube.com", "accounts.google.com", "older.example.com", "newest.example.com"):
+        for dom in ("www.youtube.com", "accounts.google.com", "older.example.com", "newest.example.com", "www.reddit.com", "preview.redd.it"):
             st.save_decision(
                 Decision(
                     network_key=nk,
@@ -2229,6 +2229,10 @@ def test_v076_monitor_grouping_recent_sort_and_index_no_cache(tmp_path: Path) ->
     by_dom = {it["domain"]: it for it in items}
     assert by_dom["www.youtube.com"]["group_key"] == "svc:youtube"
     assert by_dom["www.youtube.com"]["group_label"] == "YouTube"
+    assert by_dom["www.reddit.com"]["group_key"] == "svc:reddit"
+    assert by_dom["www.reddit.com"]["group_label"] == "Reddit"
+    assert by_dom["preview.redd.it"]["group_key"] == "svc:reddit"
+    assert by_dom["preview.redd.it"]["group_label"] == "Reddit"
     assert by_dom["newest.example.com"]["last_seen_at"] > by_dom["older.example.com"]["last_seen_at"]
 
     # Traffic sort puts older.example.com (5000 bytes) first

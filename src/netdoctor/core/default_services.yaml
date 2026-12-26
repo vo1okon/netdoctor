@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 5
+catalog_version: 6
 
 archetypes:
   direct_cdn:
@@ -438,6 +438,21 @@ clusters:
     domains:
       - rutracker.org
     companion_domains: []
+
+  - id: reddit
+    title: "Reddit"
+    archetype: dpi_web
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    payload_probe_host: "www.reddit.com"
+    domains:
+      - reddit.com
+    companion_domains:
+      - redd.it
+      - redditmedia.com
+      - redditstatic.com
+      - redditspace.com
 
   - id: dpi_community
     title: "DPI Resources (Flibusta, NTC, 4PDA)"

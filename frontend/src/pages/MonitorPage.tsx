@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowUpDown,
   Bug,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -14,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -71,11 +74,17 @@ const LOG_LEVEL_OPTS: Array<{ value: LogLevelFilter; label: string; activeClass:
 
 const INSPECTOR_MODE_OPTS: Array<{ value: SiteRouteMode; label: string; activeClass: string }> = [
   { value: "auto", label: "Авто", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "direct", label: "Direct", activeClass: "bg-zinc-700/60 text-zinc-200" },
   { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "dns", label: "DNS", activeClass: "bg-[#06B6D4]/20 text-[#22D3EE]" },
   { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
   { value: "ai", label: "AI", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "direct", label: "Напрямую", activeClass: "bg-zinc-700/60 text-zinc-200" },
+];
+
+const SORT_OPTS: Array<{ value: MonitorSitesSort; label: string }> = [
+  { value: "recent", label: "Недавние" },
+  { value: "traffic", label: "По трафику" },
+  { value: "name", label: "По имени" },
 ];
 
 const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
@@ -137,6 +146,14 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function pluralizeDomains(n: number): string {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} домен`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} домена`;
+  return `${n} доменов`;
+}
+
 export function MonitorPage() {
   const { status, pushToast } = useAppState();
   const isDpiOnly = status?.stack_mode === "dpi_only";
@@ -148,7 +165,7 @@ export function MonitorPage() {
     () =>
       isDpiOnly
         ? INSPECTOR_MODE_OPTS.filter((o) => o.value !== "vpn" && o.value !== "ai")
-        : INSPECTOR_MODE_OPTS.filter((o) => o.value !== "dns"),
+        : INSPECTOR_MODE_OPTS,
     [isDpiOnly]
   );
   const [tab, setTab] = useState<MonitorTab>("sites");
@@ -161,8 +178,8 @@ export function MonitorPage() {
   const [siteLayer, setSiteLayer] = useState<LayerFilter>("all");
   const [siteView, setSiteView] = useState<MonitorSitesView>("grouped");
   const [siteSort, setSiteSort] = useState<MonitorSitesSort>("recent");
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
-  const [quickBusyKey, setQuickBusyKey] = useState<string | null>(null);
   const [problemsOnly, setProblemsOnly] = useState(false);
   const [maintOpen, setMaintOpen] = useState(false);
   const [maintBusy, setMaintBusy] = useState(false);
@@ -171,14 +188,25 @@ export function MonitorPage() {
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [inspectorMode, setInspectorMode] = useState<SiteRouteMode>("auto");
   const [inspectorStrategy, setInspectorStrategy] = useState("");
+  const [inspectorStratOpen, setInspectorStratOpen] = useState(false);
   const [inspectorBusy, setInspectorBusy] = useState(false);
   const [probeResult, setProbeResult] = useState<MonitorSiteProbeResponse | null>(null);
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
+  const [groupInspectorMode, setGroupInspectorMode] = useState<SiteRouteMode>("auto");
+  const [groupInspectorStrategy, setGroupInspectorStrategy] = useState("");
+  const [groupStratOpen, setGroupStratOpen] = useState(false);
+  const [groupInspectorBusy, setGroupInspectorBusy] = useState(false);
   const detailsReqRef = useRef(0);
+  const sortMenuRef = useRef<HTMLDivElement | null>(null);
+  const processMenuRef = useRef<HTMLDivElement | null>(null);
+  const inspectorStratRef = useRef<HTMLDivElement | null>(null);
+  const groupStratRef = useRef<HTMLDivElement | null>(null);
 
   // Connections state
   const [connections, setConnections] = useState<MonitorConnectionItem[]>([]);
   const [processes, setProcesses] = useState<string[]>([]);
   const [connProcess, setConnProcess] = useState("");
+  const [processMenuOpen, setProcessMenuOpen] = useState(false);
   const [connLoading, setConnLoading] = useState(false);
   const [connPaused, setConnPaused] = useState(false);
   const [connQuery, setConnQuery] = useState("");
@@ -360,64 +388,99 @@ export function MonitorPage() {
     return groups;
   }, [sites, siteSort]);
 
-  const inlineRouteOpts = useMemo<Array<{ value: SiteRouteMode; label: string }>>(() => {
-    const base: Array<{ value: SiteRouteMode; label: string }> = [
-      { value: "auto", label: "Авто" },
-      { value: "direct", label: "Direct" },
-      { value: "dpi", label: "DPI" },
-      { value: "dns", label: "DNS" },
-    ];
-    if (!isDpiOnly) {
-      base.push({ value: "vpn", label: "VPN" }, { value: "ai", label: "AI" });
-    }
-    return base;
-  }, [isDpiOnly]);
+  useEffect(() => {
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (sortMenuOpen && sortMenuRef.current && !sortMenuRef.current.contains(target)) {
+        setSortMenuOpen(false);
+      }
+      if (processMenuOpen && processMenuRef.current && !processMenuRef.current.contains(target)) {
+        setProcessMenuOpen(false);
+      }
+      if (inspectorStratOpen && inspectorStratRef.current && !inspectorStratRef.current.contains(target)) {
+        setInspectorStratOpen(false);
+      }
+      if (groupStratOpen && groupStratRef.current && !groupStratRef.current.contains(target)) {
+        setGroupStratOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [groupStratOpen, inspectorStratOpen, processMenuOpen, sortMenuOpen]);
+
+  const selectedGroup = useMemo<SiteGroup | null>(
+    () => (selectedGroupKey ? siteGroups.find((g) => g.key === selectedGroupKey) ?? null : null),
+    [selectedGroupKey, siteGroups]
+  );
 
   const toggleGroupExpanded = useCallback((groupKey: string) => {
     setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
   }, []);
 
-  const quickUpdateSiteMode = useCallback(
-    async (site: MonitorSiteItem, mode: SiteRouteMode) => {
-      setQuickBusyKey(`host:${site.domain}`);
-      try {
-        await api.updateMonitorSite(site.domain, {
-          mode,
-          strategy_id: mode === "dpi" ? site.strategy_id || availableStrategies[0] || null : null,
-        });
-        pushToast("info", `${site.domain}: режим ${mode === "auto" ? "Авто" : mode.toUpperCase()}`);
-        await loadSites(true);
-      } catch (err) {
-        pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения маршрута");
-      } finally {
-        setQuickBusyKey(null);
+  const openGroupInspector = useCallback(
+    (group: SiteGroup) => {
+      setSelectedSite(null);
+      setSiteDetails(null);
+      setProbeResult(null);
+      setInspectorStratOpen(false);
+      setGroupStratOpen(false);
+      setSelectedGroupKey(group.key);
+      const pinnedModes = new Set<SiteRouteMode>();
+      let allPinned = true;
+      for (const it of group.items) {
+        if (!it.pinned) {
+          allPinned = false;
+          break;
+        }
+        const raw = it.effective_layer.toLowerCase();
+        if (raw === "direct" || raw === "dpi" || raw === "dns" || raw === "vpn" || raw === "ai") {
+          pinnedModes.add(raw);
+        } else {
+          allPinned = false;
+          break;
+        }
       }
+      setGroupInspectorMode(allPinned && pinnedModes.size === 1 ? [...pinnedModes][0] : "auto");
+      const firstStrat =
+        group.items.find((it) => it.strategy_id && availableStrategies.includes(it.strategy_id))?.strategy_id ??
+        availableStrategies[0] ??
+        "";
+      setGroupInspectorStrategy(firstStrat);
     },
-    [availableStrategies, loadSites, pushToast]
+    [availableStrategies]
   );
 
-  const quickUpdateGroupMode = useCallback(
-    async (group: SiteGroup, mode: SiteRouteMode) => {
-      setQuickBusyKey(`group:${group.key}`);
+  const applyGroupInspector = useCallback(
+    async (modeOverride?: SiteRouteMode) => {
+      if (!selectedGroup) return;
+      const mode = modeOverride ?? groupInspectorMode;
+      const strategyId = mode === "dpi" && groupInspectorStrategy ? groupInspectorStrategy : null;
+      setGroupInspectorBusy(true);
       try {
-        for (const site of group.items) {
+        for (const site of selectedGroup.items) {
           await api.updateMonitorSite(site.domain, {
             mode,
-            strategy_id: mode === "dpi" ? site.strategy_id || availableStrategies[0] || null : null,
+            strategy_id: strategyId,
           });
         }
         pushToast(
           "info",
-          `${group.label} (${group.items.length}): режим ${mode === "auto" ? "Авто" : mode.toUpperCase()}`
+          mode === "auto"
+            ? `${selectedGroup.label} (${selectedGroup.items.length}): сброшено в Авто`
+            : `${selectedGroup.label} (${selectedGroup.items.length}): установлен режим ${mode.toUpperCase()}`
         );
         await loadSites(true);
+        if (mode === "auto") {
+          setSelectedGroupKey(null);
+          setGroupStratOpen(false);
+        }
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : "Ошибка обновления группы");
       } finally {
-        setQuickBusyKey(null);
+        setGroupInspectorBusy(false);
       }
     },
-    [availableStrategies, loadSites, pushToast]
+    [groupInspectorMode, groupInspectorStrategy, loadSites, pushToast, selectedGroup]
   );
 
   const visibleLogs = useMemo(() => {
@@ -456,6 +519,9 @@ export function MonitorPage() {
 
   const openInspector = useCallback(
     (site: MonitorSiteItem) => {
+      setSelectedGroupKey(null);
+      setGroupStratOpen(false);
+      setInspectorStratOpen(false);
       setSelectedSite(site);
       setSiteDetails(null);
       setProbeResult(null);
@@ -488,6 +554,9 @@ export function MonitorPage() {
           }
           const matched = res.items.find((it) => it.domain === clean);
           if (matched) {
+            setSelectedGroupKey(null);
+            setGroupStratOpen(false);
+            setInspectorStratOpen(false);
             setSelectedSite(matched);
             setSiteDetails(null);
             setProbeResult(null);
@@ -523,6 +592,9 @@ export function MonitorPage() {
         diagnosis_label: "Активное подключение",
         has_problem: false,
       };
+      setSelectedGroupKey(null);
+      setGroupStratOpen(false);
+      setInspectorStratOpen(false);
       setSelectedSite(synthetic);
       setSiteDetails(null);
       setProbeResult(null);
@@ -739,16 +811,42 @@ export function MonitorPage() {
             </div>
             <SegmentedControl value={siteLayer} options={layerOpts} onChange={setSiteLayer} />
             <SegmentedControl value={siteView} options={VIEW_MODE_OPTS} onChange={setSiteView} />
-            <select
-              value={siteSort}
-              onChange={(e) => setSiteSort(e.target.value as MonitorSitesSort)}
-              aria-label="Сортировка сайтов"
-              className="rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
-            >
-              <option value="recent">Недавние</option>
-              <option value="traffic">По трафику</option>
-              <option value="name">По имени</option>
-            </select>
+            <div ref={sortMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setSortMenuOpen((v) => !v)}
+                aria-label="Сортировка сайтов"
+                aria-expanded={sortMenuOpen}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-[#18181B] focus:border-[#3B82F6] focus:outline-none"
+              >
+                <ArrowUpDown className="h-3.5 w-3.5 text-zinc-400" />
+                <span>{SORT_OPTS.find((o) => o.value === siteSort)?.label ?? "Недавние"}</span>
+                <ChevronDown className={`h-3.5 w-3.5 text-zinc-500 transition-transform ${sortMenuOpen ? "rotate-180" : ""}`} />
+              </button>
+              {sortMenuOpen && (
+                <div className="absolute right-0 z-20 mt-1 w-40 rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                  {SORT_OPTS.map((opt) => {
+                    const active = opt.value === siteSort;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setSiteSort(opt.value);
+                          setSortMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-[#18181B] ${
+                          active ? "font-medium text-zinc-100" : "text-zinc-300"
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {active && <Check className="h-3.5 w-3.5 text-[#3B82F6]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setProblemsOnly((v) => !v)}
@@ -820,8 +918,7 @@ export function MonitorPage() {
                     <th className="px-3 py-2 font-medium">Источник / статус</th>
                     <th className="px-3 py-2 text-right font-medium">Трафик</th>
                     <th className="px-3 py-2 text-right font-medium">Недавно</th>
-                    <th className="px-3 py-2 text-right font-medium">Действие</th>
-                    <th className="w-8 px-2 py-2" aria-hidden="true" />
+                    <th className="w-10 px-2 py-2" aria-hidden="true" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#27272A]">
@@ -834,18 +931,18 @@ export function MonitorPage() {
                             cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                           };
                           const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
-                          const curMode: SiteRouteMode = site.pinned
-                            ? ((["direct", "dpi", "dns", "vpn", "ai"].includes(site.effective_layer.toLowerCase())
-                                ? site.effective_layer.toLowerCase()
-                                : "auto") as SiteRouteMode)
-                            : "auto";
                           return [
                             <tr
                               key={site.domain}
                               onClick={() => openInspector(site)}
                               className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
                             >
-                              <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
+                              <td className="px-3.5 py-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="flex h-4 w-5 shrink-0 items-center justify-center" aria-hidden="true" />
+                                  <span className="font-mono text-zinc-100">{site.domain}</span>
+                                </div>
+                              </td>
                               <td className="px-3 py-2">
                                 <span
                                   className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
@@ -873,21 +970,7 @@ export function MonitorPage() {
                               <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                                 {formatRelativeTime(site.last_seen_at)}
                               </td>
-                              <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                                <select
-                                  value={curMode}
-                                  disabled={quickBusyKey === `host:${site.domain}`}
-                                  onChange={(e) => void quickUpdateSiteMode(site, e.target.value as SiteRouteMode)}
-                                  className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
-                                >
-                                  {inlineRouteOpts.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                      {opt.label}
-                                    </option>
-                                  ))}
-                                </select>
-                              </td>
-                              <td className="w-8 px-2 py-2 text-right">
+                              <td className="w-10 px-2 py-2 text-right">
                                 <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                               </td>
                             </tr>,
@@ -903,11 +986,13 @@ export function MonitorPage() {
                           >
                             <td className="px-3.5 py-2.5">
                               <div className="flex items-center gap-2">
-                                {isExpanded ? (
-                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                                ) : (
-                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                                )}
+                                <span className="flex h-4 w-5 shrink-0 items-center justify-center">
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                                  )}
+                                </span>
                                 <span className="font-medium text-zinc-100">{group.label}</span>
                                 <span className="rounded-full border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
                                   {group.items.length}
@@ -936,42 +1021,16 @@ export function MonitorPage() {
                             <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
                               {formatRelativeTime(group.maxLastSeen || null)}
                             </td>
-                            <td className="px-3 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
-                              <div className="inline-flex items-center gap-1">
-                                <select
-                                  defaultValue=""
-                                  disabled={quickBusyKey === `group:${group.key}`}
-                                  onChange={(e) => {
-                                    const val = e.target.value as SiteRouteMode | "";
-                                    e.target.value = "";
-                                    if (val) void quickUpdateGroupMode(group, val);
-                                  }}
-                                  className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
-                                >
-                                  <option value="" disabled>
-                                    Вся группа…
-                                  </option>
-                                  {inlineRouteOpts.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                      {opt.label}
-                                    </option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  disabled={quickBusyKey === `group:${group.key}`}
-                                  onClick={() => void quickUpdateGroupMode(group, "auto")}
-                                  className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
-                                  title="Сбросить всю группу в Авто"
-                                >
-                                  Авто
-                                </button>
-                              </div>
-                            </td>
-                            <td className="w-8 px-2 py-2.5 text-right">
-                              {quickBusyKey === `group:${group.key}` && (
-                                <Loader2 className="ml-auto h-3.5 w-3.5 animate-spin text-zinc-400" />
-                              )}
+                            <td className="w-10 px-2 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() => openGroupInspector(group)}
+                                title="Настроить группу"
+                                aria-label="Настроить группу"
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                              >
+                                <SlidersHorizontal className="h-3.5 w-3.5" />
+                              </button>
                             </td>
                           </tr>,
                         ];
@@ -983,19 +1042,16 @@ export function MonitorPage() {
                               cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                             };
                             const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
-                            const curMode: SiteRouteMode = site.pinned
-                              ? ((["direct", "dpi", "dns", "vpn", "ai"].includes(site.effective_layer.toLowerCase())
-                                  ? site.effective_layer.toLowerCase()
-                                  : "auto") as SiteRouteMode)
-                              : "auto";
                             groupRows.push(
                               <tr
                                 key={`sub:${group.key}:${site.domain}`}
                                 onClick={() => openInspector(site)}
-                                className="group cursor-pointer bg-[#0E0E11] transition-colors hover:bg-[#18181B]/70"
+                                className="group cursor-pointer bg-[#0D0D10]/80 transition-colors hover:bg-[#18181B]/70"
                               >
-                                <td className="py-2 pl-9 pr-3.5 font-mono text-[11px] text-zinc-200">
-                                  {site.domain}
+                                <td className="py-2 pl-8 pr-3.5">
+                                  <div className="border-l border-zinc-800 pl-3 font-mono text-[11px] text-zinc-400 transition-colors group-hover:text-zinc-200">
+                                    {site.domain}
+                                  </div>
                                 </td>
                                 <td className="px-3 py-2">
                                   <span
@@ -1024,21 +1080,7 @@ export function MonitorPage() {
                                 <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                                   {formatRelativeTime(site.last_seen_at)}
                                 </td>
-                                <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                                  <select
-                                    value={curMode}
-                                    disabled={quickBusyKey === `host:${site.domain}`}
-                                    onChange={(e) => void quickUpdateSiteMode(site, e.target.value as SiteRouteMode)}
-                                    className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
-                                  >
-                                    {inlineRouteOpts.map((opt) => (
-                                      <option key={opt.value} value={opt.value}>
-                                        {opt.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </td>
-                                <td className="w-8 px-2 py-2 text-right">
+                                <td className="w-10 px-2 py-2 text-right">
                                   <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                                 </td>
                               </tr>
@@ -1053,18 +1095,18 @@ export function MonitorPage() {
                           cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                         };
                         const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
-                        const curMode: SiteRouteMode = site.pinned
-                          ? ((["direct", "dpi", "dns", "vpn", "ai"].includes(site.effective_layer.toLowerCase())
-                              ? site.effective_layer.toLowerCase()
-                              : "auto") as SiteRouteMode)
-                          : "auto";
                         return (
                           <tr
                             key={site.domain}
                             onClick={() => openInspector(site)}
                             className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
                           >
-                            <td className="px-3.5 py-2 font-mono text-zinc-100">{site.domain}</td>
+                            <td className="px-3.5 py-2">
+                              <div className="flex items-center gap-2">
+                                <span className="flex h-4 w-5 shrink-0 items-center justify-center" aria-hidden="true" />
+                                <span className="font-mono text-zinc-100">{site.domain}</span>
+                              </div>
+                            </td>
                             <td className="px-3 py-2">
                               <span
                                 className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
@@ -1092,21 +1134,7 @@ export function MonitorPage() {
                             <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                               {formatRelativeTime(site.last_seen_at)}
                             </td>
-                            <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                              <select
-                                value={curMode}
-                                disabled={quickBusyKey === `host:${site.domain}`}
-                                onChange={(e) => void quickUpdateSiteMode(site, e.target.value as SiteRouteMode)}
-                                className="rounded border border-[#27272A] bg-[#0D0D10] px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
-                              >
-                                {inlineRouteOpts.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="w-8 px-2 py-2 text-right">
+                            <td className="w-10 px-2 py-2 text-right">
                               <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                             </td>
                           </tr>
@@ -1133,18 +1161,54 @@ export function MonitorPage() {
                 className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
               />
             </div>
-            <select
-              value={connProcess}
-              onChange={(e) => setConnProcess(e.target.value)}
-              className="max-w-[180px] rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-[#3B82F6] focus:outline-none"
-            >
-              <option value="">Все процессы</option>
-              {processes.map((proc) => (
-                <option key={proc} value={proc}>
-                  {proc}
-                </option>
-              ))}
-            </select>
+            <div ref={processMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setProcessMenuOpen((v) => !v)}
+                aria-label="Фильтр по процессу"
+                aria-expanded={processMenuOpen}
+                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-[#18181B] focus:border-[#3B82F6] focus:outline-none"
+              >
+                <span className="truncate">{connProcess || "Все процессы"}</span>
+                <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform ${processMenuOpen ? "rotate-180" : ""}`} />
+              </button>
+              {processMenuOpen && (
+                <div className="absolute right-0 z-20 mt-1 max-h-60 w-52 overflow-y-auto rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConnProcess("");
+                      setProcessMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-[#18181B] ${
+                      !connProcess ? "font-medium text-zinc-100" : "text-zinc-300"
+                    }`}
+                  >
+                    <span>Все процессы</span>
+                    {!connProcess && <Check className="h-3.5 w-3.5 shrink-0 text-[#3B82F6]" />}
+                  </button>
+                  {processes.map((proc) => {
+                    const active = connProcess === proc;
+                    return (
+                      <button
+                        key={proc}
+                        type="button"
+                        onClick={() => {
+                          setConnProcess(proc);
+                          setProcessMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[11px] transition-colors hover:bg-[#18181B] ${
+                          active ? "font-medium text-zinc-100" : "text-zinc-300"
+                        }`}
+                      >
+                        <span className="truncate">{proc}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#3B82F6]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
             <SegmentedControl value={connLayer} options={layerOpts} onChange={setConnLayer} />
             <button
               type="button"
@@ -1450,18 +1514,53 @@ export function MonitorPage() {
                           {availableStrategies.length} шт.
                         </span>
                       </div>
-                      <select
-                        value={inspectorStrategy}
-                        onChange={(e) => setInspectorStrategy(e.target.value)}
-                        className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 focus:border-[#10B981] focus:outline-none"
-                      >
-                        <option value="">По умолчанию</option>
-                        {availableStrategies.map((sid) => (
-                          <option key={sid} value={sid}>
-                            {sid}
-                          </option>
-                        ))}
-                      </select>
+                      <div ref={inspectorStratRef} className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setInspectorStratOpen((v) => !v)}
+                          aria-expanded={inspectorStratOpen}
+                          className="flex w-full items-center justify-between gap-2 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 transition-colors hover:bg-[#18181B]/60 focus:border-[#10B981] focus:outline-none"
+                        >
+                          <span className="truncate">{inspectorStrategy || "По умолчанию"}</span>
+                          <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform ${inspectorStratOpen ? "rotate-180" : ""}`} />
+                        </button>
+                        {inspectorStratOpen && (
+                          <div className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInspectorStrategy("");
+                                setInspectorStratOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
+                                !inspectorStrategy ? "font-medium text-zinc-100" : "text-zinc-300"
+                              }`}
+                            >
+                              <span>По умолчанию</span>
+                              {!inspectorStrategy && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                            </button>
+                            {availableStrategies.map((sid) => {
+                              const active = inspectorStrategy === sid;
+                              return (
+                                <button
+                                  key={sid}
+                                  type="button"
+                                  onClick={() => {
+                                    setInspectorStrategy(sid);
+                                    setInspectorStratOpen(false);
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
+                                    active ? "font-medium text-zinc-100" : "text-zinc-300"
+                                  }`}
+                                >
+                                  <span className="truncate">{sid}</span>
+                                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -1682,6 +1781,200 @@ export function MonitorPage() {
           </div>
         );
       })()}
+
+      {/* Group Inspector Drawer */}
+      {selectedGroup && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-black/50"
+          onClick={() => {
+            setSelectedGroupKey(null);
+            setGroupStratOpen(false);
+          }}
+        >
+          <div
+            className="flex h-full w-full max-w-md flex-col border-l border-[#27272A] bg-[#111114] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#27272A] px-5 py-4">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Инспектор группы
+                </div>
+                <div className="mt-0.5 truncate text-sm font-semibold text-zinc-100">
+                  {selectedGroup.label} · {pluralizeDomains(selectedGroup.items.length)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedGroupKey(null);
+                  setGroupStratOpen(false);
+                }}
+                className="rounded p-1 text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto px-5 py-4 space-y-4">
+              {/* Group route settings */}
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-zinc-300">Слой для всей группы</div>
+                  <SegmentedControl
+                    value={groupInspectorMode}
+                    options={inspectorModeOpts}
+                    onChange={setGroupInspectorMode}
+                    className="flex-wrap"
+                  />
+                </div>
+
+                {groupInspectorMode === "dpi" && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-zinc-300">Стратегия DPI (TLS)</span>
+                      <span className="font-mono text-[10px] text-zinc-500">
+                        {availableStrategies.length} шт.
+                      </span>
+                    </div>
+                    <div ref={groupStratRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setGroupStratOpen((v) => !v)}
+                        aria-expanded={groupStratOpen}
+                        className="flex w-full items-center justify-between gap-2 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 transition-colors hover:bg-[#18181B]/60 focus:border-[#10B981] focus:outline-none"
+                      >
+                        <span className="truncate">{groupInspectorStrategy || "По умолчанию"}</span>
+                        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform ${groupStratOpen ? "rotate-180" : ""}`} />
+                      </button>
+                      {groupStratOpen && (
+                        <div className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setGroupInspectorStrategy("");
+                              setGroupStratOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
+                              !groupInspectorStrategy ? "font-medium text-zinc-100" : "text-zinc-300"
+                            }`}
+                          >
+                            <span>По умолчанию</span>
+                            {!groupInspectorStrategy && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                          </button>
+                          {availableStrategies.map((sid) => {
+                            const active = groupInspectorStrategy === sid;
+                            return (
+                              <button
+                                key={sid}
+                                type="button"
+                                onClick={() => {
+                                  setGroupInspectorStrategy(sid);
+                                  setGroupStratOpen(false);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
+                                  active ? "font-medium text-zinc-100" : "text-zinc-300"
+                                }`}
+                              >
+                                <span className="truncate">{sid}</span>
+                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={groupInspectorBusy}
+                    onClick={() => void applyGroupInspector()}
+                    className="flex w-full items-center justify-center gap-2 rounded-md bg-[#3B82F6] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    {groupInspectorBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Применить ко всей группе</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={groupInspectorBusy}
+                    onClick={() => void applyGroupInspector("auto")}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Сбросить всю группу в Авто</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Group summary */}
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1.5">
+                <div className="pb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Сводка группы
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Текущий слой</span>
+                  <span className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${selectedGroup.summaryCls}`}>
+                    {selectedGroup.summaryLabel}
+                  </span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Суммарный трафик</span>
+                  <span className="font-mono text-zinc-200 tabular-nums">
+                    {selectedGroup.totalBytes > 0 ? formatBytes(selectedGroup.totalBytes) : "—"}
+                  </span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Последняя активность</span>
+                  <span className="font-mono text-zinc-200 tabular-nums">
+                    {formatRelativeTime(selectedGroup.maxLastSeen || null)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Domains inside group */}
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-2">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Домены в группе ({selectedGroup.items.length})
+                </div>
+                <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+                  {selectedGroup.items.map((site) => {
+                    const badge = LAYER_BADGE[site.effective_layer] ?? {
+                      label: site.effective_layer,
+                      cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                    };
+                    return (
+                      <button
+                        key={site.domain}
+                        type="button"
+                        onClick={() => openInspector(site)}
+                        className="flex w-full items-center justify-between gap-2 rounded border border-[#27272A]/70 bg-[#111114] px-2.5 py-1.5 text-left transition-colors hover:border-zinc-700 hover:bg-[#18181B]"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-mono text-[11px] text-zinc-200">{site.domain}</div>
+                          {site.vpn_bytes_total ? (
+                            <div className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                              {formatBytes(site.vpn_bytes_total)}
+                            </div>
+                          ) : null}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

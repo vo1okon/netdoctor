@@ -270,7 +270,7 @@ def test_v076_locked_session_roots_and_domain_groups() -> None:
     )
 
     cat = load_service_catalog()
-    assert cat["catalog_version"] >= 5
+    assert cat["catalog_version"] >= 6
 
     # dl.google.com is declared in direct_cdn
     assert "dl.google.com" in get_direct_cdn_domains()
@@ -295,6 +295,8 @@ def test_v076_locked_session_roots_and_domain_groups() -> None:
     # Domain grouping for Monitor
     assert get_domain_group("www.youtube.com", cat) == ("svc:youtube", "YouTube")
     assert get_domain_group("youtubei.googleapis.com", cat) == ("svc:youtube", "YouTube")
-    assert get_domain_group("www.reddit.com", cat) == ("root:reddit.com", "reddit.com")
+    assert get_domain_group("www.reddit.com", cat) == ("svc:reddit", "Reddit")
+    assert get_domain_group("preview.redd.it", cat) == ("svc:reddit", "Reddit")
+    assert get_domain_group("www.example.org", cat) == ("root:example.org", "example.org")
     assert get_domain_group("d123.cloudfront.net", cat) == ("host:d123.cloudfront.net", "d123.cloudfront.net")
     assert get_domain_group("1.1.1.1", cat) == ("host:1.1.1.1", "1.1.1.1")
