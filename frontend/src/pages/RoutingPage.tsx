@@ -36,8 +36,7 @@ const AUTO_ESCALATE_OPTS: Array<{ value: AutoEscalateMode; label: string; active
 ];
 
 const AI_ROUTE_OPTS: Array<{ value: AiRouteMode; label: string; activeClass: string }> = [
-  { value: "vpn_ai", label: "AI-нода", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "vpn_main", label: "Общий VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "vpn_main", label: "Единый VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
   { value: "smartdns", label: "SmartDNS", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "direct", label: "Напрямую", activeClass: "bg-zinc-700/70 text-zinc-200" },
 ];
@@ -87,7 +86,7 @@ const ACTION_LABELS: Record<string, string> = {
   direct: "Напрямую",
   dpi: "DPI",
   vpn: "VPN",
-  ai: "AI",
+  ai: "VPN",
   tcp_vpn: "TCP → VPN",
   block: "Блок",
 };
@@ -335,7 +334,7 @@ export function RoutingPage() {
                   </div>
                 </div>
                 <SegmentedControl
-                  value={config.ai_route}
+                  value={config.ai_route === "vpn_ai" ? "vpn_main" : config.ai_route}
                   options={AI_ROUTE_OPTS}
                   onChange={(v) => patchField("ai_route", v)}
                 />
@@ -488,7 +487,6 @@ export function RoutingPage() {
                 <option value="direct">Напрямую</option>
                 <option value="dpi">DPI</option>
                 <option value="vpn">VPN</option>
-                <option value="ai">AI</option>
                 <option value="tcp_vpn">TCP → VPN</option>
               </select>
               <button

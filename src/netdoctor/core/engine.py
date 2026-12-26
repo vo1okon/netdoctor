@@ -846,6 +846,7 @@ class NetdoctorEngine:
         self._demotion_stop_event = threading.Event()
         self._demotion_thread: threading.Thread | None = None
         self._dpi_calib_in_progress: bool = False
+        self._toast_callback: Callable[[str, str], None] | None = None
         self.orchestrator = MasterRoutingOrchestrator()
         self.orchestrator.monitor.app_graph = self.app_graph
 
@@ -1834,8 +1835,14 @@ class NetdoctorEngine:
                 item["quarantined_until"] = str(h.get("quarantined_until") or "")
                 item["egress_country"] = str(h.get("egress_country") or h.get("effective_geo") or "")
                 item["effective_geo"] = str(h.get("effective_geo") or h.get("egress_country") or "")
-                item["geo_ru_tainted"] = is_egress_ru_tainted(h)
+                item["geo_ru_tainted"] = bool(h.get("ru_egress")) or is_egress_ru_tainted(h)
                 item["geo_checked_at"] = str(h.get("geo_checked_at") or "")
+                item["https_verified"] = bool(h.get("https_verified"))
+                item["verified_country"] = str(h.get("verified_country") or "")
+                item["http_ttfb_ms"] = h.get("http_ttfb_ms")
+                item["ru_egress"] = bool(h.get("ru_egress")) or (
+                    str(h.get("verified_country") or "").strip().upper() == "RU"
+                )
                 tcaps = dict(h.get("target_caps") or {}) if isinstance(h.get("target_caps"), dict) else {}
                 item["target_caps"] = tcaps
                 if "clean_egress" in tcaps:
@@ -1880,6 +1887,14 @@ class NetdoctorEngine:
                     item["geo_ru_tainted"] = bool(cached["geo_ru_tainted"])
                 if "geo_checked_at" in cached:
                     item["geo_checked_at"] = str(cached.get("geo_checked_at") or "")
+                if "https_verified" in cached:
+                    item["https_verified"] = bool(cached.get("https_verified"))
+                if "verified_country" in cached:
+                    item["verified_country"] = str(cached.get("verified_country") or "")
+                if "http_ttfb_ms" in cached:
+                    item["http_ttfb_ms"] = cached.get("http_ttfb_ms")
+                if "ru_egress" in cached:
+                    item["ru_egress"] = bool(cached.get("ru_egress"))
                 if isinstance(cached.get("target_caps"), dict):
                     merged_tcaps = dict(item.get("target_caps") or {})
                     merged_tcaps.update(cached["target_caps"])
@@ -2153,6 +2168,7 @@ class NetdoctorEngine:
                         storage=storage,
                         vpn_probe_proxy_url=probe_proxy_url,
                         force_geo=True,
+                        xray_bridge_ports=dict(self._running_xray_bridge_ports or self._xray_bridge_ports or {}),
                     )
                 )
                 probed = list(health.get("nodes") or [])
@@ -7194,7 +7210,7 @@ class NetdoctorEngine:
             eff_default_policy_action = None
             eff_geoip_srs_path = None
             routing_offload_enabled = True
-            routing_ai_route = "vpn_ai"
+            routing_ai_route = "vpn_main"
             routing_cdn_games_direct = True
             routing_geo_services_mode = "auto_region"
             routing_telegram_route: str | None = None
@@ -7211,8 +7227,10 @@ class NetdoctorEngine:
                     eff_local_country_action = _pe.get_country_local_action()
                     eff_default_policy_action = _pe.get_default_policy().action
                     routing_offload_enabled = VpnToDpiOffloadManager.is_enabled(_st_pol)
-                    _ai_r = _st_pol.get_setting("routing_ai_route", "vpn_ai").strip().lower()
-                    if _ai_r in ("vpn_ai", "vpn_main", "smartdns", "direct"):
+                    _ai_r = _st_pol.get_setting("routing_ai_route", "vpn_main").strip().lower()
+                    if _ai_r == "vpn_ai":
+                        _ai_r = "vpn_main"
+                    if _ai_r in ("vpn_main", "smartdns", "direct"):
                         routing_ai_route = _ai_r
                     _cdn_r = _st_pol.get_setting("routing_cdn_games_direct", "1").strip().lower()
                     routing_cdn_games_direct = _cdn_r not in ("0", "false", "no", "off")
@@ -7267,6 +7285,8 @@ class NetdoctorEngine:
                 telegram_route=routing_telegram_route,
                 quic_policy=routing_quic_policy,
                 ai_route=routing_ai_route,
+                stack_mode=stack_mode,
+                vpn_all_dead=(has_real_vpn and len(quarantined_tags | hard_blocked_tags) >= len(vpn_nodes) and bool(vpn_nodes)),
             )
             rules_dir = (self.configs_dir / "rules").resolve()
             _, rs_hashes, _ = write_singbox_rulesets_atomic(
@@ -7301,6 +7321,31 @@ class NetdoctorEngine:
                         eff_preferred_ai_node = auto_ai_tag
                 except Exception:  # noqa: BLE001
                     pass
+            verified_top5_tags: list[str] = []
+            if has_real_vpn:
+                v_cands = [
+                    n
+                    for n in raw_vpn_nodes
+                    if n.get("enabled", True)
+                    and not is_placeholder_node(n)
+                    and str(n.get("tag") or "").strip() not in quarantined_tags
+                    and str(n.get("tag") or "").strip() not in hard_blocked_tags
+                    and str(n.get("tag") or "").strip() not in geo_ru_tainted_tags
+                    and bool((health_map.get(str(n.get("tag") or "").strip()) or {}).get("https_verified"))
+                    and not bool((health_map.get(str(n.get("tag") or "").strip()) or {}).get("ru_egress"))
+                    and str((health_map.get(str(n.get("tag") or "").strip()) or {}).get("cb_state") or "closed") != "open"
+                ]
+                v_cands.sort(
+                    key=lambda n: (
+                        float(
+                            (health_map.get(str(n.get("tag") or "").strip()) or {}).get("http_ttfb_ms")
+                            or (health_map.get(str(n.get("tag") or "").strip()) or {}).get("ewma_rtt_ms")
+                            or 99999.0
+                        ),
+                        str(n.get("tag") or ""),
+                    )
+                )
+                verified_top5_tags = [str(n.get("tag") or "").strip() for n in v_cands[:5]]
             generate_singbox_config(
                 decisions=singbox_decisions,
                 vpn_nodes=(vpn_nodes if has_real_vpn else []),
@@ -7367,6 +7412,9 @@ class NetdoctorEngine:
                 geo_services_mode=routing_geo_services_mode,
                 telegram_route=routing_telegram_route,
                 quic_policy=routing_quic_policy,
+                stack_mode=stack_mode,
+                vpn_sticky_ip=bool(vpn_policy.get("sticky_ip", True)),
+                verified_top5_tags=verified_top5_tags or None,
             )
             self._xray_bridge_ports = dict(xray_bridge_ports)
             sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()
@@ -10335,7 +10383,7 @@ class NetdoctorEngine:
         vpn_policy: dict[str, Any],
         proxies: dict[str, Any] | None = None,
     ) -> dict[str, str]:
-        """Unconditionally evacuate `vpn-select` and `vpn-ai` off RU-egress/tainted leaves unless manually pinned."""
+        """Unconditionally evacuate `vpn-select` off RU-egress/tainted leaves unless manually pinned."""
         switched: dict[str, str] = {}
         try:
             px = proxies if isinstance(proxies, dict) and proxies else self.clash_api.get_proxies_sync()
@@ -10344,20 +10392,13 @@ class NetdoctorEngine:
             node_by_tag = {str(n.get("tag") or "").strip(): n for n in nodes if str(n.get("tag") or "").strip()}
             egress_tainted_tags = {
                 tag for tag, rec in (health_map or {}).items()
-                if is_egress_ru_tainted(rec)
-            }
-            ai_tainted_tags = {
-                tag for tag, rec in (health_map or {}).items()
-                if is_ai_ru_tainted(rec)
+                if is_egress_ru_tainted(rec) or bool(rec.get("ru_egress"))
             }
             for tag, n_obj in node_by_tag.items():
                 if self.orchestrator.vpn._node_region(n_obj) == "ru" or is_egress_ru_tainted(n_obj):
                     egress_tainted_tags.add(tag)
-                    ai_tainted_tags.add(tag)
-                elif is_ai_ru_tainted(n_obj):
-                    ai_tainted_tags.add(tag)
 
-            if not egress_tainted_tags and not ai_tainted_tags:
+            if not egress_tainted_tags:
                 return switched
 
             pinned_main = (
@@ -10365,7 +10406,6 @@ class NetdoctorEngine:
                 if str(vpn_policy.get("mode") or "auto").strip().lower() == "priority"
                 else ""
             )
-            pinned_ai = str(vpn_policy.get("ai_node") or "").strip()
 
             _main_sel, main_leaf, _ = ClashApiClient.resolve_active_proxy(px, "vpn-select")
             if main_leaf and main_leaf in egress_tainted_tags and main_leaf != pinned_main:
@@ -10389,32 +10429,32 @@ class NetdoctorEngine:
                         switched["vpn-select"] = safe_main
                         self.clash_api.close_connections_by_node_sync(main_leaf)
                         self.clash_api.close_connections_for_ai_sync(
-                            get_ai_cluster_domains(), chain_tags=("vpn-select", "vpn-ai")
-                        )
-
-            # Never automatically evacuate vpn-ai when the user manually pinned preferred_ai_node.
-            _ai_sel, ai_leaf, _ = ClashApiClient.resolve_active_proxy(px, "vpn-ai")
-            if not pinned_ai and ai_leaf and ai_leaf in ai_tainted_tags:
-                safe_ai, _ = select_best_ai_node(nodes, health_map)
-                if safe_ai and safe_ai != ai_leaf and safe_ai not in ai_tainted_tags and safe_ai in px:
-                    if self.clash_api.select_outbound_sync("vpn-ai", safe_ai):
-                        switched["vpn-ai"] = safe_ai
-                        self.clash_api.close_connections_by_node_sync(ai_leaf)
-                        self.clash_api.close_connections_for_ai_sync(
-                            get_ai_cluster_domains(), chain_tags=("vpn-select", "vpn-ai")
+                            get_ai_cluster_domains(), chain_tags=("vpn-select",)
                         )
         except Exception:  # noqa: BLE001
             pass
         return switched
+
+    def set_toast_callback(self, callback: Callable[[str, str], None] | None) -> None:
+        """Register an optional callback `(level, message)` for UI toast notifications."""
+        self._toast_callback = callback
+
+    def _emit_toast(self, level: str, message: str) -> None:
+        cb = self._toast_callback
+        if callable(cb) and message:
+            try:
+                cb(level, message)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _sync_singbox_vpn_selector(
         self,
         *,
         retries: int = 2,
         sync_main: bool = True,
-        sync_ai: bool = True,
+        sync_ai: bool = False,
     ) -> None:
-        """Align live `vpn-select` and `vpn-ai` outbounds with stored VPN selection policy (overcoming singbox-cache.db)."""
+        """Align live `vpn-select` outbound with stored VPN selection policy (overcoming singbox-cache.db)."""
         try:
             storage = self._get_storage()
             try:
@@ -10426,6 +10466,7 @@ class NetdoctorEngine:
             finally:
                 pass
 
+            sticky_ip = bool(vpn_policy.get("sticky_ip", True))
             desired_target = "vpn-auto"
             if vpn_policy["mode"] == "priority":
                 pref = str(vpn_policy.get("priority_node") or "").strip()
@@ -10441,8 +10482,17 @@ class NetdoctorEngine:
                     desired_target = pref
                 elif eligible:
                     top_prio = int(eligible[0].get("priority") if eligible[0].get("priority") is not None else 100)
-                    if top_prio < 100:
+                    if top_prio < 100 or sticky_ip:
                         desired_target = str(eligible[0].get("tag") or "").strip() or "vpn-auto"
+            elif sticky_ip:
+                eligible = self.orchestrator.vpn.rank_candidates(
+                    nodes,
+                    health_map,
+                    mode="auto",
+                    allow_quarantined=False,
+                )
+                if eligible:
+                    desired_target = str(eligible[0].get("tag") or "").strip() or "vpn-auto"
 
             proxies: dict[str, Any] = {}
             for attempt in range(max(1, retries)):
@@ -10454,27 +10504,29 @@ class NetdoctorEngine:
 
             if sync_main:
                 sel_info = proxies.get("vpn-select") if isinstance(proxies, dict) else None
-                if isinstance(sel_info, dict) and str(sel_info.get("now") or "") != desired_target:
-                    if desired_target in proxies or desired_target == "vpn-auto":
+                cur_now = str(sel_info.get("now") or "") if isinstance(sel_info, dict) else ""
+                if isinstance(sel_info, dict) and cur_now != desired_target:
+                    if sticky_ip and vpn_policy["mode"] == "auto" and cur_now and cur_now != "vpn-auto" and cur_now in proxies:
+                        # Keep current healthy non-RU sticky node without jumping
+                        cur_h = health_map.get(cur_now) or {}
+                        if str(cur_h.get("cb_state") or "closed") != "open" and not is_egress_ru_tainted(cur_h):
+                            desired_target = cur_now
+                    if desired_target != cur_now and (desired_target in proxies or desired_target == "vpn-auto"):
                         self.clash_api.select_outbound_sync("vpn-select", desired_target)
-            if sync_ai:
-                ai_pref = str(vpn_policy.get("ai_node") or "").strip()
-                ai_info = proxies.get("vpn-ai") if isinstance(proxies, dict) else None
-                desired_ai, _ai_mode = select_best_ai_node(
-                    nodes,
-                    health_map,
-                    preferred_ai_node=ai_pref or None,
-                    fallback_tag=desired_target,
-                )
-                if desired_ai and isinstance(ai_info, dict) and str(ai_info.get("now") or "") != desired_ai:
-                    if desired_ai in proxies:
-                        if self.clash_api.select_outbound_sync("vpn-ai", desired_ai):
-                            self.clash_api.close_connections_for_ai_sync(
-                                get_ai_cluster_domains(), chain_tags=("vpn-ai",)
-                            )
             self._evacuate_ru_tainted_selectors(nodes, health_map, vpn_policy, proxies)
         except Exception:  # noqa: BLE001
             pass
+
+    def set_vpn_sticky_ip(self, enabled: bool) -> dict[str, Any]:
+        """Toggle `vpn_sticky_ip` setting, regenerate sing-box config, and align live `vpn-select`."""
+        flag = bool(enabled)
+        storage = self._get_storage()
+        policy = storage.set_vpn_selection_policy(sticky_ip=flag)
+        applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
+        sb_running = bool((self._collect_processes_state().get("sing-box") or {}).get("running"))
+        if sb_running:
+            self._sync_singbox_vpn_selector(retries=1, sync_main=True, sync_ai=False)
+        return {"ok": True, "sticky_ip": flag, "policy": policy, "applied": applied}
 
     def get_vpn_selection_policy(self) -> dict[str, Any]:
         """Return persisted VPN selection mode (`auto` | `priority`), preferred node tag, and priorities."""
@@ -10587,37 +10639,13 @@ class NetdoctorEngine:
         return picked
 
     def set_vpn_ai_node(self, tag: str | None) -> dict[str, Any]:
-        """Pin a real VPN node for the `vpn-ai` selector (used by `ai_*` clusters and `dns-ai`)."""
+        """Backward-compatible shim: v0.7.10 unifies VPN and AI under `vpn-select`."""
         clean_tag = str(tag or "").strip()
         storage = self._get_storage()
-        try:
-            if clean_tag:
-                nodes = storage.get_all_subscription_nodes()
-                match = next((n for n in nodes if str(n.get("tag") or "").strip() == clean_tag), None)
-                if match is None:
-                    raise ValueError(f"VPN-узел не найден: {clean_tag}")
-                if is_placeholder_node(match):
-                    raise ValueError(f"Узел «{clean_tag}» — служебная запись подписки, её нельзя назначить для AI")
-            new_policy = storage.set_vpn_selection_policy(ai_node=clean_tag)
-        finally:
-            pass
-        applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
-        closed_ai_conns = 0
-        if bool((self._collect_processes_state().get("sing-box") or {}).get("running")):
-            if clean_tag:
-                self.clash_api.select_outbound_sync("vpn-ai", clean_tag)
-            else:
-                self._sync_singbox_vpn_selector(retries=1, sync_main=False, sync_ai=True)
-            closed_ai_conns = self.clash_api.close_connections_for_ai_sync(
-                get_ai_cluster_domains(), chain_tags=("vpn-ai",)
-            )
-        return {
-            "ok": True,
-            "policy": new_policy,
-            "ai_node": clean_tag,
-            "applied": applied,
-            "closed_ai_connections": closed_ai_conns,
-        }
+        new_policy = storage.set_vpn_selection_policy(ai_node=clean_tag)
+        if clean_tag:
+            return self.set_vpn_priority_node(clean_tag)
+        return {"ok": True, "policy": new_policy, "ai_node": "", "applied": {}, "closed_ai_connections": 0}
 
     def move_vpn_node_priority(self, tag: str, delta: int) -> dict[str, Any]:
         """Shift a real VPN node up (`delta < 0`) or down (`delta > 0`) in priority ranking."""
@@ -10818,13 +10846,17 @@ class NetdoctorEngine:
                     now_done = time.monotonic()
                     self._last_vpn_reconcile_ts = now_done
                     act = str(res.get("action") or "")
-                    if act in ("keep_auto", "keep_priority", "keep_active_session", "keep_fallback"):
+                    if act in ("keep_auto", "keep_sticky", "keep_priority", "keep_active_session", "keep_fallback"):
                         self._last_vpn_alive_probe_ts = now_done
                     elif act in ("failover", "failover_priority") or (
                         act == "return_to_auto" and res.get("switched_live") and int(res.get("closed_connections") or 0) > 0
                     ):
                         self._last_vpn_failover_switch_ts = now_done
                         self._reactive_vpn_errors.clear()
+                        prev_n = str(res.get("previous") or "").strip()
+                        new_n = str(res.get("selected") or "").strip()
+                        if prev_n and new_n and prev_n != new_n:
+                            self._emit_toast("warn", f"Сервер {prev_n} недоступен — переключено на {new_n}")
                     for p in probed_list:
                         tag = str(p.get("tag") or "").strip()
                         if tag:

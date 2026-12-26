@@ -95,12 +95,12 @@ def classify_clash_connection(
     if host == "—":
         host = ""
 
-    # 1) AI layer
+    # 1) Unified VPN layer (legacy vpn-ai / rs-ai traffic is honestly classified as "vpn")
     if (
         any(tok in c for c in chains_low for tok in ("vpn-ai", "ai-vpn", "ai-proxy"))
         or "rs-ai" in rule_low
     ):
-        return "ai", (raw_chains[0] if raw_chains else "vpn-ai")
+        return "vpn", (raw_chains[0] if raw_chains else "vpn-select")
 
     # 2) VPN layer (any selector or real VPN node tag — never demote to direct)
     has_vpn_chain = any(
@@ -109,8 +109,6 @@ def classify_clash_connection(
         for tag in chains_low
     )
     if has_vpn_chain:
-        if _host_matches_any_suffix(host, ai_domains):
-            return "ai", (raw_chains[0] if raw_chains else "vpn-ai")
         return "vpn", (raw_chains[0] if raw_chains else "vpn-select")
 
     # 3) DPI layer
@@ -637,7 +635,7 @@ class ClashApiClient:
     def close_connections_for_ai_sync(
         self,
         ai_domains: Iterable[str],
-        chain_tags: Iterable[str] = ("vpn-ai",),
+        chain_tags: Iterable[str] = ("vpn-select",),
     ) -> int:
         """Close active connections routed via `chain_tags` or matching `ai_domains`."""
         dom_list = [str(d or "").strip().lower().rstrip(".") for d in ai_domains if str(d or "").strip()]

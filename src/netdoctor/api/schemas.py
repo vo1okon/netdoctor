@@ -257,6 +257,10 @@ class VpnNodeItem(BaseModel):
     quarantined: bool = False
     tunnel_verified: bool = False
     clean_egress: bool = False
+    https_verified: bool = False
+    verified_country: str = ""
+    http_ttfb_ms: int | None = None
+    ru_egress: bool = False
     active_main: bool = False
     active_ai: bool = False
     is_main_selected: bool = False
@@ -279,8 +283,13 @@ class VpnOverviewResponse(BaseModel):
     ai_is_auto: bool = True
     effective_main_node: str = ""
     effective_ai_node: str = ""
+    sticky_ip: bool = True
     sub_auto_update_enabled: bool = True
     sub_auto_update_hours: float = 6.0
+
+
+class VpnStickyIpRequest(BaseModel):
+    sticky_ip: bool
 
 
 class VpnSubscriptionCreateRequest(BaseModel):

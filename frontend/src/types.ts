@@ -218,6 +218,10 @@ export interface VpnNodeItem {
   quarantined: boolean;
   tunnel_verified?: boolean;
   clean_egress: boolean;
+  https_verified?: boolean;
+  verified_country?: string;
+  http_ttfb_ms?: number | null;
+  ru_egress?: boolean;
   active_main: boolean;
   active_ai: boolean;
   is_main_selected: boolean;
@@ -240,6 +244,7 @@ export interface VpnOverviewResponse {
   ai_is_auto: boolean;
   effective_main_node: string;
   effective_ai_node: string;
+  sticky_ip?: boolean;
   sub_auto_update_enabled: boolean;
   sub_auto_update_hours: number;
 }

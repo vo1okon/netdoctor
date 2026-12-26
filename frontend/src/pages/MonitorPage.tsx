@@ -39,10 +39,10 @@ import type {
 } from "../types";
 
 type MonitorTab = "sites" | "connections" | "logs";
-type LayerFilter = "all" | "dpi" | "vpn" | "ai" | "dns" | "direct";
+type LayerFilter = "all" | "dpi" | "vpn" | "dns" | "direct";
 type LogSource = "netdoctor" | "sing-box" | "xray" | "winws2-tcp" | "winws2-udp";
 type LogLevelFilter = "all" | "warn";
-type SiteRouteMode = "auto" | "dpi" | "dns" | "vpn" | "ai" | "direct";
+type SiteRouteMode = "auto" | "dpi" | "dns" | "vpn" | "direct";
 
 const TAB_OPTS: Array<{ value: MonitorTab; label: string; activeClass: string }> = [
   { value: "sites", label: "Сайты", activeClass: "bg-zinc-700/70 text-zinc-100" },
@@ -54,7 +54,6 @@ const LAYER_OPTS: Array<{ value: LayerFilter; label: string; activeClass: string
   { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
   { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "ai", label: "AI", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
   { value: "dns", label: "DNS", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "direct", label: "Direct", activeClass: "bg-zinc-700/60 text-zinc-200" },
 ];
@@ -78,7 +77,6 @@ const INSPECTOR_MODE_OPTS: Array<{ value: SiteRouteMode; label: string; activeCl
   { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
   { value: "dns", label: "DNS", activeClass: "bg-[#06B6D4]/20 text-[#22D3EE]" },
   { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "ai", label: "AI", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
 ];
 
 const SORT_OPTS: Array<{ value: MonitorSitesSort; label: string }> = [
@@ -90,7 +88,7 @@ const SORT_OPTS: Array<{ value: MonitorSitesSort; label: string }> = [
 const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
   dpi: { label: "DPI", cls: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]" },
   vpn: { label: "VPN", cls: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]" },
-  ai: { label: "AI", cls: "border-[#A855F7]/30 bg-[#A855F7]/15 text-[#C084FC]" },
+  ai: { label: "VPN", cls: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]" },
   dns: { label: "DNS", cls: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]" },
   direct: { label: "Direct", cls: "border-zinc-600/40 bg-zinc-700/40 text-zinc-300" },
   block: { label: "Block", cls: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]" },
@@ -171,13 +169,13 @@ export function MonitorPage() {
   const { status, pushToast } = useAppState();
   const isDpiOnly = status?.stack_mode === "dpi_only";
   const layerOpts = useMemo(
-    () => (isDpiOnly ? LAYER_OPTS.filter((o) => o.value !== "vpn" && o.value !== "ai") : LAYER_OPTS),
+    () => (isDpiOnly ? LAYER_OPTS.filter((o) => o.value !== "vpn") : LAYER_OPTS),
     [isDpiOnly]
   );
   const inspectorModeOpts = useMemo(
     () =>
       isDpiOnly
-        ? INSPECTOR_MODE_OPTS.filter((o) => o.value !== "vpn" && o.value !== "ai")
+        ? INSPECTOR_MODE_OPTS.filter((o) => o.value !== "vpn")
         : INSPECTOR_MODE_OPTS,
     [isDpiOnly]
   );
@@ -296,10 +294,10 @@ export function MonitorPage() {
   );
 
   useEffect(() => {
-    if (isDpiOnly && (siteLayer === "vpn" || siteLayer === "ai")) {
+    if (isDpiOnly && siteLayer === "vpn") {
       setSiteLayer("all");
     }
-    if (isDpiOnly && (connLayer === "vpn" || connLayer === "ai")) {
+    if (isDpiOnly && connLayer === "vpn") {
       setConnLayer("all");
     }
   }, [isDpiOnly, siteLayer, connLayer]);
@@ -496,8 +494,9 @@ export function MonitorPage() {
           break;
         }
         const raw = it.effective_layer.toLowerCase();
-        if (raw === "direct" || raw === "dpi" || raw === "dns" || raw === "vpn" || raw === "ai") {
-          pinnedModes.add(raw);
+        const norm = raw === "ai" ? "vpn" : raw;
+        if (norm === "direct" || norm === "dpi" || norm === "dns" || norm === "vpn") {
+          pinnedModes.add(norm);
         } else {
           allPinned = false;
           break;
@@ -589,10 +588,11 @@ export function MonitorPage() {
       setSiteDetails(null);
       setProbeResult(null);
       const rawLayer = site.effective_layer.toLowerCase();
+      const normLayer = rawLayer === "ai" ? "vpn" : rawLayer;
       if (!site.pinned) {
         setInspectorMode("auto");
-      } else if (rawLayer === "dpi" || rawLayer === "dns" || rawLayer === "vpn" || rawLayer === "ai" || rawLayer === "direct") {
-        setInspectorMode(rawLayer);
+      } else if (normLayer === "dpi" || normLayer === "dns" || normLayer === "vpn" || normLayer === "direct") {
+        setInspectorMode(normLayer);
       } else {
         setInspectorMode("auto");
       }
@@ -624,9 +624,10 @@ export function MonitorPage() {
             setSiteDetails(null);
             setProbeResult(null);
             const ml = matched.effective_layer.toLowerCase();
+            const normMl = ml === "ai" ? "vpn" : ml;
             setInspectorMode(
-              matched.pinned && (ml === "dpi" || ml === "dns" || ml === "vpn" || ml === "ai" || ml === "direct")
-                ? ml
+              matched.pinned && (normMl === "dpi" || normMl === "dns" || normMl === "vpn" || normMl === "direct")
+                ? normMl
                 : "auto"
             );
             setInspectorStrategy(matched.strategy_id ?? strats[0] ?? "");
@@ -661,9 +662,10 @@ export function MonitorPage() {
       setSelectedSite(synthetic);
       setSiteDetails(null);
       setProbeResult(null);
+      const normFallback = fallbackLayer === "ai" ? "vpn" : fallbackLayer;
       setInspectorMode(
-        fallbackLayer === "dpi" || fallbackLayer === "dns" || fallbackLayer === "vpn" || fallbackLayer === "ai" || fallbackLayer === "direct"
-          ? fallbackLayer
+        normFallback === "dpi" || normFallback === "dns" || normFallback === "vpn" || normFallback === "direct"
+          ? normFallback
           : "auto"
       );
       setInspectorStrategy(synthetic.strategy_id ?? strats[0] ?? "");
@@ -760,8 +762,9 @@ export function MonitorPage() {
           );
         }
         const eff = res.effective_layer.toLowerCase();
-        if (eff === "dpi" || eff === "dns" || eff === "vpn" || eff === "ai" || eff === "direct") {
-          setInspectorMode(eff);
+        const normEff = eff === "ai" ? "vpn" : eff;
+        if (normEff === "dpi" || normEff === "dns" || normEff === "vpn" || normEff === "direct") {
+          setInspectorMode(normEff);
         }
         if (res.strategy_id) {
           setInspectorStrategy(res.strategy_id);

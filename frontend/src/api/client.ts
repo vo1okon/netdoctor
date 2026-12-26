@@ -150,6 +150,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ target }),
     }),
+  setVpnStickyIp: (sticky_ip: boolean) =>
+    request<ActionResult>("/api/v1/vpn/sticky-ip", {
+      method: "POST",
+      body: JSON.stringify({ sticky_ip }),
+    }),
   testVpnNodes: (opts?: { node_tag?: string; reset_quarantine?: boolean }) =>
     request<ActionResult>("/api/v1/vpn/test", {
       method: "POST",
@@ -221,7 +226,7 @@ export const api = {
     request<MonitorSiteDetailsResponse>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}/details`),
   updateMonitorSite: (
     domain: string,
-    payload: { mode: "auto" | "direct" | "dpi" | "dns" | "vpn" | "ai"; strategy_id?: string | null }
+    payload: { mode: "auto" | "direct" | "dpi" | "dns" | "vpn"; strategy_id?: string | null }
   ) =>
     request<ActionResult>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}`, {
       method: "PUT",

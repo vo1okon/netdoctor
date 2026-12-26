@@ -38,7 +38,7 @@ interface HomePageProps {
 const LAYER_META: Record<string, { label: string; color: string; badgeClass: string }> = {
   dpi: { label: "DPI", color: "#10B981", badgeClass: "text-[#34D399] bg-[#10B981]/15 border-[#10B981]/30" },
   vpn: { label: "VPN", color: "#3B82F6", badgeClass: "text-[#60A5FA] bg-[#3B82F6]/15 border-[#3B82F6]/30" },
-  ai: { label: "AI", color: "#A855F7", badgeClass: "text-[#C084FC] bg-[#A855F7]/15 border-[#A855F7]/30" },
+  ai: { label: "VPN", color: "#3B82F6", badgeClass: "text-[#60A5FA] bg-[#3B82F6]/15 border-[#3B82F6]/30" },
   dns: { label: "DNS", color: "#10B981", badgeClass: "text-[#34D399] bg-[#10B981]/15 border-[#10B981]/30" },
   direct: { label: "Direct", color: "#A1A1AA", badgeClass: "text-zinc-300 bg-zinc-700/40 border-zinc-600/40" },
 };
@@ -101,11 +101,11 @@ function groupDiagnosticResults(items: DiagnosticCheckItem[]): ServiceCardGroup[
     const status: ServiceCardGroup["status"] =
       passed === total ? "ok" : passed > 0 ? "partial" : "fail";
     const layer =
-      list.find((x) => x.layer === "ai")?.layer ||
-      list.find((x) => x.layer === "vpn")?.layer ||
-      list.find((x) => x.layer === "dpi")?.layer ||
-      list.find((x) => x.layer)?.layer ||
-      "direct";
+      list.find((x) => x.layer === "vpn" || x.layer === "ai")
+        ? "vpn"
+        : list.find((x) => x.layer === "dpi")?.layer ||
+          list.find((x) => x.layer)?.layer ||
+          "direct";
     const lats = list
       .map((x) => x.latency_ms)
       .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
@@ -681,20 +681,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
               {
                 key: "vpn",
                 label: "VPN",
-                bytes: layerBytes.vpn,
-                sockets: layers.vpn,
-                tip: "Сайты с блокировкой по IP и гео-ограничениями",
+                bytes: layerBytes.vpn + (layerBytes.ai ?? 0),
+                sockets: layers.vpn + (layers.ai ?? 0),
+                tip: "Сайты с блокировкой по IP, гео-ограничениями и нейросети",
                 dot: "bg-[#3B82F6]",
                 bar: "bg-[#3B82F6]",
-              },
-              {
-                key: "ai",
-                label: "AI",
-                bytes: layerBytes.ai,
-                sockets: layers.ai,
-                tip: "ChatGPT, Claude, Gemini — выделенный чистый маршрут для нейросетей",
-                dot: "bg-[#A855F7]",
-                bar: "bg-[#A855F7]",
               },
             ];
         const totalLayerBytes = layerSegments.reduce((acc, seg) => acc + seg.bytes, 0);

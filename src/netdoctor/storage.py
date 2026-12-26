@@ -500,6 +500,10 @@ class Storage:
             self._ensure_column("vpn_node_health", "effective_geo", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("vpn_node_health", "geo_ru_tainted", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column("vpn_node_health", "geo_checked_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("vpn_node_health", "https_verified", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("vpn_node_health", "verified_country", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("vpn_node_health", "http_ttfb_ms", "INTEGER")
+            self._ensure_column("vpn_node_health", "ru_egress", "INTEGER NOT NULL DEFAULT 0")
 
             self._ensure_column("domain_tests", "layer", "TEXT NOT NULL DEFAULT ''")
 
@@ -1271,12 +1275,30 @@ class Storage:
         ewma_rtt_ms = float(ewma_raw) if ewma_raw is not None else None
         protocol_ok = 1 if record.get("protocol_ok", True) else 0
         egress_ip = str(record.get("egress_ip") or "")
-        effective_geo = str(record.get("effective_geo") or record.get("egress_country") or "").strip().upper()
-        egress_country = str(record.get("egress_country") or effective_geo).strip().upper()
-        if "geo_ru_tainted" in record:
-            geo_ru_tainted = 1 if record.get("geo_ru_tainted") else 0
+        verified_country = str(record.get("verified_country") or "").strip().upper()
+        if len(verified_country) != 2 or not verified_country.isalpha():
+            verified_country = ""
+        https_verified = 1 if record.get("https_verified") else 0
+        raw_ttfb = record.get("http_ttfb_ms")
+        http_ttfb_ms: int | None = None
+        if isinstance(raw_ttfb, (int, float)) and not isinstance(raw_ttfb, bool) and raw_ttfb >= 0:
+            http_ttfb_ms = int(round(raw_ttfb))
+        effective_geo = str(
+            record.get("effective_geo") or record.get("egress_country") or verified_country or ""
+        ).strip().upper()
+        egress_country = str(record.get("egress_country") or effective_geo or verified_country).strip().upper()
+        if "ru_egress" in record:
+            ru_egress = 1 if record.get("ru_egress") else 0
         else:
-            geo_ru_tainted = 1 if effective_geo == "RU" else 0
+            ru_egress = 1 if verified_country == "RU" else 0
+        if verified_country == "RU":
+            ru_egress = 1
+            effective_geo = "RU"
+            egress_country = "RU"
+        if "geo_ru_tainted" in record:
+            geo_ru_tainted = 1 if (record.get("geo_ru_tainted") or ru_egress) else 0
+        else:
+            geo_ru_tainted = 1 if (effective_geo == "RU" or ru_egress) else 0
         geo_checked_at = str(record.get("geo_checked_at") or "")
         if "target_caps_json" in record and isinstance(record["target_caps_json"], str):
             target_caps_json = record["target_caps_json"]
@@ -1298,9 +1320,10 @@ class Storage:
                 INSERT INTO vpn_node_health (
                     node_tag, subscription_id, cb_state, consecutive_fails, quarantined_until,
                     ewma_rtt_ms, protocol_ok, egress_ip, egress_country, effective_geo,
-                    geo_ru_tainted, geo_checked_at, target_caps_json, last_error, last_checked_at
+                    geo_ru_tainted, geo_checked_at, https_verified, verified_country,
+                    http_ttfb_ms, ru_egress, target_caps_json, last_error, last_checked_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(node_tag) DO UPDATE SET
                     subscription_id = excluded.subscription_id,
                     cb_state = excluded.cb_state,
@@ -1313,6 +1336,10 @@ class Storage:
                     effective_geo = excluded.effective_geo,
                     geo_ru_tainted = excluded.geo_ru_tainted,
                     geo_checked_at = excluded.geo_checked_at,
+                    https_verified = excluded.https_verified,
+                    verified_country = excluded.verified_country,
+                    http_ttfb_ms = excluded.http_ttfb_ms,
+                    ru_egress = excluded.ru_egress,
                     target_caps_json = excluded.target_caps_json,
                     last_error = excluded.last_error,
                     last_checked_at = excluded.last_checked_at
@@ -1330,6 +1357,10 @@ class Storage:
                     effective_geo,
                     geo_ru_tainted,
                     geo_checked_at,
+                    https_verified,
+                    verified_country,
+                    http_ttfb_ms,
+                    ru_egress,
                     target_caps_json,
                     last_error,
                     last_checked_at,
@@ -1349,7 +1380,13 @@ class Storage:
             except (json.JSONDecodeError, TypeError):
                 parsed_caps = {}
             tag = str(r["node_tag"])
-            eff_geo = str(r["effective_geo"] or r["egress_country"] or "").strip().upper()
+            keys = set(r.keys())
+            verified_country = str(r["verified_country"] or "").strip().upper() if "verified_country" in keys else ""
+            https_verified = bool(r["https_verified"]) if "https_verified" in keys else False
+            raw_ttfb = r["http_ttfb_ms"] if "http_ttfb_ms" in keys else None
+            http_ttfb_ms = int(raw_ttfb) if raw_ttfb is not None else None
+            ru_egress = (bool(r["ru_egress"]) if "ru_egress" in keys else False) or verified_country == "RU"
+            eff_geo = str(r["effective_geo"] or r["egress_country"] or verified_country or "").strip().upper()
             out[tag] = {
                 "node_tag": tag,
                 "subscription_id": str(r["subscription_id"] or "default"),
@@ -1361,8 +1398,12 @@ class Storage:
                 "egress_ip": str(r["egress_ip"] or ""),
                 "egress_country": str(r["egress_country"] or eff_geo),
                 "effective_geo": eff_geo,
-                "geo_ru_tainted": bool(r["geo_ru_tainted"]) or eff_geo == "RU",
+                "geo_ru_tainted": bool(r["geo_ru_tainted"]) or eff_geo == "RU" or ru_egress,
                 "geo_checked_at": str(r["geo_checked_at"] or ""),
+                "https_verified": https_verified,
+                "verified_country": verified_country,
+                "http_ttfb_ms": http_ttfb_ms,
+                "ru_egress": ru_egress,
                 "target_caps_json": raw_caps,
                 "target_caps": parsed_caps,
                 "last_error": str(r["last_error"] or ""),
@@ -1386,12 +1427,14 @@ class Storage:
             )
 
     def get_vpn_selection_policy(self) -> dict[str, Any]:
-        """Read persisted VPN node selection mode (`auto` | `priority`), preferred node tag, AI node, and priority map."""
+        """Read persisted VPN node selection mode (`auto` | `priority`), preferred node tag, AI node, sticky IP, and priority map."""
         with self._lock:
             raw_mode = self.get_setting("vpn_selection_mode", "auto").strip().lower()
             mode = "priority" if raw_mode == "priority" else "auto"
             priority_node = self.get_setting("vpn_priority_node", "").strip()
             ai_node = self.get_setting("preferred_ai_node", "").strip()
+            raw_sticky = self.get_setting("vpn_sticky_ip", "1").strip().lower()
+            sticky_ip = raw_sticky not in ("0", "false", "no", "off")
             raw_prio = self.get_setting("vpn_node_priorities", "{}")
         priorities: dict[str, int] = {}
         try:
@@ -1412,6 +1455,7 @@ class Storage:
             "mode": mode,
             "priority_node": priority_node,
             "ai_node": ai_node,
+            "sticky_ip": sticky_ip,
             "priorities": priorities,
         }
 
@@ -1421,9 +1465,10 @@ class Storage:
         mode: str | None = None,
         priority_node: str | None = None,
         ai_node: str | None = None,
+        sticky_ip: bool | None = None,
         priorities: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Persist VPN selection mode, preferred priority node tag, AI node tag, and/or per-node priority mapping."""
+        """Persist VPN selection mode, preferred priority node tag, AI node tag, sticky IP flag, and/or per-node priority mapping."""
         with self._lock:
             if mode is not None:
                 clean_mode = "priority" if str(mode).strip().lower() == "priority" else "auto"
@@ -1432,6 +1477,8 @@ class Storage:
                 self.set_setting("vpn_priority_node", str(priority_node).strip())
             if ai_node is not None:
                 self.set_setting("preferred_ai_node", str(ai_node).strip())
+            if sticky_ip is not None:
+                self.set_setting("vpn_sticky_ip", "1" if sticky_ip else "0")
             if priorities is not None:
                 sanitized: dict[str, int] = {}
                 for k, v in priorities.items():

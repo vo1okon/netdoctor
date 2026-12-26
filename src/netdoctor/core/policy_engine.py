@@ -71,9 +71,9 @@ def _match_dpi_slot(domain: str, active_dpi_routes: Mapping[str, int] | None) ->
 
 def _action_to_layer(action: str) -> str:
     act = str(action or "").strip().lower()
-    if act == "tcp_vpn":
+    if act in ("tcp_vpn", "ai"):
         return "vpn"
-    if act in ("direct", "dpi", "vpn", "ai", "block"):
+    if act in ("direct", "dpi", "vpn", "block"):
         return act
     return "direct"
 
@@ -313,9 +313,7 @@ class PolicyEngine:
             action: str | None = None
             if spec.default_layer_vpn_first == "direct":
                 action = "direct"
-            elif spec.id.startswith("ai_"):
-                action = "ai"
-            elif spec.archetype == "geo_vpn" or spec.default_layer_vpn_first == "vpn":
+            elif spec.id.startswith("ai_") or spec.archetype == "geo_vpn" or spec.default_layer_vpn_first == "vpn":
                 action = "vpn"
             if action is None:
                 continue
@@ -485,9 +483,7 @@ class PolicyEngine:
 
         # 7. default (*)
         if sb_out:
-            if "ai" in sb_out:
-                return EffectiveRoute(layer="ai", reason="singbox_outbound", policy_scope="default")
-            if "vpn" in sb_out:
+            if "ai" in sb_out or "vpn" in sb_out:
                 return EffectiveRoute(layer="vpn", reason="singbox_outbound", policy_scope="default")
             if "block" in sb_out or "reject" in sb_out:
                 return EffectiveRoute(layer="block", reason="singbox_outbound", policy_scope="default")

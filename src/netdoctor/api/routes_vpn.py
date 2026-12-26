@@ -14,6 +14,7 @@ from netdoctor.api.schemas import (
     VpnOverviewResponse,
     VpnQuarantineResetRequest,
     VpnSelectRequest,
+    VpnStickyIpRequest,
     VpnSubscriptionCreateRequest,
     VpnSubscriptionItem,
     VpnTestRequest,
@@ -27,16 +28,24 @@ def _to_float_or_none(val: object) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
 
 
-def _node_sort_key(node: VpnNodeItem) -> tuple[int, int, float, int, str]:
+def _node_sort_key(node: VpnNodeItem) -> tuple[int, int, int, float, int, str]:
     if node.is_placeholder:
-        return (3, 0, 1e9, node.priority, node.tag.lower())
+        return (3, 0, 1, 1e9, node.priority, node.tag.lower())
     if node.status == "alive" and not node.quarantined:
-        return (0, 0 if node.ping_ms is not None else 1, node.ping_ms if node.ping_ms is not None else 1e9, node.priority, node.tag.lower())
+        verified_rank = 0 if (node.https_verified and not node.ru_egress) else (2 if node.ru_egress else 1)
+        return (
+            0,
+            verified_rank,
+            0 if node.ping_ms is not None else 1,
+            node.ping_ms if node.ping_ms is not None else 1e9,
+            node.priority,
+            node.tag.lower(),
+        )
     if node.status == "unknown":
-        return (1, 0, 0.0, node.priority, node.tag.lower())
+        return (1, 1, 0, 0.0, node.priority, node.tag.lower())
     if node.status == "dead":
-        return (2, 0, 0.0, node.priority, node.tag.lower())
-    return (2, 1, 0.0, node.priority, node.tag.lower())
+        return (2, 1, 0, 0.0, node.priority, node.tag.lower())
+    return (2, 2, 1, 0.0, node.priority, node.tag.lower())
 
 
 def _build_vpn_overview(engine) -> VpnOverviewResponse:
@@ -122,9 +131,22 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
         is_main_selected = (not main_is_auto and priority_node == tag) or (main_is_auto and is_active_main_role)
         is_ai_selected = (not ai_is_auto and ai_policy_node == tag) or (ai_is_auto and is_active_ai_role)
 
-        ru_tainted = bool(is_ai_ru_tainted(n)) or str(n.get("region") or "").strip().lower() == "ru"
+        ru_tainted = (
+            bool(n.get("ru_egress"))
+            or bool(is_ai_ru_tainted(n))
+            or str(n.get("region") or "").strip().lower() == "ru"
+        )
+        https_verified = bool(n.get("https_verified"))
+        verified_country = str(n.get("verified_country") or "").strip().upper()
+        raw_ttfb = n.get("http_ttfb_ms")
+        http_ttfb_ms = (
+            int(round(raw_ttfb))
+            if isinstance(raw_ttfb, (int, float)) and not isinstance(raw_ttfb, bool)
+            else None
+        )
+        ru_egress = bool(n.get("ru_egress")) or verified_country == "RU"
         raw_clean_egress = n.get("clean_egress")
-        if ru_tainted or not alive or quarantined:
+        if ru_tainted or ru_egress or not alive or quarantined:
             eff_clean_egress = False
         elif isinstance(raw_clean_egress, bool):
             eff_clean_egress = raw_clean_egress
@@ -149,6 +171,10 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
                 quarantined=quarantined,
                 tunnel_verified=tunnel_verified,
                 clean_egress=eff_clean_egress,
+                https_verified=https_verified,
+                verified_country=verified_country,
+                http_ttfb_ms=http_ttfb_ms,
+                ru_egress=ru_egress,
                 active_main=is_active_main_role,
                 active_ai=is_active_ai_role,
                 is_main_selected=is_main_selected,
@@ -174,6 +200,7 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
         ai_is_auto=ai_is_auto,
         effective_main_node=active_main or (priority_node if not main_is_auto else ""),
         effective_ai_node=active_ai or (ai_policy_node if not ai_is_auto else ""),
+        sticky_ip=bool(policy.get("sticky_ip", True)),
         sub_auto_update_enabled=bool(sub_auto.get("enabled", True)),
         sub_auto_update_hours=float(sub_auto.get("interval_hours") or 6.0),
     )
@@ -223,6 +250,19 @@ def create_vpn_router() -> APIRouter:
         await ctx.push_status_now()
         await ctx.broadcast_toast("info", "Подписка удалена")
         return ActionResult(ok=True, message="Подписка удалена", data={"deleted": True})
+
+    @router.post("/sticky-ip", response_model=ActionResult)
+    async def set_sticky_ip(body: VpnStickyIpRequest, request: Request) -> ActionResult:
+        ctx = request.app.state.ctx
+        res = await asyncio.to_thread(ctx.engine.set_vpn_sticky_ip, body.sticky_ip)
+        await ctx.push_status_now()
+        msg = (
+            "Фиксированный сервер (Sticky IP) включён"
+            if body.sticky_ip
+            else "Автопереключение по Top-5 включено"
+        )
+        await ctx.broadcast_toast("info", msg)
+        return ActionResult(ok=bool(res.get("ok", True)), message=msg, data=res if isinstance(res, dict) else {})
 
     @router.post("/select", response_model=ActionResult)
     async def select_vpn_node(body: VpnSelectRequest, request: Request) -> ActionResult:

@@ -2651,7 +2651,9 @@ def build_singbox_rulesets_payload(
     geo_services_mode: str = "auto_region",
     telegram_route: str | None = None,
     quic_policy: str = "reject",
-    ai_route: str = "vpn_ai",
+    ai_route: str = "vpn_main",
+    stack_mode: str | None = None,
+    vpn_all_dead: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Build JSON rule lists for sing-box local source rule_set files (fsnotify zero-downtime updates)."""
     bypass_list = sorted({_norm_domain(d) for d in (bypass_domains or []) if _norm_domain(d)})
@@ -2748,13 +2750,27 @@ def build_singbox_rulesets_payload(
     pinned_direct_only = set(buckets.get("pinned_direct_domains") or ())
     pinned_vpn_only = set(buckets.get("pinned_vpn_domains") or ()) - pinned_direct_only
     pinned_override_ai = pinned_direct_only | pinned_vpn_only
-    eff_ai_route = str(ai_route or "vpn_ai").strip().lower()
-    ai_root_affinity_active = bool(is_vpn_first and eff_ai_route == "vpn_ai")
+    eff_ai_route = str(ai_route or "vpn_main").strip().lower()
+    if eff_ai_route == "vpn_ai":
+        eff_ai_route = "vpn_main"
+    eff_stack_low = str(stack_mode or "").strip().lower()
+    eff_mode_low = str(routing_mode or "").strip().lower()
+    eff_is_hybrid = (
+        eff_stack_low == "hybrid"
+        or (not eff_stack_low and eff_mode_low in ("vpn_first", "hybrid"))
+    ) and eff_stack_low != "dpi_only" and eff_mode_low != "dpi_only"
+    ai_fail_closed = (
+        eff_is_hybrid
+        and (not has_usable_vpn or bool(vpn_all_dead))
+        and eff_ai_route not in ("direct", "smartdns")
+    )
+    ai_root_affinity_active = bool(is_vpn_first and not ai_fail_closed and eff_ai_route == "vpn_main")
     ai_doms_base = [
         d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=country_cc))
         if d
         and not any(d == b or d.endswith("." + b) for b in bypass_list)
         and d not in pinned_override_ai
+        and (not ai_fail_closed or d != "google.com")
     ]
     ai_root_doms: list[str] = []
     if ai_root_affinity_active:
@@ -2907,12 +2923,15 @@ def generate_singbox_config(
     local_country_action: str = "direct",
     default_policy: str | None = None,
     offload_enabled: bool = True,
-    ai_route: str = "vpn_ai",
+    ai_route: str = "vpn_main",
     cdn_games_direct: bool = True,
     geo_services_mode: str = "auto_region",
     telegram_route: str | None = None,
     quic_policy: str = "reject",
     doh_port: int | None = None,
+    stack_mode: str | None = None,
+    vpn_sticky_ip: bool = True,
+    verified_top5_tags: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Generate sing-box 1.12+/1.14+ JSON configuration with 2-mode routing (VPN-first vs No-VPN DPI) and local rule_sets."""
     eff_country_cc = normalize_country_code(country_cc)
@@ -2985,9 +3004,22 @@ def generate_singbox_config(
             "All enabled VPN nodes are dead/quarantined (0 alive); degrading vpn_first: "
             "dns.final -> dns-local and disabling TLS/HTTP VPN catch-all."
         )
-    eff_ai_route = str(ai_route or "vpn_ai").strip().lower()
-    if eff_ai_route not in ("vpn_ai", "vpn_main", "smartdns", "direct"):
-        eff_ai_route = "vpn_ai"
+    eff_ai_route = str(ai_route or "vpn_main").strip().lower()
+    if eff_ai_route == "vpn_ai":
+        eff_ai_route = "vpn_main"
+    if eff_ai_route not in ("vpn_main", "smartdns", "direct"):
+        eff_ai_route = "vpn_main"
+    eff_stack_low = str(stack_mode or "").strip().lower()
+    eff_mode_low = str(routing_mode or "").strip().lower()
+    eff_is_hybrid = (
+        eff_stack_low == "hybrid"
+        or (not eff_stack_low and eff_mode_low in ("vpn_first", "hybrid"))
+    ) and eff_stack_low != "dpi_only" and eff_mode_low != "dpi_only"
+    ai_fail_closed = (
+        eff_is_hybrid
+        and (not has_usable_vpn or not has_alive_vpn)
+        and eff_ai_route not in ("direct", "smartdns")
+    )
     eff_tg_route = _resolve_effective_telegram_route(telegram_route, telegram_mode)
     reject_quic = str(quic_policy or "reject").strip().lower() != "allow"
     effective_smartdns_available = (
@@ -3229,10 +3261,6 @@ def generate_singbox_config(
                 "detour": "vpn-select",
             }
         dns_servers.append(dns_vpn_entry)
-        dns_ai_entry = dict(dns_vpn_entry)
-        dns_ai_entry["tag"] = "dns-ai"
-        dns_ai_entry["detour"] = "vpn-ai"
-        dns_servers.append(dns_ai_entry)
         vpn_dns_tag = "dns-vpn"
     elif base_entry is not None and not base_matches_primary:
         vpn_dns_tag = "dns-base"
@@ -3322,10 +3350,13 @@ def generate_singbox_config(
     pinned_direct_inline = set(buckets.get("pinned_direct_domains") or ())
     pinned_vpn_inline = set(buckets.get("pinned_vpn_domains") or ()) - pinned_direct_inline
     pinned_override_ai_inline = pinned_direct_inline | pinned_vpn_inline
-    ai_root_affinity_inline = bool(is_vpn_first and eff_ai_route == "vpn_ai")
+    ai_root_affinity_inline = bool(is_vpn_first and not ai_fail_closed and eff_ai_route == "vpn_main")
     ai_doms_inline_base = [
         d for d in (_norm_domain(x) for x in get_ai_cluster_domains(country_cc=eff_country_cc))
-        if d and not _is_bypassed(d) and d not in pinned_override_ai_inline
+        if d
+        and not _is_bypassed(d)
+        and d not in pinned_override_ai_inline
+        and (not ai_fail_closed or d != "google.com")
     ]
     ai_root_doms_inline: list[str] = []
     if ai_root_affinity_inline:
@@ -3393,10 +3424,7 @@ def generate_singbox_config(
 
     ai_dns_tag = "dns-doh"
     ai_outbound = "direct"
-    if eff_ai_route == "vpn_ai":
-        ai_dns_tag = "dns-ai" if has_usable_vpn else "dns-doh"
-        ai_outbound = "vpn-ai" if has_usable_vpn else "direct"
-    elif eff_ai_route == "vpn_main":
+    if eff_ai_route == "vpn_main":
         ai_dns_tag = vpn_dns_tag if has_usable_vpn else "dns-doh"
         ai_outbound = "vpn-select" if has_usable_vpn else "direct"
     elif eff_ai_route == "smartdns":
@@ -3414,7 +3442,7 @@ def generate_singbox_config(
         ai_outbound = "direct"
 
     def _ai_dns_rule(rule: dict[str, Any]) -> dict[str, Any]:
-        return _with_vpn_dns_strategy(rule) if ai_dns_tag in ("dns-ai", "dns-vpn") else rule
+        return _with_vpn_dns_strategy(rule) if ai_dns_tag == "dns-vpn" else rule
 
     if is_vpn_first:
         # Mode «С VPN»: explicit DPI -> dns-doh; RU/direct/direct_cdn -> dns-local; AI (+ AI roots) -> ai_dns_tag; final -> dns-vpn.
@@ -3837,12 +3865,23 @@ def generate_singbox_config(
                     "falling back to base non-RU-by-tag nodes for vpn-auto."
                 )
                 non_ru_node_tags = base_non_ru
-        if non_ru_node_tags:
+        verified_top5_pool: list[str] = []
+        if verified_top5_tags:
+            seen_v5: set[str] = set()
+            for vt in verified_top5_tags:
+                clean_vt = str(vt or "").strip()
+                if clean_vt and clean_vt in non_ru_node_tags and clean_vt not in seen_v5:
+                    seen_v5.add(clean_vt)
+                    verified_top5_pool.append(clean_vt)
+                    if len(verified_top5_pool) >= 5:
+                        break
+        auto_pool_tags = verified_top5_pool if verified_top5_pool else non_ru_node_tags
+        if auto_pool_tags:
             outbounds.append(
                 {
                     "type": "urltest",
                     "tag": "vpn-auto",
-                    "outbounds": non_ru_node_tags,
+                    "outbounds": auto_pool_tags,
                     "url": "https://www.gstatic.com/generate_204",
                     "interval": "10m",
                     "tolerance": 200,
@@ -3851,7 +3890,10 @@ def generate_singbox_config(
                 }
             )
 
-        default_outbound = "vpn-auto" if non_ru_node_tags else "direct"
+        if vpn_sticky_ip and auto_pool_tags:
+            default_outbound = auto_pool_tags[0]
+        else:
+            default_outbound = "vpn-auto" if auto_pool_tags else "direct"
         if (vpn_selection_mode or "auto").strip().lower() == "priority":
             safe_priority_entries = [
                 e
@@ -3867,7 +3909,7 @@ def generate_singbox_config(
                 if prio_match is not None:
                     default_outbound = prio_match
 
-        select_outbounds = [*((["vpn-auto"]) if non_ru_node_tags else []), *ut_group_tags, *active_tags, "direct"]
+        select_outbounds = [*((["vpn-auto"]) if auto_pool_tags else []), *ut_group_tags, *active_tags, "direct"]
         outbounds.append(
             {
                 "type": "selector",
@@ -3876,35 +3918,8 @@ def generate_singbox_config(
                 "default": default_outbound,
             }
         )
-        clean_set = {str(t).strip() for t in (clean_egress_tags or ()) if str(t).strip()}
-        dirty_set = {str(t).strip() for t in (dirty_egress_tags or ()) if str(t).strip()}
-        tainted_set = {str(t).strip() for t in (geo_ru_tainted_tags or ()) if str(t).strip()}
-        non_quar_non_ru = [
-            e for e in active_entries
-            if e.tag not in quarantined and e.region != "ru" and e.tag not in tainted_set
-        ]
-        non_quar_non_ru_clean = [e for e in non_quar_non_ru if e.tag not in dirty_set]
-        ai_pool = non_quar_non_ru_clean or non_quar_non_ru
-        pref_ai = (preferred_ai_node or "").strip()
-        if pref_ai and pref_ai in {e.tag for e in active_entries if e.tag not in quarantined}:
-            ai_default = pref_ai
-        else:
-            ai_pick = (
-                next((e.tag for e in ai_pool if e.tag in clean_set), None)
-                or next((e.tag for e in ai_pool if "ai" in e.tag.lower() or "🤖" in e.tag), None)
-                or (ai_pool[0].tag if ai_pool else None)
-            )
-            ai_default = ai_pick or default_outbound
-        outbounds.append(
-            {
-                "type": "selector",
-                "tag": "vpn-ai",
-                "outbounds": list(select_outbounds),
-                "default": ai_default,
-            }
-        )
         probe_node_tags = [e.tag for e in non_hard_blocked_entries]
-        probe_outbounds = [*((["vpn-auto"]) if non_ru_node_tags else []), *probe_node_tags, "direct"]
+        probe_outbounds = [*((["vpn-auto"]) if auto_pool_tags else []), *probe_node_tags, "direct"]
         outbounds.append(
             {
                 "type": "selector",
@@ -3918,14 +3933,6 @@ def generate_singbox_config(
             {
                 "type": "selector",
                 "tag": "vpn-select",
-                "outbounds": ["direct"],
-                "default": "direct",
-            }
-        )
-        outbounds.append(
-            {
-                "type": "selector",
-                "tag": "vpn-ai",
                 "outbounds": ["direct"],
                 "default": "direct",
             }
@@ -4121,6 +4128,7 @@ def generate_singbox_config(
                 "rs-doh",
                 "rs-smartdns",
                 *(f"rs-smartdns-{pid}" for pid in smartdns_provider_tags),
+                *(["rs-ai"] if ai_fail_closed else []),
                 "rs-direct",
                 "rs-apps-direct",
                 *(["rs-quic-reject"] if reject_quic else []),
@@ -4146,6 +4154,8 @@ def generate_singbox_config(
                 telegram_route=eff_tg_route,
                 quic_policy=quic_policy,
                 ai_route=eff_ai_route,
+                stack_mode=stack_mode,
+                vpn_all_dead=(not has_alive_vpn),
             )
             write_singbox_rulesets_atomic(rs_dir, payload_local)
         else:
@@ -4204,13 +4214,16 @@ def generate_singbox_config(
             _append_tcp_vpn_udp_direct_rules("rule_set", ["rs-bundles-tcp-vpn"], allow_udp_direct=True)
             if pinned_vpn_inline:
                 route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
+            if ai_fail_closed:
+                route_rules.append({"rule_set": ["rs-ai"], "action": "reject"})
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if reject_quic:
                 route_rules.append({"protocol": "quic", "action": "reject"})
                 route_rules.append({"network": "udp", "port": 443, "action": "reject"})
-            route_rules.append({"rule_set": ["rs-ai"], "outbound": ai_outbound})
+            if not ai_fail_closed:
+                route_rules.append({"rule_set": ["rs-ai"], "outbound": ai_outbound})
             route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
@@ -4222,6 +4235,8 @@ def generate_singbox_config(
                     tg_dc_fallback["inbound"] = ["tun-in"]
                 route_rules.append(tg_dc_fallback)
         else:
+            if ai_fail_closed:
+                route_rules.append({"rule_set": ["rs-ai"], "action": "reject"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
@@ -4302,6 +4317,8 @@ def generate_singbox_config(
             )
             if pinned_vpn_inline:
                 route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
+            if ai_fail_closed and ai_doms_inline:
+                route_rules.append({"domain_suffix": ai_doms_inline, "action": "reject"})
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:
@@ -4309,7 +4326,7 @@ def generate_singbox_config(
             if reject_quic:
                 route_rules.append({"protocol": "quic", "action": "reject"})
                 route_rules.append({"network": "udp", "port": 443, "action": "reject"})
-            if ai_doms_inline:
+            if not ai_fail_closed and ai_doms_inline:
                 route_rules.append({"domain_suffix": ai_doms_inline, "outbound": ai_outbound})
             if br_vpn_dns_doms:
                 route_rules.append({"domain_suffix": br_vpn_dns_doms, "outbound": "vpn-select"})
@@ -4326,6 +4343,8 @@ def generate_singbox_config(
                 route_rules.append(tg_dc_fallback_inline)
         else:
             ru_direct_inline = sorted({*ru_direct_list, *br_direct_doms})
+            if ai_fail_closed and ai_doms_inline:
+                route_rules.append({"domain_suffix": ai_doms_inline, "action": "reject"})
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:

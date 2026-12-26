@@ -10,7 +10,7 @@ LAYER_RU_MAP: dict[str, str] = {
     "dpi": "DPI",
     "dns": "SmartDNS",
     "vpn": "VPN",
-    "ai": "AI VPN",
+    "ai": "VPN",
 }
 
 MULTI_LABEL_TLDS: frozenset[str] = frozenset(

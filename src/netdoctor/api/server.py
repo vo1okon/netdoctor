@@ -485,6 +485,12 @@ def create_app(
     dev_cors: bool = False,
 ) -> FastAPI:
     ctx = ApiContext(engine, api_token=api_token, dist_dir=dist_dir)
+    if hasattr(engine, "set_toast_callback"):
+        def _engine_toast(level: str, message: str) -> None:
+            loop = ctx._loop
+            if loop is not None and not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(ctx.broadcast_toast(level, message), loop)
+        engine.set_toast_callback(_engine_toast)
     app = FastAPI(title="Netdoctor Local API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ctx = ctx
 

@@ -80,10 +80,151 @@ def _extract_clean_egress_reason(health_rec: dict[str, Any]) -> str:
     return str(health_rec.get("clean_egress_reason") or tcaps.get("clean_egress_reason") or "").strip()
 
 
+def parse_cloudflare_trace(text: str) -> dict[str, str]:
+    """Parse key=value lines from Cloudflare `/cdn-cgi/trace` response text."""
+    out: dict[str, str] = {}
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key:
+            out[key] = val
+    loc = out.get("loc", "").upper()
+    if len(loc) == 2 and loc.isalpha():
+        out["loc"] = loc
+    else:
+        out.pop("loc", None)
+    return out
+
+
+_OBVIOUS_RU_MARKERS: tuple[str, ...] = (
+    "россия",
+    "russia",
+    "белые списки",
+    "белый список",
+    "white list",
+    "whitelist",
+    "москва",
+    "moscow",
+    "мск",
+    "спб",
+    "питер",
+    "🇷🇺",
+)
+_OBVIOUS_RU_WORD_RE = re.compile(r"(?<![A-Za-z0-9])RU(?:\d+)?(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def is_obvious_ru_node(node: VpnNode | dict[str, Any]) -> bool:
+    """Return True if a node is explicitly marked as Russian or whitelist/bypass."""
+    if isinstance(node, dict):
+        region = str(node.get("region") or "").strip().lower()
+        display_name = str(node.get("display_name") or "")
+        tag = str(node.get("tag") or "")
+        server = str(node.get("server") or "")
+    else:
+        region = str(getattr(node, "region", "") or "").strip().lower()
+        display_name = str(getattr(node, "display_name", "") or "")
+        tag = str(getattr(node, "tag", "") or "")
+        server = str(getattr(node, "server", "") or "")
+
+    if region == "ru":
+        return True
+    combined = f"{display_name} {tag}".strip()
+    if infer_node_region(combined, server) == "ru":
+        return True
+    low = combined.lower()
+    if any(marker in low for marker in _OBVIOUS_RU_MARKERS):
+        return True
+    if _OBVIOUS_RU_WORD_RE.search(combined):
+        return True
+    return False
+
+
+async def probe_https_trace_via_proxy(
+    proxy_url: str,
+    *,
+    timeout: float = 3.5,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Verify real HTTPS connectivity and exit country via Cloudflare `/cdn-cgi/trace` (with 1.1.1.1 fallback)."""
+    eff_timeout = min(max(0.5, float(timeout)), 3.5)
+    if not proxy_url and client is None:
+        return {
+            "https_verified": False,
+            "verified_country": None,
+            "http_ttfb_ms": None,
+            "ru_egress": False,
+            "error": "no_proxy",
+        }
+    targets = (
+        "https://cloudflare.com/cdn-cgi/trace",
+        "https://1.1.1.1/cdn-cgi/trace",
+    )
+    own_client = client is None
+    eff_client = (
+        httpx.AsyncClient(
+            proxy=proxy_url,
+            timeout=eff_timeout,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        if own_client
+        else client
+    )
+    last_err = "https_verify_failed"
+    try:
+        for url in targets:
+            t0 = time.perf_counter()
+            try:
+                resp = await eff_client.get(
+                    url,
+                    headers={"User-Agent": "netdoctor-probe/1.0"},
+                    timeout=eff_timeout,
+                    follow_redirects=False,
+                )
+                ttfb_ms = int(round((time.perf_counter() - t0) * 1000.0))
+                if resp.status_code == 200:
+                    parsed = parse_cloudflare_trace(resp.text)
+                    if parsed.get("loc") or parsed.get("ip") or parsed.get("fl"):
+                        loc = parsed.get("loc") or None
+                        return {
+                            "https_verified": True,
+                            "verified_country": loc,
+                            "http_ttfb_ms": ttfb_ms,
+                            "ru_egress": (loc == "RU"),
+                            "error": "",
+                        }
+                    last_err = "invalid_trace"
+                else:
+                    last_err = f"http_{resp.status_code}"
+            except httpx.TimeoutException:
+                last_err = "timeout"
+            except Exception as exc:
+                last_err = str(exc).strip()[:120] or type(exc).__name__
+    finally:
+        if own_client:
+            await eff_client.aclose()
+    return {
+        "https_verified": False,
+        "verified_country": None,
+        "http_ttfb_ms": None,
+        "ru_egress": False,
+        "error": last_err,
+    }
+
+
 def is_egress_ru_tainted(health_rec: dict[str, Any] | None) -> bool:
     """Return True iff the node's real exit IP is Russian (ignores Google-only GeoIP=RU blocks)."""
     if not isinstance(health_rec, dict):
         return False
+    if health_rec.get("ru_egress"):
+        return True
+    verified_cc = str(health_rec.get("verified_country") or "").strip().upper()
+    if verified_cc == "RU":
+        return True
     reason = _extract_clean_egress_reason(health_rec)
     if reason == "egress_geo=RU":
         return True

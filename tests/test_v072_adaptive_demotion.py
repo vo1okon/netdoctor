@@ -125,22 +125,23 @@ def test_clean_start_ai_routing_generates_rs_ai_and_vpn_ai(tmp_path: Path) -> No
 
     sb_cfg = json.loads((cfg_dir / "sing-box.json").read_text(encoding="utf-8"))
     outbound_tags = {o.get("tag") for o in sb_cfg.get("outbounds", [])}
-    assert "vpn-ai" in outbound_tags
+    assert "vpn-select" in outbound_tags
+    assert "vpn-ai" not in outbound_tags
 
     route_rules = sb_cfg.get("route", {}).get("rules", [])
     rs_ai_idx = next(
-        (i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-ai"),
+        (i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-select"),
         -1,
     )
     rs_vpn_idx = next(
         (i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-vpn"]),
         len(route_rules),
     )
-    assert rs_ai_idx >= 0, "Missing rs-ai -> vpn-ai rule"
+    assert rs_ai_idx >= 0, "Missing rs-ai -> vpn-select rule"
     assert rs_ai_idx < rs_vpn_idx, "rs-ai rule must come before rs-vpn"
 
     dns_rules = sb_cfg.get("dns", {}).get("rules", [])
-    assert any(r.get("rule_set") == ["rs-ai"] and r.get("server") == "dns-ai" for r in dns_rules)
+    assert any(r.get("rule_set") == ["rs-ai"] and r.get("server") == "dns-vpn" for r in dns_rules)
 
     rs_ai_file = rules_dir / "rs-ai.json"
     assert rs_ai_file.is_file()
@@ -416,7 +417,7 @@ def test_classify_clash_connection_vpn_node_and_dpi_and_ai() -> None:
     assert layer_dpi == "dpi"
     assert out_dpi == "direct"
 
-    # AI chain / rs-ai rule -> "ai"
+    # Legacy AI chain / rs-ai rule -> unified "vpn" (v0.7.10)
     layer_ai, _ = classify_clash_connection(
         {
             "chains": ["FIхельс...", "vpn-ai"],
@@ -424,7 +425,7 @@ def test_classify_clash_connection_vpn_node_and_dpi_and_ai() -> None:
             "metadata": {"host": "chatgpt.com"},
         }
     )
-    assert layer_ai == "ai"
+    assert layer_ai == "vpn"
 
     layer_ai2, _ = classify_clash_connection(
         {
@@ -434,7 +435,7 @@ def test_classify_clash_connection_vpn_node_and_dpi_and_ai() -> None:
             "metadata": {"host": "claude.ai"},
         }
     )
-    assert layer_ai2 == "ai"
+    assert layer_ai2 == "vpn"
 
     # Plain direct non-DPI -> "direct"
     layer_dir, out_dir = classify_clash_connection(
@@ -966,7 +967,7 @@ def test_v076_bundle_affinity_priority_and_quic_reject(tmp_path: Path) -> None:
     )
     route_rules = cfg["route"]["rules"]
     i_direct = next(i for i, r in enumerate(route_rules) if r.get("outbound") == "direct" and "rs-direct" in (r.get("rule_set") or []))
-    i_ai = next(i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-ai")
+    i_ai = next(i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-select")
     i_vpn = next(i for i, r in enumerate(route_rules) if r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select")
     assert i_direct < i_ai < i_vpn
     assert any(r.get("rule_set") == ["rs-quic-reject"] and r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in route_rules)

@@ -109,12 +109,14 @@ from netdoctor.vpn import (
     is_auto_select_node,
     is_egress_ru_tainted,
     is_geo_ru_tainted,
+    is_obvious_ru_node,
     is_placeholder_node,
     probe_clean_egress_detailed_via_proxy,
     probe_clean_egress_via_proxy,
     probe_e2e_http_via_proxy,
     probe_egress_country_via_proxy,
     probe_google_geo_via_proxy,
+    probe_https_trace_via_proxy,
 )
 
 _ORIG_PROBE_CLEAN_EGRESS = probe_clean_egress_via_proxy
@@ -2512,6 +2514,10 @@ class VpnLayerOrchestrator:
         geo_ru_tainted: bool | None = None,
         geo_checked_at: str | None = None,
         target_caps: dict[str, Any] | None = None,
+        https_verified: bool | None = None,
+        verified_country: str | None = None,
+        http_ttfb_ms: int | None = None,
+        ru_egress: bool | None = None,
     ) -> dict[str, Any]:
         """Update Circuit Breaker state (`closed` / `open` / `half_open`) and EWMA RTT in Storage.
 
@@ -2580,17 +2586,37 @@ class VpnLayerOrchestrator:
                 else:
                     last_error = error or "probe_failed"
 
-        new_geo = (effective_geo or "").strip().upper()
+        new_verified_cc = (verified_country or "").strip().upper()
+        if len(new_verified_cc) != 2 or not new_verified_cc.isalpha():
+            new_verified_cc = ""
+        persisted_verified_cc = new_verified_cc or str(existing.get("verified_country") or "").strip().upper()
+        persisted_https_verified = (
+            bool(https_verified) if https_verified is not None else bool(existing.get("https_verified"))
+        )
+        persisted_http_ttfb = (
+            int(round(http_ttfb_ms))
+            if isinstance(http_ttfb_ms, (int, float)) and not isinstance(http_ttfb_ms, bool) and http_ttfb_ms >= 0
+            else existing.get("http_ttfb_ms")
+        )
+        if ru_egress is not None:
+            persisted_ru_egress = bool(ru_egress)
+        elif new_verified_cc:
+            persisted_ru_egress = (new_verified_cc == "RU")
+        else:
+            persisted_ru_egress = bool(existing.get("ru_egress"))
+        if new_verified_cc == "RU":
+            persisted_ru_egress = True
+        new_geo = (effective_geo or new_verified_cc or "").strip().upper()
         persisted_geo = new_geo or str(existing.get("effective_geo") or existing.get("egress_country") or "").strip().upper()
         if geo_ru_tainted is not None:
-            persisted_tainted = bool(geo_ru_tainted)
+            persisted_tainted = bool(geo_ru_tainted) or persisted_ru_egress
         elif new_geo:
-            persisted_tainted = new_geo == "RU"
+            persisted_tainted = (new_geo == "RU") or persisted_ru_egress
         else:
-            persisted_tainted = is_egress_ru_tainted(existing)
+            persisted_tainted = is_egress_ru_tainted(existing) or persisted_ru_egress
         persisted_geo_at = (
             str(geo_checked_at or now_iso)
-            if (new_geo or geo_ru_tainted is not None)
+            if (new_geo or geo_ru_tainted is not None or new_verified_cc or https_verified is not None)
             else str(existing.get("geo_checked_at") or "")
         )
         merged_target_caps = dict(existing.get("target_caps") or {})
@@ -2609,6 +2635,10 @@ class VpnLayerOrchestrator:
             "effective_geo": persisted_geo,
             "geo_ru_tainted": 1 if persisted_tainted else 0,
             "geo_checked_at": persisted_geo_at,
+            "https_verified": 1 if persisted_https_verified else 0,
+            "verified_country": persisted_verified_cc,
+            "http_ttfb_ms": persisted_http_ttfb,
+            "ru_egress": 1 if persisted_ru_egress else 0,
             "target_caps": merged_target_caps,
             "last_error": last_error,
             "last_checked_at": now_iso,
@@ -2718,9 +2748,12 @@ class VpnLayerOrchestrator:
             except (TypeError, ValueError):
                 priority = 100
             explicit_ru_allowed = clean_mode == "priority" and ((bool(pref) and tag == pref) or priority < 100)
-            if region == "ru" and not explicit_ru_allowed:
+            if (region == "ru" or is_obvious_ru_node(n)) and not explicit_ru_allowed:
                 continue
-            geo_tainted = is_egress_ru_tainted(p) or is_egress_ru_tainted(h) or is_egress_ru_tainted(n)
+            ru_egress_flag = bool(p.get("ru_egress") or h.get("ru_egress") or n.get("ru_egress"))
+            geo_tainted = ru_egress_flag or is_egress_ru_tainted(p) or is_egress_ru_tainted(h) or is_egress_ru_tainted(n)
+            https_ver = bool(p.get("https_verified") if "https_verified" in p else (n.get("https_verified") if "https_verified" in n else h.get("https_verified")))
+            verified_rank = 0 if (https_ver and not geo_tainted) else 1
             tcaps = p.get("target_caps") if isinstance(p.get("target_caps"), dict) else (
                 h.get("target_caps") if isinstance(h.get("target_caps"), dict) else {}
             )
@@ -2743,6 +2776,7 @@ class VpnLayerOrchestrator:
                     diff_transport_penalty,
                     0 if (pref and tag == pref) else 1,
                     priority,
+                    verified_rank,
                     clean_rank,
                     rtt,
                     idx,
@@ -2752,6 +2786,7 @@ class VpnLayerOrchestrator:
                 key = (
                     unhealthy_tier,
                     diff_transport_penalty,
+                    verified_rank,
                     clean_rank,
                     rtt,
                     priority,
@@ -2881,6 +2916,8 @@ class VpnLayerOrchestrator:
         phase1_concurrency: int = 8,
         tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
         e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
+        trace_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        xray_bridge_ports: dict[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Two-phase VPN health check: bounded TCP/TLS screening -> Top-N E2E HTTPS + egress country -> CB."""
         if not nodes:
@@ -3409,6 +3446,120 @@ class VpnLayerOrchestrator:
                         pass
         ai_elapsed = time.perf_counter() - t_ai0
 
+        # Stage 2 (v0.7.10): Real HTTPS verification of Top-5 fastest alive non-RU candidates via cdn-cgi/trace.
+        trace_results: dict[str, dict[str, Any]] = {}
+        trace_timeout = min(max(float(timeout), 1.0), 3.5)
+        bridge_map = xray_bridge_ports or {}
+        top5_candidates = [
+            e
+            for e in probed
+            if e.get("alive")
+            and not e.get("_skip_cb_record")
+            and not e.get("is_placeholder")
+            and bool(e.get("enabled", True))
+            and str(e.get("_prev_cb") or "closed") != "open"
+            and not is_obvious_ru_node(e)
+        ]
+        top5_candidates.sort(
+            key=lambda e: (
+                0 if e.get("tunnel_verified") else 1,
+                float(e.get("ping_ms") if e.get("ping_ms") is not None else 99999.0),
+                int(e.get("priority") if e.get("priority") is not None else 100),
+                str(e.get("tag") or ""),
+            )
+        )
+        top5_candidates = top5_candidates[:5]
+        if top5_candidates:
+            async def _run_trace_for_node(e: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                t = str(e.get("tag") or "").strip()
+                if trace_probe_fn is not None:
+                    try:
+                        res = await asyncio.wait_for(trace_probe_fn(e), timeout=trace_timeout + 0.5)
+                    except asyncio.TimeoutError:
+                        return t, {
+                            "https_verified": False,
+                            "verified_country": None,
+                            "http_ttfb_ms": None,
+                            "ru_egress": False,
+                            "error": "timeout",
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        return t, {
+                            "https_verified": False,
+                            "verified_country": None,
+                            "http_ttfb_ms": None,
+                            "ru_egress": False,
+                            "error": str(exc)[:120] or type(exc).__name__,
+                        }
+                    if not isinstance(res, dict):
+                        return t, {
+                            "https_verified": False,
+                            "verified_country": None,
+                            "http_ttfb_ms": None,
+                            "ru_egress": False,
+                            "error": "invalid_trace_result",
+                        }
+                    v_cc = str(res.get("verified_country") or "").strip().upper()
+                    v_cc = v_cc if (len(v_cc) == 2 and v_cc.isalpha()) else ""
+                    v_ok = bool(res.get("https_verified"))
+                    raw_ttfb = res.get("http_ttfb_ms")
+                    ttfb = int(round(raw_ttfb)) if isinstance(raw_ttfb, (int, float)) and not isinstance(raw_ttfb, bool) else None
+                    ru_eg = bool(res.get("ru_egress")) or v_cc == "RU"
+                    return t, {
+                        "https_verified": v_ok,
+                        "verified_country": v_cc or None,
+                        "http_ttfb_ms": ttfb,
+                        "ru_egress": ru_eg,
+                        "error": str(res.get("error") or ("" if v_ok else "https_verify_failed")),
+                    }
+
+                b_port = bridge_map.get(t)
+                if b_port:
+                    res = await probe_https_trace_via_proxy(f"socks5://127.0.0.1:{int(b_port)}", timeout=trace_timeout)
+                    return t, res
+                return t, {}
+
+            if trace_probe_fn is not None:
+                for t_tag, t_res in await asyncio.gather(*(_run_trace_for_node(c) for c in top5_candidates)):
+                    if t_tag and t_res:
+                        trace_results[t_tag] = t_res
+            else:
+                bridged_cands = [c for c in top5_candidates if str(c.get("tag") or "").strip() in bridge_map]
+                native_cands = [c for c in top5_candidates if str(c.get("tag") or "").strip() not in bridge_map]
+                if bridged_cands:
+                    for t_tag, t_res in await asyncio.gather(*(_run_trace_for_node(c) for c in bridged_cands)):
+                        if t_tag and t_res:
+                            trace_results[t_tag] = t_res
+                if native_cands and clash_client is not None and vpn_probe_proxy_url and clash_available:
+                    has_probe_sel = "vpn-probe" in proxies
+                    orig_psel = (
+                        ClashApiClient.resolve_active_proxy(proxies, "vpn-probe")[0]
+                        if has_probe_sel
+                        else None
+                    )
+                    switched_psel = False
+                    try:
+                        for e in native_cands:
+                            t = str(e.get("tag") or "").strip()
+                            raw_t = str(e.get("tag") or "")
+                            c_tag = raw_t if raw_t in proxies else (t if t in proxies else None)
+                            if not c_tag:
+                                continue
+                            if has_probe_sel:
+                                if not await clash_client.select_outbound("vpn-probe", c_tag):
+                                    continue
+                                switched_psel = True
+                            elif c_tag != active_leaf_geo:
+                                continue
+                            t_res = await probe_https_trace_via_proxy(vpn_probe_proxy_url, timeout=trace_timeout)
+                            trace_results[t] = t_res
+                    finally:
+                        if switched_psel and orig_psel:
+                            try:
+                                await clash_client.select_outbound("vpn-probe", orig_psel)
+                            except Exception:
+                                pass
+
         geo_now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         for enriched in probed:
             enriched.pop("_clash_tag", None)
@@ -3420,6 +3571,43 @@ class VpnLayerOrchestrator:
             prev_cb = str(enriched.pop("_prev_cb", "closed"))
             prev_health = dict(enriched.pop("_prev_health", {}) or {})
             db_tag = str(enriched.get("tag") or "").strip()
+            trace_info = trace_results.get(db_tag)
+            tr_https_verified: bool | None = None
+            tr_verified_country: str | None = None
+            tr_http_ttfb_ms: int | None = None
+            tr_ru_egress: bool | None = None
+            if isinstance(trace_info, dict) and trace_info:
+                tr_https_verified = bool(trace_info.get("https_verified"))
+                raw_vcc = str(trace_info.get("verified_country") or "").strip().upper()
+                tr_verified_country = raw_vcc if (len(raw_vcc) == 2 and raw_vcc.isalpha()) else None
+                tr_http_ttfb_ms = trace_info.get("http_ttfb_ms")
+                tr_ru_egress = bool(trace_info.get("ru_egress")) or (tr_verified_country == "RU")
+                enriched["https_verified"] = tr_https_verified
+                enriched["verified_country"] = tr_verified_country or ""
+                enriched["http_ttfb_ms"] = tr_http_ttfb_ms
+                enriched["ru_egress"] = tr_ru_egress
+                if not tr_https_verified:
+                    enriched["alive"] = False
+                    enriched["probe_result"] = str(trace_info.get("error") or "https_verify_failed")[:120]
+                    enriched["tunnel_verified"] = False
+                elif tr_verified_country:
+                    geo_results[db_tag] = tr_verified_country
+                    enriched["effective_geo"] = tr_verified_country
+                    enriched["egress_country"] = tr_verified_country
+                    if tr_ru_egress:
+                        enriched["geo_ru_tainted"] = True
+                        clean_egress_results[db_tag] = False
+                        clean_reason_results[db_tag] = "egress_geo=RU"
+                    else:
+                        enriched["tunnel_verified"] = True
+                        if db_tag not in clean_egress_results:
+                            clean_egress_results[db_tag] = True
+                            clean_reason_results[db_tag] = f"trace_ok({tr_verified_country})"
+            else:
+                enriched["https_verified"] = bool(prev_health.get("https_verified"))
+                enriched["verified_country"] = str(prev_health.get("verified_country") or "")
+                enriched["http_ttfb_ms"] = prev_health.get("http_ttfb_ms")
+                enriched["ru_egress"] = bool(prev_health.get("ru_egress"))
             is_x509 = _is_tls_cert_error(str(enriched.get("probe_result") or ""))
             is_transient_fail = bool(channel_outage and not enriched.get("alive") and not skip_cb_record and not is_x509)
             if is_transient_fail:
@@ -3474,8 +3662,12 @@ class VpnLayerOrchestrator:
                     transient=is_transient_fail,
                     live_peers_exist=live_peers_exist,
                     effective_geo=new_geo,
-                    geo_checked_at=geo_now_iso if new_geo else None,
+                    geo_checked_at=geo_now_iso if (new_geo or tr_https_verified is not None) else None,
                     target_caps=(tcap_update or None),
+                    https_verified=tr_https_verified,
+                    verified_country=tr_verified_country,
+                    http_ttfb_ms=tr_http_ttfb_ms,
+                    ru_egress=tr_ru_egress,
                 )
                 enriched["cb_state"] = rec["cb_state"]
                 enriched["consecutive_fails"] = rec["consecutive_fails"]
@@ -3486,6 +3678,10 @@ class VpnLayerOrchestrator:
                 enriched["effective_geo"] = str(rec.get("effective_geo") or "")
                 enriched["geo_ru_tainted"] = bool(rec.get("geo_ru_tainted"))
                 enriched["geo_checked_at"] = str(rec.get("geo_checked_at") or "")
+                enriched["https_verified"] = bool(rec.get("https_verified"))
+                enriched["verified_country"] = str(rec.get("verified_country") or "")
+                enriched["http_ttfb_ms"] = rec.get("http_ttfb_ms")
+                enriched["ru_egress"] = bool(rec.get("ru_egress"))
             else:
                 eff_geo = new_geo or str(prev_health.get("effective_geo") or prev_health.get("egress_country") or "").strip().upper()
                 if enriched.get("alive"):
@@ -3529,8 +3725,9 @@ class VpnLayerOrchestrator:
             ping = n["ping_ms"] if n.get("ping_ms") is not None else 99999.0
             prio = int(n.get("priority") if n.get("priority") is not None else 100)
             fails = int(n.get("consecutive_fails") or 0)
-            is_ru = 1 if self._node_region(n) == "ru" else 0
-            is_geo_tainted = 1 if (not all_non_ru_tainted and is_egress_ru_tainted(n)) else 0
+            is_ru = 1 if (self._node_region(n) == "ru" or is_obvious_ru_node(n)) else 0
+            is_geo_tainted = 1 if (bool(n.get("ru_egress")) or (not all_non_ru_tainted and is_egress_ru_tainted(n))) else 0
+            verified_rank = 0 if (bool(n.get("https_verified")) and not is_geo_tainted) else 1
             clean_eg = n.get("clean_egress")
             clean_rank = 0 if clean_eg is True else (1 if clean_eg is None else 2)
             e2e_rank = 0 if n.get("tunnel_verified") else 1
@@ -3548,12 +3745,13 @@ class VpnLayerOrchestrator:
                     0 if (pref_node and tag == pref_node) else 1,
                     prio,
                     0 if is_explicit else (is_ru or is_geo_tainted),
+                    verified_rank,
                     clean_rank,
                     e2e_rank,
                     ping,
                     tag,
                 )
-            return (*base, is_ru, is_geo_tainted, clean_rank, e2e_rank, ping, prio, tag)
+            return (*base, is_ru, is_geo_tainted, verified_rank, clean_rank, e2e_rank, ping, prio, tag)
 
         probed.sort(key=_probed_sort_key)
         real_total = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)))
@@ -4293,10 +4491,27 @@ class VpnLayerOrchestrator:
         def _is_auto_ru_excluded(node_tag: str) -> bool:
             return _is_ru_or_tainted(node_tag, health_map)
 
+        sticky_ip = bool(policy.get("sticky_ip", True))
         active_is_ru = bool(active_leaf and _is_auto_ru_excluded(active_leaf))
         active_alive = False
         if active_leaf and active_leaf in node_by_tag and active_leaf in proxies and not active_is_ru:
             active_alive = await _check_active_node_alive(node_by_tag[active_leaf], active_leaf)
+            if sticky_ip and active_alive:
+                if sel_now == "vpn-auto":
+                    await clash_client.select_outbound(selector_tag, active_leaf)
+                with self._lock:
+                    self._active_node_tag = active_leaf
+                    self._pending_optimal_node = None
+                    self._pending_from_active_session = False
+                return {
+                    "ok": True,
+                    "action": "keep_sticky",
+                    "selector": active_leaf,
+                    "selected": active_leaf,
+                    "previous": active_leaf,
+                    "pending_node": None,
+                    "probed": list(probed_results.values()),
+                }
             if sel_now == "vpn-auto" and active_alive:
                 with self._lock:
                     self._active_node_tag = active_leaf
@@ -4312,7 +4527,7 @@ class VpnLayerOrchestrator:
                     "probed": list(probed_results.values()),
                 }
 
-        if sel_now != "vpn-auto":
+        if not sticky_ip and sel_now != "vpn-auto":
             auto_alive = False
             if (
                 auto_leaf
@@ -4648,6 +4863,8 @@ class VpnLayerOrchestrator:
         phase1_concurrency: int = 8,
         tcp_probe_fn: Callable[[dict[str, Any]], Awaitable[tuple[bool, float | None, str]]] | None = None,
         e2e_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
+        trace_probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        xray_bridge_ports: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Probe all VPN pool nodes and tg-ws-proxy concurrently to pick fastest healthy node."""
         probed_nodes, tg_info = await asyncio.gather(
@@ -4663,6 +4880,8 @@ class VpnLayerOrchestrator:
                 phase1_concurrency=phase1_concurrency,
                 tcp_probe_fn=tcp_probe_fn,
                 e2e_probe_fn=e2e_probe_fn,
+                trace_probe_fn=trace_probe_fn,
+                xray_bridge_ports=xray_bridge_ports,
             ),
             self.check_tg_proxy(port=tg_port, timeout=min(timeout, 0.8)),
         )

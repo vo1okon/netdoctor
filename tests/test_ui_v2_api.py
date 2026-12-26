@@ -842,9 +842,9 @@ def test_routing_constructor_real_singbox_diff_and_check(tmp_path: Path) -> None
     assert not any(r.get("protocol") == "quic" and r.get("action") == "reject" for r in cfg_allow["route"]["rules"])
     assert not any(r.get("network") == "udp" and r.get("port") == 443 and r.get("action") == "reject" for r in cfg_allow["route"]["rules"])
 
-    # 2. ai_route direct / vpn_main / smartdns / vpn_ai
+    # 2. ai_route direct / vpn_main / smartdns / vpn_ai (vpn_ai normalizes to unified vpn-select)
     for ai_mode, exp_out, exp_dns in (
-        ("vpn_ai", "vpn-ai", "dns-ai"),
+        ("vpn_ai", "vpn-select", "dns-vpn"),
         ("vpn_main", "vpn-select", "dns-vpn"),
         ("direct", "direct", "dns-doh"),
         ("smartdns", "direct", "dns-smartdns"),
@@ -1196,7 +1196,7 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         t1 = r1.json()["traffic"]
         assert t1["session_up_bytes"] == 1000
         assert t1["session_down_bytes"] == 5000
-        assert t1["layers"] == {"dpi": 1, "dns": 0, "vpn": 1, "ai": 1, "direct": 1}
+        assert t1["layers"] == {"dpi": 1, "dns": 0, "vpn": 2, "ai": 0, "direct": 1}
         assert r1.json()["counts"]["live_sockets"] == 4
 
         # Advance monotonic clock past cache TTL (0.8s)
@@ -1208,7 +1208,7 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         assert t2["down_bps"] == 10000
         assert t2["session_up_bytes"] == 3000
         assert t2["session_down_bytes"] == 25000
-        assert t2["layers"] == {"dpi": 0, "dns": 0, "vpn": 1, "ai": 1, "direct": 1}
+        assert t2["layers"] == {"dpi": 0, "dns": 0, "vpn": 2, "ai": 0, "direct": 1}
 
 
 def test_monitor_site_details_and_probe_persistence(tmp_path: Path) -> None:
@@ -1562,10 +1562,10 @@ def test_ai_layer_classification_and_session_layer_bytes(tmp_path: Path) -> None
     client, engine = _make_client(tmp_path)
     headers = {"X-Netdoctor-Token": TOKEN}
 
-    # 1. ApiContext._classify_clash_layer recognizes both vpn-ai chain and rs-ai rule
-    assert ApiContext._classify_clash_layer({"chains": ["vpn-ai", "node-1"], "rule": "RuleSet", "rulePayload": "rs-vpn"}) == "ai"
-    assert ApiContext._classify_clash_layer({"chains": ["node-1"], "rule": "RuleSet", "rulePayload": "rs-ai"}) == "ai"
-    assert ApiContext._classify_clash_layer({"chains": ["direct"], "rule": "RuleSet", "rulePayload": "rs-ai"}) == "ai"
+    # 1. ApiContext._classify_clash_layer maps legacy vpn-ai chain and rs-ai rule into unified "vpn" (v0.7.10)
+    assert ApiContext._classify_clash_layer({"chains": ["vpn-ai", "node-1"], "rule": "RuleSet", "rulePayload": "rs-vpn"}) == "vpn"
+    assert ApiContext._classify_clash_layer({"chains": ["node-1"], "rule": "RuleSet", "rulePayload": "rs-ai"}) == "vpn"
+    assert ApiContext._classify_clash_layer({"chains": ["direct"], "rule": "RuleSet", "rulePayload": "rs-ai"}) == "vpn"
     assert ApiContext._classify_clash_layer({"chains": ["dpi"], "rule": "dpi"}) == "dpi"
     assert ApiContext._classify_clash_layer({"chains": ["direct"], "rule": "final"}) == "direct"
 
@@ -1615,8 +1615,8 @@ def test_ai_layer_classification_and_session_layer_bytes(tmp_path: Path) -> None
         ctx._traffic_cache_ts = 0.0
         s2 = ctx.sample_traffic(running=True, snap={"processes": {}})
         assert s2["layer_bytes"]["direct"] == 500  # preserved after close!
-        assert s2["layer_bytes"]["vpn"] == 1000
-        assert s2["layer_bytes"]["ai"] == 500
+        assert s2["layer_bytes"]["vpn"] == 1500
+        assert s2["layer_bytes"]["ai"] == 0
         assert s2["bypass_vpn_percent"] == 25.0
 
         # Reset on stack restart
@@ -1655,11 +1655,11 @@ def test_ai_layer_classification_and_session_layer_bytes(tmp_path: Path) -> None
         ]
     }
     with patch.object(engine, "get_connections_snapshot", return_value=fake_snap):
-        resp = client.get("/api/v1/monitor/connections?layer=ai", headers=headers)
+        resp = client.get("/api/v1/monitor/connections?layer=vpn", headers=headers)
     assert resp.status_code == 200
     items = resp.json()["items"]
     assert {i["host"] for i in items} == {"chatgpt.com", "claude.ai"}
-    assert all(i["effective_layer"] == "ai" for i in items)
+    assert all(i["effective_layer"] == "vpn" for i in items)
 
 
 def test_monitor_sites_dns_filter_and_telegram_proxy_and_dpi_default_route(tmp_path: Path) -> None:
@@ -2102,7 +2102,7 @@ def test_v075_null_connections_monitor_ai_dns_fix_and_quarantine(tmp_path: Path)
     assert r_hyb.status_code == 200
     by_dom_hyb = {it["domain"]: it for it in r_hyb.json()["items"]}
     for ai_dom in ("aistudio.google.com", "generativelanguage.googleapis.com", "cursor.com"):
-        assert by_dom_hyb[ai_dom]["effective_layer"] == "ai", f"{ai_dom} should be classified as ai"
+        assert by_dom_hyb[ai_dom]["effective_layer"] == "vpn", f"{ai_dom} should be classified as unified vpn"
     assert by_dom_hyb["figma.com"]["effective_layer"] == "vpn"
 
     # Switch to dpi_only -> Monitor Sites must hide vpn/ai rows
@@ -2230,8 +2230,8 @@ def test_v076_monitor_grouping_recent_sort_and_index_no_cache(tmp_path: Path) ->
     assert r_sites.status_code == 200
     items = r_sites.json()["items"]
     assert items[0]["domain"] == "accounts.google.com"
-    assert items[0]["effective_layer"] == "ai"
-    assert items[0]["strategy_id"] == "vpn-ai"
+    assert items[0]["effective_layer"] == "vpn"
+    assert items[0]["strategy_id"] == "vpn-select"
     assert items[0]["last_seen_at"] is not None
 
     by_dom = {it["domain"]: it for it in items}

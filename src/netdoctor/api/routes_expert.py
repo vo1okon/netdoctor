@@ -108,11 +108,13 @@ def _read_routing_config(engine: Any) -> RoutingConfigResponse:
             offload_mode_raw = st.get_setting("routing_offload_mode", "auto").strip().lower()
             offload_enabled = offload_mode_raw != "off"
 
-        ai_raw = st.get_setting("routing_ai_route", "vpn_ai").strip().lower()
-        if ai_raw in ("vpn_ai", "vpn_main", "smartdns", "direct"):
+        ai_raw = st.get_setting("routing_ai_route", "vpn_main").strip().lower()
+        if ai_raw == "vpn_ai":
+            ai_route = "vpn_main"
+        elif ai_raw in ("vpn_main", "smartdns", "direct"):
             ai_route = ai_raw
         else:
-            ai_route = "vpn_ai" if stack_mode == "hybrid" else "smartdns"
+            ai_route = "vpn_main" if stack_mode == "hybrid" else "smartdns"
 
         local_cc = engine.geo_region.get_local_country_setting(st)
         detected_cc = engine.geo_region.get_effective_country(net_key, storage=st)
@@ -190,7 +192,8 @@ def _apply_routing_config(engine: Any, body: RoutingConfigPatchRequest) -> Routi
             st.set_setting("routing_offload_mode", "auto" if body.offload_enabled else "off")
 
         if body.ai_route is not None:
-            st.set_setting("routing_ai_route", body.ai_route)
+            norm_ai_route = "vpn_main" if body.ai_route == "vpn_ai" else body.ai_route
+            st.set_setting("routing_ai_route", norm_ai_route)
 
         if body.local_country is not None:
             raw_cc = body.local_country.strip().lower()
@@ -388,20 +391,15 @@ def _list_monitor_sites(
             for k in ("rule", "rule_display", "clash_rule", "clash_rule_payload")
         )
         r_pinned = bool(r.get("pinned"))
-        is_direct_cdn = _matches_domain_suffix(dom, direct_cdn_set)
-        if r_strat_low == "vpn-ai" or "rs-ai" in r_rule_low:
-            eff_layer = "ai"
-        elif (
-            not is_dpi_only
-            and ai_route == "vpn_ai"
-            and not is_direct_cdn
-            and eff_layer != "dpi"
-            and _matches_domain_suffix(dom, ai_match_set)
-            and (not r_pinned or eff_layer in ("vpn", "ai"))
-        ):
-            eff_layer = "ai"
-            if r_strat in (None, "", "vpn-select"):
-                r_strat = "vpn-ai"
+        if eff_layer == "ai":
+            eff_layer = "vpn"
+        if r_strat_low == "vpn-ai":
+            r_strat = "vpn-select"
+            r_strat_low = "vpn-select"
+        if "rs-ai" in r_rule_low and eff_layer != "dpi":
+            eff_layer = "vpn"
+            if not r_strat:
+                r_strat = "vpn-select"
         ttfb = r.get("ttfb_ms")
         diag, diag_label, has_problem = _classify_site_diagnosis(r)
         u_row = usage_map.get(dom)
@@ -462,18 +460,10 @@ def _list_monitor_sites(
             continue
         p_action = str(p.action or "direct").strip().lower()
         p_strat = str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else None
-        is_direct_cdn = _matches_domain_suffix(dom, direct_cdn_set)
-        if (
-            not is_dpi_only
-            and ai_route == "vpn_ai"
-            and not is_direct_cdn
-            and p_action != "dpi"
-            and _matches_domain_suffix(dom, ai_match_set)
-            and (p.source != "user" or p_action in ("vpn", "ai"))
-        ):
-            p_action = "ai"
-            if p_strat in (None, "", "vpn-select"):
-                p_strat = "vpn-ai"
+        if p_action == "ai":
+            p_action = "vpn"
+        if p_strat == "vpn-ai":
+            p_strat = "vpn-select"
         existing = by_domain.get(dom)
         p_upd = str(p.updated_at or "")
         u_row = usage_map.get(dom)
@@ -576,17 +566,8 @@ def _list_monitor_sites(
             item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
             strat_id = None
         elif u_row:
-            if (
-                not is_dpi_only
-                and ai_route == "vpn_ai"
-                and not is_direct_cdn
-                and _matches_domain_suffix(dom, ai_match_set)
-            ):
-                eff_layer = "ai"
-                strat_id = "vpn-ai"
-            else:
-                eff_layer = "vpn"
-                strat_id = "vpn-select"
+            eff_layer = "vpn"
+            strat_id = "vpn-select"
             item_source = "vpn_verified" if u_status == "vpn_verified" else None
             item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
         else:
@@ -968,6 +949,10 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         else:
             rule = raw_rule
 
+        if eff_layer == "ai":
+            eff_layer = "vpn"
+        if strat.lower() == "vpn-ai":
+            strat = "vpn-select"
         if clean_layer and clean_layer != "all" and eff_layer != clean_layer:
             continue
         if clean_proc and proc.lower() != clean_proc:
@@ -1439,12 +1424,13 @@ def create_expert_router() -> APIRouter:
                     "mode": "auto",
                     "site": site.model_dump(mode="json") if site else None,
                 }
-            eff_strat = "smartdns" if (body.mode == "dns" and not body.strategy_id) else body.strategy_id
-            res = ctx.engine.pin_domain_strategy(clean, "tls", body.mode, eff_strat, True)
+            eff_mode = "vpn" if body.mode == "ai" else body.mode
+            eff_strat = "smartdns" if (eff_mode == "dns" and not body.strategy_id) else body.strategy_id
+            res = ctx.engine.pin_domain_strategy(clean, "tls", eff_mode, eff_strat, True)
             site = _get_monitor_site(ctx.engine, clean)
             return {
                 "domain": clean,
-                "mode": body.mode,
+                "mode": eff_mode,
                 "strategy_id": (site.strategy_id if site and site.strategy_id else body.strategy_id),
                 "raw": res,
                 "site": site.model_dump(mode="json") if site else None,
