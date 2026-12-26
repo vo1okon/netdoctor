@@ -572,8 +572,8 @@ async def test_fetch_all_bins_two_args_resolves_presets_relative_to_bin_dir(
 def test_gui_backend_ensure_deps_skips_valid_and_downloads_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import netdoctor.gui_backend as backend_mod
-    from netdoctor.gui_backend import GuiBackend
+    import netdoctor.core.engine as backend_mod
+    from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 
     backend = GuiBackend(
         db_path=tmp_path / "deps.db",
@@ -619,8 +619,8 @@ def test_gui_backend_ensure_deps_skips_valid_and_downloads_missing(
 def test_gui_backend_start_services_auto_fetches_missing_bins_and_surfaces_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import netdoctor.gui_backend as backend_mod
-    from netdoctor.gui_backend import GuiBackend
+    import netdoctor.core.engine as backend_mod
+    from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 
     bin_dir = tmp_path / "bin"
     lists_dir = tmp_path / "lists"

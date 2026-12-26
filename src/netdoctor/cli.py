@@ -21,7 +21,7 @@ from netdoctor.config_gen import (
     detect_physical_egress_iface,
 )
 from netdoctor.core.engine import NetdoctorEngine, elevate_gui, launch_gui_detached
-from netdoctor.gui import _has_console_window, launch_gui
+from netdoctor.ui_v2.launcher import _has_console_window, launch_ui_v2
 from netdoctor.models import Protocol, VerdictClass
 from netdoctor.paths import resolve_app_paths
 from netdoctor.probes import detect_bypass_active, detect_network_fingerprint, run_domain_probes
@@ -706,10 +706,9 @@ def cmd_gui(
     replace_pid: int | None = typer.Option(None, "--replace-pid", help="Gracefully stop an older GUI PID (used after UAC relaunch)"),
     no_elevate: bool = typer.Option(False, "--no-elevate", help="Launch GUI without requesting Administrator elevation"),
     foreground: bool = typer.Option(False, "--foreground", help="Keep GUI attached to current console instead of detaching"),
-    v2: bool = typer.Option(False, "--v2", help="Deprecated: UI v2 (WebView2 + React) is now the default"),
-    legacy: bool = typer.Option(False, "--legacy", "--v1", help="Launch legacy Tkinter GUI instead of UI v2"),
+    v2: bool = typer.Option(False, "--v2", help="Deprecated: UI v2 (WebView2 + React) is the only GUI"),
 ) -> None:
-    """Launch Netdoctor desktop control panel (UI v2 by default)."""
+    """Launch Netdoctor desktop control panel (UI v2)."""
     # Allow direct Python calls in tests where Typer OptionInfo objects remain as defaults.
     def _opt(val: Any) -> Any:
         return val.default if type(val).__name__ == "OptionInfo" else val
@@ -725,27 +724,9 @@ def cmd_gui(
     replace_pid = _opt(replace_pid)
     no_elevate = bool(_opt(no_elevate))
     foreground = bool(_opt(foreground))
-    v2 = bool(_opt(v2))
-    legacy = bool(_opt(legacy))
-    use_v2 = (not legacy) or (v2 and not legacy)
 
     if headless_check:
-        if use_v2:
-            from netdoctor.ui_v2.launcher import launch_ui_v2
-
-            snap = launch_ui_v2(
-                db_path=db_path,
-                logs_dir=logs_dir,
-                configs_dir=configs_dir,
-                lists_dir=lists_dir,
-                bin_dir=bin_dir,
-                headless_check=True,
-                minimized=minimized,
-                auto_start_stack=auto_start_stack,
-            )
-            typer.echo(json.dumps(snap, indent=2, ensure_ascii=False))
-            return
-        snap = launch_gui(
+        snap = launch_ui_v2(
             db_path=db_path,
             logs_dir=logs_dir,
             configs_dir=configs_dir,
@@ -778,7 +759,6 @@ def cmd_gui(
                 replace_pid=replace_pid,
                 auto_start=auto_start_stack,
                 minimized=minimized,
-                legacy=legacy,
             )
             if res.get("ok"):
                 return
@@ -800,28 +780,13 @@ def cmd_gui(
                 auto_start=auto_start_stack,
                 minimized=minimized,
                 no_elevate=no_elevate,
-                legacy=legacy,
             )
             if res.get("ok"):
                 return
 
     if replace_pid is not None:
         terminate_pid_gracefully(replace_pid)
-    if use_v2:
-        from netdoctor.ui_v2.launcher import launch_ui_v2
-
-        launch_ui_v2(
-            db_path=str(app_paths.db_path),
-            logs_dir=str(app_paths.logs_dir),
-            configs_dir=str(app_paths.configs_dir),
-            lists_dir=str(app_paths.lists_dir),
-            bin_dir=str(app_paths.bin_dir),
-            headless_check=False,
-            minimized=minimized,
-            auto_start_stack=auto_start_stack,
-        )
-        return
-    launch_gui(
+    launch_ui_v2(
         db_path=str(app_paths.db_path),
         logs_dir=str(app_paths.logs_dir),
         configs_dir=str(app_paths.configs_dir),

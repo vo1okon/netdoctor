@@ -876,3 +876,130 @@ def test_v078_step3_host_session_bytes_and_include_catalog(tmp_path: Path) -> No
         assert "ftp.hp.com" in doms_all
     finally:
         eng.close_storage()
+
+
+def test_v079_monitor_sites_clean_and_migrated_db_show_visited_hosts(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from netdoctor.api.server import ApiContext
+
+    # 1) Clean DB with zero `decisions` rows: live traffic in ApiContext MUST still populate Sites
+    clean_db = tmp_path / "clean_sites.db"
+    eng_clean = NetdoctorEngine(
+        db_path=clean_db,
+        configs_dir=tmp_path / "c1",
+        lists_dir=tmp_path / "l1",
+        logs_dir=tmp_path / "g1",
+        bin_dir=tmp_path / "b1",
+    )
+    try:
+        eng_clean._dpi_routes_cache = {"discord.com": 2}
+        eng_clean.clash_api = MagicMock()
+        eng_clean.clash_api.get_connections_sync.return_value = {
+            "uploadTotal": 500,
+            "downloadTotal": 2500,
+            "connections": [
+                {
+                    "id": "live-1",
+                    "upload": 500,
+                    "download": 2500,
+                    "chains": ["direct"],
+                    "metadata": {"host": "discord.com"},
+                },
+            ],
+        }
+        ctx = ApiContext(eng_clean)
+        ctx.sample_traffic(running=True, snap={"stack_mode": "hybrid", "processes": {}})
+        resp = _list_monitor_sites(
+            eng_clean,
+            q="",
+            layer="all",
+            limit=200,
+            host_last_seen=ctx.get_host_last_seen_map(),
+            host_session_bytes=ctx.get_host_session_bytes_map(),
+            include_catalog=False,
+            host_last_layer=ctx.get_host_last_layer_map(),
+        )
+        by_dom = {it.domain: it for it in resp.items}
+        assert "discord.com" in by_dom
+        assert by_dom["discord.com"].effective_layer == "dpi"
+        assert by_dom["discord.com"].traffic_bytes == 3000
+    finally:
+        eng_clean.close_storage()
+
+    # 2) Migrated DB with domain_vpn_usage hosts absent from `decisions` surfaces them cleanly
+    mig_db = tmp_path / "mig_sites.db"
+    eng_mig = NetdoctorEngine(
+        db_path=mig_db,
+        configs_dir=tmp_path / "c2",
+        lists_dir=tmp_path / "l2",
+        logs_dir=tmp_path / "g2",
+        bin_dir=tmp_path / "b2",
+    )
+    try:
+        st = eng_mig._get_storage()
+        st.upsert_network(NetworkFingerprint(asn=1, kind=NetworkKind.HOME, isp="ISP"))
+        st.save_decision(
+            Decision(
+                network_key="AS1:home:default",
+                domain="ftp.hp.com",
+                protocol=Protocol.TLS,
+                layer="dns",
+                strategy_id="smartdns",
+                source="calibration",
+            ),
+            preserve_subdomain=True,
+            source="calibration",
+        )
+        with st._lock, st.conn:
+            st.conn.execute(
+                """
+                INSERT INTO domain_vpn_usage (
+                    host, root_domain, vpn_bytes_total, vpn_visits, last_visit_at, status, updated_at
+                ) VALUES ('visited-only.org', 'visited-only.org', 4096, 2, 1798300000.0, 'tracking', 1798300000.0)
+                """
+            )
+        resp_def = _list_monitor_sites(eng_mig, q="", layer="all", limit=200, include_catalog=False)
+        doms_def = {it.domain: it for it in resp_def.items}
+        assert "visited-only.org" in doms_def
+        assert doms_def["visited-only.org"].traffic_bytes == 4096
+        assert "ftp.hp.com" not in doms_def
+    finally:
+        eng_mig.close_storage()
+
+
+def test_v079_monitor_connections_normalizes_dash_host_and_keeps_protocol(tmp_path: Path) -> None:
+    db_path = tmp_path / "conns_dash.db"
+    st = Storage(db_path)
+    st.close()
+
+    class _FakeConnEngine:
+        def __init__(self) -> None:
+            self.db_path = db_path
+            self._dpi_routes_cache = {}
+            self._dpi_palette_index = {}
+
+        def get_connections_snapshot(self, include_live: bool = True) -> dict[str, Any]:
+            return {
+                "active_connections": [
+                    {
+                        "process": "",
+                        "domain": "—",
+                        "remote_ip": "1.1.1.1",
+                        "remote_port": 53,
+                        "protocol": "udp",
+                        "effective_layer": "direct",
+                        "layer": "direct",
+                        "clash_chains": ["direct"],
+                        "clash_rule": "final",
+                    }
+                ]
+            }
+
+    resp = _list_monitor_connections(_FakeConnEngine(), q="", layer="all")
+    assert len(resp.items) == 1
+    it = resp.items[0]
+    assert it.host == ""
+    assert it.dst_ip == "1.1.1.1"
+    assert it.dst_port == 53
+    assert it.network == "udp"

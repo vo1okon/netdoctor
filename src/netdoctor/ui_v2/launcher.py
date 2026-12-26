@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import logging
 import os
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import webbrowser
 from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
@@ -348,6 +350,26 @@ class DesktopJsApi:
         return False
 
 
+def _has_console_window() -> bool:
+    """Return True if the current Windows process has an attached console window."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _show_error_dialog(title: str, message: str) -> None:
+    """Display a native Windows error dialog without importing tkinter."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.user32.MessageBoxW(None, str(message), str(title), 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def launch_ui_v2(
     *,
     db_path: str = "netdoctor.db",
@@ -372,30 +394,41 @@ def launch_ui_v2(
     if headless_check:
         return engine.get_status_snapshot()
 
-    def _fallback_to_legacy(exc: Exception) -> dict[str, Any] | None:
+    def _fallback_to_browser(exc: Exception) -> dict[str, Any] | None:
         logger.warning(
-            "UI v2 (pywebview/WebView2) unavailable (%s); falling back to legacy Tkinter GUI.",
+            "UI v2 (pywebview/WebView2) unavailable (%s); falling back to system browser or native error dialog.",
             exc,
         )
-        from netdoctor.gui import launch_gui
-
-        return launch_gui(
-            db_path=db_path,
-            logs_dir=logs_dir,
-            configs_dir=configs_dir,
-            lists_dir=lists_dir,
-            bin_dir=bin_dir,
-            headless_check=False,
-            minimized=minimized,
-            auto_start_stack=auto_start_stack,
+        effective_dist = Path(dist_dir) if dist_dir is not None else DEFAULT_DIST_DIR
+        try:
+            fb_server = ApiServerThread(engine, dist_dir=effective_dist)
+            fb_server.start()
+            url = f"{fb_server.base_url}/?token={urllib.parse.quote(fb_server.ctx.api_token)}"
+            opened = False
+            try:
+                opened = bool(webbrowser.open(url))
+            except Exception as b_exc:  # noqa: BLE001
+                logger.warning("Failed to open UI v2 in system browser: %s", b_exc)
+            if opened:
+                logger.info("Opened UI v2 in system browser at %s", fb_server.base_url)
+                return {"fallback": "browser", "url": fb_server.base_url}
+            fb_server.stop()
+        except Exception as s_exc:  # noqa: BLE001
+            logger.warning("Failed to start browser fallback server: %s", s_exc)
+        _show_error_dialog(
+            "Netdoctor",
+            "Не удалось открыть окно WebView2.\n"
+            "Установите Microsoft Edge WebView2 Runtime и повторите запуск.\n\n"
+            f"Подробности: {exc}",
         )
+        return {"fallback": "dialog", "error": str(exc)}
 
     if not is_webview2_runtime_installed():
-        msg = "Microsoft Edge WebView2 Runtime not found in Windows registry; falling back to legacy Tkinter GUI."
+        msg = "Microsoft Edge WebView2 Runtime not found in Windows registry; falling back to system browser."
         logger.warning(msg)
         exc = RuntimeError("Microsoft Edge WebView2 Runtime is not installed")
         if allow_legacy_fallback:
-            return _fallback_to_legacy(exc)
+            return _fallback_to_browser(exc)
         raise exc
 
     stored_start_minimized = False
@@ -422,7 +455,7 @@ def launch_ui_v2(
         import webview
     except Exception as exc:  # noqa: BLE001
         if allow_legacy_fallback:
-            return _fallback_to_legacy(exc)
+            return _fallback_to_browser(exc)
         raise
 
     dev_url = os.environ.get("NETDOCTOR_UI_DEV_URL", "").strip()
@@ -709,5 +742,84 @@ def launch_ui_v2(
         server.stop()
         _destroy_icons()
     if fallback_exc is not None:
-        return _fallback_to_legacy(fallback_exc)
+        return _fallback_to_browser(fallback_exc)
     return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `netdoctor-gui` / `python -m netdoctor.ui_v2.launcher`."""
+    import json
+    from netdoctor.core.engine import elevate_gui
+    from netdoctor.paths import resolve_app_paths
+    from netdoctor.selector import _is_admin
+    from netdoctor.tray import terminate_pid_gracefully
+
+    parser = argparse.ArgumentParser(description="Launch Netdoctor UI v2 desktop control panel")
+    parser.add_argument("--db", default="netdoctor.db")
+    parser.add_argument("--logs-dir", default="logs")
+    parser.add_argument("--configs-dir", default="configs")
+    parser.add_argument("--lists-dir", default="lists")
+    parser.add_argument("--bin-dir", default="bin")
+    parser.add_argument("--headless-check", action="store_true")
+    parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--auto-start", action="store_true")
+    parser.add_argument("--replace-pid", type=int, default=None)
+    parser.add_argument("--no-elevate", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.headless_check:
+        snap = launch_ui_v2(
+            db_path=args.db,
+            logs_dir=args.logs_dir,
+            configs_dir=args.configs_dir,
+            lists_dir=args.lists_dir,
+            bin_dir=args.bin_dir,
+            headless_check=True,
+            minimized=args.minimized,
+            auto_start_stack=args.auto_start,
+        )
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+        return 0
+
+    app_paths = resolve_app_paths(
+        db_path=args.db,
+        configs_dir=args.configs_dir,
+        lists_dir=args.lists_dir,
+        logs_dir=args.logs_dir,
+        bin_dir=args.bin_dir,
+    )
+    if sys.platform == "win32" and not args.no_elevate and not _is_admin():
+        res = elevate_gui(
+            db_path=app_paths.db_path,
+            configs_dir=app_paths.configs_dir,
+            lists_dir=app_paths.lists_dir,
+            logs_dir=app_paths.logs_dir,
+            working_dir=app_paths.root,
+            bin_dir=app_paths.bin_dir,
+            replace_pid=args.replace_pid,
+            auto_start=args.auto_start,
+            minimized=args.minimized,
+        )
+        if res.get("ok") or res.get("cancelled"):
+            return 0
+        _show_error_dialog("Netdoctor", f"Не удалось запустить от имени администратора: {res.get('error')}")
+        return 1
+
+    if args.replace_pid is not None:
+        terminate_pid_gracefully(args.replace_pid)
+
+    launch_ui_v2(
+        db_path=str(app_paths.db_path),
+        logs_dir=str(app_paths.logs_dir),
+        configs_dir=str(app_paths.configs_dir),
+        lists_dir=str(app_paths.lists_dir),
+        bin_dir=str(app_paths.bin_dir),
+        headless_check=False,
+        minimized=args.minimized,
+        auto_start_stack=args.auto_start,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -18,7 +18,7 @@ import httpx
 import psutil
 import pytest
 
-import netdoctor.gui_backend as backend_mod
+import netdoctor.core.engine as backend_mod
 import netdoctor.orchestrators as orch_mod
 from netdoctor.config_gen import (
     DEFAULT_GAME_PROCESSES,
@@ -29,7 +29,7 @@ from netdoctor.config_gen import (
     needs_xray_bridge,
 )
 from netdoctor.presets import compile_zapret_preset
-from netdoctor.gui_backend import GuiBackend
+from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 from netdoctor.models import (
     Decision,
     DnsProbeResult,

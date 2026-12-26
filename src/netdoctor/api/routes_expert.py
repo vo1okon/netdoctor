@@ -40,7 +40,7 @@ from netdoctor.api.schemas import (
     RoutingConfigResponse,
 )
 from netdoctor.clash_api import classify_clash_connection
-from netdoctor.core.domain_utils import LAYER_RU_MAP, lookup_dpi_slot
+from netdoctor.core.domain_utils import LAYER_RU_MAP, is_ip_address, lookup_dpi_slot
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.core.services import (
@@ -324,6 +324,7 @@ def _list_monitor_sites(
     host_last_seen: dict[str, float] | None = None,
     host_session_bytes: dict[str, int] | None = None,
     include_catalog: bool = False,
+    host_last_layer: dict[str, str] | None = None,
 ) -> MonitorSitesResponse:
     rows = engine.get_domain_rows()
     st = Storage(engine.db_path)
@@ -347,6 +348,7 @@ def _list_monitor_sites(
     direct_cdn_set = {str(d).strip().lower().rstrip(".") for d in get_direct_cdn_domains() if str(d).strip()}
     last_seen_map = host_last_seen or {}
     session_bytes_map = host_session_bytes or {}
+    last_layer_map = host_last_layer or {}
     unvisited_catalog_domains: set[str] = set()
 
     def _compute_last_seen(
@@ -528,6 +530,92 @@ def _list_monitor_sites(
                     "last_seen_at": _compute_last_seen(dom, eff_upd, u_row, decision_source="user"),
                 }
             )
+
+    # Surface real visited hosts from domain_vpn_usage / host_last_seen / host_session_bytes
+    # even when no row exists in `decisions` (clean DBs & migrated v0.7.x DBs).
+    observed_hosts: set[str] = set()
+    for u_host, u_rec in usage_map.items():
+        if not isinstance(u_rec, dict):
+            continue
+        if (
+            int(u_rec.get("vpn_bytes_total") or 0) > 0
+            or float(u_rec.get("last_visit_at") or 0.0) > 0.0
+            or float(u_rec.get("updated_at") or 0.0) > 0.0
+        ):
+            observed_hosts.add(str(u_host or "").strip().lower().rstrip("."))
+    for ls_host in last_seen_map:
+        observed_hosts.add(str(ls_host or "").strip().lower().rstrip("."))
+    for sb_host, sb_val in session_bytes_map.items():
+        if int(sb_val or 0) > 0:
+            observed_hosts.add(str(sb_host or "").strip().lower().rstrip("."))
+
+    for dom in observed_hosts:
+        if not dom or dom == "—" or dom in by_domain:
+            continue
+        if is_ip_address(dom) or dom.endswith((".local", ".localhost", ".in-addr.arpa", ".ip6.arpa")):
+            continue
+        u_row = usage_map.get(dom)
+        u_status = str(u_row.get("status") or "") if u_row else ""
+        sess_b = int(session_bytes_map.get(dom, 0))
+        vpn_b = int(u_row.get("vpn_bytes_total") or 0) if u_row else 0
+        eff_traffic = max(sess_b, vpn_b)
+        is_direct_cdn = _matches_domain_suffix(dom, direct_cdn_set)
+        if u_status == "demoted_direct":
+            eff_layer = "direct"
+            item_source: str | None = "auto_demotion"
+            item_source_label: str | None = "Авто-разгрузка"
+            strat_id: str | None = "auto_demotion"
+        elif u_status == "demoted_dpi":
+            eff_layer = "dpi"
+            item_source = "auto_demotion"
+            item_source_label = "Авто-разгрузка"
+            strat_id = str(u_row.get("demoted_strategy_id") or "") or "dpi" if u_row else "dpi"
+        elif dom in last_layer_map:
+            eff_layer = str(last_layer_map[dom] or "direct").strip().lower() or "direct"
+            item_source = "vpn_verified" if u_status == "vpn_verified" else None
+            item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
+            strat_id = None
+        elif u_row:
+            if (
+                not is_dpi_only
+                and ai_route == "vpn_ai"
+                and not is_direct_cdn
+                and _matches_domain_suffix(dom, ai_match_set)
+            ):
+                eff_layer = "ai"
+                strat_id = "vpn-ai"
+            else:
+                eff_layer = "vpn"
+                strat_id = "vpn-select"
+            item_source = "vpn_verified" if u_status == "vpn_verified" else None
+            item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
+        else:
+            eff_layer = "direct"
+            item_source = None
+            item_source_label = None
+            strat_id = None
+        last_seen_val = _compute_last_seen(dom, "", u_row, decision_source="runtime")
+        grp_key, grp_label = get_domain_group(dom, catalog)
+        by_domain[dom] = MonitorSiteItem(
+            domain=dom,
+            effective_layer=eff_layer,
+            strategy_id=strat_id,
+            status="active",
+            pinned=False,
+            ttfb_ms=None,
+            consecutive_fails=0,
+            updated_at="",
+            diagnosis="ok",
+            diagnosis_label="OK",
+            has_problem=False,
+            source=item_source,
+            source_label=item_source_label,
+            vpn_bytes_total=(eff_traffic if eff_traffic > 0 else (vpn_b if u_row else None)),
+            traffic_bytes=(eff_traffic if eff_traffic > 0 else None),
+            group_key=grp_key,
+            group_label=grp_label,
+            last_seen_at=last_seen_val,
+        )
 
     clean_q = q.strip().lower()
     clean_layer = layer.strip().lower()
@@ -834,6 +922,8 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
             continue
         eff_layer = str(c.get("effective_layer") or c.get("layer") or "direct").strip().lower()
         host = str(c.get("domain") or c.get("host") or c.get("matched_domain") or "").strip()
+        if host == "—":
+            host = ""
         raw_chains = c.get("clash_chains") or c.get("chains") or []
         strat = str(c.get("strategy_id") or c.get("node") or c.get("route_display") or "").strip()
         if (raw_chains or c.get("clash_rule") or c.get("rule")) and eff_layer != "unlocker":
@@ -903,7 +993,7 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
                 host=host,
                 dst_ip=dst_ip,
                 dst_port=dst_port,
-                network=str(c.get("network") or c.get("proto") or "tcp").lower(),
+                network=(str(c.get("network") or c.get("protocol") or c.get("proto") or "tcp").strip().lower() or "tcp"),
                 effective_layer=eff_layer,
                 strategy_id=strat,
                 rule=rule,
@@ -1160,6 +1250,7 @@ def create_expert_router() -> APIRouter:
         ctx = request.app.state.ctx
         last_seen_map = ctx.get_host_last_seen_map()
         session_bytes_map = ctx.get_host_session_bytes_map()
+        last_layer_map = ctx.get_host_last_layer_map()
         return await asyncio.to_thread(
             _list_monitor_sites,
             ctx.engine,
@@ -1171,6 +1262,7 @@ def create_expert_router() -> APIRouter:
             last_seen_map,
             session_bytes_map,
             include_catalog,
+            last_layer_map,
         )
 
     @router.post("/monitor/sites/maintenance", response_model=ActionResult)

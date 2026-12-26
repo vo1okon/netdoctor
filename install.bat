@@ -29,7 +29,7 @@ if not exist "%~dp0src\netdoctor" (
 
 call :find_python
 if not defined PY_EXE (
-    echo Python 3.11+ с поддержкой tkinter/venv не найден.
+    echo Python 3.11+ с поддержкой venv не найден.
     echo [0/4] Скачивание и автоматическая установка Python 3.12.10 x64...
     call :install_python
     call :find_python
@@ -49,7 +49,7 @@ echo.
 
 set "VENV_OK=0"
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" -c "import sys, tkinter, pip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import sys, pip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
     if not errorlevel 1 set "VENV_OK=1"
 )
 
@@ -107,7 +107,7 @@ if errorlevel 1 (
 
 echo.
 echo [4/4] Создание ярлыков запуска от имени Администратора...
-".venv\Scripts\python.exe" -c "import ctypes; from ctypes import wintypes; from pathlib import Path; from netdoctor.tray import create_gui_shortcut; buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH); rc = ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf); desktop = Path(buf.value) if rc == 0 and buf.value else (Path.home() / 'Desktop'); root = Path.cwd(); pyw = root / '.venv' / 'Scripts' / 'pythonw.exe'; exe = pyw if pyw.is_file() else (root / '.venv' / 'Scripts' / 'netdoctor-gui.exe'); args = '-m netdoctor.gui' if pyw.is_file() else ''; ico = root / 'src' / 'netdoctor' / 'netdoctor.ico'; res = [create_gui_shortcut(p, exe, working_dir=root, icon_path=ico, arguments=args, run_as_admin=True) for p in (root / 'Netdoctor.lnk', desktop / 'Netdoctor.lnk')]; [print('  OK:', x.get('path')) if x.get('ok') else print('  WARN:', x.get('path'), x.get('error')) for x in res]; raise SystemExit(0 if all(x.get('ok') for x in res) else 1)"
+".venv\Scripts\python.exe" -c "import ctypes; from ctypes import wintypes; from pathlib import Path; from netdoctor.tray import create_gui_shortcut; buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH); rc = ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf); desktop = Path(buf.value) if rc == 0 and buf.value else (Path.home() / 'Desktop'); root = Path.cwd(); pyw = root / '.venv' / 'Scripts' / 'pythonw.exe'; exe = pyw if pyw.is_file() else (root / '.venv' / 'Scripts' / 'netdoctor-gui.exe'); args = '-m netdoctor.ui_v2.launcher' if pyw.is_file() else ''; ico = root / 'src' / 'netdoctor' / 'netdoctor.ico'; res = [create_gui_shortcut(p, exe, working_dir=root, icon_path=ico, arguments=args, run_as_admin=True) for p in (root / 'Netdoctor.lnk', desktop / 'Netdoctor.lnk')]; [print('  OK:', x.get('path')) if x.get('ok') else print('  WARN:', x.get('path'), x.get('error')) for x in res]; raise SystemExit(0 if all(x.get('ok') for x in res) else 1)"
 if errorlevel 1 (
     echo [ПРЕДУПРЕЖДЕНИЕ] Не удалось создать один из ярлыков. Вы всегда можете запускать программу через run.bat.
 )
@@ -127,19 +127,19 @@ set "PY_EXE="
 :: 1. Проверяем python из PATH
 python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
 if not errorlevel 1 (
-    python -c "import tkinter, venv, ensurepip" >nul 2>&1
+    python -c "import venv, ensurepip" >nul 2>&1
     if not errorlevel 1 (
         for /f "usebackq delims=" %%I in (`python -c "import sys; print(sys.executable)"`) do set "PY_EXE=%%I"
         if defined PY_EXE goto :eof
     ) else (
-        echo [ПРЕДУПРЕЖДЕНИЕ] В системном python.exe отсутствует модуль tkinter/venv ^(версия из Microsoft Store^).
+        echo [ПРЕДУПРЕЖДЕНИЕ] В системном python.exe отсутствует модуль venv ^(версия из Microsoft Store^).
     )
 )
 
 :: 2. Проверяем лаунчер py -3
 py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
 if not errorlevel 1 (
-    py -3 -c "import tkinter, venv, ensurepip" >nul 2>&1
+    py -3 -c "import venv, ensurepip" >nul 2>&1
     if not errorlevel 1 (
         for /f "usebackq delims=" %%I in (`py -3 -c "import sys; print(sys.executable)"`) do set "PY_EXE=%%I"
         if defined PY_EXE goto :eof
@@ -159,7 +159,7 @@ for %%P in (
     "C:\Python311\python.exe"
 ) do (
     if exist "%%~P" (
-        "%%~P" -c "import sys, tkinter, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
+        "%%~P" -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
         if not errorlevel 1 (
             set "PY_EXE=%%~P"
             goto :eof
@@ -185,7 +185,7 @@ for /f "tokens=*" %%P in ("%REG_VAL%") do set "REG_VAL=%%P"
 if not defined REG_VAL goto :eof
 if "%REG_VAL:~-1%"=="\" set "REG_VAL=%REG_VAL:~0,-1%"
 if exist "%REG_VAL%\python.exe" (
-    "%REG_VAL%\python.exe" -c "import sys, tkinter, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
+    "%REG_VAL%\python.exe" -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" >nul 2>&1
     if not errorlevel 1 set "PY_EXE=%REG_VAL%\python.exe"
 )
 goto :eof

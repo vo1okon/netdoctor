@@ -245,8 +245,8 @@ export function MonitorPage() {
           sort: siteSort,
           include_catalog: includeCatalog,
         });
-        setSites(res.items);
-        setAvailableStrategies(res.available_strategies);
+        setSites(Array.isArray(res.items) ? res.items : []);
+        setAvailableStrategies(Array.isArray(res.available_strategies) ? res.available_strategies : []);
       } catch (err) {
         if (!silent) {
           pushToast("error", err instanceof Error ? err.message : "Не удалось загрузить домены");
@@ -406,7 +406,8 @@ export function MonitorPage() {
   const connectionGroups = useMemo<ConnectionProcessGroup[]>(() => {
     const map = new Map<string, MonitorConnectionItem[]>();
     for (const c of connections) {
-      const proc = c.process || "—";
+      const rawProc = (c.process || "").trim();
+      const proc = !rawProc || rawProc === "—" ? "Система / Стек" : rawProc;
       if (!map.has(proc)) map.set(proc, []);
       map.get(proc)!.push(c);
     }
@@ -1246,7 +1247,7 @@ export function MonitorPage() {
               }`}
             >
               {connPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5 text-amber-300" />}
-              <span>{connPaused ? "На паузе · Продолжить" : "Пауза"}</span>
+              <span>{connPaused ? "Список заморожен · Возобновить" : "Заморозить список"}</span>
             </button>
             <button
               type="button"
@@ -1339,8 +1340,12 @@ export function MonitorPage() {
                           label: c.effective_layer,
                           cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
                         };
-                        const endpoint = c.host || (c.dst_ip ? `${c.dst_ip}${c.dst_port ? `:${c.dst_port}` : ""}` : "—");
-                        const canInspect = Boolean(c.host && c.host !== "—");
+                        const cleanHost = c.host && c.host !== "—" ? c.host.trim() : "";
+                        const netSuffix = c.network ? ` · ${c.network}` : "";
+                        const endpoint =
+                          cleanHost ||
+                          (c.dst_ip ? `${c.dst_ip}${c.dst_port ? `:${c.dst_port}` : ""}${netSuffix}` : "—");
+                        const canInspect = Boolean(cleanHost);
                         rows.push(
                           <tr
                             key={`conn:${group.process}:${c.id}`}
@@ -2010,9 +2015,9 @@ export function MonitorPage() {
                       >
                         <div className="min-w-0">
                           <div className="truncate font-mono text-[11px] text-zinc-200">{site.domain}</div>
-                          {site.vpn_bytes_total ? (
+                          {siteTrafficBytes(site) > 0 ? (
                             <div className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                              {formatBytes(site.vpn_bytes_total)}
+                              {formatBytes(siteTrafficBytes(site))}
                             </div>
                           ) : null}
                         </div>

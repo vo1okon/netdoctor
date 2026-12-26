@@ -13,7 +13,7 @@ import pytest
 from netdoctor.config_gen import generate_winws2_tcp_config, generate_xray_bridge_config
 from netdoctor.supervisor import validate_singbox_config, validate_xray_config
 from netdoctor.diagnostics_bundle import build_diagnostics_bundle, setup_netdoctor_logging
-from netdoctor.gui_backend import GuiBackend
+from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, Strategy, VpnNode
 from netdoctor.storage import Storage
 

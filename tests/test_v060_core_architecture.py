@@ -502,29 +502,6 @@ def test_ewma_normalization_in_storage_and_ranker(tmp_path: Path) -> None:
 
 def test_active_connection_displays_dpi_for_direct_outbound_with_dpi_routes(tmp_path: Path) -> None:
     from netdoctor.core.engine import NetdoctorEngine
-    from netdoctor.gui import format_connection_route_display
-
-    assert (
-        format_connection_route_display(
-            {
-                "outbound": "direct",
-                "route_display": "direct",
-                "effective_layer": "dpi",
-                "strategy_id": "tls_hostfakesplit_ozon",
-            }
-        )
-        == "dpi"
-    )
-    assert (
-        format_connection_route_display(
-            {
-                "outbound": "vpn-select",
-                "route_display": "vpn-select (NL-1)",
-                "effective_layer": "vpn",
-            }
-        )
-        == "vpn-select (NL-1)"
-    )
 
     cfg_dir = tmp_path / "configs"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -566,4 +543,3 @@ def test_active_connection_displays_dpi_for_direct_outbound_with_dpi_routes(tmp_
     assert conn["route_display"] == "dpi"
     assert conn["health"] == "protected"
     assert conn["strategy_id"] == "tls_hostfakesplit_ozon"
-    assert format_connection_route_display(conn) == "dpi"

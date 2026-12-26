@@ -70,6 +70,7 @@ class ApiContext:
         self.session_layer_bytes: dict[str, int] = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
         self.conn_bytes_seen: dict[str, tuple[str, int, str]] = {}
         self.host_last_seen: dict[str, float] = {}
+        self.host_last_layer: dict[str, str] = {}
         self.host_session_bytes: dict[str, int] = {}
         self._smartdns_domains_cache_ts: float = 0.0
         self._smartdns_domains_cache: set[str] = set()
@@ -90,6 +91,10 @@ class ApiContext:
         with self._traffic_lock:
             return dict(self.host_last_seen)
 
+    def get_host_last_layer_map(self) -> dict[str, str]:
+        with self._traffic_lock:
+            return dict(self.host_last_layer)
+
     def get_host_session_bytes_map(self) -> dict[str, int]:
         with self._traffic_lock:
             return dict(self.host_session_bytes)
@@ -104,6 +109,7 @@ class ApiContext:
             self._session_started_ts = None
             self.session_layer_bytes = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
             self.conn_bytes_seen = {}
+            self.host_last_layer = {}
             self.host_session_bytes = {}
 
     def _read_smartdns_domains_cached(self) -> set[str]:
@@ -340,9 +346,17 @@ class ApiContext:
                     if bucket not in self.session_layer_bytes:
                         self.session_layer_bytes[bucket] = 0
                     self.session_layer_bytes[bucket] += delta
-                    if host_h and delta > 0:
-                        self.host_session_bytes[host_h] = self.host_session_bytes.get(host_h, 0) + delta
+                    if host_h:
+                        self.host_last_layer[host_h] = bucket
+                        if delta > 0:
+                            self.host_session_bytes[host_h] = self.host_session_bytes.get(host_h, 0) + delta
                     new_seen[cid] = (bucket, cur_total, host_h)
+                if len(self.host_last_layer) > 5000:
+                    stale_keys = [k for k in self.host_last_layer if k not in self.host_last_seen][:500]
+                    for k in stale_keys:
+                        self.host_last_layer.pop(k, None)
+                    while len(self.host_last_layer) > 5000:
+                        self.host_last_layer.pop(next(iter(self.host_last_layer)), None)
                 if len(self.host_session_bytes) > 5000:
                     smallest = sorted(self.host_session_bytes.items(), key=lambda kv: kv[1])[:500]
                     for k, _ in smallest:

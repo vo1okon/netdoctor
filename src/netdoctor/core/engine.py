@@ -349,21 +349,19 @@ def _build_gui_cli_args(
         args.append("--minimized")
     if no_elevate:
         args.append("--no-elevate")
-    if legacy:
-        args.append("--legacy")
     return args
 
 
 def resolve_gui_launcher(python_exe: Path | None = None) -> tuple[str, list[str]]:
-    """Resolve the preferred non-console Windows GUI executable and module prefix."""
+    """Resolve the preferred non-console Windows UI v2 executable and module prefix."""
     py_exe = (python_exe or Path(sys.executable)).resolve()
     pyw = py_exe.with_name("pythonw.exe")
     if pyw.is_file():
-        return (str(pyw), ["-m", "netdoctor.gui"])
+        return (str(pyw), ["-m", "netdoctor.ui_v2.launcher"])
     gui_exe = py_exe.with_name("netdoctor-gui.exe")
     if gui_exe.is_file():
         return (str(gui_exe), [])
-    return (str(py_exe), ["-m", "netdoctor.gui"])
+    return (str(py_exe), ["-m", "netdoctor.ui_v2.launcher"])
 
 
 def build_elevate_command(

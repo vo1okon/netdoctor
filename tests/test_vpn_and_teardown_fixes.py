@@ -23,7 +23,7 @@ from netdoctor.config_gen import (
     generate_singbox_config,
     generate_winws2_tcp_config,
 )
-from netdoctor.gui_backend import GuiBackend
+from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -635,7 +635,7 @@ async def test_canary_and_fallback_rotate_dpi_instead_of_vpn_when_no_vpn(tmp_pat
 def test_gui_backend_diag_and_apply_never_route_unpinned_vpn_without_active_vpn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import netdoctor.gui_backend as backend_mod
+    import netdoctor.core.engine as backend_mod
 
     db_path = tmp_path / "novpn_backend.db"
     backend = GuiBackend(

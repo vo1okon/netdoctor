@@ -1341,35 +1341,35 @@ def test_first_run_dns_auto_pick_runs_once_and_respects_manual(tmp_path: Path) -
 def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypatch) -> None:
     import sys
     import netdoctor.cli as cli_mod
-    import netdoctor.gui as gui_mod
     import netdoctor.ui_v2.launcher as launcher_mod
 
     v2_calls: list[dict] = []
-    v1_calls: list[dict] = []
 
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cli_mod, "launch_ui_v2", lambda **kw: v2_calls.append(kw) or {"ok": True})
     monkeypatch.setattr(launcher_mod, "launch_ui_v2", lambda **kw: v2_calls.append(kw) or {"ok": True})
-    monkeypatch.setattr(cli_mod, "launch_gui", lambda **kw: v1_calls.append(kw) or {"ok": True})
-    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: v1_calls.append(kw) or {"ok": True})
 
-    # 1. `netdoctor gui` defaults to UI v2
+    # 1. `netdoctor gui` always launches UI v2
     cli_mod.cmd_gui(db_path=str(tmp_path / "a.db"), headless_check=False, no_elevate=True, foreground=True)
-    assert len(v2_calls) == 1 and len(v1_calls) == 0
+    assert len(v2_calls) == 1
 
-    # 2. `netdoctor gui --legacy` launches Tkinter v1
-    cli_mod.cmd_gui(db_path=str(tmp_path / "a.db"), headless_check=False, no_elevate=True, foreground=True, legacy=True)
-    assert len(v2_calls) == 1 and len(v1_calls) == 1
-
-    # 3. `netdoctor-gui` defaults to UI v2; `--v1` launches Tkinter
-    assert gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate"]) == 0
+    # 2. `netdoctor-gui` (launcher.main) launches UI v2
+    assert launcher_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate"]) == 0
     assert len(v2_calls) == 2
-    assert gui_mod.main(["--db", str(tmp_path / "a.db"), "--no-elevate", "--v1"]) == 0
-    assert len(v1_calls) == 2
 
-    # 4. Real launch_ui_v2 falls back to legacy Tkinter when pywebview import fails
+    # 3. Real launch_ui_v2 falls back to browser (never Tkinter) when pywebview import fails
     monkeypatch.undo()
-    fallback_calls: list[dict] = []
-    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: fallback_calls.append(kw) or {"fallback": True})
+    opened_urls: list[str] = []
+
+    class _FakeServer:
+        def __init__(self, engine, dist_dir=None):
+            self.base_url = "http://127.0.0.1:19999"
+            self.ctx = type("_C", (), {"api_token": "tok"})()
+        def start(self):
+            pass
+        def stop(self):
+            pass
+
     real_import = __import__
 
     def _broken_webview_import(name, *args, **kwargs):
@@ -1377,6 +1377,8 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
             raise ImportError("pywebview missing")
         return real_import(name, *args, **kwargs)
 
+    monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
+    monkeypatch.setattr(launcher_mod.webbrowser, "open", lambda url: (opened_urls.append(url), True)[1])
     monkeypatch.setattr("builtins.__import__", _broken_webview_import)
     res = launcher_mod.launch_ui_v2(
         db_path=str(tmp_path / "fb.db"),
@@ -1386,8 +1388,8 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
         bin_dir=str(tmp_path / "bin"),
         allow_legacy_fallback=True,
     )
-    assert res == {"fallback": True}
-    assert len(fallback_calls) == 1
+    assert res == {"fallback": "browser", "url": "http://127.0.0.1:19999"}
+    assert len(opened_urls) == 1
 
 
 def test_launcher_has_no_blocking_sendmessage_or_sync_invoke() -> None:
@@ -1510,11 +1512,10 @@ def test_status_endpoint_fast_on_stopped_stack(tmp_path: Path) -> None:
     assert elapsed_ms < 50.0, f"GET /api/v1/status on stopped stack took {elapsed_ms:.1f}ms (>= 50ms)"
 
 
-def test_launcher_fallbacks_to_tkinter_when_webview2_missing(tmp_path: Path, monkeypatch) -> None:
-    import netdoctor.gui as gui_mod
+def test_launcher_fallbacks_to_browser_when_webview2_missing(tmp_path: Path, monkeypatch) -> None:
     import netdoctor.ui_v2.launcher as launcher_mod
 
-    fallback_calls: list[dict] = []
+    opened_urls: list[str] = []
     start_called = {"flag": False}
 
     class _FakeWebview:
@@ -1522,8 +1523,18 @@ def test_launcher_fallbacks_to_tkinter_when_webview2_missing(tmp_path: Path, mon
         def start(**kwargs):
             start_called["flag"] = True
 
+    class _FakeServer:
+        def __init__(self, engine, dist_dir=None):
+            self.base_url = "http://127.0.0.1:19998"
+            self.ctx = type("_C", (), {"api_token": "tok"})()
+        def start(self):
+            pass
+        def stop(self):
+            pass
+
     monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: False)
-    monkeypatch.setattr(gui_mod, "launch_gui", lambda **kw: fallback_calls.append(kw) or {"fallback": True})
+    monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
+    monkeypatch.setattr(launcher_mod.webbrowser, "open", lambda url: (opened_urls.append(url), True)[1])
     monkeypatch.setitem(__import__("sys").modules, "webview", _FakeWebview)
 
     res = launcher_mod.launch_ui_v2(
@@ -1535,8 +1546,8 @@ def test_launcher_fallbacks_to_tkinter_when_webview2_missing(tmp_path: Path, mon
         allow_legacy_fallback=True,
     )
 
-    assert res == {"fallback": True}
-    assert len(fallback_calls) == 1
+    assert res == {"fallback": "browser", "url": "http://127.0.0.1:19998"}
+    assert len(opened_urls) == 1
     assert start_called["flag"] is False
 
 
