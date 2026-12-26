@@ -540,10 +540,6 @@ def create_core_router() -> APIRouter:
     async def fix_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
         return await _handle_fix_domain(body, request)
 
-    @router.post("/diagnose", response_model=DomainFixResponse)
-    async def diagnose_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
-        return await _handle_fix_domain(body, request)
-
     @router.get("/domains/user-rules", response_model=list[UserDomainRuleItem])
     async def list_user_domain_rules(request: Request) -> list[UserDomainRuleItem]:
         ctx = request.app.state.ctx

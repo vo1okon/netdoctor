@@ -760,7 +760,7 @@ def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -
 
     st2 = Storage(db_file)
     try:
-        assert st2.get_schema_version() == CURRENT_DB_VERSION == 14
+        assert st2.get_schema_version() == CURRENT_DB_VERSION
         assert st2.get_setting("preferred_ai_node", "") == "CH-1"
         decs = st2.get_decisions(nk)
         assert len(decs) == 1 and decs[0].strategy_id == "vpn-select"

@@ -944,50 +944,15 @@ def _doh_rank_penalty(srv: dict[str, Any]) -> float:
     return 0.0
 
 
-_RU_AUTO_EXCLUDED_DNS_IDS: frozenset[str] = frozenset({"bizone"})
-
-
-def _is_ru_auto_excluded_dns(srv: dict[str, Any] | None) -> bool:
-    """Return True if resolver is a Russian DNS excluded from automatic default selection."""
-    if not isinstance(srv, dict):
-        return False
-    sid = str(srv.get("id") or "").strip().lower()
-    return sid in _RU_AUTO_EXCLUDED_DNS_IDS
-
-
 BUILTIN_DNS_CATALOG: list[dict[str, Any]] = [
-    # Популярные (3)
-    _dns("quad9", "Quad9", "9.9.9.9", "Антивирус, без цензуры", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query", role="standard", filtered=False),
+    # Стандартные DoH (6)
     _dns("cloudflare", "Cloudflare", "1.1.1.1", "Быстрый и приватный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://1.1.1.1/dns-query", role="standard", filtered=False),
+    _dns("quad9", "Quad9", "9.9.9.9", "Антивирус, без цензуры", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.quad9.net/dns-query", role="standard", filtered=False),
     _dns("google", "Google DNS", "8.8.8.8", "Надёжный", "popular", ["блокируется", "DNSSEC", "IPv6", "DoH"], "https://8.8.8.8/dns-query", role="standard", filtered=False),
-    # Безопасные (9) — фильтрующие резолверы (исключаются из автовыбора dns-doh)
     _dns("adguard", "AdGuard", "94.140.14.14", "Без рекламы", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://dns.adguard-dns.com/dns-query", role="standard", filtered=True),
-    _dns("adguard_family", "AdGuard Семейный", "94.140.14.15", "Без рекламы и 18+", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://family.adguard-dns.com/dns-query", role="standard", filtered=True),
-    _dns("opendns", "OpenDNS", "208.67.222.222", "Фильтрация", "security", ["под угрозой", "DNSSEC", "IPv6", "DoH"], "https://doh.opendns.com/dns-query", role="standard", filtered=True),
-    _dns("bizone", "BI.ZONE", "185.191.32.7", "Антивирус, российский", "security", ["IPv6"], "", role="standard", filtered=True),
-    _dns("dns4eu_protective", "DNS4EU Защитный", "86.54.11.1", "Антивирус, Евросоюз", "security", ["DNSSEC", "IPv6", "DoH"], "https://protective.joindns4.eu/dns-query", role="standard", filtered=True),
-    _dns("cleanbrowsing", "CleanBrowsing", "185.228.168.9", "Антивирус", "security", ["DNSSEC", "IPv6", "DoH"], "https://doh.cleanbrowsing.org/doh/security-filter/", role="standard", filtered=True),
-    _dns("controld_adblock", "Control D Без рекламы", "76.76.2.2", "Без рекламы и слежки", "security", ["IPv6", "DoH"], "https://freedns.controld.com/p2", role="standard", filtered=True),
-    _dns("cf_security", "Cloudflare Security", "1.1.1.2", "Защита от вредоносных сайтов", "security", ["DNSSEC", "IPv6", "DoH"], "https://security.cloudflare-dns.com/dns-query", role="standard", filtered=True),
-    _dns("nextdns", "NextDNS", "45.90.28.0", "Настраиваемая защита и DoH", "security", ["DNSSEC", "IPv6", "DoH"], "https://dns.nextdns.io", role="standard", filtered=True),
-    # Малоизвестные (16) — реже попадают под блокировки
-    _dns("dnssb", "Dns.SB", "185.222.222.222", "Без цензуры", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://doh.dns.sb/dns-query", role="standard", filtered=False),
-    _dns("dnsdoh_art", "dnsdoh.art", "194.180.189.33", "Без рекламы и записи", "uncommon", ["DNSSEC", "DoH"], "https://dnsdoh.art/dns-query", role="standard", filtered=True),
     _dns("controld_free", "Control D", "76.76.2.0", "Без фильтров и записи", "uncommon", ["IPv6", "DoH"], "https://freedns.controld.com/p0", role="standard", filtered=False),
-    _dns("dns4eu", "DNS4EU", "86.54.11.100", "Без фильтров, Евросоюз", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://unfiltered.joindns4.eu/dns-query", role="standard", filtered=False),
-    _dns("gcore", "Gcore", "95.85.95.85", "Быстрый, без записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://dns.gcorelabs.com/dns-query", role="standard", filtered=False),
-    _dns("dnswatch", "DNS.Watch", "84.200.69.80", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
-    _dns("ultradns", "UltraDNS", "64.6.64.6", "Надёжный, без фильтров", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
-    _dns("cznic", "CZ.NIC", "193.17.47.1", "Без фильтров, Чехия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://odvr.nic.cz/doh", role="standard", filtered=False),
-    _dns("cira", "CIRA Canadian Shield", "149.112.121.10", "Без фильтров, Канада", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://private.canadianshield.cira.ca/dns-query", role="standard", filtered=False),
-    _dns("freifunk_munich", "Freifunk München", "5.1.66.255", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://doh.ffmuc.net/dns-query", role="standard", filtered=False),
-    _dns("stormycloud", "StormyCloud", "23.128.248.2", "Без цензуры и записи", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
-    _dns("dnsforge", "dnsforge.de", "176.9.93.198", "Без рекламы и записи", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://dnsforge.de/dns-query", role="standard", filtered=True),
-    _dns("surfshark_dns", "Surfshark DNS", "194.169.169.169", "Без записи запросов", "uncommon", ["DNSSEC", "IPv6"], "", role="standard", filtered=False),
-    _dns("wikimedia_dns", "Wikimedia DNS", "185.71.138.138", "Без фильтров, Википедия", "uncommon", ["DNSSEC", "IPv6", "DoH"], "https://wikimedia-dns.org/dns-query", role="standard", filtered=False),
-    _dns("rethinkdns", "RethinkDNS", "104.21.83.62", "Без цензуры, быстрый DoH", "uncommon", ["DNSSEC", "DoH"], "https://sky.rethinkdns.com/dns-query", role="standard", filtered=False),
-    _dns("libredns", "LibreDNS", "116.202.176.26", "Без цензуры и логов, Греция", "uncommon", ["DNSSEC", "DoH"], "https://doh.libredns.gr/dns-query", role="standard", filtered=False),
-    # Для ИИ (3) — пул SmartDNS SNI-прокси (только для режима dpi_only)
+    _dns("controld_adblock", "Control D Без рекламы", "76.76.2.2", "Без рекламы и слежки", "security", ["IPv6", "DoH"], "https://freedns.controld.com/p2", role="standard", filtered=True),
+    # SmartDNS (3) — SNI-прокси для режима dpi_only
     _dns("comss_dns", "Comss DNS", "91.107.124.176", "Нейросети и сайты, без рекламы", "ai_bypass", ["DoH"], "https://dns.comss.one/dns-query", role="smartdns", filtered=False),
     _dns("malw_link_2", "Malw.link", "164.5.224.81", "SmartDNS прокси для ИИ и сайтов", "ai_bypass", ["DNSSEC", "DoH"], "https://dns.malw.link/dns-query", role="smartdns", filtered=False),
     _dns("xbox_dns", "Xbox DNS", "111.88.96.54", "SmartDNS прокси для ИИ и игр", "ai_bypass", ["DoH", "SmartDNS"], "https://xbox-dns.ru/dns-query", role="smartdns", filtered=False),
@@ -1329,7 +1294,6 @@ class DnsLayerOrchestrator:
             cand
             for cand in all_servers
             if _is_eligible_doh(cand, allow_filtered=False)
-            and (allow_filtered_preferred or not _is_ru_auto_excluded_dns(cand))
         ]
         unfiltered_cands.sort(key=lambda s: (_doh_rank_penalty(s), str(s.get("id") or "")))
         for cand in unfiltered_cands:
@@ -1406,10 +1370,10 @@ class DnsLayerOrchestrator:
         self,
         storage: Storage | None = None,
         probe_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
-        timeout: float = 1.8,
+        timeout: float = 2.5,
         category: str | None = None,
     ) -> dict[str, Any]:
-        """Concurrently test ordinary unfiltered standard resolvers via real DoH/DNS resolution and pick the fastest."""
+        """Concurrently test unfiltered base resolvers via DoH (and warm all remaining catalog profiles on live run)."""
         all_servers = self.get_all_dns_servers(storage)
         allowed_cats = ("popular", "security", "uncommon", "custom")
         if category and category in allowed_cats:
@@ -1429,13 +1393,20 @@ class DnsLayerOrchestrator:
                 if s.get("category") in allowed_cats
                 and not is_smartdns_server(s)
                 and not is_filtered_dns_server(s)
-                and not _is_ru_auto_excluded_dns(s)
                 and not s.get("doh_broken")
             ]
         if not pool:
             raise RuntimeError("Нет доступных кандидатов обычного DNS для проверки")
 
-        sem = asyncio.Semaphore(8)
+        pool_ids = {str(s.get("id") or "") for s in pool}
+        extra_warmup = (
+            [s for s in all_servers if str(s.get("id") or "") not in pool_ids and not s.get("doh_broken")]
+            if probe_fn is None
+            else []
+        )
+
+        sem = asyncio.Semaphore(9)
+        eff_timeout = max(float(timeout), 2.5) if probe_fn is None else float(timeout)
 
         async def _probe_with_client(
             srv: dict[str, Any],
@@ -1451,7 +1422,7 @@ class DnsLayerOrchestrator:
                 doh_url = str(srv.get("doh_url") or "").strip()
                 dns_ip = str(srv.get("ip") or "").strip()
                 if doh_url.startswith("https://") and client is not None and wire_query is not None:
-                    ok, rtt_ms = await self._probe_doh_realtime(client, wire_query, doh_url, timeout=timeout)
+                    ok, rtt_ms = await self._probe_doh_realtime(client, wire_query, doh_url, timeout=eff_timeout)
                     return {
                         "dns_id": srv["id"],
                         "server": srv,
@@ -1460,7 +1431,7 @@ class DnsLayerOrchestrator:
                         "rtt_ms": rtt_ms,
                     }
 
-                ok, rtt_ms = await self._probe_udp_dns(dns_ip, timeout=timeout)
+                ok, rtt_ms = await self._probe_udp_dns(dns_ip, timeout=eff_timeout)
                 return {
                     "dns_id": srv["id"],
                     "server": srv,
@@ -1471,12 +1442,15 @@ class DnsLayerOrchestrator:
 
         if probe_fn is not None:
             results = await asyncio.gather(*(_probe_with_client(s, None, None) for s in pool))
+            all_results = list(results)
         else:
             ssl_ctx = ssl.create_default_context()
             wire_query = dns.message.make_query("example.com", dns.rdatatype.A).to_wire()
             limits = httpx.Limits(max_connections=24, max_keepalive_connections=24)
-            async with httpx.AsyncClient(http2=True, verify=ssl_ctx, timeout=timeout, limits=limits, trust_env=False) as client:
-                results = await asyncio.gather(*(_probe_with_client(s, client, wire_query) for s in pool))
+            async with httpx.AsyncClient(http2=True, verify=ssl_ctx, timeout=eff_timeout, limits=limits, trust_env=False) as client:
+                combined = await asyncio.gather(*(_probe_with_client(s, client, wire_query) for s in (*pool, *extra_warmup)))
+            results = list(combined[: len(pool)])
+            all_results = list(combined)
 
         working = [r for r in results if r.get("ok")]
 
@@ -1505,19 +1479,20 @@ class DnsLayerOrchestrator:
             "tested": len(pool),
             "alive": len(working),
             "results": working,
-            "all_results": results,
+            "all_results": all_results,
         }
 
     async def probe_dns_catalog(
         self,
         servers: list[dict[str, Any]],
-        timeout: float = 1.5,
+        timeout: float = 2.5,
     ) -> list[dict[str, Any]]:
-        """Concurrently probe TCP reachability and verify real DoH RTT for every DNS server in the catalog."""
+        """Concurrently probe all DNS servers directly via DoH (no rigid 1.0s TCP pre-check)."""
         if not servers:
             return []
 
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(9)
+        doh_timeout = max(float(timeout), 2.5)
         needs_doh = any(
             str(s.get("doh_url") or "").strip().startswith("https://") and not s.get("doh_broken")
             for s in servers
@@ -1530,49 +1505,41 @@ class DnsLayerOrchestrator:
         ) -> dict[str, Any]:
             async with sem:
                 ip = str(srv.get("ip") or "").strip()
-                badges = list(srv.get("badges") or [])
                 doh_url = str(srv.get("doh_url") or "").strip()
                 has_https_doh = doh_url.startswith("https://")
-                has_doh = ("DoH" in badges) or bool(doh_url)
-                primary_port = 443 if has_doh else 53
+                primary_port = 443 if has_https_doh else 53
                 enriched = dict(srv)
+
+                # Direct DoH probe without rigid 1.0s TCP pre-check (handles CDN/mobile latency cleanly)
+                if (
+                    has_https_doh
+                    and not srv.get("doh_broken")
+                    and client is not None
+                    and wire_query is not None
+                ):
+                    doh_ok, doh_ms = await self._probe_doh_realtime(client, wire_query, doh_url, timeout=doh_timeout)
+                    enriched["alive"] = doh_ok
+                    enriched["ping_ms"] = doh_ms if doh_ok else None
+                    enriched["probe_port"] = 443
+                    return enriched
+
                 if not ip:
                     enriched["alive"] = False
                     enriched["ping_ms"] = None
                     enriched["probe_port"] = primary_port
                     return enriched
 
-                res = await probe_tcp(ip, port=primary_port, timeout=min(timeout, 1.0))
-                used_port = primary_port
-                if (
-                    res.result == "ok"
-                    and primary_port == 443
-                    and has_https_doh
-                    and not srv.get("doh_broken")
-                    and client is not None
-                    and wire_query is not None
-                ):
-                    doh_ok, doh_ms = await self._probe_doh_realtime(client, wire_query, doh_url, timeout=timeout)
-                    enriched["alive"] = doh_ok
-                    enriched["ping_ms"] = doh_ms if doh_ok else None
-                    enriched["probe_port"] = 443
-                    return enriched
-
+                res = await probe_tcp(ip, port=primary_port, timeout=min(doh_timeout, 2.0))
                 if res.result == "ok" and not has_https_doh and not srv.get("doh_broken"):
-                    udp_ok, udp_ms = await self._probe_udp_dns(ip, timeout=timeout)
+                    udp_ok, udp_ms = await self._probe_udp_dns(ip, timeout=min(doh_timeout, 2.0))
                     enriched["alive"] = udp_ok
                     enriched["ping_ms"] = udp_ms if udp_ok else None
                     enriched["probe_port"] = 53
                     return enriched
 
-                if res.result != "ok" and primary_port == 443:
-                    res53 = await probe_tcp(ip, port=53, timeout=min(timeout, 0.8))
-                    if res53.result == "ok":
-                        res = res53
-                        used_port = 53
                 enriched["alive"] = res.result == "ok"
                 enriched["ping_ms"] = round(res.rtt_ms, 1) if res.rtt_ms is not None else None
-                enriched["probe_port"] = used_port
+                enriched["probe_port"] = primary_port
                 return enriched
 
         if not needs_doh:
@@ -1581,7 +1548,7 @@ class DnsLayerOrchestrator:
         ssl_ctx = ssl.create_default_context()
         wire_query = dns.message.make_query("example.com", dns.rdatatype.A).to_wire()
         limits = httpx.Limits(max_connections=24, max_keepalive_connections=24)
-        async with httpx.AsyncClient(http2=True, verify=ssl_ctx, timeout=timeout, limits=limits, trust_env=False) as client:
+        async with httpx.AsyncClient(http2=True, verify=ssl_ctx, timeout=doh_timeout, limits=limits, trust_env=False) as client:
             return await asyncio.gather(*(_probe_one(s, client, wire_query) for s in servers))
 
     async def probe_dns_server_for_domain(

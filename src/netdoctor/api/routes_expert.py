@@ -67,7 +67,14 @@ _LOG_WHITELIST: dict[str, str] = {
     "winws2-udp": "winws2-udp.log",
 }
 
-_TOP_DNS_IDS: tuple[str, ...] = ("cloudflare", "quad9", "google", "adguard", "controld_free")
+_TOP_DNS_IDS: tuple[str, ...] = (
+    "cloudflare",
+    "quad9",
+    "google",
+    "adguard",
+    "controld_free",
+    "controld_adblock",
+)
 
 
 def _read_routing_config(engine: Any) -> RoutingConfigResponse:
@@ -663,17 +670,7 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
                 pass
 
         if site.effective_layer == "dpi" and site.strategy_id:
-            s_row = st.conn.execute(
-                """
-                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
-                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
-                FROM strategy_stats
-                WHERE network_key = ? AND strategy_id = ?
-                ORDER BY (ewma_wins + ewma_fails) DESC
-                LIMIT 1
-                """,
-                (nk, site.strategy_id),
-            ).fetchone()
+            s_row = st.get_strategy_stat_for_id(nk, site.strategy_id)
             if s_row is not None:
                 w = float(s_row["ewma_wins"] or 0.0)
                 f = float(s_row["ewma_fails"] or 0.0)
@@ -695,16 +692,7 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
                     updated_at=str(s_row["updated_at"] or ""),
                 )
 
-        t_row = st.conn.execute(
-            """
-            SELECT ok, status_code, latency_ms, stage, error, tested_at
-            FROM domain_tests
-            WHERE network_key = ? AND domain = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (nk, clean),
-        ).fetchone()
+        t_row = st.get_latest_domain_test(nk, clean)
         if t_row is not None:
             t_ok = bool(t_row["ok"])
             t_code = int(t_row["status_code"]) if t_row["status_code"] is not None else None
@@ -953,13 +941,13 @@ def _dns_tags_for_server(srv: dict[str, Any]) -> list[str]:
     sid = str(srv.get("id") or "").strip().lower()
     desc = str(srv.get("description") or "").lower()
     tags: list[str] = []
-    if sid in ("adguard", "controld_adblock", "adguard_family", "nextdns") or "без рекламы" in desc:
+    if sid in ("adguard", "controld_adblock") or "без рекламы" in desc:
         tags.append("Без рекламы")
-    if sid in ("cf_security", "dns4eu_protective", "bizone", "quad9") or "антивирус" in desc:
+    if sid == "quad9" or "антивирус" in desc:
         tags.append("Антивирус")
-    if sid in ("mullvad", "dns0", "dns4eu", "controld_free", "dnswatch", "quad9") or "без записи" in desc:
+    if sid in ("controld_free", "quad9") or "без записи" in desc:
         tags.append("Приватный")
-    if sid in ("cloudflare", "google", "gcore") or "быстрый" in desc:
+    if sid in ("cloudflare", "google") or "быстрый" in desc:
         tags.append("Быстрый")
     return tags
 
@@ -1008,14 +996,16 @@ def _read_dns_overview(engine: Any) -> DnsOverviewResponse:
     by_id = {str(s.get("id") or ""): s for s in standard_servers}
     active_dns = cat.get("base_dns") or cat.get("active_dns") or {}
     active_id = str(active_dns.get("id") or cat.get("active_dns_id") or "")
+    if active_id and active_id not in by_id and not any(str(s.get("id") or "") == active_id for s in smartdns_servers):
+        fallback_srv = by_id.get("cloudflare") or (standard_servers[0] if standard_servers else {})
+        if fallback_srv:
+            active_dns = fallback_srv
+            active_id = str(fallback_srv.get("id") or "cloudflare")
     active_name = str(active_dns.get("name") or active_id)
     active_ping_raw = active_dns.get("ping_ms")
     active_ping = int(round(float(active_ping_raw))) if isinstance(active_ping_raw, (int, float)) else None
 
     top_ids = list(_TOP_DNS_IDS)
-    if active_id == "controld_adblock" and "controld_free" in top_ids:
-        top_ids[top_ids.index("controld_free")] = "controld_adblock"
-
     top_providers = [_to_dns_provider(by_id[tid]) for tid in top_ids if tid in by_id]
     top_set = {p.id for p in top_providers}
     other_providers = [_to_dns_provider(s) for s in standard_servers if str(s.get("id") or "") not in top_set]
@@ -1152,18 +1142,10 @@ def create_expert_router() -> APIRouter:
             st = Storage(ctx.engine.db_path)
             try:
                 nk = ctx.engine._resolve_network_info(st)[0]
-                with st._lock, st.conn:
-                    if body.action == "reset_problematic":
-                        cur = st.conn.execute(
-                            "DELETE FROM decisions WHERE network_key = ? AND pinned = 0 AND (consecutive_fails > 0 OR status != 'active')",
-                            (nk,),
-                        )
-                    else:
-                        cur = st.conn.execute(
-                            "DELETE FROM decisions WHERE network_key = ? AND pinned = 0",
-                            (nk,),
-                        )
-                    deleted = int(cur.rowcount or 0)
+                deleted = st.delete_unpinned_decisions(
+                    nk,
+                    problematic_only=(body.action == "reset_problematic"),
+                )
             finally:
                 st.close()
             try:
@@ -1341,55 +1323,6 @@ def create_expert_router() -> APIRouter:
         await ctx.push_status_now()
         return ActionResult(ok=True, message=f"Маршрут для {clean} обновлён", data=data)
 
-    @router.post("/monitor/demotion/recheck", response_model=ActionResult)
-    async def recheck_demotion(
-        request: Request,
-        domain: str | None = Query(default=None),
-    ) -> ActionResult:
-        ctx = request.app.state.ctx
-
-        def _do() -> dict[str, Any]:
-            clean_dom = _clean_domain_input(domain) if domain and domain.strip() else ""
-            st = Storage(ctx.engine.db_path)
-            try:
-                with st._lock, st.conn:
-                    if clean_dom:
-                        cur = st.conn.execute(
-                            """
-                            UPDATE domain_vpn_usage
-                            SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
-                            WHERE host = ? AND status IN ('vpn_verified', 'cooldown')
-                            """,
-                            (clean_dom,),
-                        )
-                    else:
-                        cur = st.conn.execute(
-                            """
-                            UPDATE domain_vpn_usage
-                            SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
-                            WHERE status IN ('vpn_verified', 'cooldown')
-                            """
-                        )
-                    reset_count = int(cur.rowcount or 0)
-            finally:
-                st.close()
-            dem_mgr = getattr(ctx.engine, "demotion", None)
-            if dem_mgr is not None:
-                with dem_mgr._lock:
-                    dem_mgr._last_tick_ts = 0.0
-            scheduled = False
-            sched_fn = getattr(ctx.engine, "schedule_demotion_tick_if_due", None)
-            if callable(sched_fn):
-                scheduled = bool(sched_fn())
-            return {"reset_count": reset_count, "domain": clean_dom or None, "scheduled": scheduled}
-
-        data = await asyncio.to_thread(_do)
-        msg = (
-            f"Перепроверка разгрузки сброшена ({data['reset_count']})"
-            + (" и запланирована" if data["scheduled"] else "")
-        )
-        return ActionResult(ok=True, message=msg, data=data)
-
     @router.get("/monitor/connections", response_model=MonitorConnectionsResponse)
     async def get_monitor_connections(
         request: Request,
@@ -1477,9 +1410,7 @@ def create_expert_router() -> APIRouter:
             st = Storage(ctx.engine.db_path)
             try:
                 nk = network_key.strip() if network_key and network_key.strip() else ctx.engine._resolve_network_info(st)[0]
-                with st._lock, st.conn:
-                    cur = st.conn.execute("DELETE FROM strategy_stats WHERE network_key = ?", (nk,))
-                    deleted = int(cur.rowcount or 0)
+                deleted = st.clear_strategy_stats(nk)
             finally:
                 st.close()
             return nk, deleted

@@ -66,20 +66,10 @@ KNOWN_BLOBS: dict[str, str] = {
     "fake_stun_as_tls": "@files/stun.bin",
     "discord_active": "@files/ACTIVE_DISCORD_UDP.bin",
     "game_active": "@files/ACTIVE_GAME_UDP.bin",
-    "fake_dbankcloud": "@files/quic_initial_dbankcloud_ru.bin",
     "tls_vk": "@files/tls_clienthello_vk_com.bin",
     "tls_sber": "@files/tls_clienthello_sberbank_ru.bin",
     "tls_gosuslugi": "@files/tls_clienthello_gosuslugi_ru.bin",
     "tls_iana": "@files/tls_clienthello_iana_org.bin",
-    "tls1": "@files/tls_clienthello_1.bin",
-    "tls2": "@files/tls_clienthello_2.bin",
-    "tls3": "@files/tls_clienthello_3.bin",
-    "tls4": "@files/tls_clienthello_4.bin",
-    "tls5": "@files/tls_clienthello_5.bin",
-    "tls7": "@files/tls_clienthello_7.bin",
-    "quic1": "@files/quic_1.bin",
-    "quic6": "@files/quic_6.bin",
-    "quic_test": "@files/quic_test_00.bin",
     "tls_sferum": "@files/tls_clienthello_www_sferum_ru.bin",
     "tls_sochi": "@files/tls_clienthello_sochi_park.bin",
     "tls_5ka": "@files/tls_clienthello_5ka_ru.bin",
@@ -88,7 +78,6 @@ KNOWN_BLOBS: dict[str, str] = {
     "tls_steam_chat": "@files/tls_clienthello_steam_chat_com.bin",
     "tls_teamspeak": "@files/tls_clienthello_teamspeak_com.bin",
     "tls_vk_kyber": "@files/tls_clienthello_vk_com_kyber.bin",
-    "tls_sber_v2": "@files/tls_clienthello_sberbank_ru_v2.bin",
     "quic_rutube": "@files/quic_initial_rutube_ru.bin",
     "quic_5ka": "@files/quic_initial_5ka_ru.bin",
     "quic_lemana": "@files/quic_initial_lemana_pro.bin",
@@ -2281,6 +2270,8 @@ def _collect_singbox_domain_buckets(
         and _norm_domain(d.domain)
     }
     vpn_select_set: set[str] = set()
+    # ByeDPI (ciadpi.exe) removed; enable_byedpi/byedpi_port kept as no-op parameters for backward compatibility.
+    enable_byedpi = False
     byedpi_set: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
@@ -2288,7 +2279,7 @@ def _collect_singbox_domain_buckets(
             # Only expand companions from primary cluster domains; never expand backwards
             # from a companion domain (e.g. lh3.googleusercontent.com -> youtube.com).
             expanded = [norm_dom, *cdn_expansions.get(norm_dom, ())]
-            target_bucket = byedpi_set if (d.strategy_id == "byedpi-out" and enable_byedpi) else vpn_select_set
+            target_bucket = vpn_select_set
             for idx, dom_cand in enumerate(expanded):
                 clean_cand = _norm_domain(dom_cand)
                 if not clean_cand or _is_bypassed(clean_cand):
@@ -3683,16 +3674,7 @@ def generate_singbox_config(
         {"type": "direct", "tag": "direct"},
     ]
     used_tags: set[str] = {"direct", "vpn-auto", "vpn-select", "vpn-probe"}
-    if enable_byedpi:
-        used_tags.add("byedpi-out")
-        outbounds.append(
-            {
-                "type": "socks",
-                "tag": "byedpi-out",
-                "server": "127.0.0.1",
-                "server_port": int(byedpi_port),
-            }
-        )
+    enable_byedpi = False
 
     class _NodeEntry(NamedTuple):
         tag: str
@@ -4143,8 +4125,6 @@ def generate_singbox_config(
                 "rs-apps-direct",
                 *(["rs-quic-reject"] if reject_quic else []),
             ]
-        if enable_byedpi:
-            rs_tags.append("rs-byedpi")
         if write_rulesets:
             payload_local = build_singbox_rulesets_payload(
                 decisions,
@@ -4245,9 +4225,6 @@ def generate_singbox_config(
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
-
-        if enable_byedpi:
-            route_rules.append({"rule_set": ["rs-byedpi"], "outbound": "byedpi-out"})
     else:
         if br_direct_dns_procs:
             r_dp: dict[str, Any] = {"process_name": br_direct_dns_procs, "outbound": "direct"}
@@ -4353,9 +4330,6 @@ def generate_singbox_config(
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:
                 route_rules.append({"domain_suffix": ru_direct_inline, "outbound": "direct"})
-
-        if byedpi_domains:
-            route_rules.append({"domain_suffix": byedpi_domains, "outbound": "byedpi-out"})
 
     route_block: dict[str, Any] = {
         "auto_detect_interface": True,

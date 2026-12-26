@@ -324,17 +324,4 @@ def create_vpn_router() -> APIRouter:
             data={"total": len(real_results), "alive": alive_count, "results": results or []},
         )
 
-    @router.post("/quarantine/reset", response_model=ActionResult)
-    async def reset_vpn_quarantine(
-        request: Request,
-        body: VpnQuarantineResetRequest | None = None,
-    ) -> ActionResult:
-        ctx = request.app.state.ctx
-        tag = (body.node_tag or "").strip() if body else ""
-        count = await asyncio.to_thread(ctx.engine.reset_vpn_quarantine, tag or None)
-        await ctx.push_status_now()
-        msg = f"Карантин сброшен для {tag}" if tag else f"Карантин сброшен (обновлено: {count})"
-        await ctx.broadcast_toast("info", msg)
-        return ActionResult(ok=True, message=msg, data={"reset_count": count, "node_tag": tag or None})
-
     return router

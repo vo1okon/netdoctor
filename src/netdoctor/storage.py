@@ -3298,6 +3298,90 @@ class Storage:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def list_strategy_stats(self, network_key: str) -> list[dict[str, Any]]:
+        """Return strategy_stats rows strictly for `network_key` (never leaks other networks)."""
+        nk = str(network_key or "").strip()
+        if not nk:
+            return []
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
+                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+                FROM strategy_stats
+                WHERE network_key = ?
+                ORDER BY (ewma_wins / MAX(ewma_wins + ewma_fails, 0.0001)) DESC, ewma_wins DESC
+                """,
+                (nk,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_strategy_stat_for_id(self, network_key: str, strategy_id: str) -> dict[str, Any] | None:
+        """Return the highest-volume strategy_stats row for `(network_key, strategy_id)`."""
+        nk = str(network_key or "").strip()
+        sid = str(strategy_id or "").strip()
+        if not nk or not sid:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
+                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
+                FROM strategy_stats
+                WHERE network_key = ? AND strategy_id = ?
+                ORDER BY (ewma_wins + ewma_fails) DESC
+                LIMIT 1
+                """,
+                (nk, sid),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def clear_strategy_stats(self, network_key: str) -> int:
+        """Delete all strategy_stats rows for `network_key` and return row count."""
+        nk = str(network_key or "").strip()
+        if not nk:
+            return 0
+        with self._lock, self.conn:
+            cur = self.conn.execute("DELETE FROM strategy_stats WHERE network_key = ?", (nk,))
+            return int(cur.rowcount or 0)
+
+    def get_latest_domain_test(self, network_key: str, domain: str) -> dict[str, Any] | None:
+        """Return the latest domain_tests row for `(network_key, domain)`."""
+        nk = str(network_key or "").strip()
+        dom = str(domain or "").strip().lower()
+        if not nk or not dom:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT ok, status_code, latency_ms, stage, error, tested_at
+                FROM domain_tests
+                WHERE network_key = ? AND domain = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (nk, dom),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def delete_unpinned_decisions(self, network_key: str, *, problematic_only: bool = False) -> int:
+        """Delete unpinned decisions for `network_key` (all or only problematic)."""
+        nk = str(network_key or "").strip()
+        if not nk:
+            return 0
+        with self._lock, self.conn:
+            if problematic_only:
+                cur = self.conn.execute(
+                    "DELETE FROM decisions WHERE network_key = ? AND pinned = 0 AND (consecutive_fails > 0 OR status != 'active')",
+                    (nk,),
+                )
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM decisions WHERE network_key = ? AND pinned = 0",
+                    (nk,),
+                )
+            return int(cur.rowcount or 0)
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

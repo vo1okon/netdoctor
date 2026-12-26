@@ -709,6 +709,7 @@ def test_v074_microsoft_vs_cdn_in_direct_cdn_and_traffic_preserved_across_reload
 
     # ApiContext preserves started_at and session_layer_bytes while sing-box reloads (running=True)
     fake_engine = MagicMock()
+    fake_engine.db_path = None
     fake_engine.clash_api.get_connections_sync.return_value = {
         "uploadTotal": 1000,
         "downloadTotal": 5000,

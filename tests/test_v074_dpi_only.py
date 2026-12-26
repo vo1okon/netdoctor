@@ -231,14 +231,26 @@ def test_dpi_only_calibrate_and_health_check_mocked(tmp_path: Path) -> None:
             return {"ok": True, "status_code": 200, "latency_ms": 120.0}
         return {"ok": False, "status_code": None, "latency_ms": None}
 
-    with patch.object(engine, "trigger_apply_configs", return_value={}):
+    with (
+        patch.object(engine, "trigger_apply_configs", return_value={}),
+        patch.object(engine, "reload_winws2_if_changed") as mock_reload,
+    ):
         res = engine.calibrate_dpi_only(force=True, probe_fn=_fake_calib_probe, timeout_sec=5.0)
+    mock_reload.assert_not_called()
 
     assert res["ok"] is True
     assert res["passed"] == 3
     assert res["total"] == 3
     assert res["strategy_id"]
     assert res["cached"] is False
+
+    # Outcomes must be recorded into StrategyRanker (strategy_stats) for this network_key
+    st_check = Storage(engine.db_path)
+    try:
+        stats_rows = st_check.list_strategy_stats(res["network_key"])
+        assert any(r["strategy_id"] == res["strategy_id"] and float(r["ewma_wins"]) > 0 for r in stats_rows)
+    finally:
+        st_check.close()
 
     # Re-calling with force=False returns cached winner for this network_key
     res_cached = engine.calibrate_dpi_only(force=False, probe_fn=_fake_calib_probe)

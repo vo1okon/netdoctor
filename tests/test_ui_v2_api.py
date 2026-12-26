@@ -694,7 +694,7 @@ def test_expert_dns_overview_config_and_dpi_reset(tmp_path: Path) -> None:
     ov = client.get("/api/v1/dns/overview", headers=headers)
     assert ov.status_code == 200
     ov_data = ov.json()
-    assert len(ov_data["top_providers"]) == 5
+    assert len(ov_data["top_providers"]) == 6
     assert "smartdns_providers" in ov_data
     assert ov_data["smartdns_active_in_routing"] is False
     for p in ov_data["top_providers"]:
@@ -2012,14 +2012,12 @@ def test_v074_dpi_calibrate_health_check_and_diagnose_needs_vpn(tmp_path: Path) 
     }
     with patch.object(engine, "find_best_bypass_for_domain", return_value=fake_fix):
         r_fix = client.post("/api/v1/domains/fix", headers=headers, json={"domain": "gemini.google.com", "mode": "auto"})
-        r_diag = client.post("/api/v1/diagnose", headers=headers, json={"domain": "gemini.google.com", "mode": "auto"})
-    for resp in (r_fix, r_diag):
-        assert resp.status_code == 200
-        d = resp.json()
-        assert d["ok"] is False
-        assert d["needs_vpn"] is True
-        assert d["verdict_reason"] == reason
-        assert d["detail"] == reason
+    assert r_fix.status_code == 200
+    d = r_fix.json()
+    assert d["ok"] is False
+    assert d["needs_vpn"] is True
+    assert d["verdict_reason"] == reason
+    assert d["detail"] == reason
 
 
 def test_v075_null_connections_monitor_ai_dns_fix_and_quarantine(tmp_path: Path) -> None:
@@ -2122,10 +2120,9 @@ def test_v075_null_connections_monitor_ai_dns_fix_and_quarantine(tmp_path: Path)
     assert dns_body["layer"] == "dns"
     assert dns_body["strategy_id"] == "smartdns"
 
-    # 4. Quarantine reset returns 200 even when empty / dpi_only; probe_all_vpn_nodes unquarantines revived node
+    # 4. Removed /api/v1/vpn/quarantine/reset returns 404/405; probe_all_vpn_nodes unquarantines revived node
     r_q = client.post("/api/v1/vpn/quarantine/reset", headers=headers)
-    assert r_q.status_code == 200
-    assert r_q.json()["ok"] is True
+    assert r_q.status_code in (404, 405)
 
     st = Storage(engine.db_path)
     try:

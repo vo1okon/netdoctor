@@ -401,6 +401,9 @@ class DpiStatItem(BaseModel):
 
 class DpiStatsResponse(BaseModel):
     network_key: str = ""
+    total_pool_size: int = 0
+    tcp_pool_size: int = 0
+    tested_count: int = 0
     processes: dict[str, ProcessState] = Field(default_factory=dict)
     items: list[DpiStatItem] = Field(default_factory=list)
 

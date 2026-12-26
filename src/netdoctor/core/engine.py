@@ -864,7 +864,7 @@ class NetdoctorEngine:
 
         self._mixed_port: int = int(persisted_meta.get("mixed_port") or 2080)
         self._vpn_probe_port: int = int(persisted_meta.get("vpn_probe_port") or 2081)
-        self._byedpi_port: int = int(persisted_meta.get("byedpi_port") or 10809)
+        self._byedpi_port: int = 10809  # deprecated no-op (byedpi removed)
         self._xray_base_port: int = 18100
         raw_xray_map = persisted_meta.get("xray_bridge_ports")
         self._running_xray_bridge_ports: dict[str, int] = (
@@ -7515,8 +7515,6 @@ class NetdoctorEngine:
             self.clash_api.close()
             self.clash_api = ClashApiClient(controller_addr=new_clash_addr, secret=old_secret)
 
-        self._byedpi_port = pick_free_local_port(10809, exclude=allocated)
-        allocated.add(self._byedpi_port)
         self._xray_base_port = 18100
 
         telegram_mode = self.get_telegram_mode()
@@ -7548,7 +7546,6 @@ class NetdoctorEngine:
             "clash_api_secret": self.clash_api.secret,
             "mixed_port": self._mixed_port,
             "vpn_probe_port": self._vpn_probe_port,
-            "byedpi_port": self._byedpi_port,
             "tg_ws_port": self.get_tg_ws_port(),
             "xray_ports": sorted(set(self._running_xray_bridge_ports.values() or self._xray_bridge_ports.values())),
             "xray_bridge_ports": dict(self._running_xray_bridge_ports),
@@ -7713,7 +7710,6 @@ class NetdoctorEngine:
         bin_path = self.bin_dir.resolve()
         specs: list[tuple[str, list[str], Path | None]] = []
 
-        byedpi_enabled = False
         stack_mode = "hybrid"
         telegram_mode = "mtproto"
         tg_secret = "0123456789abcdef0123456789abcdef"
@@ -7721,7 +7717,6 @@ class NetdoctorEngine:
         try:
             st = self._get_storage()
             try:
-                byedpi_enabled = st.get_setting("byedpi_fallback", "0") == "1"
                 stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
                 telegram_mode = self.get_telegram_mode(st)
                 tg_secret = self.get_tg_ws_secret(st)
@@ -7730,7 +7725,6 @@ class NetdoctorEngine:
             finally:
                 pass
         except Exception:  # noqa: BLE001
-            byedpi_enabled = False
             run_tg_ws = telegram_mode == "mtproto"
 
         if run_tg_ws:
@@ -7756,16 +7750,6 @@ class NetdoctorEngine:
                 )
             elif tg_exe.is_file():
                 specs.append(("tg-ws-proxy", [str(tg_exe)], tg_exe.parent))
-
-        ciadpi_exe = bin_path / "ciadpi.exe"
-        if byedpi_enabled and ciadpi_exe.is_file():
-            specs.append(
-                (
-                    "byedpi",
-                    [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", str(self._byedpi_port), "--disorder", "1", "--tlsrec", "1+s"],
-                    bin_path,
-                )
-            )
 
         if winws2_tcp_args is not None or winws2_udp_args is not None:
             if winws2_tcp_args:
@@ -8770,8 +8754,19 @@ class NetdoctorEngine:
                 candidates = list(ranked_ids[:5]) if ranked_ids else ordered_ids[:5]
                 if not candidates:
                     candidates = ["tls_alt1_199_fake_fakedsplit"]
+                strat_by_id = {str(s.id): s for s in all_tls}
             finally:
                 pass
+
+            def _resolve_target_ip(host: str) -> str:
+                try:
+                    infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                    for fam, _, _, _, sockaddr in infos:
+                        if fam == socket.AF_INET and sockaddr:
+                            return str(sockaddr[0])
+                except OSError:
+                    pass
+                return "1.1.1.1"
 
             def _default_target_probe(host: str, _strat_id: str, req_timeout: float) -> dict[str, Any]:
                 t0 = time.perf_counter()
@@ -8800,73 +8795,163 @@ class NetdoctorEngine:
             best_tuple: tuple[int, float] | None = None
             best_strat_id = candidates[0]
             best_targets: list[dict[str, Any]] = []
-            target_hosts = [t[2] for t in DPI_CALIBRATION_TARGETS]
-
-            for strat_id in candidates:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.4:
-                    break
-                per_req_timeout = min(2.0, max(0.5, remaining - 0.1))
-                snap: dict[str, Any] = {"ok": False}
-                if probe_fn is None:
-                    try:
-                        snap = self.stage_dpi_routes_temporary(target_hosts, strat_id)
-                        if snap.get("ok"):
-                            time.sleep(0.12)
-                    except Exception:  # noqa: BLE001
-                        snap = {"ok": False}
+            used_parallel_waves = False
+            can_use_layer2 = (
+                probe_fn is None
+                and _is_admin()
+                and (self.bin_dir.resolve() / "winws2.exe").is_file()
+            )
+            if can_use_layer2:
                 try:
-                    target_results: list[dict[str, Any]] = []
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(DPI_CALIBRATION_TARGETS)) as pool:
-                        futs = {
-                            pool.submit(
-                                (lambda h=host, sid=strat_id: probe_fn(h, sid))
-                                if probe_fn is not None
-                                else (lambda h=host, sid=strat_id, rt=per_req_timeout: _default_target_probe(h, sid, rt))
-                            ): (tid, label, host)
-                            for tid, label, host in DPI_CALIBRATION_TARGETS
-                        }
-                        for fut in concurrent.futures.as_completed(futs, timeout=max(0.6, per_req_timeout + 0.5)):
-                            tid, label, host = futs[fut]
-                            try:
-                                r = fut.result() or {}
-                            except Exception as exc:  # noqa: BLE001
-                                r = {"ok": False, "error": str(exc)[:100]}
-                            lat = r.get("latency_ms")
-                            target_results.append(
+                    from netdoctor.selector import evaluate_domain_parallel_waves
+
+                    used_parallel_waves = True
+                    wins_by_strat: dict[str, list[float]] = {}
+                    wave_results: list[dict[str, Any]] = []
+                    for tid, label, host in DPI_CALIBRATION_TARGETS:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.6:
+                            break
+                        target_ip = _resolve_target_ip(host)
+                        wave_to = min(2.2, max(0.8, remaining / 2.0))
+                        dec = _run_coro_sync(
+                            evaluate_domain_parallel_waves(
+                                host,
+                                target_ip,
+                                net_key,
+                                candidates=all_tls,
+                                storage=st,
+                                bin_dir=self.bin_dir,
+                                configs_dir=self.configs_dir,
+                                wave_timeout=wave_to,
+                                wave_size=8,
+                                max_waves=2,
+                            )
+                        )
+                        if dec is not None and dec.layer == "dpi" and dec.strategy_id:
+                            sid = str(dec.strategy_id)
+                            lat_val = float(dec.ttfb_ms) if isinstance(dec.ttfb_ms, (int, float)) else None
+                            wins_by_strat.setdefault(sid, [])
+                            if lat_val is not None:
+                                wins_by_strat[sid].append(lat_val)
+                            ranker.record_outcome(
+                                net_key,
+                                "general",
+                                sid,
+                                True,
+                                ttfb_ms=lat_val,
+                            )
+                            wave_results.append(
                                 {
                                     "id": tid,
                                     "label": label,
                                     "host": host,
-                                    "ok": bool(r.get("ok")),
-                                    "latency_ms": float(lat) if isinstance(lat, (int, float)) else None,
-                                    "status_code": int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
-                                    "error": str(r.get("error") or ""),
+                                    "ok": True,
+                                    "latency_ms": lat_val,
+                                    "status_code": 200,
+                                    "error": "",
+                                    "strategy_id": sid,
                                 }
                             )
-                except concurrent.futures.TimeoutError:
-                    target_results = []
-                finally:
-                    if probe_fn is None and snap.get("ok"):
-                        try:
-                            self.restore_dpi_routes_snapshot(snap)
-                        except Exception:  # noqa: BLE001
-                            pass
+                        else:
+                            for fb_sid in candidates[:2]:
+                                ranker.record_outcome(
+                                    net_key,
+                                    "general",
+                                    fb_sid,
+                                    False,
+                                    stage="tls",
+                                    error="dpi_wave_timeout",
+                                )
+                            wave_results.append(
+                                {
+                                    "id": tid,
+                                    "label": label,
+                                    "host": host,
+                                    "ok": False,
+                                    "latency_ms": None,
+                                    "status_code": None,
+                                    "error": "wave_no_winner",
+                                }
+                            )
+                    if wins_by_strat:
+                        best_strat_id = max(
+                            wins_by_strat.keys(),
+                            key=lambda s_id: (
+                                len(wins_by_strat[s_id]),
+                                -(sum(wins_by_strat[s_id]) / len(wins_by_strat[s_id])) if wins_by_strat[s_id] else -9999.0,
+                            ),
+                        )
+                    best_targets = wave_results
+                except Exception:  # noqa: BLE001
+                    logger.debug("Layer-2 wave calibration failed; falling back to direct probe loop", exc_info=True)
+                    used_parallel_waves = False
 
-                # Preserve deterministic order
-                order_idx = {tid: idx for idx, (tid, _, _) in enumerate(DPI_CALIBRATION_TARGETS)}
-                target_results.sort(key=lambda x: order_idx.get(str(x.get("id")), 99))
-                passed_items = [x for x in target_results if x.get("ok")]
-                passed_count = len(passed_items)
-                lats = [float(x["latency_ms"]) for x in passed_items if isinstance(x.get("latency_ms"), (int, float))]
-                avg_lat = (sum(lats) / len(lats)) if lats else 9999.0
-                score = (passed_count, -avg_lat)
-                if best_tuple is None or score > best_tuple:
-                    best_tuple = score
-                    best_strat_id = strat_id
-                    best_targets = target_results
-                if passed_count == len(DPI_CALIBRATION_TARGETS) and avg_lat < 1200.0:
-                    break
+            if not used_parallel_waves:
+                for strat_id in candidates:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.4:
+                        break
+                    per_req_timeout = min(2.0, max(0.5, remaining - 0.1))
+                    target_results: list[dict[str, Any]] = []
+                    try:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(DPI_CALIBRATION_TARGETS)) as pool:
+                            futs = {
+                                pool.submit(
+                                    (lambda h=host, sid=strat_id: probe_fn(h, sid))
+                                    if probe_fn is not None
+                                    else (lambda h=host, sid=strat_id, rt=per_req_timeout: _default_target_probe(h, sid, rt))
+                                ): (tid, label, host)
+                                for tid, label, host in DPI_CALIBRATION_TARGETS
+                            }
+                            for fut in concurrent.futures.as_completed(futs, timeout=max(0.6, per_req_timeout + 0.5)):
+                                tid, label, host = futs[fut]
+                                try:
+                                    r = fut.result() or {}
+                                except Exception as exc:  # noqa: BLE001
+                                    r = {"ok": False, "error": str(exc)[:100]}
+                                lat = r.get("latency_ms")
+                                lat_f = float(lat) if isinstance(lat, (int, float)) else None
+                                ok_r = bool(r.get("ok"))
+                                target_results.append(
+                                    {
+                                        "id": tid,
+                                        "label": label,
+                                        "host": host,
+                                        "ok": ok_r,
+                                        "latency_ms": lat_f,
+                                        "status_code": int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
+                                        "error": str(r.get("error") or ""),
+                                    }
+                                )
+                    except concurrent.futures.TimeoutError:
+                        target_results = []
+
+                    order_idx = {tid: idx for idx, (tid, _, _) in enumerate(DPI_CALIBRATION_TARGETS)}
+                    target_results.sort(key=lambda x: order_idx.get(str(x.get("id")), 99))
+                    passed_items = [x for x in target_results if x.get("ok")]
+                    passed_count = len(passed_items)
+                    lats = [float(x["latency_ms"]) for x in passed_items if isinstance(x.get("latency_ms"), (int, float))]
+                    avg_lat = (sum(lats) / len(lats)) if lats else 9999.0
+                    # Record outcome in StrategyRanker so pool stats reflect calibration
+                    if target_results:
+                        strat_fam = "general"
+                        ranker.record_outcome(
+                            net_key,
+                            strat_fam,
+                            strat_id,
+                            passed_count > 0,
+                            ttfb_ms=(avg_lat if passed_count > 0 else None),
+                            stage=("tls" if passed_count == 0 else None),
+                            error=("calibration_failed" if passed_count == 0 else None),
+                        )
+                    score = (passed_count, -avg_lat)
+                    if best_tuple is None or score > best_tuple:
+                        best_tuple = score
+                        best_strat_id = strat_id
+                        best_targets = target_results
+                    if passed_count == len(DPI_CALIBRATION_TARGETS) and avg_lat < 1200.0:
+                        break
 
             passed_best = sum(1 for x in best_targets if x.get("ok"))
             now_iso = _now_iso()
@@ -8889,13 +8974,12 @@ class NetdoctorEngine:
             finally:
                 pass
 
+            # Hot-reload dpi_routes.tsv + dpi_routes.ver WITHOUT restarting live winws2-tcp.
             try:
                 self.trigger_apply_configs()
-                procs = self._collect_processes_state()
-                if _is_admin() and _is_winws_running(procs):
-                    self.reload_winws2_if_changed(min_interval_sec=0.0)
+                bump_dpi_routes_ver_atomic(self.configs_dir)
             except Exception:  # noqa: BLE001
-                logger.debug("Failed to apply calibrated DPI strategy", exc_info=True)
+                logger.debug("Failed to hot-apply calibrated DPI strategy", exc_info=True)
 
             elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 1)
             msg = (
@@ -10898,39 +10982,13 @@ class NetdoctorEngine:
         }
 
     def set_byedpi_fallback(self, enabled: bool) -> dict[str, Any]:
-        """Enable or disable ByeDPI (ciadpi.exe SOCKS5) fallback mode and rebuild configs."""
+        """Deprecated no-op: ByeDPI (ciadpi.exe) has been removed in favor of winws2."""
         storage = self._get_storage()
         try:
-            storage.set_setting("byedpi_fallback", "1" if enabled else "0")
+            storage.set_setting("byedpi_fallback", "0")
         finally:
             pass
-        applied = self.trigger_apply_configs()
-        procs = self._collect_processes_state()
-        stack_active = bool(
-            _is_winws_running(procs)
-            or (procs.get("sing-box") or {}).get("running")
-        )
-        if stack_active and _is_admin():
-            with self._lock:
-                if self._supervisor is None:
-                    self._supervisor = ProcessSupervisor(bin_dir=self.bin_dir.resolve(), logs_dir=self.logs_dir.resolve())
-                    self._supervisor.adopt_persisted_state()
-                ciadpi_exe = self.bin_dir.resolve() / "ciadpi.exe"
-                if enabled and ciadpi_exe.is_file():
-                    if not bool((procs.get("byedpi") or {}).get("running")):
-                        self._supervisor.start_process(
-                            "byedpi",
-                            [str(ciadpi_exe), "--ip", "127.0.0.1", "--port", str(self._byedpi_port), "--disorder", "1", "--tlsrec", "1+s"],
-                            cwd=self.bin_dir.resolve(),
-                        )
-                elif not enabled:
-                    self._supervisor.stop_process("byedpi")
-        reload_res = self._reload_running_services(singbox=True)
-        out: dict[str, Any] = {"byedpi_fallback": bool(enabled), "applied": applied, "reload": reload_res}
-        if reload_res.get("requires_admin"):
-            out["requires_admin"] = True
-            out["reload_warning"] = reload_res.get("error", "")
-        return out
+        return {"byedpi_fallback": False, "deprecated": True}
 
     def set_winws2_debug_log(self, enabled: bool) -> dict[str, Any]:
         """Enable or disable verbose `--debug=1` logging in winws2 and hot-reload if active."""

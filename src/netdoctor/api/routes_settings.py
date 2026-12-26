@@ -21,6 +21,7 @@ from netdoctor.api.schemas import (
 )
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
+from netdoctor.models import Protocol
 from netdoctor.orchestrators import is_filtered_dns_server
 from netdoctor.storage import Storage
 
@@ -193,27 +194,23 @@ def _list_dpi_stats(engine, network_key: str | None) -> DpiStatsResponse:
     now = time.time()
     st = Storage(engine.db_path)
     try:
+        if hasattr(engine, "_seed_default_strategies"):
+            try:
+                engine._seed_default_strategies(st)
+            except Exception:  # noqa: BLE001
+                pass
         resolved_key = engine._resolve_network_info(st)[0]
         target_key = network_key.strip() if network_key and network_key.strip() else resolved_key
-        rows = st.conn.execute(
-            """
-            SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
-                   consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
-            FROM strategy_stats
-            WHERE network_key = ?
-            ORDER BY (ewma_wins / MAX(ewma_wins + ewma_fails, 0.0001)) DESC, ewma_wins DESC
-            """,
-            (target_key,),
-        ).fetchall()
-        if not rows and not network_key:
-            rows = st.conn.execute(
-                """
-                SELECT network_key, strategy_family, strategy_id, ewma_wins, ewma_fails,
-                       consecutive_fails, ewma_ttfb_ms, cooldown_until, updated_at
-                FROM strategy_stats
-                ORDER BY (ewma_wins / MAX(ewma_wins + ewma_fails, 0.0001)) DESC, ewma_wins DESC
-                """
-            ).fetchall()
+        rows = st.list_strategy_stats(target_key)
+        all_strats = [s for s in st.get_strategies() if getattr(s, "args_template", None)]
+        tcp_strats = [
+            s
+            for s in all_strats
+            if s.protocol == Protocol.TLS
+            and str(s.id) not in ("direct", "vpn-select", "vpn-ai", "quic_fallback_tcp")
+        ]
+        total_pool_size = len(all_strats)
+        tcp_pool_size = len(tcp_strats)
     finally:
         st.close()
 
@@ -257,7 +254,15 @@ def _list_dpi_stats(engine, network_key: str | None) -> DpiStatsResponse:
         else:
             procs[pname] = ProcessState(running=False)
 
-    return DpiStatsResponse(network_key=target_key, processes=procs, items=items)
+    tested_count = len({it.strategy_id for it in items})
+    return DpiStatsResponse(
+        network_key=target_key,
+        total_pool_size=total_pool_size,
+        tcp_pool_size=tcp_pool_size,
+        tested_count=tested_count,
+        processes=procs,
+        items=items,
+    )
 
 
 def create_settings_router() -> APIRouter:

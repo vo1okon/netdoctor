@@ -235,7 +235,7 @@ class ApiContext:
                             _ai_route = "vpn_ai"
                             try:
                                 _db_p = getattr(self.engine, "db_path", None)
-                                if _db_p:
+                                if isinstance(_db_p, (str, Path)):
                                     _st = _Storage(_db_p)
                                     try:
                                         _ai_route = _st.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"

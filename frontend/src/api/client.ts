@@ -155,11 +155,6 @@ export const api = {
       method: "POST",
       body: opts ? JSON.stringify(opts) : undefined,
     }),
-  resetVpnQuarantine: (nodeTag?: string) =>
-    request<ActionResult>("/api/v1/vpn/quarantine/reset", {
-      method: "POST",
-      body: JSON.stringify({ node_tag: nodeTag ?? null }),
-    }),
   getSettings: () => request<SettingsResponse>("/api/v1/settings"),
   patchSettings: (patch: Partial<SettingsResponse>) =>
     request<SettingsResponse>("/api/v1/settings", {

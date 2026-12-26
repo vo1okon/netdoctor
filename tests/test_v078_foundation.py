@@ -486,3 +486,181 @@ def test_engine_storage_reuse_thread_safety_and_legacy_migration(tmp_path: Path)
         assert decs[0].source == "runtime"
     finally:
         st_leg.close()
+
+
+def test_v078_step2_simple_fragmentations_wave1_order() -> None:
+    from netdoctor.selector import SIMPLE_SAFE_FRAGMENTATION_TLS, build_parallel_dpi_waves
+
+    # Build a synthetic pool with heavy fake strategies listed first + the 4 simple fragmentations
+    pool = [
+        Strategy(id="tls_alt1_199_fake_fakedsplit", family="fake_fakedsplit", protocol=Protocol.TLS, tier=1, args_template=["--fake"], description="heavy fake"),
+        Strategy(id="tls_syndata_multisplit_seqovl", family="seqovl", protocol=Protocol.TLS, tier=1, args_template=["--seqovl"], description="heavy seqovl"),
+        Strategy(id="tls_hostfakesplit_ozon", family="hostfakesplit", protocol=Protocol.TLS, tier=1, args_template=["--hfs"], description="heavy hfs"),
+        Strategy(id="tls_fakedsplit_vk_kyber", family="kyber", protocol=Protocol.TLS, tier=1, args_template=["--kyber"], description="heavy kyber"),
+        Strategy(id="tls_simple_fake_badseq", family="badseq", protocol=Protocol.TLS, tier=1, args_template=["--badseq"], description="heavy badseq"),
+        Strategy(id="tls_multisplit_pos2", family="multisplit", protocol=Protocol.TLS, tier=2, args_template=["--ms=2"], description="simple 1"),
+        Strategy(id="tls_multisplit_sni", family="multisplit", protocol=Protocol.TLS, tier=2, args_template=["--ms=sni"], description="simple 2"),
+        Strategy(id="tls_oob_multisplit_pos2", family="oob", protocol=Protocol.TLS, tier=2, args_template=["--oob"], description="simple 3"),
+        Strategy(id="tls_tcpseg_sni", family="tcpseg", protocol=Protocol.TLS, tier=2, args_template=["--tcpseg"], description="simple 4"),
+    ]
+    waves = build_parallel_dpi_waves(pool, wave_size=8, max_waves=2)
+    assert len(waves) == 2
+    assert len(waves[0]) <= 8
+    w1_ids = [s.id for s in waves[0]]
+    # Cold start: all 4 simple fragmentations occupy the first 4 slots of Wave 1
+    assert w1_ids[:4] == list(SIMPLE_SAFE_FRAGMENTATION_TLS)
+
+
+def test_v078_step2_dpi_stats_no_cross_network_leak_and_pool_sizes(tmp_path: Path) -> None:
+    from netdoctor.api.routes_settings import _list_dpi_stats
+    from netdoctor.core.strategy_ranker import StrategyRanker
+
+    db_path = tmp_path / "stats.db"
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "c",
+        lists_dir=tmp_path / "l",
+        logs_dir=tmp_path / "g",
+        bin_dir=tmp_path / "b",
+    )
+    try:
+        st = eng._get_storage()
+        st.upsert_network(NetworkFingerprint(asn=100, kind=NetworkKind.HOME, isp="NetA"))
+        ranker = StrategyRanker(st)
+        ranker.record_outcome("AS999:mobile:other", "multisplit", "tls_multisplit_pos2", True, ttfb_ms=110.0)
+
+        # Current network AS100 has NO stats — must NOT leak AS999 stats
+        resp_empty = _list_dpi_stats(eng, network_key=None)
+        assert resp_empty.network_key == "AS100:home:default"
+        assert resp_empty.items == []
+        assert resp_empty.tested_count == 0
+        assert resp_empty.total_pool_size > 0
+        assert resp_empty.tcp_pool_size > 0
+        assert resp_empty.total_pool_size >= resp_empty.tcp_pool_size
+
+        # Recording a stat on AS100 surfaces tested_count == 1
+        ranker.record_outcome("AS100:home:default", "multisplit", "tls_multisplit_pos2", True, ttfb_ms=95.0)
+        resp_one = _list_dpi_stats(eng, network_key=None)
+        assert len(resp_one.items) == 1
+        assert resp_one.tested_count == 1
+        assert resp_one.items[0].network_key == "AS100:home:default"
+    finally:
+        eng.close_storage()
+
+
+def test_v078_step2_calibrate_dpi_only_uses_layer2_waves_without_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "cal_l2.db"
+    bin_dir = tmp_path / "b"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "winws2.exe").write_bytes(b"stub")
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "c",
+        lists_dir=tmp_path / "l",
+        logs_dir=tmp_path / "g",
+        bin_dir=bin_dir,
+    )
+    try:
+        async def _fake_waves(domain: str, ip: str, network_key: str, **kwargs: Any) -> Decision:
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_multisplit_sni",
+                ttfb_ms=88.0,
+            )
+
+        with (
+            patch("netdoctor.core.engine._is_admin", return_value=True),
+            patch("netdoctor.selector.evaluate_domain_parallel_waves", side_effect=_fake_waves) as mock_waves,
+            patch.object(eng, "trigger_apply_configs", return_value={}),
+            patch.object(eng, "reload_winws2_if_changed") as mock_reload,
+        ):
+            res = eng.calibrate_dpi_only(force=True, timeout_sec=10.0)
+        assert mock_waves.call_count == 3
+        mock_reload.assert_not_called()
+        assert res["ok"] is True
+        assert res["passed"] == 3
+        assert res["strategy_id"] == "tls_multisplit_sni"
+
+        st = eng._get_storage()
+        rows = st.list_strategy_stats(res["network_key"])
+        assert any(r["strategy_id"] == "tls_multisplit_sni" and float(r["ewma_wins"]) > 1.5 for r in rows)
+    finally:
+        eng.close_storage()
+
+
+def test_v078_step2_dns_catalog_9_profiles_legacy_fallback_and_direct_doh_probe(tmp_path: Path) -> None:
+    from netdoctor.api.routes_expert import _read_dns_overview
+    from netdoctor.orchestrators import BUILTIN_DNS_CATALOG, DnsLayerOrchestrator
+
+    std_ids = [s["id"] for s in BUILTIN_DNS_CATALOG if s.get("role") == "standard"]
+    smart_ids = [s["id"] for s in BUILTIN_DNS_CATALOG if s.get("role") == "smartdns"]
+    assert len(BUILTIN_DNS_CATALOG) == 9
+    assert set(std_ids) == {"cloudflare", "quad9", "google", "adguard", "controld_free", "controld_adblock"}
+    assert set(smart_ids) == {"comss_dns", "malw_link_2", "xbox_dns"}
+
+    # Legacy deleted DNS ID falls back cleanly in _read_dns_overview
+    db_path = tmp_path / "dns.db"
+    eng = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=tmp_path / "c",
+        lists_dir=tmp_path / "l",
+        logs_dir=tmp_path / "g",
+        bin_dir=tmp_path / "b",
+    )
+    try:
+        st = eng._get_storage()
+        st.set_setting("active_dns_id", "dns4eu")
+        st.set_setting("base_dns_id:AS1:home:default", "opendns")
+        ov = _read_dns_overview(eng)
+        assert len(ov.top_providers) == 6
+        assert len(ov.smartdns_providers) == 3
+        assert ov.active_dns_id in set(std_ids)
+    finally:
+        eng.close_storage()
+
+    # probe_dns_catalog must call _probe_doh_realtime directly without 1.0s probe_tcp pre-check
+    dns_orch = DnsLayerOrchestrator()
+    async def _run_probe() -> list[dict[str, Any]]:
+        with (
+            patch("netdoctor.orchestrators.probe_tcp") as mock_tcp,
+            patch.object(dns_orch, "_probe_doh_realtime", return_value=(True, 42.5)) as mock_doh,
+        ):
+            out = await dns_orch.probe_dns_catalog(list(BUILTIN_DNS_CATALOG), timeout=2.5)
+            mock_tcp.assert_not_called()
+            assert mock_doh.call_count == 9
+            return out
+
+    probed = asyncio.run(_run_probe())
+    assert len(probed) == 9
+    assert all(p["alive"] is True and p["ping_ms"] == 42.5 for p in probed)
+
+
+def test_v078_step2_dead_blobs_byedpi_and_blockcheck_sync_cleanup(tmp_path: Path) -> None:
+    from netdoctor.config_gen import KNOWN_BLOBS
+    from netdoctor.supervisor import _sync_blockcheck_fake_bins
+
+    # 11 nonexistent entries removed from KNOWN_BLOBS
+    removed_keys = {
+        "fake_dbankcloud", "tls1", "tls2", "tls3", "tls4", "tls5", "tls7",
+        "quic1", "quic6", "quic_test", "tls_sber_v2",
+    }
+    assert not (removed_keys & set(KNOWN_BLOBS.keys()))
+
+    # _sync_blockcheck_fake_bins must NOT resurrect dead blobs
+    fake_bin = tmp_path / "bin"
+    bc_fake = fake_bin / "blockcheck" / "zapret" / "files" / "fake"
+    bc_fake.mkdir(parents=True, exist_ok=True)
+    (bc_fake / "dht_find_node.bin").write_bytes(b"dead")
+    (bc_fake / "tls_clienthello_www_google_com.bin").write_bytes(b"alive")
+    copied = _sync_blockcheck_fake_bins(fake_bin)
+    copied_names = {p.name for p in copied}
+    assert "tls_clienthello_www_google_com.bin" in copied_names
+    assert "dht_find_node.bin" not in copied_names
+
+    # Workspace bin/ must not contain ciadpi.exe or dead binaries
+    ws_bin = Path("bin")
+    for dead_name in ("ciadpi.exe", "winws.exe", "killall.exe", "elevator.exe"):
+        assert not (ws_bin / dead_name).exists(), f"{dead_name} should be deleted"

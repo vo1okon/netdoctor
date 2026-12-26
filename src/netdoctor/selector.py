@@ -1084,6 +1084,14 @@ async def select_best_strategy(
     return res["decision"] or _fallback_decision(network_key, domain, protocol, vpn_available)
 
 
+SIMPLE_SAFE_FRAGMENTATION_TLS: tuple[str, ...] = (
+    "tls_multisplit_pos2",
+    "tls_multisplit_sni",
+    "tls_oob_multisplit_pos2",
+    "tls_tcpseg_sni",
+)
+
+
 def build_parallel_dpi_waves(
     candidates: list[Strategy] | None = None,
     *,
@@ -1095,7 +1103,7 @@ def build_parallel_dpi_waves(
     deep_search: bool = False,
     verdicts: list[VerdictClass] | None = None,
 ) -> list[list[Strategy]]:
-    """Build 2 orthogonal waves (Wave 1: top-2 DB winners + diverse families; on THROTTLE prefers strong seqovl/fakedsplit over simple fake)."""
+    """Build 2 orthogonal waves (Wave 1: warm DB winners + simple safe fragmentations before heavy fakes)."""
     pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
     if not pool:
         return []
@@ -1133,6 +1141,17 @@ def build_parallel_dpi_waves(
                 used_families.add(strat.family)
                 if not is_throttle and len(wave1) >= 2:
                     break
+
+    # Simple -> complex priority: place the 4 safe fragmentations in Wave 1 before heavy fake/seqovl strategies
+    if not is_throttle:
+        for simple_id in SIMPLE_SAFE_FRAGMENTATION_TLS:
+            if len(wave1) >= slot_cap:
+                break
+            strat = by_id.get(simple_id)
+            if strat is not None and strat.id not in used_ids:
+                wave1.append(strat)
+                used_ids.add(strat.id)
+                used_families.add(strat.family)
 
     # Remaining slots of Wave 1: one best representative per orthogonal family (guaranteeing Kyber, hostfakesplit, seqovl, badseq)
     for core_id in ORTHOGONAL_CORE_TLS:

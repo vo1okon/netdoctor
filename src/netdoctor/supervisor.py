@@ -85,14 +85,7 @@ UPSTREAM_RELEASES: dict[str, dict[str, str]] = {
         "release_archive": "https://github.com/Flowseal/zapret-discord-youtube/releases/download/1.10.4/zapret-discord-youtube-1.10.4.zip",
         "license": "MIT",
     },
-    "byedpi": {
-        "repo": "hufrea/byedpi",
-        "tag": "v0.17.3",
-        "release_archive": "https://github.com/hufrea/byedpi/releases/download/v0.17.3/byedpi-17.3-x86_64-w64.zip",
-        "asset_keyword": "x86_64-w64.zip",
-        "binary_name": "ciadpi.exe",
-        "license": "MIT",
-    },
+    # "byedpi" removed in favor of winws2.
     "xray": {
         "repo": "XTLS/Xray-core",
         "tag": "v26.11.9",
@@ -133,7 +126,7 @@ def get_outdated_pinned_artifacts(bin_dir: Path = DEFAULT_BIN_DIR) -> dict[str, 
     if not isinstance(artifacts, dict):
         return {}
 
-    check_names = ["sing-box", "zapret-win-bundle", "tg-ws-proxy", "zapret-discord-youtube", "byedpi"]
+    check_names = ["sing-box", "zapret-win-bundle", "tg-ws-proxy", "zapret-discord-youtube"]
     if "xray" in artifacts or (bin_path / "xray.exe").is_file():
         check_names.append("xray")
 
@@ -371,15 +364,24 @@ async def fetch_xray_binary(
 
 
 def _sync_blockcheck_fake_bins(bin_dir: Path) -> list[Path]:
-    """Copy missing or empty .bin fake payloads from bin/blockcheck/** into bin/files/."""
+    """Copy missing or empty .bin fake payloads referenced by KNOWN_BLOBS from bin/blockcheck/** into bin/files/."""
     blockcheck_dir = bin_dir / "blockcheck"
     if not blockcheck_dir.is_dir():
         return []
+    from netdoctor.config_gen import KNOWN_BLOBS
+
+    allowed_names = {
+        val[len("@files/") :].strip().lower()
+        for val in KNOWN_BLOBS.values()
+        if isinstance(val, str) and val.startswith("@files/")
+    }
     files_dir = bin_dir / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
     copied: list[Path] = []
     for src in sorted(blockcheck_dir.rglob("*.bin")):
         if not src.is_file() or src.stat().st_size == 0:
+            continue
+        if src.name.lower() not in allowed_names:
             continue
         dst = files_dir / src.name
         if not dst.exists() or dst.stat().st_size == 0:
@@ -715,9 +717,6 @@ async def fetch_all_bins(
             timeout=timeout,
             client=active_client,
         )
-        ciadpi_exe = await fetch_byedpi(
-            bin_dir, force=force or ("byedpi" in outdated), timeout=timeout, client=active_client
-        )
         xray_exe = bin_dir / "xray.exe"
         try:
             xray_exe = await fetch_xray_binary(
@@ -802,11 +801,6 @@ async def fetch_all_bins(
                         *_collect_records("presets", presets_path, zdy_preset_tracked),
                     ],
                 },
-                "byedpi": {
-                    "tag": UPSTREAM_RELEASES["byedpi"]["tag"],
-                    "source": UPSTREAM_RELEASES["byedpi"]["release_archive"],
-                    "files": _collect_records("bin", bin_dir, [ciadpi_exe]),
-                },
             },
         }
         if xray_exe.is_file():
@@ -823,7 +817,6 @@ async def fetch_all_bins(
             "zapret-win-bundle": zapret_files,
             "tg-ws-proxy": tg_files,
             "zapret-discord-youtube": zdy_files,
-            "byedpi": ciadpi_exe,
         }
 
     try:
@@ -1503,7 +1496,6 @@ MANAGED_SERVICE_NAMES: tuple[str, ...] = (
 SERVICE_PORTS: dict[str, tuple[int, ...]] = {
     "sing-box": (2080, 2081, 19090),
     "tg-ws-proxy": (10808,),
-    "byedpi": (10809,),
     "xray": (18100,),
 }
 
@@ -1700,7 +1692,7 @@ def cleanup_orphaned_service_processes(
 ) -> list[str]:
     """Terminate leftover netdoctor service processes (or venv child interpreters) scoped strictly to bin_dir."""
     bin_path = Path(bin_dir).resolve()
-    target_names = set(names) if names is not None else {"tg-ws-proxy", "sing-box", "winws2", "winws2-tcp", "winws2-udp", "byedpi", "xray"}
+    target_names = set(names) if names is not None else {"tg-ws-proxy", "sing-box", "winws2", "winws2-tcp", "winws2-udp", "xray"}
 
     def _norm(p: str | Path) -> str:
         return os.path.normcase(os.path.normpath(str(p)))

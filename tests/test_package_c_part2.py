@@ -328,7 +328,7 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     )
     st = Storage(db_path)
     try:
-        assert st.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_DB_VERSION == 14
+        assert st.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_DB_VERSION
         nk = st.upsert_network(NetworkFingerprint(asn=12389, kind=NetworkKind.HOME, isp="TestISP"))
         st.upsert_strategies(DEFAULT_STRATEGIES)
         st.save_subscription("sub-1", "vless://node", [vpn_node.model_dump()])
