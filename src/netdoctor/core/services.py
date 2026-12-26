@@ -22,7 +22,7 @@ DEFAULT_SERVICES_PATH = (
     else (Path("configs") / "services.yaml")
 )
 BUILTIN_SERVICES_PATH = Path(__file__).resolve().parent / "default_services.yaml"
-BUILTIN_CATALOG_VERSION = 3
+BUILTIN_CATALOG_VERSION = 4
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}

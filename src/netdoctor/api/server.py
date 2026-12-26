@@ -96,9 +96,9 @@ class ApiContext:
                 rs_file = Path(cfg_dir) / "rules" / "rs-smartdns.json"
                 if rs_file.is_file():
                     data = json.loads(rs_file.read_text(encoding="utf-8"))
-                    for rule in data.get("rules") or []:
+                    for rule in (data.get("rules") or []):
                         if isinstance(rule, dict):
-                            for d in rule.get("domain_suffix") or []:
+                            for d in (rule.get("domain_suffix") or []):
                                 clean = str(d).strip().lower().rstrip(".")
                                 if clean:
                                     domains.add(clean)
@@ -171,6 +171,7 @@ class ApiContext:
                 return cached
 
         now_wall = time.time()
+        snap = snap if isinstance(snap, dict) else {}
         up_total = 0
         down_total = 0
         layers = {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
@@ -189,54 +190,67 @@ class ApiContext:
                     up_total = max(0, int(payload.get("uploadTotal") or 0))
                     down_total = max(0, int(payload.get("downloadTotal") or 0))
                     conns = payload.get("connections") or []
-                    if isinstance(conns, list):
-                        dpi_map = getattr(self.engine, "_dpi_routes_cache", None)
-                        if not dpi_map and hasattr(self.engine, "_read_current_dpi_routes_map"):
+                    if not isinstance(conns, list):
+                        conns = []
+                    dpi_map = getattr(self.engine, "_dpi_routes_cache", None)
+                    if not dpi_map and hasattr(self.engine, "_read_current_dpi_routes_map"):
+                        try:
+                            dpi_map = self.engine._read_current_dpi_routes_map()[0]
+                        except Exception:  # noqa: BLE001
+                            dpi_map = {}
+                    dpi_domains = {
+                        str(d).strip().lower().rstrip(".")
+                        for d in (dpi_map or {}).keys()
+                        if str(d).strip()
+                    }
+                    smartdns_domains = self._read_smartdns_domains_cached()
+                    is_dpi_only = str(snap.get("stack_mode") or "hybrid").strip().lower() == "dpi_only"
+                    ai_domains: set[str] | None = None
+                    if not is_dpi_only:
+                        try:
+                            from netdoctor.core.services import get_ai_cluster_domains
+
+                            ai_domains = set(get_ai_cluster_domains())
+                        except Exception:  # noqa: BLE001
+                            ai_domains = None
+                    live_sockets = len(conns)
+                    for c in conns:
+                        if not isinstance(c, dict):
+                            continue
+                        bucket = self._classify_clash_layer(
+                            c,
+                            dpi_domains=dpi_domains,
+                            ai_domains=ai_domains,
+                            smartdns_domains=smartdns_domains,
+                        )
+                        if bucket not in layers:
+                            bucket = "direct"
+                        layers[bucket] += 1
+                        cid = str(c.get("id") or "").strip()
+                        if cid:
                             try:
-                                dpi_map = self.engine._read_current_dpi_routes_map()[0]
+                                c_up = max(0, int(c.get("upload") or 0))
+                            except (TypeError, ValueError):
+                                c_up = 0
+                            try:
+                                c_dn = max(0, int(c.get("download") or 0))
+                            except (TypeError, ValueError):
+                                c_dn = 0
+                            conn_totals[cid] = (bucket, c_up + c_dn)
+                    if not is_dpi_only:
+                        demotion_mgr = getattr(self.engine, "demotion", None)
+                        if demotion_mgr is not None:
+                            try:
+                                demotion_mgr.record_clash_connections(conns)
+                                demotion_mgr.flush_to_storage(force=False)
                             except Exception:  # noqa: BLE001
-                                dpi_map = {}
-                        dpi_domains = {
-                            str(d).strip().lower().rstrip(".")
-                            for d in (dpi_map or {}).keys()
-                            if str(d).strip()
-                        }
-                        smartdns_domains = self._read_smartdns_domains_cached()
-                        live_sockets = len(conns)
-                        for c in conns:
-                            if not isinstance(c, dict):
-                                continue
-                            bucket = self._classify_clash_layer(
-                                c,
-                                dpi_domains=dpi_domains,
-                                smartdns_domains=smartdns_domains,
-                            )
-                            layers[bucket] += 1
-                            cid = str(c.get("id") or "").strip()
-                            if cid:
-                                try:
-                                    c_up = max(0, int(c.get("upload") or 0))
-                                except (TypeError, ValueError):
-                                    c_up = 0
-                                try:
-                                    c_dn = max(0, int(c.get("download") or 0))
-                                except (TypeError, ValueError):
-                                    c_dn = 0
-                                conn_totals[cid] = (bucket, c_up + c_dn)
-                        if str(snap.get("stack_mode") or "hybrid").strip().lower() != "dpi_only":
-                            demotion_mgr = getattr(self.engine, "demotion", None)
-                            if demotion_mgr is not None:
-                                try:
-                                    demotion_mgr.record_clash_connections(conns)
-                                    demotion_mgr.flush_to_storage(force=False)
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            sched_demotion = getattr(self.engine, "schedule_demotion_tick_if_due", None)
-                            if callable(sched_demotion):
-                                try:
-                                    sched_demotion()
-                                except Exception:  # noqa: BLE001
-                                    pass
+                                pass
+                        sched_demotion = getattr(self.engine, "schedule_demotion_tick_if_due", None)
+                        if callable(sched_demotion):
+                            try:
+                                sched_demotion()
+                            except Exception:  # noqa: BLE001
+                                pass
                     clash_ok = True
             except Exception:  # noqa: BLE001
                 clash_ok = False
@@ -347,8 +361,11 @@ class ApiContext:
             has_clients = bool(self._ws_clients)
         if not has_clients:
             return
-        status = await asyncio.to_thread(build_status_response, self.engine, ctx=self)
-        await self.broadcast_json({"type": "status", "data": status.model_dump(mode="json")})
+        try:
+            status = await asyncio.to_thread(build_status_response, self.engine, ctx=self)
+            await self.broadcast_json({"type": "status", "data": status.model_dump(mode="json")})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("push_status_now error (ignored): %s", exc)
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
         with self._ws_lock:

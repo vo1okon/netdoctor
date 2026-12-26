@@ -1,6 +1,6 @@
 export type StackMode = "hybrid" | "dpi_only";
 export type AppRouteMode = "auto" | "direct" | "dpi" | "tcp_vpn" | "vpn";
-export type DomainFixMode = "auto" | "dpi" | "vpn" | "direct";
+export type DomainFixMode = "auto" | "dpi" | "dns" | "vpn" | "direct";
 
 export interface ProcessState {
   running: boolean;

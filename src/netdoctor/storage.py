@@ -3256,6 +3256,23 @@ class Storage:
             )
             return int(cur.rowcount or 0)
 
+    def reset_all_quarantined_to_half_open(self, node_tags: list[str] | tuple[str, ...]) -> int:
+        """Re-admit all quarantined (`cb_state='open'`) nodes into `half_open` for a full re-probe."""
+        tags = [(str(t).strip(),) for t in node_tags if str(t).strip()]
+        if not tags:
+            return 0
+        with self._lock, self.conn:
+            cur = self.conn.executemany(
+                """
+                UPDATE vpn_node_health
+                SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
+                WHERE node_tag = ?
+                  AND cb_state = 'open'
+                """,
+                tags,
+            )
+            return int(cur.rowcount or 0)
+
     def set_vpn_node_cb_state(self, node_tag: str, cb_state: str) -> None:
         """Update `cb_state` for a single node under Storage lock."""
         tag = (node_tag or "").strip()

@@ -217,7 +217,7 @@ export const api = {
     request<MonitorSiteDetailsResponse>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}/details`),
   updateMonitorSite: (
     domain: string,
-    payload: { mode: "auto" | "direct" | "dpi" | "vpn" | "ai"; strategy_id?: string | null }
+    payload: { mode: "auto" | "direct" | "dpi" | "dns" | "vpn" | "ai"; strategy_id?: string | null }
   ) =>
     request<ActionResult>(`/api/v1/monitor/sites/${encodeURIComponent(domain)}`, {
       method: "PUT",

@@ -467,9 +467,17 @@ def create_core_router() -> APIRouter:
         if not domain:
             raise HTTPException(status_code=400, detail="Домен не может быть пустым")
         layer_ru_map = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}
-        if body.mode in ("dpi", "vpn", "direct"):
+        if body.mode in ("dpi", "dns", "vpn", "direct"):
             try:
-                raw = await asyncio.to_thread(ctx.engine.pin_domain_strategy, domain, "tls", body.mode, None, True)
+                strat_override = "smartdns" if body.mode == "dns" else None
+                raw = await asyncio.to_thread(
+                    ctx.engine.pin_domain_strategy,
+                    domain,
+                    "tls",
+                    body.mode,
+                    strat_override,
+                    True,
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             await ctx.push_status_now()

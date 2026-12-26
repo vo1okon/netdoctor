@@ -6,7 +6,6 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -72,7 +71,6 @@ export function VpnPage() {
   const [adding, setAdding] = useState(false);
   const [busySubId, setBusySubId] = useState<string | null>(null);
   const [autoPickBusy, setAutoPickBusy] = useState<"main" | "ai" | null>(null);
-  const [resettingQuarantine, setResettingQuarantine] = useState(false);
 
   const [subsOpen, setSubsOpen] = useState(false);
   const [filter, setFilter] = useState<NodeFilter>("alive");
@@ -202,28 +200,12 @@ export function VpnPage() {
     }
   };
 
-  const handleResetQuarantine = async () => {
-    setResettingQuarantine(true);
-    try {
-      await api.resetVpnQuarantine();
-      await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Не удалось сбросить карантин");
-    } finally {
-      setResettingQuarantine(false);
-    }
-  };
-
   const visibleNodes = useMemo(
     () => (data?.nodes ?? []).filter((n) => !n.is_placeholder),
     [data?.nodes]
   );
   const aliveCount = useMemo(
     () => visibleNodes.filter((n) => n.status === "alive").length,
-    [visibleNodes]
-  );
-  const quarantinedCount = useMemo(
-    () => visibleNodes.filter((n) => n.quarantined).length,
     [visibleNodes]
   );
 
@@ -532,28 +514,13 @@ export function VpnPage() {
 
       {/* Clean server list */}
       <section className="overflow-hidden rounded-lg border border-[#27272A] bg-[#111114] xl:min-h-[360px]">
-        <ProgressBar active={vpnTesting || resettingQuarantine} color="blue" />
+        <ProgressBar active={vpnTesting} color="blue" />
         <div className="space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <h2 className="text-sm font-medium text-zinc-100 tabular-nums">
               Серверы · {aliveCount} живых из {visibleNodes.length}
             </h2>
             <div className="flex items-center gap-2">
-              {quarantinedCount > 0 && (
-                <button
-                  type="button"
-                  disabled={resettingQuarantine || vpnTesting}
-                  onClick={() => void handleResetQuarantine()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
-                >
-                  {resettingQuarantine ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  )}
-                  <span>Сбросить карантин ({quarantinedCount})</span>
-                </button>
-              )}
               <button
                 type="button"
                 disabled={vpnTesting || visibleNodes.length === 0}

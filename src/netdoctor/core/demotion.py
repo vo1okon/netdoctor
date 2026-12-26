@@ -30,7 +30,7 @@ CLEAN_HTTP_STATUSES: frozenset[int] = frozenset({200, 204, 301, 302, 304, 307, 3
 CDN_COMPARABLE_STATUSES: frozenset[int] = frozenset({400, 403, 404})
 BYTES_THRESHOLD: int = 5 * 1024 * 1024  # 5 MB
 VISITS_THRESHOLD: int = 3
-MIN_VISIT_BYTES: int = 256 * 1024  # 256 KB
+MIN_VISIT_BYTES: int = 1024 * 1024  # 1 MB
 VISIT_DEBOUNCE_SEC: float = 300.0  # 5 minutes
 FLUSH_INTERVAL_SEC: float = 30.0
 CANDIDATE_RATE_LIMIT_SEC: float = 20.0
@@ -38,6 +38,10 @@ COOLDOWN_SEC: float = 7 * 86400.0  # 7 days
 VPN_REF_RETRY_COOLDOWN_SEC: float = 600.0  # 10 minutes
 DIRECT_MAX_LATENCY_MS: float = 1800.0
 DPI_MAX_LATENCY_MS: float = 2200.0
+DIRECT_PROBE_TIMEOUT_SEC: float = 3.5
+DPI_PROBE_TIMEOUT_SEC: float = 3.5
+VPN_REF_PROBE_TIMEOUT_SEC: float = 3.5
+CANDIDATE_PROBE_BUDGET_SEC: float = 16.0
 DEMOTION_SOURCE: str = "auto_demotion"
 
 SHARED_CLOUD_ROOTS: frozenset[str] = frozenset(
@@ -216,15 +220,17 @@ def _evaluate_probe_with_vpn_ref(
 async def _default_http_probe(
     host: str,
     *,
-    timeout: float = 2.5,
+    timeout: float = 3.5,
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Perform an HTTPS GET probe for `host` either directly or through `proxy_url`."""
     url = f"https://{host}/"
+    eff_timeout = max(0.2, float(timeout))
     t0 = time.perf_counter()
-    try:
+
+    async def _run() -> dict[str, Any]:
         client_kwargs: dict[str, Any] = {
-            "timeout": httpx.Timeout(timeout, read=timeout),
+            "timeout": httpx.Timeout(eff_timeout, connect=eff_timeout, read=eff_timeout),
             "follow_redirects": False,
             "trust_env": False,
         }
@@ -255,18 +261,26 @@ async def _default_http_probe(
                     "location": loc,
                     "timeout": False,
                 }
-    except httpx.TimeoutException:
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=eff_timeout)
+    except (asyncio.TimeoutError, httpx.TimeoutException):
         return {"ok": False, "status_code": None, "latency_ms": None, "timeout": True}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status_code": None, "latency_ms": None, "error": str(exc)[:120]}
 
 
-async def _default_direct_http_probe(host: str, *, timeout: float = 2.5) -> dict[str, Any]:
+async def _default_direct_http_probe(host: str, *, timeout: float = DIRECT_PROBE_TIMEOUT_SEC) -> dict[str, Any]:
     """Perform a clean HTTPS GET probe for `host` directly without proxies."""
     return await _default_http_probe(host, timeout=timeout, proxy_url=None)
 
 
-async def _default_vpn_http_probe(host: str, *, proxy_url: str, timeout: float = 3.0) -> dict[str, Any]:
+async def _default_vpn_http_probe(
+    host: str,
+    *,
+    proxy_url: str,
+    timeout: float = VPN_REF_PROBE_TIMEOUT_SEC,
+) -> dict[str, Any]:
     """Perform a reference HTTPS GET probe for `host` through the local VPN proxy."""
     return await _default_http_probe(host, timeout=timeout, proxy_url=proxy_url)
 
@@ -612,18 +626,21 @@ class AdaptiveDemotionManager:
             int(usage_row.get("vpn_visits") or 0),
         )
 
+        probe_start = time.monotonic()
         vpn_ref_state: dict[str, Any] = {"fetched": False, "result": None}
 
         def _get_vpn_ref() -> dict[str, Any] | None:
             if vpn_ref_state["fetched"]:
                 return vpn_ref_state["result"]
+            if (time.monotonic() - probe_start) >= CANDIDATE_PROBE_BUDGET_SEC:
+                return None
             vpn_ref_state["fetched"] = True
             try:
                 if vpn_probe_fn is not None:
                     vpn_ref_state["result"] = vpn_probe_fn(clean)
                 elif vpn_proxy_url:
                     vpn_ref_state["result"] = asyncio.run(
-                        _default_vpn_http_probe(clean, proxy_url=vpn_proxy_url, timeout=3.0)
+                        _default_vpn_http_probe(clean, proxy_url=vpn_proxy_url, timeout=VPN_REF_PROBE_TIMEOUT_SEC)
                     )
             except Exception as exc:  # noqa: BLE001
                 vpn_ref_state["result"] = {"ok": False, "status_code": None, "error": str(exc)[:120]}
@@ -634,7 +651,7 @@ class AdaptiveDemotionManager:
             if direct_probe_fn is not None:
                 d_res = direct_probe_fn(clean)
             else:
-                d_res = asyncio.run(_default_direct_http_probe(clean, timeout=2.5))
+                d_res = asyncio.run(_default_direct_http_probe(clean, timeout=DIRECT_PROBE_TIMEOUT_SEC))
         except Exception as exc:  # noqa: BLE001
             d_res = {"ok": False, "error": str(exc)[:120]}
 
@@ -692,6 +709,13 @@ class AdaptiveDemotionManager:
         if dpi_probe_fn is not None:
             top_strats = self._get_top_dpi_strategies(storage, network_key, limit=3)
             for strat_id in top_strats:
+                if (time.monotonic() - probe_start) >= CANDIDATE_PROBE_BUDGET_SEC:
+                    logger.info(
+                        "Demotion probe budget (%.1fs) reached for %s; stopping DPI attempts",
+                        CANDIDATE_PROBE_BUDGET_SEC,
+                        clean,
+                    )
+                    break
                 try:
                     p_res = dpi_probe_fn(clean, strat_id)
                 except Exception:  # noqa: BLE001

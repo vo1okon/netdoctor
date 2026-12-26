@@ -214,6 +214,7 @@ def test_dpi_only_find_best_bypass_returns_needs_vpn(tmp_path: Path) -> None:
     assert res["ok"] is False
     assert res["needs_vpn"] is True
     assert res["verdict_reason"] == DPI_ONLY_NEEDS_VPN_REASON
+    assert "не пробили блокировку" in res["verdict_reason"]
 
 
 def test_dpi_only_calibrate_and_health_check_mocked(tmp_path: Path) -> None:

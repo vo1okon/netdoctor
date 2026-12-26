@@ -63,6 +63,7 @@ const STACK_MODE_OPTIONS: Array<{ value: StackMode; label: string; activeClass: 
 const DOMAIN_FIX_MODES: Array<{ value: DomainFixMode; label: string; activeClass: string }> = [
   { value: "auto", label: "Автоподбор", activeClass: "bg-zinc-700/70 text-zinc-100" },
   { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "dns", label: "DNS", activeClass: "bg-[#06B6D4]/20 text-[#22D3EE]" },
   { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
   { value: "direct", label: "Напрямую", activeClass: "bg-zinc-700/60 text-zinc-200" },
 ];
@@ -192,12 +193,14 @@ export function HomePage({ onNavigate }: HomePageProps) {
     () =>
       isDpiOnly
         ? DOMAIN_FIX_MODES.filter((opt) => opt.value !== "vpn")
-        : DOMAIN_FIX_MODES,
+        : DOMAIN_FIX_MODES.filter((opt) => opt.value !== "dns"),
     [isDpiOnly]
   );
 
   useEffect(() => {
     if (isDpiOnly && fixMode === "vpn") {
+      setFixMode("auto");
+    } else if (!isDpiOnly && fixMode === "dns") {
       setFixMode("auto");
     }
   }, [isDpiOnly, fixMode]);
@@ -861,7 +864,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                     <div className="text-sm text-zinc-100">
                       {fixResult.verdict_reason ||
                         fixResult.detail ||
-                        "Блокировка по IP или региону — DPI и SmartDNS здесь не помогут, нужен VPN"}
+                        "DPI и текущий SmartDNS не пробили блокировку — вероятно, сайт заблокирован по IP или региону. Для надёжного доступа нужен VPN"}
                     </div>
                   </div>
                 </div>

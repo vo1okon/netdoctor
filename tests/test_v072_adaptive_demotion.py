@@ -748,3 +748,94 @@ def test_v074_microsoft_vs_cdn_in_direct_cdn_and_traffic_preserved_across_reload
     assert s2["started_at"] == orig_started_at
     assert s2["layer_bytes"]["direct"] == 7500
 
+
+def test_v075_demotion_single_apply_and_probe_budget(tmp_path: Path) -> None:
+    """reload_singbox_if_changed calls trigger_apply_configs once; demotion respects probe budget."""
+    from unittest.mock import patch
+
+    from netdoctor.core.demotion import CANDIDATE_PROBE_BUDGET_SEC
+    from netdoctor.models import Strategy
+
+    db_path = str(tmp_path / "demotion_v075.db")
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    sb_cfg = cfg_dir / "sing-box.json"
+    sb_cfg.write_text("{}", encoding="utf-8")
+
+    # 1. Verify single trigger_apply_configs call inside reload_singbox_if_changed -> reload_singbox
+    engine = NetdoctorEngine(
+        db_path=db_path,
+        configs_dir=cfg_dir,
+        logs_dir=tmp_path / "logs",
+        lists_dir=tmp_path / "lists",
+        bin_dir=BIN_DIR,
+    )
+    apply_calls = 0
+
+    def _fake_apply(iface=None, allow_live_xray_port_change=True):
+        nonlocal apply_calls
+        apply_calls += 1
+        return {
+            "singbox_config": str(sb_cfg),
+            "singbox_valid": True,
+            "xray_config": "",
+            "xray_bridge_count": 0,
+        }
+
+    with patch.object(engine, "trigger_apply_configs", side_effect=_fake_apply), patch(
+        "netdoctor.core.engine._is_admin", return_value=False
+    ):
+        engine.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=False)
+    assert apply_calls == 1, f"Expected 1 trigger_apply_configs call, got {apply_calls}"
+
+    # 2. Verify 265 KB with 8 visits is skipped, and probe budget halts excessive DPI retries
+    st = Storage(db_path)
+    mgr = AdaptiveDemotionManager(db_path=db_path)
+    nk = "AS1:home"
+    t0 = 1_700_000_000.0
+    try:
+        assert MIN_VISIT_BYTES == 1024 * 1024
+        st.upsert_vpn_usage_batch(
+            [{"host": "tr6.snapchat.com", "bytes_delta": 265_850, "visits_delta": 8, "updated_at": t0}]
+        )
+        assert mgr.is_eligible_for_demotion("tr6.snapchat.com", st, nk, now=t0) == (False, "below_threshold")
+
+        # Probe budget test: mock monotonic jump past CANDIDATE_PROBE_BUDGET_SEC
+        st.upsert_strategies(
+            [
+                Strategy(id="s1", name="s1", protocol=Protocol.TLS, family="general", args_template=[]),
+                Strategy(id="s2", name="s2", protocol=Protocol.TLS, family="general", args_template=[]),
+                Strategy(id="s3", name="s3", protocol=Protocol.TLS, family="general", args_template=[]),
+            ]
+        )
+        st.upsert_vpn_usage_batch(
+            [{"host": "slow.example.com", "bytes_delta": BYTES_THRESHOLD + 100, "visits_delta": 3, "updated_at": t0}]
+        )
+        dpi_attempts = []
+        clock = {"now": 100.0}
+
+        def _fake_monotonic():
+            return clock["now"]
+
+        def _slow_direct(_h):
+            clock["now"] += CANDIDATE_PROBE_BUDGET_SEC + 1.0
+            return {"ok": False, "timeout": True}
+
+        def _dpi_fn(_h, sid):
+            dpi_attempts.append(sid)
+            return {"ok": False, "timeout": True}
+
+        with patch("netdoctor.core.demotion.time.monotonic", side_effect=_fake_monotonic):
+            res = mgr.probe_and_demote_host(
+                "slow.example.com",
+                storage=st,
+                network_key=nk,
+                direct_probe_fn=_slow_direct,
+                dpi_probe_fn=_dpi_fn,
+                now=t0,
+            )
+        assert res["action"] == "vpn_verified"
+        assert dpi_attempts == [], f"Expected DPI retries halted by budget, got {dpi_attempts}"
+    finally:
+        st.close()
+

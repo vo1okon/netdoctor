@@ -136,7 +136,7 @@ class DiagnosticBundleResponse(BaseModel):
     folder: str
 
 
-DomainFixMode = Literal["auto", "dpi", "vpn", "direct"]
+DomainFixMode = Literal["auto", "dpi", "dns", "vpn", "direct"]
 
 
 class DomainFixRequest(BaseModel):
@@ -466,7 +466,7 @@ class MonitorSitesResponse(BaseModel):
 
 
 class MonitorSiteUpdateRequest(BaseModel):
-    mode: Literal["auto", "direct", "dpi", "vpn", "ai"]
+    mode: Literal["auto", "direct", "dpi", "dns", "vpn", "ai"]
     strategy_id: str | None = None
 
 

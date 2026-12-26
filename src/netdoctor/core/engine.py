@@ -213,7 +213,7 @@ DPI_CALIBRATION_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("cloudflare", "Cloudflare", "cloudflare.com"),
 )
 DPI_ONLY_NEEDS_VPN_REASON: str = (
-    "Блокировка по IP или региону — DPI и SmartDNS здесь не помогут, нужен VPN"
+    "DPI и текущий SmartDNS не пробили блокировку — вероятно, сайт заблокирован по IP или региону. Для надёжного доступа нужен VPN"
 )
 
 
@@ -1261,7 +1261,7 @@ class NetdoctorEngine:
             storage.close()
 
         recent_conns = (
-            self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0)
+            (self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0) or [])
             if is_running
             else []
         )
@@ -1466,7 +1466,7 @@ class NetdoctorEngine:
         processes = self._collect_processes_state()
         is_running = any(bool(p.get("running")) for p in processes.values())
         recent_conns = (
-            self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0)
+            (self.orchestrator.monitor.get_recent_connections(net_key, max_age_sec=2.0) or [])
             if is_running
             else []
         )
@@ -2097,7 +2097,7 @@ class NetdoctorEngine:
                     and str(n.get("tag") or "").strip()
                 ]
                 if recheck_tags:
-                    storage.reset_protocol_block_health_to_half_open(recheck_tags)
+                    storage.reset_all_quarantined_to_half_open(recheck_tags)
                 prev_geo_tainted = {
                     tag: (is_egress_ru_tainted(rec), is_ai_ru_tainted(rec))
                     for tag, rec in storage.get_vpn_node_health_map().items()
@@ -2182,40 +2182,45 @@ class NetdoctorEngine:
     def reset_vpn_quarantine(self, node_tag: str | None = None) -> int:
         """Reset quarantine/circuit-breaker state for one node or all unhealthy VPN nodes."""
         clean_tag = str(node_tag or "").strip()
-        storage = Storage(self.db_path)
+        updated = 0
         try:
-            with storage._lock, storage.conn:
-                if clean_tag:
-                    cur = storage.conn.execute(
-                        """
-                        UPDATE vpn_node_health
-                        SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
-                        WHERE node_tag = ?
-                        """,
-                        (clean_tag,),
-                    )
-                    updated = int(cur.rowcount or 0)
-                    if updated == 0:
-                        storage.conn.execute(
+            storage = Storage(self.db_path)
+            try:
+                with storage._lock, storage.conn:
+                    if clean_tag:
+                        cur = storage.conn.execute(
                             """
-                            INSERT OR REPLACE INTO vpn_node_health
-                            (node_tag, cb_state, consecutive_fails, quarantined_until, protocol_ok, last_error)
-                            VALUES (?, 'closed', 0, '', 1, '')
+                            UPDATE vpn_node_health
+                            SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
+                            WHERE node_tag = ?
                             """,
                             (clean_tag,),
                         )
-                        updated = 1
-                else:
-                    cur = storage.conn.execute(
-                        """
-                        UPDATE vpn_node_health
-                        SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
-                        WHERE cb_state != 'closed' OR consecutive_fails > 0 OR COALESCE(quarantined_until, '') != ''
-                        """
-                    )
-                    updated = int(cur.rowcount or 0)
-        finally:
-            storage.close()
+                        updated = int(cur.rowcount or 0)
+                        if updated == 0:
+                            storage.conn.execute(
+                                """
+                                INSERT OR REPLACE INTO vpn_node_health
+                                (node_tag, cb_state, consecutive_fails, quarantined_until, protocol_ok, last_error)
+                                VALUES (?, 'closed', 0, '', 1, '')
+                                """,
+                                (clean_tag,),
+                            )
+                            updated = 1
+                    else:
+                        cur = storage.conn.execute(
+                            """
+                            UPDATE vpn_node_health
+                            SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
+                            WHERE cb_state != 'closed' OR consecutive_fails > 0 OR COALESCE(quarantined_until, '') != ''
+                            """
+                        )
+                        updated = int(cur.rowcount or 0)
+            finally:
+                storage.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("reset_vpn_quarantine failed (returning 0): %s", exc)
+            return 0
 
         with self._lock:
             targets = [clean_tag] if clean_tag else list(self._cached_vpn_nodes.keys())
@@ -4245,6 +4250,8 @@ class NetdoctorEngine:
         clean_strategy_id = strategy_id.strip() if isinstance(strategy_id, str) and strategy_id.strip() else None
         if clean_layer == "vpn" and not clean_strategy_id:
             clean_strategy_id = "vpn-select"
+        elif clean_layer == "dns" and not clean_strategy_id:
+            clean_strategy_id = "smartdns"
 
         storage = Storage(self.db_path)
         try:
@@ -4299,7 +4306,7 @@ class NetdoctorEngine:
                         "ai": "ai",
                         "vpn-ai": "ai",
                         "block": "block",
-                        "dns": "direct",
+                        "dns": "dns",
                     }
                     pe.upsert_policy(
                         "domain",
@@ -8570,7 +8577,7 @@ class NetdoctorEngine:
                 return {"ok": False, "error": str(snap.get("error") or "stage_failed")}
             try:
                 time.sleep(0.15)
-                return asyncio.run(_default_direct_http_probe(host, timeout=2.5))
+                return asyncio.run(_default_direct_http_probe(host, timeout=3.5))
             finally:
                 try:
                     self.restore_dpi_routes_snapshot(snap)
@@ -8584,7 +8591,7 @@ class NetdoctorEngine:
                 _default_vpn_http_probe(
                     host,
                     proxy_url=f"http://127.0.0.1:{self._mixed_port}",
-                    timeout=3.0,
+                    timeout=3.5,
                 )
             )
 
@@ -9331,7 +9338,7 @@ class NetdoctorEngine:
                 conn_data = self.clash_api.get_connections_sync()
             except Exception:  # noqa: BLE001
                 conn_data = {}
-            raw_conns = conn_data.get("connections") if isinstance(conn_data, dict) else None
+            raw_conns = (conn_data.get("connections") or []) if isinstance(conn_data, dict) else None
             if not isinstance(raw_conns, list):
                 fallback = self._scan_psutil_stateful_connections()
                 if fallback:
@@ -9886,7 +9893,7 @@ class NetdoctorEngine:
             out["fallback_switched_to"] = fallback_switched_to
         return out
 
-    def reload_singbox(self, iface: int | None = None) -> dict[str, Any]:
+    def reload_singbox(self, iface: int | None = None, *, pre_applied: dict[str, Any] | None = None) -> dict[str, Any]:
         """Validate sing-box.json and reload sing-box.exe while preserving winws2 and tg-ws-proxy."""
         if _is_admin() and not (self.bin_dir.resolve() / "sing-box.exe").is_file():
             self.ensure_deps(force=False)
@@ -9906,7 +9913,7 @@ class NetdoctorEngine:
                             pass
                         self._last_xray_hash = ""
             try:
-                applied = self.trigger_apply_configs(iface=iface)
+                applied = pre_applied if pre_applied is not None else self.trigger_apply_configs(iface=iface)
             except Exception:
                 _rollback_new_aux()
                 raise
@@ -10137,7 +10144,7 @@ class NetdoctorEngine:
                         "applied": applied,
                         "processes": procs,
                     }
-        return self.reload_singbox(iface=iface)
+        return self.reload_singbox(iface=iface, pre_applied=applied)
 
     def _reload_running_services(
         self,

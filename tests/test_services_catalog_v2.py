@@ -37,7 +37,7 @@ def test_catalog_v2_schema_integrity_and_builtin_match() -> None:
     assert cfg_path.read_text(encoding="utf-8") == BUILTIN_SERVICES_PATH.read_text(encoding="utf-8")
 
     cat = load_service_catalog(cfg_path)
-    assert cat["catalog_version"] >= 2
+    assert cat["catalog_version"] >= 4
     assert cat["catalog_version"] == BUILTIN_CATALOG_VERSION
     assert {"direct_cdn", "dpi_media", "dpi_realtime", "dpi_web", "geo_vpn"}.issubset(
         set(cat["archetypes"].keys())
@@ -78,9 +78,61 @@ def test_catalog_v2_schema_integrity_and_builtin_match() -> None:
     direct_cdns = set(get_direct_cdn_domains(cfg_path))
     assert "steamcontent.com" in direct_cdns
     assert "steamstatic.com" in direct_cdns
+    assert "cdn.cloudflare.steamstatic.com" in direct_cdns
+    assert "epicgames.dev" in direct_cdns
+    assert "gog-statics.com" in direct_cdns
+    assert "cdn-apple.com" in direct_cdns
+    assert "download.jetbrains.com" in direct_cdns
+    assert "files.pythonhosted.org" in direct_cdns
+    assert "registry.npmjs.org" in direct_cdns
     assert "steamcommunity.com" not in direct_cdns
     assert "akamaihd.net" not in direct_cdns
     assert "akamaized.net" not in direct_cdns
+
+
+def test_catalog_v4_ai_geo_and_no_forced_logins() -> None:
+    from netdoctor.core.services import get_ai_cluster_domains, get_geo_vpn_domains
+
+    ai_doms = set(get_ai_cluster_domains())
+    for dom in (
+        "aistudio.google.com",
+        "generativelanguage.googleapis.com",
+        "cursor.com",
+        "cursor.sh",
+        "openai.com",
+        "chatgpt.com",
+        "anthropic.com",
+        "claude.ai",
+        "perplexity.ai",
+        "deepseek.com",
+        "elevenlabs.io",
+        "huggingface.co",
+        "antigravity.google",
+    ):
+        assert dom in ai_doms, f"Missing AI domain: {dom}"
+
+    # Verify AI domains route into rs-ai and NOT rs-vpn
+    payload = build_singbox_rulesets_payload(
+        decisions=[],
+        has_usable_vpn=True,
+        routing_mode="vpn_first",
+    )
+    rs_ai = _extract_suffixes(payload["rs-ai"])
+    rs_vpn = _extract_suffixes(payload["rs-vpn"])
+    for dom in ("aistudio.google.com", "generativelanguage.googleapis.com", "cursor.com", "cursor.sh"):
+        assert dom in rs_ai, f"{dom} must be in rs-ai"
+        assert dom not in rs_vpn, f"{dom} must not be shadowed in rs-vpn"
+
+    # Verify generic Microsoft/Google login hosts are not forced into VPN or AI
+    geo_doms = set(get_geo_vpn_domains(ignore_country=True))
+    for forced_bad in ("login.live.com", "account.live.com", "clients6.google.com", "accounts.google.com"):
+        assert forced_bad not in ai_doms
+        assert forced_bad not in geo_doms
+        assert forced_bad not in rs_vpn
+
+    # Verify Meta / X / Netflix / etc. are protected in geo_vpn
+    for geo_ok in ("instagram.com", "facebook.com", "threads.net", "x.com", "twitter.com", "netflix.com", "linkedin.com", "figma.com", "notion.so"):
+        assert geo_ok in geo_doms, f"{geo_ok} must be in geo_vpn"
 
 
 def test_discord_inherits_dpi_realtime_and_offloads_at_1mb() -> None:

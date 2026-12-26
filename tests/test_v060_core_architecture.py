@@ -124,8 +124,9 @@ def test_missing_geoip_zz_srs_omitted_and_passes_singbox_check(tmp_path: Path) -
 
 def test_services_catalog_v3_regions_spotify_vs_steam_cdn() -> None:
     cat = load_service_catalog()
-    assert cat["catalog_version"] == 3
-    assert BUILTIN_CATALOG_VERSION == 3
+    assert cat["catalog_version"] >= 3
+    assert BUILTIN_CATALOG_VERSION >= 3
+    assert cat["catalog_version"] == BUILTIN_CATALOG_VERSION
 
     specs = {s.id: s for s in get_service_specs()}
     assert specs["steam_cdn"].regions == ("*",)

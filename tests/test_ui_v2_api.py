@@ -2000,7 +2000,7 @@ def test_v074_dpi_calibrate_health_check_and_diagnose_needs_vpn(tmp_path: Path) 
     assert body_hc["telegram"]["status"] == "ok"
     assert body_hc["smartdns"]["status"] == "warn"
 
-    reason = "Блокировка по IP или региону — DPI и SmartDNS здесь не помогут, нужен VPN"
+    reason = "DPI и текущий SmartDNS не пробили блокировку — вероятно, сайт заблокирован по IP или региону. Для надёжного доступа нужен VPN"
     fake_fix = {
         "ok": False,
         "domain": "gemini.google.com",
@@ -2020,6 +2020,157 @@ def test_v074_dpi_calibrate_health_check_and_diagnose_needs_vpn(tmp_path: Path) 
         assert d["needs_vpn"] is True
         assert d["verdict_reason"] == reason
         assert d["detail"] == reason
+
+
+def test_v075_null_connections_monitor_ai_dns_fix_and_quarantine(tmp_path: Path) -> None:
+    """v0.7.5 regressions: JSON null connections, dpi_only monitor filter, AI layer, dns fix, quarantine reset."""
+    from unittest.mock import MagicMock
+
+    from netdoctor.api.server import ApiContext
+    from netdoctor.models import Decision, Protocol, VpnNode
+
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    # 1. Go JSON null connections & get_recent_connections returning None do not crash sample_traffic or status
+    orig_clash = engine.clash_api
+    try:
+        fake_clash = MagicMock()
+        fake_clash.get_connections_sync.return_value = {
+            "uploadTotal": 100,
+            "downloadTotal": 200,
+            "connections": None,
+        }
+        engine.clash_api = fake_clash
+        ctx = ApiContext(engine)
+        sample = ctx.sample_traffic(running=True, snap={"stack_mode": "dpi_only", "processes": {}})
+        assert sample["live_sockets"] == 0
+        assert sample["layers"]["direct"] == 0
+
+        # Also test non-null traffic counting in dpi_only
+        ctx._traffic_cache_ts = 0.0
+        fake_clash.get_connections_sync.return_value = {
+            "uploadTotal": 500,
+            "downloadTotal": 1500,
+            "connections": [
+                {"id": "d1", "upload": 100, "download": 400, "chains": ["direct"], "metadata": {"host": "ya.ru"}},
+                {"id": "d2", "upload": 200, "download": 600, "chains": ["direct"], "rule": "rs-dpi", "metadata": {"host": "youtube.com"}},
+                {"id": "d3", "upload": 200, "download": 500, "chains": ["direct"], "rule": "rs-smartdns", "metadata": {"host": "chatgpt.com"}},
+            ],
+        }
+        sample_dpi = ctx.sample_traffic(running=True, snap={"stack_mode": "dpi_only", "processes": {}})
+        assert sample_dpi["live_sockets"] == 3
+        assert sample_dpi["layer_bytes"]["direct"] == 500
+        assert sample_dpi["layer_bytes"]["dpi"] == 800
+        assert sample_dpi["layer_bytes"]["dns"] == 700
+
+        with patch.object(engine.orchestrator.monitor, "get_recent_connections", return_value=None):
+            r_status = client.get("/api/v1/status", headers=headers)
+            assert r_status.status_code == 200
+    finally:
+        engine.clash_api = orig_clash
+
+    # 2. Seed AI + VPN decisions and verify Monitor Sites in hybrid vs dpi_only
+    st = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st)[0]
+        for dom in ("aistudio.google.com", "generativelanguage.googleapis.com", "cursor.com", "figma.com"):
+            st.save_decision(
+                Decision(
+                    network_key=nk,
+                    domain=dom,
+                    protocol=Protocol.TLS,
+                    layer="vpn",
+                    strategy_id="vpn-select",
+                    status="active",
+                )
+            )
+        st.set_setting("stack_mode", "hybrid")
+    finally:
+        st.close()
+
+    r_hyb = client.get("/api/v1/monitor/sites", params={"limit": 100}, headers=headers)
+    assert r_hyb.status_code == 200
+    by_dom_hyb = {it["domain"]: it for it in r_hyb.json()["items"]}
+    for ai_dom in ("aistudio.google.com", "generativelanguage.googleapis.com", "cursor.com"):
+        assert by_dom_hyb[ai_dom]["effective_layer"] == "ai", f"{ai_dom} should be classified as ai"
+    assert by_dom_hyb["figma.com"]["effective_layer"] == "vpn"
+
+    # Switch to dpi_only -> Monitor Sites must hide vpn/ai rows
+    st = Storage(engine.db_path)
+    try:
+        st.set_setting("stack_mode", "dpi_only")
+    finally:
+        st.close()
+    r_dpi = client.get("/api/v1/monitor/sites", params={"limit": 100}, headers=headers)
+    assert r_dpi.status_code == 200
+    for it in r_dpi.json()["items"]:
+        assert it["effective_layer"] not in ("vpn", "ai")
+
+    # 3. Manual override mode="dns" works in dpi_only
+    with patch.object(engine, "_reload_running_services", return_value={"ok": True}), patch.object(
+        engine, "flush_windows_dns_cache", return_value={"ok": True}
+    ), patch.object(engine, "trigger_apply_configs", return_value={"ok": True}):
+        r_dns_fix = client.post(
+            "/api/v1/domains/fix",
+            headers=headers,
+            json={"domain": "chatgpt.com", "mode": "dns"},
+        )
+    assert r_dns_fix.status_code == 200
+    dns_body = r_dns_fix.json()
+    assert dns_body["ok"] is True
+    assert dns_body["layer"] == "dns"
+    assert dns_body["strategy_id"] == "smartdns"
+
+    # 4. Quarantine reset returns 200 even when empty / dpi_only; probe_all_vpn_nodes unquarantines revived node
+    r_q = client.post("/api/v1/vpn/quarantine/reset", headers=headers)
+    assert r_q.status_code == 200
+    assert r_q.json()["ok"] is True
+
+    st = Storage(engine.db_path)
+    try:
+        st.save_subscription(
+            sub_id="s1",
+            url_or_uri="https://example.com/sub",
+            nodes=[
+                VpnNode(
+                    tag="nl-revive",
+                    protocol="vless",
+                    server="198.51.100.5",
+                    server_port=443,
+                    raw_outbound={"type": "vless", "tag": "nl-revive", "server": "198.51.100.5", "server_port": 443},
+                ).model_dump(mode="json")
+            ],
+        )
+        with st._lock, st.conn:
+            st.conn.execute(
+                """
+                INSERT OR REPLACE INTO vpn_node_health
+                (node_tag, cb_state, consecutive_fails, quarantined_until, protocol_ok, last_error)
+                VALUES ('nl-revive', 'open', 5, '2099-01-01T00:00:00+00:00', 0, 'hard_fail')
+                """
+            )
+    finally:
+        st.close()
+
+    async def _revive_health(nodes, **_kw):
+        st_in = _kw["storage"]
+        with st_in._lock, st_in.conn:
+            st_in.conn.execute(
+                "UPDATE vpn_node_health SET cb_state='closed', consecutive_fails=0, quarantined_until='', protocol_ok=1, last_error='' WHERE node_tag='nl-revive'"
+            )
+        return {"nodes": [{"tag": "nl-revive", "alive": True}], "alive_count": 1, "best_node": "nl-revive", "best_ping_ms": 50.0}
+
+    with patch.object(engine.orchestrator.vpn, "check_health", side_effect=_revive_health):
+        probed = engine.probe_all_vpn_nodes()
+    assert len(probed) == 1
+    st = Storage(engine.db_path)
+    try:
+        hm = st.get_vpn_node_health_map()
+        assert hm["nl-revive"]["cb_state"] == "closed"
+        assert hm["nl-revive"]["consecutive_fails"] == 0
+    finally:
+        st.close()
 
 
 

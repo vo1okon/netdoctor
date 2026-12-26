@@ -42,6 +42,7 @@ from netdoctor.api.schemas import (
 from netdoctor.clash_api import classify_clash_connection
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
+from netdoctor.core.services import get_ai_cluster_domains
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.selector import DEFAULT_STRATEGIES
 from netdoctor.storage import Storage
@@ -279,6 +280,12 @@ def _classify_probe_error(err: str, status_code: int | None) -> tuple[bool, str,
     return False, "unknown", "Ошибка"
 
 
+def _matches_domain_suffix(domain: str, suffixes: set[str] | frozenset[str]) -> bool:
+    if not domain or not suffixes:
+        return False
+    return any(domain == s or domain.endswith("." + s) for s in suffixes if s)
+
+
 def _list_monitor_sites(
     engine: Any,
     q: str,
@@ -292,8 +299,12 @@ def _list_monitor_sites(
         pe = PolicyEngine(st)
         pols = pe.list_policies(scope="domain", enabled_only=True)
         usage_map = st.get_vpn_usage_map()
+        stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
     finally:
         st.close()
+
+    is_dpi_only = stack_mode == "dpi_only"
+    ai_domains = set(get_ai_cluster_domains())
 
     by_domain: dict[str, MonitorSiteItem] = {}
     for r in rows:
@@ -301,13 +312,23 @@ def _list_monitor_sites(
         if not dom:
             continue
         eff_layer = str(r.get("effective_layer") or r.get("layer") or "direct").strip().lower()
-        r_strat_low = str(r.get("strategy_id") or "").strip().lower()
+        r_strat = str(r["strategy_id"]) if r.get("strategy_id") else None
+        r_strat_low = str(r_strat or "").strip().lower()
         r_rule_low = " ".join(
             str(r.get(k) or "").lower()
             for k in ("rule", "rule_display", "clash_rule", "clash_rule_payload")
         )
+        r_pinned = bool(r.get("pinned"))
         if r_strat_low == "vpn-ai" or "rs-ai" in r_rule_low:
             eff_layer = "ai"
+        elif (
+            not is_dpi_only
+            and _matches_domain_suffix(dom, ai_domains)
+            and (not r_pinned or eff_layer in ("vpn", "ai"))
+        ):
+            eff_layer = "ai"
+            if r_strat in (None, "", "vpn-select"):
+                r_strat = "vpn-ai"
         ttfb = r.get("ttfb_ms")
         diag, diag_label, has_problem = _classify_site_diagnosis(r)
         u_row = usage_map.get(dom)
@@ -320,9 +341,9 @@ def _list_monitor_sites(
         by_domain[dom] = MonitorSiteItem(
             domain=dom,
             effective_layer=eff_layer,
-            strategy_id=str(r["strategy_id"]) if r.get("strategy_id") else None,
+            strategy_id=r_strat,
             status=str(r.get("status") or "active"),
-            pinned=bool(r.get("pinned")),
+            pinned=r_pinned,
             ttfb_ms=round(float(ttfb), 1) if isinstance(ttfb, (int, float)) else None,
             consecutive_fails=int(r.get("consecutive_fails") or 0),
             updated_at=str(r.get("updated_at") or ""),
@@ -338,12 +359,22 @@ def _list_monitor_sites(
         dom = str(p.target or "").strip().lower()
         if not dom:
             continue
+        p_action = str(p.action or "direct").strip().lower()
+        p_strat = str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else None
+        if (
+            not is_dpi_only
+            and _matches_domain_suffix(dom, ai_domains)
+            and (p.source != "user" or p_action in ("vpn", "ai"))
+        ):
+            p_action = "ai"
+            if p_strat in (None, "", "vpn-select"):
+                p_strat = "vpn-ai"
         existing = by_domain.get(dom)
         if existing is None:
             by_domain[dom] = MonitorSiteItem(
                 domain=dom,
-                effective_layer=str(p.action or "direct").strip().lower(),
-                strategy_id=str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else None,
+                effective_layer=p_action,
+                strategy_id=p_strat,
                 status="pinned" if p.source == "user" else "active",
                 pinned=(p.source == "user"),
                 ttfb_ms=None,
@@ -356,19 +387,24 @@ def _list_monitor_sites(
         elif p.source == "user":
             by_domain[dom] = existing.model_copy(
                 update={
-                    "effective_layer": str(p.action or existing.effective_layer).strip().lower(),
+                    "effective_layer": p_action or existing.effective_layer,
                     "pinned": True,
                     "status": "pinned",
                     "updated_at": str(p.updated_at or existing.updated_at or ""),
-                    "strategy_id": (
-                        str(p.meta["strategy_id"]) if p.meta.get("strategy_id") else existing.strategy_id
-                    ),
+                    "strategy_id": p_strat if p_strat else existing.strategy_id,
                 }
             )
 
     clean_q = q.strip().lower()
     clean_layer = layer.strip().lower()
     items = list(by_domain.values())
+    if is_dpi_only:
+        items = [
+            it
+            for it in items
+            if it.effective_layer not in ("vpn", "ai")
+            and (it.strategy_id or "").strip().lower() not in ("vpn-select", "vpn-ai")
+        ]
     if clean_q:
         items = [it for it in items if clean_q in it.domain or clean_q in (it.strategy_id or "").lower()]
     if clean_layer and clean_layer != "all":
@@ -1147,7 +1183,8 @@ def create_expert_router() -> APIRouter:
                     "mode": "auto",
                     "site": site.model_dump(mode="json") if site else None,
                 }
-            res = ctx.engine.pin_domain_strategy(clean, "tls", body.mode, body.strategy_id, True)
+            eff_strat = "smartdns" if (body.mode == "dns" and not body.strategy_id) else body.strategy_id
+            res = ctx.engine.pin_domain_strategy(clean, "tls", body.mode, eff_strat, True)
             site = _get_monitor_site(ctx.engine, clean)
             return {
                 "domain": clean,

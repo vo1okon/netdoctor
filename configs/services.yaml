@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 3
+catalog_version: 4
 
 archetypes:
   direct_cdn:
@@ -139,7 +139,7 @@ ru_direct_domains:
   - sferum.ru
 
 clusters:
-  # ---- direct_cdn: unblocked game & OS download CDNs (direct even in vpn_first) ----
+  # ---- direct_cdn: large downloads, game launchers, OS & dev package CDNs (strictly direct) ----
   - id: steam_cdn
     title: "Steam Download CDN"
     archetype: direct_cdn
@@ -148,6 +148,7 @@ clusters:
       - steamstatic.com
       - steamcdn-a.akamaihd.net
       - steamusercontent.com
+      - cdn.cloudflare.steamstatic.com
     companion_domains: []
 
   - id: epic_cdn
@@ -155,6 +156,7 @@ clusters:
     archetype: direct_cdn
     domains:
       - epicgamescdn.com
+      - epicgames.dev
       - fastly-download.epicgames.com
       - cloudflare.epicgamescdn.com
       - download.epicgames.com
@@ -186,20 +188,6 @@ clusters:
       - gaijinent.com
     companion_domains: []
 
-  - id: microsoft_cdn
-    title: "Microsoft Update & Download CDN"
-    archetype: direct_cdn
-    domains:
-      - windowsupdate.com
-      - update.microsoft.com
-      - download.microsoft.com
-      - delivery.mp.microsoft.com
-      - dl.delivery.mp.microsoft.com
-      - visualstudio.com
-      - download.visualstudio.microsoft.com
-      - msedge.net
-    companion_domains: []
-
   - id: ea_cdn
     title: "EA Download CDN"
     archetype: direct_cdn
@@ -218,6 +206,63 @@ clusters:
       - uplaypc-s-ubisoft.cdn.ubi.com
     companion_domains: []
 
+  - id: gog_cdn
+    title: "GOG Download CDN"
+    archetype: direct_cdn
+    domains:
+      - gog-statics.com
+      - cdn.gog.com
+    companion_domains: []
+
+  - id: microsoft_cdn
+    title: "Microsoft Update, VS & Xbox Download CDN"
+    archetype: direct_cdn
+    domains:
+      - windowsupdate.com
+      - update.microsoft.com
+      - download.microsoft.com
+      - delivery.mp.microsoft.com
+      - dl.delivery.mp.microsoft.com
+      - visualstudio.com
+      - download.visualstudio.microsoft.com
+      - msedge.net
+      - assets1.xboxlive.com
+      - assets2.xboxlive.com
+    companion_domains: []
+
+  - id: apple_cdn
+    title: "Apple Update & App Store CDN"
+    archetype: direct_cdn
+    domains:
+      - swcdn.apple.com
+      - appldnld.apple.com
+      - cdn-apple.com
+      - mzstatic.com
+    companion_domains: []
+
+  - id: jetbrains_cdn
+    title: "JetBrains Download CDN"
+    archetype: direct_cdn
+    domains:
+      - download.jetbrains.com
+      - download-cdn.jetbrains.com
+    companion_domains: []
+
+  - id: dev_packages_cdn
+    title: "Developer Releases & Package Registries"
+    archetype: direct_cdn
+    domains:
+      - objects.githubusercontent.com
+      - release-assets.githubusercontent.com
+      - github-releases.githubusercontent.com
+      - files.pythonhosted.org
+      - pypi.org
+      - registry.npmjs.org
+      - api.nuget.org
+      - production.cloudflare.docker.com
+      - repo1.maven.org
+    companion_domains: []
+
   # ---- dpi_realtime: chats, voice, interactive clients (low offload threshold) ----
   - id: discord
     title: "🎮 Discord + Голос"
@@ -230,8 +275,8 @@ clusters:
       - discord.gg
     companion_domains:
       - discordapp.com
-      - discord.media
       - discordapp.net
+      - discord.media
       - discordcdn.com
       - discordstatus.com
       - discord.co
@@ -311,6 +356,19 @@ clusters:
     companion_domains:
       - ttvnw.net
       - jtvnw.net
+      - twitchcdn.net
+
+  - id: kick
+    title: "Kick"
+    archetype: dpi_media
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    payload_probe_host: "kick.com"
+    domains:
+      - kick.com
+    companion_domains: []
 
   - id: soundcloud
     title: "SoundCloud"
@@ -336,7 +394,7 @@ clusters:
     companion_domains:
       - vimeocdn.com
 
-  # ---- dpi_web: general DPI-blocked web/social clusters ----
+  # ---- dpi_web: general DPI-blocked web/messengers/resources ----
   - id: telegram
     title: "✈ Telegram"
     archetype: dpi_web
@@ -353,55 +411,15 @@ clusters:
       - telegram.dog
       - telesco.pe
       - tdesktop.com
+      - desktop.telegram.org
+      - updates.tdesktop.com
+      - tdesktop.telega.one
       - telegram-cdn.org
       - web.telegram.org
       - api.telegram.org
       - telegram.space
       - tg.dev
       - telegramusercontent.com
-
-  - id: instagram
-    title: "📸 Instagram & X"
-    archetype: dpi_web
-    preset_group: social
-    enable_game_filter: false
-    recommended_dns: null
-    quic_reject: true
-    payload_probe_host: "www.instagram.com"
-    domains:
-      - instagram.com
-    companion_domains:
-      - cdninstagram.com
-      - ig.me
-
-  - id: facebook
-    title: "Facebook"
-    archetype: dpi_web
-    preset_group: null
-    enable_game_filter: false
-    recommended_dns: null
-    quic_reject: true
-    payload_probe_host: "www.facebook.com"
-    domains:
-      - facebook.com
-    companion_domains:
-      - fbcdn.net
-      - fb.com
-
-  - id: x
-    title: "📸 Instagram & X"
-    archetype: dpi_web
-    preset_group: social
-    enable_game_filter: false
-    recommended_dns: null
-    quic_reject: false
-    payload_probe_host: "x.com"
-    domains:
-      - x.com
-    companion_domains:
-      - twimg.com
-      - twitter.com
-      - t.co
 
   - id: rutracker
     title: "RuTracker"
@@ -414,7 +432,20 @@ clusters:
       - rutracker.org
     companion_domains: []
 
-  # ---- geo_vpn: geo-restricted services (never offload to DPI) ----
+  - id: dpi_community
+    title: "DPI Resources (Flibusta, NTC, 4PDA)"
+    archetype: dpi_web
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    payload_probe_host: "ntc.party"
+    domains:
+      - flibusta.is
+      - ntc.party
+      - 4pda.to
+    companion_domains: []
+
+  # ---- ai_services (geo_vpn + ai_* -> rs-ai / vpn-ai layer, never offload) ----
   - id: ai_openai
     title: "🤖 ChatGPT / Claude / ИИ"
     archetype: geo_vpn
@@ -423,12 +454,13 @@ clusters:
     recommended_dns: smartdns
     quic_reject: true
     domains:
-      - chatgpt.com
       - openai.com
+      - chatgpt.com
     companion_domains:
       - oaistatic.com
       - oaiusercontent.com
       - auth.openai.com
+      - auth0.openai.com
       - ab.chatgpt.com
       - sora.com
       - chatgpt.livekit.cloud
@@ -441,9 +473,9 @@ clusters:
     recommended_dns: smartdns
     quic_reject: true
     domains:
+      - anthropic.com
       - claude.ai
       - claude.com
-      - anthropic.com
     companion_domains:
       - claudeusercontent.com
 
@@ -459,38 +491,27 @@ clusters:
       - aistudio.google.com
       - generativelanguage.googleapis.com
       - alkalimakersuite-pa.clients6.google.com
+      - makersuite.google.com
+      - notebooklm.google.com
+      - labs.google
+      - antigravity.google
     companion_domains:
-      - clients6.google.com
       - gemini.gstatic.com
       - ai.google.dev
       - gemini.google
       - deepmind.com
       - deepmind.google
-      - labs.google
       - labs.google.com
       - notebook.google
       - notebook.google.com
-      - notebooklm.google.com
       - bard.google.com
       - gemini.app.google
       - proactivebackend-pa.googleapis.com
       - content-push.googleapis.com
       - geller-pa.googleapis.com
-      - makersuite.google.com
       - jules.google.com
       - opal.withgoogle.com
       - signaler-pa.googleapis.com
-      - accounts.google.com
-      - myaccount.google.com
-      - consent.google.com
-      - ogs.google.com
-      - apis.google.com
-      - play.google.com
-      - play.googleapis.com
-      - www.googleapis.com
-      - lh3.googleusercontent.com
-      - www.gstatic.com
-      - fonts.gstatic.com
 
   - id: ai_xai
     title: "🤖 ChatGPT / Claude / ИИ"
@@ -504,6 +525,22 @@ clusters:
       - x.ai
     companion_domains: []
 
+  - id: ai_ide
+    title: "🤖 ChatGPT / Claude / ИИ"
+    archetype: geo_vpn
+    preset_group: ai
+    enable_game_filter: false
+    recommended_dns: smartdns
+    quic_reject: true
+    domains:
+      - cursor.com
+      - cursor.sh
+      - codeium.com
+      - windsurf.com
+      - copilot.microsoft.com
+      - githubcopilot.com
+    companion_domains: []
+
   - id: ai_other
     title: "🤖 ChatGPT / Claude / ИИ"
     archetype: geo_vpn
@@ -513,13 +550,45 @@ clusters:
     quic_reject: true
     domains:
       - perplexity.ai
-      - copilot.microsoft.com
       - deepseek.com
-      - deepl.com
-      - cursor.com
-      - cursor.sh
       - midjourney.com
+      - elevenlabs.io
+      - huggingface.co
+      - mistral.ai
+      - poe.com
     companion_domains: []
+
+  # ---- geo_vpn: hard IP/geo blocks (protected from AdaptiveDemotion) ----
+  - id: geo_meta
+    title: "📸 Instagram & X"
+    archetype: geo_vpn
+    preset_group: social
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: true
+    domains:
+      - instagram.com
+      - facebook.com
+      - threads.net
+    companion_domains:
+      - cdninstagram.com
+      - ig.me
+      - fbcdn.net
+      - fb.com
+
+  - id: geo_x
+    title: "📸 Instagram & X"
+    archetype: geo_vpn
+    preset_group: social
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    domains:
+      - x.com
+    companion_domains:
+      - twitter.com
+      - twimg.com
+      - t.co
 
   - id: spotify
     title: "🎵 Spotify & Twitch"
@@ -541,6 +610,21 @@ clusters:
       - pscdn.co
       - audio-ak-spotify-com.akamaized.net
 
+  - id: geo_streaming
+    title: "Streaming Geo"
+    archetype: geo_vpn
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    domains:
+      - netflix.com
+      - disneyplus.com
+    companion_domains:
+      - nflxvideo.net
+      - nflximg.net
+      - bamgrid.com
+
   - id: geo_productivity
     title: "Productivity Geo"
     archetype: geo_vpn
@@ -549,26 +633,38 @@ clusters:
     recommended_dns: null
     quic_reject: false
     domains:
-      - notion.so
+      - linkedin.com
       - canva.com
       - figma.com
-      - linkedin.com
+      - notion.so
+      - deepl.com
       - patreon.com
-      - netflix.com
-    companion_domains: []
+    companion_domains:
+      - licdn.com
+      - notion.site
 
-  - id: geo_gaming_auth
-    title: "Microsoft / Mojang Auth"
+  - id: geo_vendors
+    title: "Vendor Geo Portals"
     archetype: geo_vpn
     preset_group: null
     enable_game_filter: false
     recommended_dns: null
     quic_reject: false
     domains:
-      - login.live.com
-      - login.microsoftonline.com
-      - account.live.com
-      - xboxlive.com
+      - downloadmirror.intel.com
+      - software.intel.com
+      - dl.dell.com
+      - ftp.hp.com
+    companion_domains: []
+
+  - id: geo_gaming_auth
+    title: "Mojang / Minecraft Auth"
+    archetype: geo_vpn
+    preset_group: null
+    enable_game_filter: false
+    recommended_dns: null
+    quic_reject: false
+    domains:
       - minecraftservices.com
       - mojang.com
     companion_domains: []
