@@ -15,15 +15,15 @@ export function Checkbox({ checked, onChange, disabled = false, label }: Checkbo
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`inline-flex items-center gap-2 text-xs text-zinc-300 select-none transition-opacity disabled:cursor-not-allowed disabled:opacity-50 ${
-        disabled ? "" : "cursor-pointer hover:text-zinc-100"
+      className={`inline-flex items-center gap-2 text-xs text-secondary select-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 rounded disabled:cursor-not-allowed disabled:opacity-50 ${
+        disabled ? "" : "cursor-pointer hover:text-primary"
       }`}
     >
       <span
-        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-all duration-150 ease-out ${
+        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors duration-150 ${
           checked
-            ? "border-[#10B981] bg-[#10B981]/20 text-[#10B981]"
-            : "border-[#27272A] bg-[#09090B] text-transparent hover:border-zinc-500"
+            ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-300"
+            : "border-strong bg-canvas text-transparent hover:border-zinc-500"
         }`}
       >
         <Check

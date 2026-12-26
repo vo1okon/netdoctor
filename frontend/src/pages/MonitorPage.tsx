@@ -7,9 +7,12 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileText,
   FolderOpen,
+  Globe,
   Loader2,
   MoreHorizontal,
+  Network,
   Pause,
   Pin,
   Play,
@@ -22,9 +25,10 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { EmptyState } from "../components/ui/EmptyState";
 import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import { SkeletonRows } from "../components/ui/Skeleton";
+import { SkeletonLines, SkeletonRows } from "../components/ui/Skeleton";
 import { Switch } from "../components/ui/Switch";
 import { useAppState } from "../context/AppStateContext";
 import type {
@@ -45,38 +49,38 @@ type LogLevelFilter = "all" | "warn";
 type SiteRouteMode = "auto" | "dpi" | "dns" | "vpn" | "direct";
 
 const TAB_OPTS: Array<{ value: MonitorTab; label: string; activeClass: string }> = [
-  { value: "sites", label: "Сайты", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "connections", label: "Активные подключения", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "logs", label: "Логи", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "sites", label: "Сайты", activeClass: "bg-elevated text-primary" },
+  { value: "connections", label: "Активные подключения", activeClass: "bg-blue-500/15 text-blue-300" },
+  { value: "logs", label: "Логи", activeClass: "bg-violet-500/15 text-violet-300" },
 ];
 
 const LAYER_OPTS: Array<{ value: LayerFilter; label: string; activeClass: string }> = [
-  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "dns", label: "DNS", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "direct", label: "Direct", activeClass: "bg-zinc-700/60 text-zinc-200" },
+  { value: "all", label: "Все", activeClass: "bg-elevated text-primary" },
+  { value: "dpi", label: "DPI", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "vpn", label: "VPN", activeClass: "bg-blue-500/15 text-blue-300" },
+  { value: "dns", label: "DNS", activeClass: "bg-cyan-500/15 text-cyan-300" },
+  { value: "direct", label: "Direct", activeClass: "bg-elevated text-primary" },
 ];
 
 const LOG_SOURCE_OPTS: Array<{ value: LogSource; label: string; activeClass: string }> = [
-  { value: "netdoctor", label: "netdoctor", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "sing-box", label: "sing-box", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "xray", label: "xray", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "winws2-tcp", label: "winws2-tcp", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "winws2-udp", label: "winws2-udp", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
+  { value: "netdoctor", label: "netdoctor", activeClass: "bg-elevated text-primary" },
+  { value: "sing-box", label: "sing-box", activeClass: "bg-blue-500/15 text-blue-300" },
+  { value: "xray", label: "xray", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "winws2-tcp", label: "winws2-tcp", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "winws2-udp", label: "winws2-udp", activeClass: "bg-emerald-500/15 text-emerald-300" },
 ];
 
 const LOG_LEVEL_OPTS: Array<{ value: LogLevelFilter; label: string; activeClass: string }> = [
-  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "warn", label: "WARN/ERROR", activeClass: "bg-amber-500/20 text-amber-300" },
+  { value: "all", label: "Все", activeClass: "bg-elevated text-primary" },
+  { value: "warn", label: "WARN/ERROR", activeClass: "bg-amber-500/15 text-amber-300" },
 ];
 
 const INSPECTOR_MODE_OPTS: Array<{ value: SiteRouteMode; label: string; activeClass: string }> = [
-  { value: "auto", label: "Авто", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "direct", label: "Direct", activeClass: "bg-zinc-700/60 text-zinc-200" },
-  { value: "dpi", label: "DPI", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "dns", label: "DNS", activeClass: "bg-[#06B6D4]/20 text-[#22D3EE]" },
-  { value: "vpn", label: "VPN", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "auto", label: "Авто", activeClass: "bg-elevated text-primary" },
+  { value: "direct", label: "Direct", activeClass: "bg-elevated text-primary" },
+  { value: "dpi", label: "DPI", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "dns", label: "DNS", activeClass: "bg-cyan-500/15 text-cyan-300" },
+  { value: "vpn", label: "VPN", activeClass: "bg-blue-500/15 text-blue-300" },
 ];
 
 const SORT_OPTS: Array<{ value: MonitorSitesSort; label: string }> = [
@@ -86,33 +90,33 @@ const SORT_OPTS: Array<{ value: MonitorSitesSort; label: string }> = [
 ];
 
 const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
-  dpi: { label: "DPI", cls: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]" },
-  vpn: { label: "VPN", cls: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]" },
-  ai: { label: "VPN", cls: "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]" },
-  dns: { label: "DNS", cls: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]" },
-  direct: { label: "Direct", cls: "border-zinc-600/40 bg-zinc-700/40 text-zinc-300" },
-  block: { label: "Block", cls: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]" },
+  dpi: { label: "DPI", cls: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300" },
+  vpn: { label: "VPN", cls: "border-blue-500/25 bg-blue-500/10 text-blue-300" },
+  ai: { label: "VPN", cls: "border-blue-500/25 bg-blue-500/10 text-blue-300" },
+  dns: { label: "DNS", cls: "border-cyan-500/25 bg-cyan-500/10 text-cyan-300" },
+  direct: { label: "Direct", cls: "border-subtle bg-elevated text-secondary" },
+  block: { label: "Block", cls: "border-rose-500/25 bg-rose-500/10 text-rose-300" },
 };
 
 const DIAGNOSIS_BADGE: Record<SiteDiagnosis, string> = {
-  ok: "border-[#22C55E]/30 bg-[#22C55E]/15 text-[#4ADE80]",
-  offloaded: "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]",
-  dpi_rst: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]",
-  timeout: "border-amber-500/30 bg-amber-500/15 text-amber-300",
-  geo_403: "border-[#A855F7]/30 bg-[#A855F7]/15 text-[#C084FC]",
-  dns_poison: "border-[#EF4444]/30 bg-[#EF4444]/15 text-[#F87171]",
-  unknown: "border-zinc-600/40 bg-zinc-700/30 text-zinc-400",
+  ok: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
+  offloaded: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
+  dpi_rst: "border-rose-500/25 bg-rose-500/10 text-rose-300",
+  timeout: "border-amber-500/25 bg-amber-500/10 text-amber-300",
+  geo_403: "border-violet-500/25 bg-violet-500/10 text-violet-300",
+  dns_poison: "border-rose-500/25 bg-rose-500/10 text-rose-300",
+  unknown: "border-subtle bg-elevated text-muted",
 };
 
 const VIEW_MODE_OPTS: Array<{ value: MonitorSitesView; label: string; activeClass: string }> = [
-  { value: "grouped", label: "По группам", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "flat", label: "Списком", activeClass: "bg-zinc-700/70 text-zinc-100" },
+  { value: "grouped", label: "По группам", activeClass: "bg-elevated text-primary" },
+  { value: "flat", label: "Списком", activeClass: "bg-elevated text-primary" },
 ];
 
 const SITE_SOURCE_BADGE: Record<string, string> = {
-  auto_demotion: "border-[#10B981]/30 bg-[#10B981]/10 text-[#34D399]",
-  vpn_verified: "border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#60A5FA]",
-  manual: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+  auto_demotion: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
+  vpn_verified: "border-blue-500/25 bg-blue-500/10 text-blue-300",
+  manual: "border-amber-500/25 bg-amber-500/10 text-amber-300",
 };
 
 interface SiteGroup {
@@ -362,13 +366,13 @@ export function MonitorPage() {
       const uniqueLayers = new Set(sortedItems.map((it) => it.effective_layer.toLowerCase()));
       let summaryLayer = "mixed";
       let summaryLabel = "Смешанный";
-      let summaryCls = "border-amber-500/30 bg-amber-500/15 text-amber-300";
+      let summaryCls = "border-amber-500/25 bg-amber-500/10 text-amber-300";
       if (uniqueLayers.size === 1) {
         const only = sortedItems[0].effective_layer.toLowerCase();
         const badge = LAYER_BADGE[only];
         summaryLayer = only;
         summaryLabel = badge?.label ?? only;
-        summaryCls = badge?.cls ?? "border-[#27272A] bg-[#18181B] text-zinc-300";
+        summaryCls = badge?.cls ?? "border-subtle bg-elevated text-secondary";
       }
       groups.push({
         key,
@@ -427,12 +431,12 @@ export function MonitorPage() {
       const totalDownload = sortedItems.reduce((acc, it) => acc + (it.download_bytes || 0), 0);
       const uniqueLayers = new Set(sortedItems.map((it) => it.effective_layer.toLowerCase()));
       let summaryLabel = "Смешанный";
-      let summaryCls = "border-amber-500/30 bg-amber-500/15 text-amber-300";
+      let summaryCls = "border-amber-500/25 bg-amber-500/10 text-amber-300";
       if (uniqueLayers.size === 1) {
         const only = sortedItems[0].effective_layer.toLowerCase();
         const badge = LAYER_BADGE[only];
         summaryLabel = badge?.label ?? only;
-        summaryCls = badge?.cls ?? "border-[#27272A] bg-[#18181B] text-zinc-300";
+        summaryCls = badge?.cls ?? "border-subtle bg-elevated text-secondary";
       }
       groups.push({
         process: proc,
@@ -869,8 +873,8 @@ export function MonitorPage() {
     <div className="flex h-full min-h-0 w-full flex-col gap-4 px-6 py-5">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Монитор сети</h1>
-          <p className="text-sm text-zinc-500">Сайты, живые подключения и логи</p>
+          <h1 className="text-xl font-semibold tracking-tight text-primary">Монитор сети</h1>
+          <p className="text-sm text-muted">Сайты, живые подключения и логи</p>
         </div>
         <SegmentedControl value={tab} options={TAB_OPTS} onChange={setTab} size="md" />
       </div>
@@ -878,15 +882,15 @@ export function MonitorPage() {
       {/* Sub-tab 1: Sites */}
       {tab === "sites" && (
         <section className="flex min-h-0 flex-1 flex-col gap-3">
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <div className="relative min-w-[200px] flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <input
                 type="text"
                 value={siteQuery}
                 onChange={(e) => setSiteQuery(e.target.value)}
                 placeholder="Поиск по домену или стратегии..."
-                className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                className="h-8 w-full rounded-lg border border-subtle bg-surface pl-8 pr-3 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
               />
             </div>
             <SegmentedControl value={siteLayer} options={layerOpts} onChange={setSiteLayer} />
@@ -897,14 +901,14 @@ export function MonitorPage() {
                 onClick={() => setSortMenuOpen((v) => !v)}
                 aria-label="Сортировка сайтов"
                 aria-expanded={sortMenuOpen}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-[#18181B] focus:border-[#3B82F6] focus:outline-none"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-surface px-2.5 text-xs text-primary transition-colors duration-150 hover:bg-hover focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
               >
-                <ArrowUpDown className="h-3.5 w-3.5 text-zinc-400" />
+                <ArrowUpDown className="h-3.5 w-3.5 text-muted" />
                 <span>{SORT_OPTS.find((o) => o.value === siteSort)?.label ?? "Недавние"}</span>
-                <ChevronDown className={`h-3.5 w-3.5 text-zinc-500 transition-transform ${sortMenuOpen ? "rotate-180" : ""}`} />
+                <ChevronDown className={`h-3.5 w-3.5 text-muted transition-transform duration-150 ${sortMenuOpen ? "rotate-180" : ""}`} />
               </button>
               {sortMenuOpen && (
-                <div className="absolute right-0 z-20 mt-1 w-40 rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                <div className="absolute right-0 z-20 mt-1 w-40 rounded-lg border border-strong bg-elevated py-1 shadow-xl">
                   {SORT_OPTS.map((opt) => {
                     const active = opt.value === siteSort;
                     return (
@@ -915,12 +919,12 @@ export function MonitorPage() {
                           setSiteSort(opt.value);
                           setSortMenuOpen(false);
                         }}
-                        className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-[#18181B] ${
-                          active ? "font-medium text-zinc-100" : "text-zinc-300"
+                        className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors duration-150 hover:bg-hover ${
+                          active ? "font-medium text-primary" : "text-secondary"
                         }`}
                       >
                         <span>{opt.label}</span>
-                        {active && <Check className="h-3.5 w-3.5 text-[#3B82F6]" />}
+                        {active && <Check className="h-3.5 w-3.5 text-blue-400" />}
                       </button>
                     );
                   })}
@@ -930,10 +934,10 @@ export function MonitorPage() {
             <button
               type="button"
               onClick={() => setProblemsOnly((v) => !v)}
-              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
                 problemsOnly
-                  ? "border-[#EF4444]/40 bg-[#EF4444]/15 text-[#F87171]"
-                  : "border-[#27272A] bg-[#18181B] text-zinc-300 hover:bg-zinc-800"
+                  ? "border-rose-500/35 bg-rose-500/15 text-rose-300"
+                  : "border-subtle bg-elevated text-secondary hover:bg-hover hover:text-primary"
               }`}
             >
               Только проблемные
@@ -942,10 +946,10 @@ export function MonitorPage() {
               type="button"
               onClick={() => setIncludeCatalog((v) => !v)}
               title="Показать непосещённые записи из каталога и калибровки"
-              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
                 includeCatalog
-                  ? "border-[#3B82F6]/40 bg-[#3B82F6]/15 text-[#60A5FA]"
-                  : "border-[#27272A] bg-[#18181B] text-zinc-300 hover:bg-zinc-800"
+                  ? "border-blue-500/35 bg-blue-500/15 text-blue-300"
+                  : "border-subtle bg-elevated text-secondary hover:bg-hover hover:text-primary"
               }`}
             >
               Каталог
@@ -955,28 +959,28 @@ export function MonitorPage() {
                 type="button"
                 disabled={maintBusy}
                 onClick={() => setMaintOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-2.5 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
                 <span>Обслуживание</span>
               </button>
               {maintOpen && (
                 <div
-                  className="absolute right-0 z-20 mt-1 w-56 rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl"
+                  className="absolute right-0 z-20 mt-1 w-56 rounded-lg border border-strong bg-elevated py-1 shadow-xl"
                   onMouseLeave={() => setMaintOpen(false)}
                 >
                   <button
                     type="button"
                     onClick={() => void runMaintenance("reset_problematic")}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#18181B]"
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-primary transition-colors duration-150 hover:bg-hover"
                   >
-                    <RotateCcw className="h-3.5 w-3.5 text-amber-300" />
+                    <RotateCcw className="h-3.5 w-3.5 text-amber-400" />
                     <span>Сбросить проблемные</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void runMaintenance("clear_unpinned")}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#F87171] hover:bg-[#18181B]"
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-rose-300 transition-colors duration-150 hover:bg-hover"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Очистить неподтверждённые</span>
@@ -987,7 +991,7 @@ export function MonitorPage() {
             <button
               type="button"
               onClick={() => void loadSites()}
-              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
               title="Обновить"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${sitesLoading ? "animate-spin" : ""}`} />
@@ -995,75 +999,96 @@ export function MonitorPage() {
           </div>
 
           {sitesLoading && sites.length === 0 ? (
-            <SkeletonRows count={8} heightClass="h-10" />
+            <SkeletonRows count={8} heightClass="h-10" roundedClass="rounded-lg" />
           ) : sites.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[#27272A] bg-[#111114] py-10 text-center text-xs text-zinc-500">
-              Домены не найдены
-            </div>
+            <EmptyState
+              icon={Globe}
+              title="Домены не найдены"
+              description={
+                siteQuery.trim() || siteLayer !== "all" || problemsOnly
+                  ? "По текущим фильтрам ничего не нашлось. Попробуйте сбросить поиск или фильтры."
+                  : "Посещённые домены появятся здесь по мере работы защиты."
+              }
+              action={
+                (siteQuery.trim() || siteLayer !== "all" || problemsOnly) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSiteQuery("");
+                      setSiteLayer("all");
+                      setProblemsOnly(false);
+                    }}
+                    className="h-8 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
+                  >
+                    Сбросить фильтры
+                  </button>
+                )
+              }
+            />
           ) : (
-            <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-[#27272A] bg-[#111114]">
+            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-subtle bg-surface">
               <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 z-10 border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
+                <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
                   <tr>
-                    <th className="px-3.5 py-2 font-medium">Домен / группа</th>
-                    <th className="px-3 py-2 font-medium">Слой</th>
-                    <th className="px-3 py-2 font-medium">Источник / статус</th>
-                    <th className="px-3 py-2 text-right font-medium">Трафик</th>
-                    <th className="px-3 py-2 text-right font-medium">Недавно</th>
-                    <th className="w-10 px-2 py-2" aria-hidden="true" />
+                    <th className="px-3.5 py-2.5 font-medium">Домен / группа</th>
+                    <th className="px-3 py-2.5 font-medium">Слой</th>
+                    <th className="px-3 py-2.5 font-medium">Источник / статус</th>
+                    <th className="px-3 py-2.5 text-right font-medium">Трафик</th>
+                    <th className="px-3 py-2.5 text-right font-medium">Недавно</th>
+                    <th className="w-10 px-2 py-2.5" aria-hidden="true" />
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#27272A]">
+                <tbody className="divide-y divide-subtle">
                   {siteView === "grouped"
                     ? siteGroups.flatMap((group) => {
                         if (group.items.length === 1) {
                           const site = group.items[0];
                           const badge = LAYER_BADGE[site.effective_layer] ?? {
                             label: site.effective_layer,
-                            cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                            cls: "border-subtle bg-elevated text-secondary",
                           };
-                          const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
+                          const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-subtle bg-elevated text-secondary" : "";
                           return [
                             <tr
                               key={site.domain}
                               onClick={() => openInspector(site)}
-                              className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
+                              className="group cursor-pointer transition-colors duration-150 hover:bg-hover/65"
                             >
                               <td className="px-3.5 py-2">
                                 <div className="flex items-center gap-2">
                                   <span className="flex h-4 w-5 shrink-0 items-center justify-center" aria-hidden="true" />
-                                  <span className="font-mono text-zinc-100">{site.domain}</span>
+                                  <span className="font-mono text-primary">{site.domain}</span>
                                 </div>
                               </td>
                               <td className="px-3 py-2">
                                 <span
-                                  className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                                  className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${badge.cls}`}
                                 >
                                   {badge.label}
                                 </span>
                               </td>
                               <td className="px-3 py-2">
                                 {site.source_label ? (
-                                  <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${srcCls}`}>
+                                  <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
                                     {site.pinned && <Pin className="h-2.5 w-2.5" />}
                                     {site.source_label}
                                   </span>
                                 ) : site.has_problem ? (
-                                  <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                  <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
                                     {site.diagnosis_label}
                                   </span>
                                 ) : (
-                                  <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                                  <span className="font-mono text-[10px] text-muted">{site.status}</span>
                                 )}
                               </td>
-                              <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                              <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                 {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
                               </td>
-                              <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                              <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                 {formatRelativeTime(site.last_seen_at)}
                               </td>
                               <td className="w-10 px-2 py-2 text-right">
-                                <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                                <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                               </td>
                             </tr>,
                           ];
@@ -1074,43 +1099,43 @@ export function MonitorPage() {
                           <tr
                             key={`grp:${group.key}`}
                             onClick={() => toggleGroupExpanded(group.key)}
-                            className="group cursor-pointer bg-[#141418]/80 transition-colors hover:bg-[#18181B]"
+                            className="group cursor-pointer bg-elevated/55 transition-colors duration-150 hover:bg-hover"
                           >
                             <td className="px-3.5 py-2.5">
                               <div className="flex items-center gap-2">
                                 <span className="flex h-4 w-5 shrink-0 items-center justify-center">
                                   {isExpanded ? (
-                                    <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                                    <ChevronDown className="h-3.5 w-3.5 text-secondary" />
                                   ) : (
-                                    <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                                    <ChevronRight className="h-3.5 w-3.5 text-secondary" />
                                   )}
                                 </span>
-                                <span className="font-medium text-zinc-100">{group.label}</span>
-                                <span className="rounded-full border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                                <span className="font-medium text-primary">{group.label}</span>
+                                <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary tabular-nums">
                                   {group.items.length}
                                 </span>
                               </div>
                             </td>
                             <td className="px-3 py-2.5">
                               <span
-                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${group.summaryCls}`}
+                                className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${group.summaryCls}`}
                               >
                                 {group.summaryLabel}
                               </span>
                             </td>
-                            <td className="px-3 py-2.5 text-[11px] text-zinc-500">
+                            <td className="px-3 py-2.5 text-[11px] text-muted">
                               {group.hasProblem ? (
-                                <span className="rounded border border-[#EF4444]/30 bg-[#EF4444]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#F87171]">
+                                <span className="rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300">
                                   Есть сбои
                                 </span>
                               ) : (
                                 <span>Группа доменов</span>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                            <td className="px-3 py-2.5 text-right font-mono text-[11px] text-primary tabular-nums whitespace-nowrap">
                               {group.totalBytes > 0 ? formatBytes(group.totalBytes) : "—"}
                             </td>
-                            <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                            <td className="px-3 py-2.5 text-right font-mono text-[11px] text-primary tabular-nums whitespace-nowrap">
                               {formatRelativeTime(group.maxLastSeen || null)}
                             </td>
                             <td className="w-10 px-2 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
@@ -1119,7 +1144,7 @@ export function MonitorPage() {
                                 onClick={() => openGroupInspector(group)}
                                 title="Настроить группу"
                                 aria-label="Настроить группу"
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-canvas hover:text-primary"
                               >
                                 <SlidersHorizontal className="h-3.5 w-3.5" />
                               </button>
@@ -1131,49 +1156,49 @@ export function MonitorPage() {
                           for (const site of group.items) {
                             const badge = LAYER_BADGE[site.effective_layer] ?? {
                               label: site.effective_layer,
-                              cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                              cls: "border-subtle bg-elevated text-secondary",
                             };
-                            const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
+                            const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-subtle bg-elevated text-secondary" : "";
                             groupRows.push(
                               <tr
                                 key={`sub:${group.key}:${site.domain}`}
                                 onClick={() => openInspector(site)}
-                                className="group cursor-pointer bg-[#0D0D10]/80 transition-colors hover:bg-[#18181B]/70"
+                                className="group cursor-pointer bg-canvas/65 transition-colors duration-150 hover:bg-hover/70"
                               >
                                 <td className="py-2 pl-8 pr-3.5">
-                                  <div className="border-l border-zinc-800 pl-3 font-mono text-[11px] text-zinc-400 transition-colors group-hover:text-zinc-200">
+                                  <div className="border-l border-subtle pl-3 font-mono text-[11px] text-secondary transition-colors duration-150 group-hover:text-primary">
                                     {site.domain}
                                   </div>
                                 </td>
                                 <td className="px-3 py-2">
                                   <span
-                                    className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                                    className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${badge.cls}`}
                                   >
                                     {badge.label}
                                   </span>
                                 </td>
                                 <td className="px-3 py-2">
                                   {site.source_label ? (
-                                    <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${srcCls}`}>
+                                    <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
                                       {site.pinned && <Pin className="h-2.5 w-2.5" />}
                                       {site.source_label}
                                     </span>
                                   ) : site.has_problem ? (
-                                    <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                    <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
                                       {site.diagnosis_label}
                                     </span>
                                   ) : (
-                                    <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                                    <span className="font-mono text-[10px] text-muted">{site.status}</span>
                                   )}
                                 </td>
-                                <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                   {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
                                 </td>
-                                <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                   {formatRelativeTime(site.last_seen_at)}
                                 </td>
                                 <td className="w-10 px-2 py-2 text-right">
-                                  <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                                  <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                                 </td>
                               </tr>
                             );
@@ -1184,50 +1209,50 @@ export function MonitorPage() {
                     : sites.map((site) => {
                         const badge = LAYER_BADGE[site.effective_layer] ?? {
                           label: site.effective_layer,
-                          cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                          cls: "border-subtle bg-elevated text-secondary",
                         };
-                        const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-[#27272A] bg-[#18181B] text-zinc-400" : "";
+                        const srcCls = site.source ? SITE_SOURCE_BADGE[site.source] ?? "border-subtle bg-elevated text-secondary" : "";
                         return (
                           <tr
                             key={site.domain}
                             onClick={() => openInspector(site)}
-                            className="group cursor-pointer transition-colors hover:bg-[#18181B]/70"
+                            className="group cursor-pointer transition-colors duration-150 hover:bg-hover/65"
                           >
                             <td className="px-3.5 py-2">
                               <div className="flex items-center gap-2">
                                 <span className="flex h-4 w-5 shrink-0 items-center justify-center" aria-hidden="true" />
-                                <span className="font-mono text-zinc-100">{site.domain}</span>
+                                <span className="font-mono text-primary">{site.domain}</span>
                               </div>
                             </td>
                             <td className="px-3 py-2">
                               <span
-                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                                className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${badge.cls}`}
                               >
                                 {badge.label}
                               </span>
                             </td>
                             <td className="px-3 py-2">
                               {site.source_label ? (
-                                <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${srcCls}`}>
+                                <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
                                   {site.pinned && <Pin className="h-2.5 w-2.5" />}
                                   {site.source_label}
                                 </span>
                               ) : site.has_problem ? (
-                                <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
                                   {site.diagnosis_label}
                                 </span>
                               ) : (
-                                <span className="font-mono text-[10px] text-zinc-500">{site.status}</span>
+                                <span className="font-mono text-[10px] text-muted">{site.status}</span>
                               )}
                             </td>
-                            <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                            <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                               {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
                             </td>
-                            <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                            <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                               {formatRelativeTime(site.last_seen_at)}
                             </td>
                             <td className="w-10 px-2 py-2 text-right">
-                              <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                              <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                             </td>
                           </tr>
                         );
@@ -1242,109 +1267,117 @@ export function MonitorPage() {
       {/* Sub-tab 2: Active connections */}
       {tab === "connections" && (
         <section className="flex min-h-0 flex-1 flex-col gap-3">
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <div className="relative min-w-[180px] flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <input
                 type="text"
                 value={connQuery}
                 onChange={(e) => setConnQuery(e.target.value)}
                 placeholder="Фильтр по процессу, хосту, IP или правилу..."
-                className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                className="h-8 w-full rounded-lg border border-subtle bg-surface pl-8 pr-3 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
               />
             </div>
             <SegmentedControl value={connLayer} options={layerOpts} onChange={setConnLayer} />
             <button
               type="button"
               onClick={() => setConnPaused((p) => !p)}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
                 connPaused
-                  ? "border-amber-500/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-                  : "border-[#27272A] bg-[#18181B] text-zinc-200 hover:bg-zinc-800"
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/20"
+                  : "border-subtle bg-elevated text-primary hover:bg-hover"
               }`}
             >
-              {connPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5 text-amber-300" />}
+              {connPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5 text-amber-400" />}
               <span>{connPaused ? "Список заморожен · Возобновить" : "Заморозить список"}</span>
             </button>
             <button
               type="button"
               onClick={() => void loadConnections()}
-              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
               title="Обновить"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${connLoading ? "animate-spin" : ""}`} />
             </button>
           </div>
 
-          {connections.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-[#27272A] bg-[#111114] px-4 py-8 text-center text-xs text-zinc-500">
-              <span>
-                {connLoading
-                  ? "Загрузка подключений..."
-                  : connLayer !== "all" || connQuery.trim()
-                    ? `Нет активных подключений по текущему фильтру${connLayer !== "all" ? ` (слой: ${connLayer.toUpperCase()})` : ""}. Попробуйте переключить слой на «Все» или сбросить фильтры.`
-                    : "Активных подключений не обнаружено. Убедитесь, что защита запущена."}
-              </span>
-              {(connLayer !== "all" || connQuery.trim()) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConnLayer("all");
-                    setConnQuery("");
-                  }}
-                  className="rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1 text-[11px] text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-                >
-                  Сбросить фильтры
-                </button>
-              )}
-            </div>
+          {connLoading && connections.length === 0 ? (
+            <SkeletonRows count={7} heightClass="h-10" roundedClass="rounded-lg" />
+          ) : connections.length === 0 ? (
+            <EmptyState
+              icon={Network}
+              title={
+                connLayer !== "all" || connQuery.trim()
+                  ? "Подключения не найдены"
+                  : "Нет активных подключений"
+              }
+              description={
+                connLayer !== "all" || connQuery.trim()
+                  ? `По фильтру${connLayer !== "all" ? ` (слой: ${connLayer.toUpperCase()})` : ""} ничего не найдено. Попробуйте сбросить фильтры.`
+                  : "Убедитесь, что защита запущена и приложения создают сетевые соединения."
+              }
+              action={
+                (connLayer !== "all" || connQuery.trim()) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConnLayer("all");
+                      setConnQuery("");
+                    }}
+                    className="h-8 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
+                  >
+                    Сбросить фильтры
+                  </button>
+                )
+              }
+            />
           ) : (
-            <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-[#27272A] bg-[#111114]">
+            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-subtle bg-surface">
               <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 z-10 border-b border-[#27272A] bg-[#0D0D10] text-[11px] uppercase tracking-wider text-zinc-500">
+                <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
                   <tr>
-                    <th className="px-3.5 py-2 font-medium">Процесс / хост</th>
-                    <th className="px-3 py-2 font-medium">Слой</th>
-                    <th className="px-3 py-2 font-medium">Правило</th>
-                    <th className="px-3 py-2 font-medium">Стратегия / Нода</th>
-                    <th className="px-3 py-2 text-right font-medium">Трафик</th>
-                    <th className="w-8 px-2 py-2" aria-hidden="true" />
+                    <th className="px-3.5 py-2.5 font-medium">Процесс / хост</th>
+                    <th className="px-3 py-2.5 font-medium">Слой</th>
+                    <th className="px-3 py-2.5 font-medium">Правило</th>
+                    <th className="px-3 py-2.5 font-medium">Стратегия / Нода</th>
+                    <th className="px-3 py-2.5 text-right font-medium">Трафик</th>
+                    <th className="w-8 px-2 py-2.5" aria-hidden="true" />
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#27272A]">
+                <tbody className="divide-y divide-subtle">
                   {connectionGroups.flatMap((group) => {
                     const isExpanded = Boolean(expandedProcesses[group.process]);
                     const rows = [
                       <tr
                         key={`proc:${group.process}`}
                         onClick={() => toggleProcessExpanded(group.process)}
-                        className="group cursor-pointer bg-[#141418]/80 transition-colors hover:bg-[#18181B]"
+                        className="group cursor-pointer bg-elevated/55 transition-colors duration-150 hover:bg-hover"
                       >
                         <td className="px-3.5 py-2.5">
                           <div className="flex items-center gap-2">
                             <span className="flex h-4 w-5 shrink-0 items-center justify-center">
                               {isExpanded ? (
-                                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                                <ChevronDown className="h-3.5 w-3.5 text-secondary" />
                               ) : (
-                                <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                                <ChevronRight className="h-3.5 w-3.5 text-secondary" />
                               )}
                             </span>
-                            <span className="font-mono font-medium text-zinc-100">{group.process}</span>
-                            <span className="rounded-full border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                            <span className="font-mono font-medium text-primary">{group.process}</span>
+                            <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary tabular-nums">
                               {group.items.length}
                             </span>
                           </div>
                         </td>
                         <td className="px-3 py-2.5">
                           <span
-                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${group.summaryCls}`}
+                            className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${group.summaryCls}`}
                           >
                             {group.summaryLabel}
                           </span>
                         </td>
-                        <td className="px-3 py-2.5 text-[11px] text-zinc-500">—</td>
-                        <td className="px-3 py-2.5 text-[11px] text-zinc-500">—</td>
-                        <td className="px-3 py-2.5 text-right font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                        <td className="px-3 py-2.5 text-[11px] text-muted">—</td>
+                        <td className="px-3 py-2.5 text-[11px] text-muted">—</td>
+                        <td className="px-3 py-2.5 text-right font-mono text-[11px] text-primary tabular-nums whitespace-nowrap">
                           ↓ {formatBytes(group.totalDownload)} / ↑ {formatBytes(group.totalUpload)}
                         </td>
                         <td className="w-8 px-2 py-2.5" aria-hidden="true" />
@@ -1355,7 +1388,7 @@ export function MonitorPage() {
                       for (const c of group.items) {
                         const badge = LAYER_BADGE[c.effective_layer] ?? {
                           label: c.effective_layer,
-                          cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                          cls: "border-subtle bg-elevated text-secondary",
                         };
                         const cleanHost = c.host && c.host !== "—" ? c.host.trim() : "";
                         const netSuffix = c.network ? ` · ${c.network}` : "";
@@ -1371,35 +1404,35 @@ export function MonitorPage() {
                                 void openInspectorForHost(c.host, c.effective_layer, c.strategy_id);
                               }
                             }}
-                            className={`group bg-[#0D0D10]/80 transition-colors hover:bg-[#18181B]/70 ${canInspect ? "cursor-pointer" : ""}`}
+                            className={`group bg-canvas/65 transition-colors duration-150 hover:bg-hover/70 ${canInspect ? "cursor-pointer" : ""}`}
                           >
                             <td className="max-w-[280px] py-2 pl-8 pr-3.5" title={endpoint}>
-                              <div className="truncate border-l border-zinc-800 pl-3 font-mono text-[11px] text-zinc-300 transition-colors group-hover:text-zinc-100">
+                              <div className="truncate border-l border-subtle pl-3 font-mono text-[11px] text-secondary transition-colors duration-150 group-hover:text-primary">
                                 {endpoint}
                               </div>
                             </td>
                             <td className="px-3 py-2">
                               <span
-                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}
+                                className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${badge.cls}`}
                               >
                                 {badge.label}
                               </span>
                             </td>
                             <td
-                              className="max-w-[180px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400"
+                              className="max-w-[180px] truncate px-3 py-2 font-mono text-[11px] text-secondary"
                               title={c.rule || undefined}
                             >
                               {c.rule || "—"}
                             </td>
-                            <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-zinc-400">
+                            <td className="max-w-[160px] truncate px-3 py-2 font-mono text-[11px] text-secondary">
                               {c.strategy_id || "—"}
                             </td>
-                            <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                            <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                               ↑ {formatBytes(c.upload_bytes)} / ↓ {formatBytes(c.download_bytes)}
                             </td>
                             <td className="w-8 px-2 py-2 text-right">
                               {canInspect && (
-                                <ChevronRight className="ml-auto h-4 w-4 text-zinc-500 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                                <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                               )}
                             </td>
                           </tr>
@@ -1418,23 +1451,23 @@ export function MonitorPage() {
       {/* Sub-tab 3: Logs */}
       {tab === "logs" && (
         <section className="flex min-h-0 flex-1 flex-col gap-3">
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <SegmentedControl value={logSource} options={LOG_SOURCE_OPTS} onChange={setLogSource} />
             <SegmentedControl value={logLevel} options={LOG_LEVEL_OPTS} onChange={setLogLevel} />
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <div className="relative min-w-[200px] flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <input
                 type="text"
                 value={logQuery}
                 onChange={(e) => setLogQuery(e.target.value)}
                 placeholder="Поиск по тексту лога..."
-                className="w-full rounded-md border border-[#27272A] bg-[#111114] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                className="h-8 w-full rounded-lg border border-subtle bg-surface pl-8 pr-3 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
               />
             </div>
-            <div className="flex items-center gap-3 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5">
+            <div className="flex h-8 items-center gap-3 rounded-lg border border-subtle bg-surface px-3">
               <Switch
                 checked={autoScroll}
                 onChange={setAutoScroll}
@@ -1446,7 +1479,7 @@ export function MonitorPage() {
             <button
               type="button"
               onClick={() => void openLogsFolder()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-2.5 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span>Открыть папку логов</span>
@@ -1455,7 +1488,7 @@ export function MonitorPage() {
               type="button"
               disabled={bundleBusy}
               onClick={() => void createBugReport()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-2.5 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
             >
               <Bug className="h-3.5 w-3.5" />
               <span>Баг-репорт</span>
@@ -1463,7 +1496,7 @@ export function MonitorPage() {
             <button
               type="button"
               onClick={() => void copyLogs()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-zinc-800"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-2.5 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
             >
               <Copy className="h-3.5 w-3.5" />
               <span>Копировать</span>
@@ -1471,7 +1504,7 @@ export function MonitorPage() {
             <button
               type="button"
               onClick={() => void loadLogs()}
-              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
               title="Обновить"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${logLoading ? "animate-spin" : ""}`} />
@@ -1480,26 +1513,34 @@ export function MonitorPage() {
 
           <div
             ref={logBoxRef}
-            className="min-h-0 flex-1 overflow-auto rounded-lg border border-[#27272A] bg-[#09090B] p-3 font-mono text-[11px] leading-relaxed select-text"
+            className="min-h-0 flex-1 overflow-auto rounded-xl border border-subtle bg-canvas p-3.5 font-mono text-[11px] leading-relaxed select-text"
           >
-            {logData && !logData.exists ? (
-              <div className="py-6 text-center text-zinc-500">
-                Файл лога `{logData.filename}` ещё не создан
-              </div>
+            {logLoading && visibleLogs.length === 0 ? (
+              <SkeletonLines count={10} />
+            ) : logData && !logData.exists ? (
+              <EmptyState
+                icon={FileText}
+                title="Файл лога ещё не создан"
+                description={`Журнал ${logData.filename} появится после первого запуска соответствующего компонента.`}
+                className="border-none bg-transparent py-10"
+              />
             ) : visibleLogs.length === 0 ? (
-              <div className="py-6 text-center text-zinc-500">
-                {logLoading ? "Загрузка..." : "Записей не найдено"}
-              </div>
+              <EmptyState
+                icon={FileText}
+                title="Записей не найдено"
+                description="Попробуйте изменить фильтр уровня или строку поиска."
+                className="border-none bg-transparent py-10"
+              />
             ) : (
               visibleLogs.map((line, i) => (
                 <div
                   key={i}
                   className={`whitespace-pre-wrap break-all ${
                     line.level === "error"
-                      ? "text-[#F87171]"
+                      ? "text-rose-300"
                       : line.level === "warn"
                         ? "text-amber-300"
-                        : "text-zinc-400"
+                        : "text-secondary"
                   }`}
                 >
                   {line.text}
@@ -1548,34 +1589,34 @@ export function MonitorPage() {
         };
 
         return (
-          <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={() => setSelectedSite(null)}>
+          <div className="fixed inset-0 z-40 flex justify-end bg-black/60" onClick={() => setSelectedSite(null)}>
             <div
-              className="flex h-full w-full max-w-md flex-col border-l border-[#27272A] bg-[#111114] shadow-2xl"
+              className="flex h-full w-full max-w-md flex-col border-l border-strong bg-surface shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#27272A] px-5 py-4">
+              <div className="flex shrink-0 items-start justify-between gap-3 border-b border-subtle px-5 py-4">
                 <div className="min-w-0">
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
                     Инспектор домена
                   </div>
-                  <div className="mt-0.5 truncate font-mono text-sm font-semibold text-zinc-100">
+                  <div className="mt-0.5 truncate font-mono text-sm font-semibold text-primary">
                     {selectedSite.domain}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedSite(null)}
-                  className="rounded p-1 text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
 
-              <div className="overflow-y-auto px-5 py-4 space-y-4">
+              <div className="space-y-4 overflow-y-auto px-5 py-4">
                 {/* Settings */}
                 <div className="space-y-3">
                   <div className="space-y-1.5">
-                    <div className="text-xs font-medium text-zinc-300">Маршрут</div>
+                    <div className="text-xs font-medium text-secondary">Маршрут</div>
                     <SegmentedControl
                       value={inspectorMode}
                       options={inspectorModeOpts}
@@ -1587,8 +1628,8 @@ export function MonitorPage() {
                   {inspectorMode === "dpi" && (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-zinc-300">Стратегия DPI (TLS)</span>
-                        <span className="font-mono text-[10px] text-zinc-500">
+                        <span className="text-xs font-medium text-secondary">Стратегия DPI (TLS)</span>
+                        <span className="font-mono text-[10px] text-muted tabular-nums">
                           {availableStrategies.length} шт.
                         </span>
                       </div>
@@ -1597,25 +1638,25 @@ export function MonitorPage() {
                           type="button"
                           onClick={() => setInspectorStratOpen((v) => !v)}
                           aria-expanded={inspectorStratOpen}
-                          className="flex w-full items-center justify-between gap-2 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 transition-colors hover:bg-[#18181B]/60 focus:border-[#10B981] focus:outline-none"
+                          className="flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas px-3 font-mono text-xs text-primary transition-colors duration-150 hover:bg-hover/60 focus-visible:border-emerald-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/30"
                         >
                           <span className="truncate">{inspectorStrategy || "По умолчанию"}</span>
-                          <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform ${inspectorStratOpen ? "rotate-180" : ""}`} />
+                          <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-muted transition-transform duration-150 ${inspectorStratOpen ? "rotate-180" : ""}`} />
                         </button>
                         {inspectorStratOpen && (
-                          <div className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                          <div className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-lg border border-strong bg-elevated py-1 shadow-xl">
                             <button
                               type="button"
                               onClick={() => {
                                 setInspectorStrategy("");
                                 setInspectorStratOpen(false);
                               }}
-                              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
-                                !inspectorStrategy ? "font-medium text-zinc-100" : "text-zinc-300"
+                              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors duration-150 hover:bg-hover ${
+                                !inspectorStrategy ? "font-medium text-primary" : "text-secondary"
                               }`}
                             >
                               <span>По умолчанию</span>
-                              {!inspectorStrategy && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                              {!inspectorStrategy && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                             </button>
                             {availableStrategies.map((sid) => {
                               const active = inspectorStrategy === sid;
@@ -1627,12 +1668,12 @@ export function MonitorPage() {
                                     setInspectorStrategy(sid);
                                     setInspectorStratOpen(false);
                                   }}
-                                  className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
-                                    active ? "font-medium text-zinc-100" : "text-zinc-300"
+                                  className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors duration-150 hover:bg-hover ${
+                                    active ? "font-medium text-primary" : "text-secondary"
                                   }`}
                                 >
                                   <span className="truncate">{sid}</span>
-                                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                                 </button>
                               );
                             })}
@@ -1648,7 +1689,7 @@ export function MonitorPage() {
                       type="button"
                       disabled={inspectorBusy}
                       onClick={() => void applyInspector()}
-                      className="flex w-full items-center justify-center gap-2 rounded-md bg-[#3B82F6] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
+                      className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
                     >
                       {inspectorBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                       <span>Сохранить маршрут</span>
@@ -1658,16 +1699,16 @@ export function MonitorPage() {
                         type="button"
                         disabled={inspectorBusy}
                         onClick={() => void probeInspectorNow()}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                       >
-                        <Activity className="h-3.5 w-3.5" />
+                        <Activity className="h-3.5 w-3.5 text-secondary" />
                         <span>Проверить сейчас</span>
                       </button>
                       <button
                         type="button"
                         disabled={inspectorBusy}
                         onClick={() => void autoFixInspectorDomain()}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#A855F7]/30 bg-[#A855F7]/10 px-3 py-1.5 text-xs font-medium text-[#C084FC] hover:bg-[#A855F7]/20 disabled:opacity-50"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-violet-500/25 bg-violet-500/10 px-3 text-xs font-medium text-violet-300 transition-colors duration-150 hover:bg-violet-500/20 disabled:opacity-50"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
                         <span>Автоподбор</span>
@@ -1677,36 +1718,36 @@ export function MonitorPage() {
                 </div>
 
                 {/* Rule & status */}
-                <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1.5">
-                  <div className="flex items-center justify-between pb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                <div className="space-y-1.5 rounded-xl border border-subtle bg-canvas p-3.5 text-xs">
+                  <div className="flex items-center justify-between pb-1 text-[11px] font-medium uppercase tracking-wider text-muted">
                     <span>Правило и статус</span>
-                    {detailsLoading && <Loader2 className="h-3 w-3 animate-spin text-zinc-500" />}
+                    {detailsLoading && <Loader2 className="h-3 w-3 animate-spin text-muted" />}
                   </div>
-                  <div className="flex justify-between text-zinc-400">
+                  <div className="flex justify-between text-secondary">
                     <span>Источник</span>
-                    <span className="font-medium text-zinc-200">{sourceLabel}</span>
+                    <span className="font-medium text-primary">{sourceLabel}</span>
                   </div>
-                  <div className="flex justify-between text-zinc-400">
+                  <div className="flex justify-between text-secondary">
                     <span>Обновлено</span>
-                    <span className="font-mono text-zinc-300 tabular-nums">{formatUpdated(updatedLabel)}</span>
+                    <span className="font-mono text-primary tabular-nums">{formatUpdated(updatedLabel)}</span>
                   </div>
-                  <div className="flex justify-between text-zinc-400">
+                  <div className="flex justify-between text-secondary">
                     <span>Диагноз</span>
-                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${DIAGNOSIS_BADGE[selectedSite.diagnosis]}`}>
+                    <span className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[selectedSite.diagnosis]}`}>
                       {selectedSite.diagnosis_label}
                     </span>
                   </div>
-                  <div className="flex justify-between text-zinc-400">
+                  <div className="flex justify-between text-secondary">
                     <span>Текущий слой</span>
-                    <span className="font-mono uppercase text-zinc-100">{selectedSite.effective_layer}</span>
+                    <span className="font-mono uppercase text-primary">{selectedSite.effective_layer}</span>
                   </div>
-                  <div className="flex justify-between text-zinc-400">
+                  <div className="flex justify-between text-secondary">
                     <span>Стратегия</span>
-                    <span className="font-mono text-zinc-200">{selectedSite.strategy_id || "—"}</span>
+                    <span className="font-mono text-primary">{selectedSite.strategy_id || "—"}</span>
                   </div>
-                  <div className="flex justify-between text-zinc-400">
+                  <div className="flex justify-between text-secondary">
                     <span>TTFB / сбои</span>
-                    <span className="font-mono text-zinc-200 tabular-nums">
+                    <span className="font-mono text-primary tabular-nums">
                       {selectedSite.ttfb_ms !== null ? `${Math.round(selectedSite.ttfb_ms)} ms` : "—"} · {selectedSite.consecutive_fails}
                     </span>
                   </div>
@@ -1714,48 +1755,48 @@ export function MonitorPage() {
 
                 {/* DPI strategy stats */}
                 {selectedSite.effective_layer.toLowerCase() === "dpi" && (
-                  <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1.5">
-                    <div className="flex items-center gap-1.5 pb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  <div className="space-y-1.5 rounded-xl border border-subtle bg-canvas p-3.5 text-xs">
+                    <div className="flex items-center gap-1.5 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted">
                       <span>Статистика DPI-стратегии</span>
                       <InfoTip text="Скользящая оценка успешности стратегии на твоём провайдере: свежие результаты весят больше старых." />
                     </div>
                     {stat ? (
                       <>
-                        <div className="flex justify-between text-zinc-400">
+                        <div className="flex justify-between text-secondary">
                           <span>EWMA-винрейт</span>
                           <span
                             className={`font-mono font-medium tabular-nums ${
                               stat.win_rate >= 70
-                                ? "text-[#34D399]"
+                                ? "text-emerald-400"
                                 : stat.win_rate >= 40
-                                  ? "text-amber-300"
-                                  : "text-[#F87171]"
+                                  ? "text-amber-400"
+                                  : "text-rose-400"
                             }`}
                           >
                             {stat.win_rate.toFixed(1)}%
                           </span>
                         </div>
-                        <div className="flex justify-between text-zinc-400">
+                        <div className="flex justify-between text-secondary">
                           <span>W / F</span>
-                          <span className="font-mono text-zinc-200 tabular-nums">
+                          <span className="font-mono text-primary tabular-nums">
                             {stat.ewma_wins.toFixed(1)} / {stat.ewma_fails.toFixed(1)}
                           </span>
                         </div>
-                        <div className="flex justify-between text-zinc-400">
+                        <div className="flex justify-between text-secondary">
                           <span>Средний TTFB</span>
-                          <span className="font-mono text-zinc-200 tabular-nums">
+                          <span className="font-mono text-primary tabular-nums">
                             {stat.ewma_ttfb_ms !== null ? `${Math.round(stat.ewma_ttfb_ms)} ms` : "—"}
                           </span>
                         </div>
-                        <div className="flex justify-between text-zinc-400">
+                        <div className="flex justify-between text-secondary">
                           <span>Cooldown</span>
-                          <span className={`font-mono ${stat.in_cooldown ? "text-amber-300" : "text-[#34D399]"}`}>
+                          <span className={`font-mono tabular-nums ${stat.in_cooldown ? "text-amber-400" : "text-emerald-400"}`}>
                             {stat.in_cooldown ? `пауза ${stat.cooldown_remaining_sec}с` : "активна"}
                           </span>
                         </div>
                       </>
                     ) : (
-                      <div className="text-[11px] text-zinc-500">
+                      <div className="text-[11px] text-muted">
                         Статистика для этой стратегии пока не накоплена.
                       </div>
                     )}
@@ -1763,50 +1804,50 @@ export function MonitorPage() {
                 )}
 
                 {/* Active sockets right now */}
-                <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-2">
-                  <div className="flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                    <span>Активные сокеты ({siteDetails?.active_sockets_count ?? 0})</span>
+                <div className="space-y-2 rounded-xl border border-subtle bg-canvas p-3.5 text-xs">
+                  <div className="flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-muted">
+                    <span className="tabular-nums">Активные сокеты ({siteDetails?.active_sockets_count ?? 0})</span>
                     {(siteDetails?.active_sockets_count ?? 0) > 0 && (
-                      <span className="font-mono normal-case text-zinc-400 tabular-nums">
+                      <span className="font-mono normal-case text-secondary tabular-nums">
                         ↑ {formatBytes(siteDetails?.active_up_bytes ?? 0)} / ↓ {formatBytes(siteDetails?.active_down_bytes ?? 0)}
                       </span>
                     )}
                   </div>
                   {activeSockets.length > 0 ? (
-                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    <div className="max-h-40 space-y-1.5 overflow-y-auto">
                       {activeSockets.slice(0, 8).map((sock) => (
                         <div
                           key={sock.id}
-                          className="flex items-center justify-between gap-2 rounded border border-[#27272A]/70 bg-[#111114] px-2.5 py-1.5 text-[11px]"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-[11px]"
                         >
                           <div className="min-w-0">
-                            <div className="truncate font-mono text-zinc-200">{sock.process || "—"}</div>
-                            <div className="truncate font-mono text-[10px] text-zinc-500">
+                            <div className="truncate font-mono text-primary">{sock.process || "—"}</div>
+                            <div className="truncate font-mono text-[10px] text-muted">
                               {sock.rule || sock.strategy_id || "—"}
                             </div>
                           </div>
-                          <span className="shrink-0 font-mono text-[10px] text-zinc-400 tabular-nums">
+                          <span className="shrink-0 font-mono text-[10px] text-secondary tabular-nums">
                             ↑ {formatBytes(sock.upload_bytes)} / ↓ {formatBytes(sock.download_bytes)}
                           </span>
                         </div>
                       ))}
                     </div>
                   ) : (
-                    <div className="text-[11px] text-zinc-500">Сейчас нет открытых сокетов.</div>
+                    <div className="text-[11px] text-muted">Сейчас нет открытых сокетов.</div>
                   )}
                 </div>
 
                 {/* Last check / autopick result */}
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
                     Последняя проверка
                   </div>
                   {activeCheck ? (
                     <div
-                      className={`rounded-md border p-3 text-xs space-y-1 ${
+                      className={`space-y-1 rounded-xl border p-3.5 text-xs ${
                         activeCheck.ok
-                          ? "border-[#10B981]/30 bg-[#10B981]/10 text-[#34D399]"
-                          : "border-[#EF4444]/30 bg-[#EF4444]/10 text-[#F87171]"
+                          ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                          : "border-rose-500/25 bg-rose-500/10 text-rose-300"
                       }`}
                     >
                       <div className="flex items-center justify-between font-medium">
@@ -1815,31 +1856,31 @@ export function MonitorPage() {
                           {activeCheck.latency_ms !== null ? `${Math.round(activeCheck.latency_ms)} ms` : "—"}
                         </span>
                       </div>
-                      <div className="font-mono text-[11px] opacity-85 break-words">
+                      <div className="break-words font-mono text-[11px] opacity-85">
                         {activeCheck.status_code !== null
                           ? `HTTP ${activeCheck.status_code}`
                           : activeCheck.error || "Нет ответа"}
                       </div>
                       {activeCheck.tested_at && (
-                        <div className="font-mono text-[10px] opacity-70">
+                        <div className="font-mono text-[10px] opacity-70 tabular-nums">
                           {activeCheck.tested_at === "только что" ? "только что" : formatUpdated(activeCheck.tested_at)}
                         </div>
                       )}
                     </div>
                   ) : (
-                    <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-[11px] text-zinc-500">
+                    <div className="rounded-xl border border-subtle bg-canvas p-3.5 text-[11px] text-muted">
                       Проверка ещё не запускалась.
                     </div>
                   )}
                 </div>
 
                 {/* Destructive actions below divider */}
-                <div className="grid grid-cols-2 gap-2 border-t border-[#27272A] pt-3">
+                <div className="grid grid-cols-2 gap-2 border-t border-subtle pt-3">
                   <button
                     type="button"
                     disabled={inspectorBusy}
                     onClick={() => void applyInspector("auto")}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>Сбросить в Авто</span>
@@ -1848,7 +1889,7 @@ export function MonitorPage() {
                     type="button"
                     disabled={inspectorBusy}
                     onClick={() => void forgetInspectorDomain()}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#EF4444]/30 bg-[#EF4444]/10 px-3 py-1.5 text-xs text-[#F87171] hover:bg-[#EF4444]/20 disabled:opacity-50"
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 text-xs text-rose-300 transition-colors duration-150 hover:bg-rose-500/20 disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Забыть домен</span>
@@ -1863,22 +1904,22 @@ export function MonitorPage() {
       {/* Group Inspector Drawer */}
       {selectedGroup && (
         <div
-          className="fixed inset-0 z-40 flex justify-end bg-black/50"
+          className="fixed inset-0 z-40 flex justify-end bg-black/60"
           onClick={() => {
             setSelectedGroupKey(null);
             setGroupStratOpen(false);
           }}
         >
           <div
-            className="flex h-full w-full max-w-md flex-col border-l border-[#27272A] bg-[#111114] shadow-2xl"
+            className="flex h-full w-full max-w-md flex-col border-l border-strong bg-surface shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#27272A] px-5 py-4">
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-subtle px-5 py-4">
               <div className="min-w-0">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
                   Инспектор группы
                 </div>
-                <div className="mt-0.5 truncate text-sm font-semibold text-zinc-100">
+                <div className="mt-0.5 truncate text-sm font-semibold text-primary tabular-nums">
                   {selectedGroup.label} · {pluralizeDomains(selectedGroup.items.length)}
                 </div>
               </div>
@@ -1888,17 +1929,17 @@ export function MonitorPage() {
                   setSelectedGroupKey(null);
                   setGroupStratOpen(false);
                 }}
-                className="rounded p-1 text-zinc-400 hover:bg-[#18181B] hover:text-zinc-100"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="overflow-y-auto px-5 py-4 space-y-4">
+            <div className="space-y-4 overflow-y-auto px-5 py-4">
               {/* Group route settings */}
               <div className="space-y-3">
                 <div className="space-y-1.5">
-                  <div className="text-xs font-medium text-zinc-300">Слой для всей группы</div>
+                  <div className="text-xs font-medium text-secondary">Слой для всей группы</div>
                   <SegmentedControl
                     value={groupInspectorMode}
                     options={inspectorModeOpts}
@@ -1910,8 +1951,8 @@ export function MonitorPage() {
                 {groupInspectorMode === "dpi" && (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-zinc-300">Стратегия DPI (TLS)</span>
-                      <span className="font-mono text-[10px] text-zinc-500">
+                      <span className="text-xs font-medium text-secondary">Стратегия DPI (TLS)</span>
+                      <span className="font-mono text-[10px] text-muted tabular-nums">
                         {availableStrategies.length} шт.
                       </span>
                     </div>
@@ -1920,25 +1961,25 @@ export function MonitorPage() {
                         type="button"
                         onClick={() => setGroupStratOpen((v) => !v)}
                         aria-expanded={groupStratOpen}
-                        className="flex w-full items-center justify-between gap-2 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-xs text-zinc-100 transition-colors hover:bg-[#18181B]/60 focus:border-[#10B981] focus:outline-none"
+                        className="flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas px-3 font-mono text-xs text-primary transition-colors duration-150 hover:bg-hover/60 focus-visible:border-emerald-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/30"
                       >
                         <span className="truncate">{groupInspectorStrategy || "По умолчанию"}</span>
-                        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform ${groupStratOpen ? "rotate-180" : ""}`} />
+                        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-muted transition-transform duration-150 ${groupStratOpen ? "rotate-180" : ""}`} />
                       </button>
                       {groupStratOpen && (
-                        <div className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-[#27272A] bg-[#111114] py-1 shadow-xl">
+                        <div className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-lg border border-strong bg-elevated py-1 shadow-xl">
                           <button
                             type="button"
                             onClick={() => {
                               setGroupInspectorStrategy("");
                               setGroupStratOpen(false);
                             }}
-                            className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
-                              !groupInspectorStrategy ? "font-medium text-zinc-100" : "text-zinc-300"
+                            className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors duration-150 hover:bg-hover ${
+                              !groupInspectorStrategy ? "font-medium text-primary" : "text-secondary"
                             }`}
                           >
                             <span>По умолчанию</span>
-                            {!groupInspectorStrategy && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                            {!groupInspectorStrategy && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                           </button>
                           {availableStrategies.map((sid) => {
                             const active = groupInspectorStrategy === sid;
@@ -1950,12 +1991,12 @@ export function MonitorPage() {
                                   setGroupInspectorStrategy(sid);
                                   setGroupStratOpen(false);
                                 }}
-                                className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-[#18181B] ${
-                                  active ? "font-medium text-zinc-100" : "text-zinc-300"
+                                className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-xs transition-colors duration-150 hover:bg-hover ${
+                                  active ? "font-medium text-primary" : "text-secondary"
                                 }`}
                               >
                                 <span className="truncate">{sid}</span>
-                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />}
+                                {active && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                               </button>
                             );
                           })}
@@ -1970,7 +2011,7 @@ export function MonitorPage() {
                     type="button"
                     disabled={groupInspectorBusy}
                     onClick={() => void applyGroupInspector()}
-                    className="flex w-full items-center justify-center gap-2 rounded-md bg-[#3B82F6] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
+                    className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
                   >
                     {groupInspectorBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     <span>Применить ко всей группе</span>
@@ -1979,7 +2020,7 @@ export function MonitorPage() {
                     type="button"
                     disabled={groupInspectorBusy}
                     onClick={() => void applyGroupInspector("auto")}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                    className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>Сбросить всю группу в Авто</span>
@@ -1988,61 +2029,61 @@ export function MonitorPage() {
               </div>
 
               {/* Group summary */}
-              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-1.5">
-                <div className="pb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              <div className="space-y-1.5 rounded-xl border border-subtle bg-canvas p-3.5 text-xs">
+                <div className="pb-1 text-[11px] font-medium uppercase tracking-wider text-muted">
                   Сводка группы
                 </div>
-                <div className="flex justify-between text-zinc-400">
+                <div className="flex justify-between text-secondary">
                   <span>Текущий слой</span>
-                  <span className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${selectedGroup.summaryCls}`}>
+                  <span className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${selectedGroup.summaryCls}`}>
                     {selectedGroup.summaryLabel}
                   </span>
                 </div>
-                <div className="flex justify-between text-zinc-400">
+                <div className="flex justify-between text-secondary">
                   <span>Суммарный трафик</span>
-                  <span className="font-mono text-zinc-200 tabular-nums">
+                  <span className="font-mono text-primary tabular-nums">
                     {selectedGroup.totalBytes > 0 ? formatBytes(selectedGroup.totalBytes) : "—"}
                   </span>
                 </div>
-                <div className="flex justify-between text-zinc-400">
+                <div className="flex justify-between text-secondary">
                   <span>Последняя активность</span>
-                  <span className="font-mono text-zinc-200 tabular-nums">
+                  <span className="font-mono text-primary tabular-nums">
                     {formatRelativeTime(selectedGroup.maxLastSeen || null)}
                   </span>
                 </div>
               </div>
 
               {/* Domains inside group */}
-              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3 text-xs space-y-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              <div className="space-y-2 rounded-xl border border-subtle bg-canvas p-3.5 text-xs">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted tabular-nums">
                   Домены в группе ({selectedGroup.items.length})
                 </div>
                 <div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
                   {selectedGroup.items.map((site) => {
                     const badge = LAYER_BADGE[site.effective_layer] ?? {
                       label: site.effective_layer,
-                      cls: "border-[#27272A] bg-[#18181B] text-zinc-300",
+                      cls: "border-subtle bg-elevated text-secondary",
                     };
                     return (
                       <button
                         key={site.domain}
                         type="button"
                         onClick={() => openInspector(site)}
-                        className="flex w-full items-center justify-between gap-2 rounded border border-[#27272A]/70 bg-[#111114] px-2.5 py-1.5 text-left transition-colors hover:border-zinc-700 hover:bg-[#18181B]"
+                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-left transition-colors duration-150 hover:border-strong hover:bg-hover"
                       >
                         <div className="min-w-0">
-                          <div className="truncate font-mono text-[11px] text-zinc-200">{site.domain}</div>
+                          <div className="truncate font-mono text-[11px] text-primary">{site.domain}</div>
                           {siteTrafficBytes(site) > 0 ? (
-                            <div className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                            <div className="font-mono text-[10px] text-muted tabular-nums">
                               {formatBytes(siteTrafficBytes(site))}
                             </div>
                           ) : null}
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <span className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge.cls}`}>
+                          <span className={`inline-block rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase leading-none ${badge.cls}`}>
                             {badge.label}
                           </span>
-                          <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
+                          <ChevronRight className="h-3.5 w-3.5 text-muted" />
                         </div>
                       </button>
                     );

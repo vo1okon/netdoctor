@@ -21,11 +21,11 @@ import { useAppState } from "../context/AppStateContext";
 import type { DiagnosticBundleResponse, SettingsResponse, UpdatesInfo } from "../types";
 
 const COUNTRY_OPTIONS = [
-  { value: "auto", label: "Авто", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "ru", label: "RU", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "kz", label: "KZ", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "by", label: "BY", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "off", label: "Выкл", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "auto", label: "Авто", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "ru", label: "RU", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "kz", label: "KZ", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "by", label: "BY", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "off", label: "Выкл", activeClass: "bg-violet-500/15 text-violet-300" },
 ];
 
 const TUN_STACK_OPTIONS: Array<{
@@ -33,9 +33,9 @@ const TUN_STACK_OPTIONS: Array<{
   label: string;
   activeClass: string;
 }> = [
-  { value: "mixed", label: "mixed", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "gvisor", label: "gvisor", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "system", label: "system", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "mixed", label: "mixed", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "gvisor", label: "gvisor", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "system", label: "system", activeClass: "bg-violet-500/15 text-violet-300" },
 ];
 
 const SUB_INTERVAL_OPTIONS = [1, 3, 6, 12, 24];
@@ -280,10 +280,8 @@ export function SettingsPage() {
     return (
       <div className="h-full overflow-y-auto px-6 py-5">
         <div className="mx-auto w-full max-w-[1440px] space-y-5">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Настройки</h1>
-          </div>
-          <SkeletonRows count={6} heightClass="h-16" />
+          <h1 className="text-xl font-semibold tracking-tight text-primary">Настройки</h1>
+          <SkeletonRows count={6} heightClass="h-16" roundedClass="rounded-xl" />
         </div>
       </div>
     );
@@ -294,28 +292,26 @@ export function SettingsPage() {
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto w-full max-w-[1440px] space-y-5">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Настройки</h1>
-        </div>
+        <h1 className="text-xl font-semibold tracking-tight text-primary">Настройки</h1>
 
         <div
-          className={`grid grid-cols-1 gap-5 items-start ${
+          className={`grid grid-cols-1 items-start gap-5 ${
             settings.expert_mode ? "xl:grid-cols-2" : "max-w-3xl"
           }`}
         >
           {/* Column 1: Basic Settings */}
           <div className="space-y-5">
-            <section className="rounded-lg border border-[#27272A] bg-[#111114] divide-y divide-[#27272A]">
+            <section className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
               <div className="px-4 py-2.5">
-                <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+                <h2 className="text-[11px] font-medium uppercase tracking-wider text-muted">
                   Основные параметры
                 </h2>
               </div>
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Автозапуск с Windows</div>
-                  <div className="text-xs text-zinc-500">Запускает Netdoctor при входе в систему</div>
+                  <div className="text-sm font-medium text-primary">Автозапуск с Windows</div>
+                  <div className="text-xs text-muted">Запускает Netdoctor при входе в систему</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.windows_autostart)}
@@ -328,8 +324,8 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Запускать в трей</div>
-                  <div className="text-xs text-zinc-500">Скрывать окно при старте</div>
+                  <div className="text-sm font-medium text-primary">Запускать в трей</div>
+                  <div className="text-xs text-muted">Скрывать окно при старте</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.start_minimized)}
@@ -340,8 +336,8 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Сворачивать в трей при закрытии</div>
-                  <div className="text-xs text-zinc-500">Крестик прячет окно, защита работает дальше</div>
+                  <div className="text-sm font-medium text-primary">Сворачивать в трей при закрытии</div>
+                  <div className="text-xs text-muted">Крестик прячет окно, защита работает дальше</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.minimize_to_tray)}
@@ -352,8 +348,8 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Включать защиту при старте</div>
-                  <div className="text-xs text-zinc-500">Автоматически поднимать стек после открытия окна</div>
+                  <div className="text-sm font-medium text-primary">Включать защиту при старте</div>
+                  <div className="text-xs text-muted">Автоматически поднимать стек после открытия окна</div>
                 </div>
                 <Switch
                   checked={settings.auto_start_protection}
@@ -364,11 +360,11 @@ export function SettingsPage() {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                     <span>Блокировка рекламы (DNS)</span>
                     <InfoTip text="Использует фильтрующий DNS (AdGuard / Control D) для отсечения рекламных доменов и трекеров." />
                   </div>
-                  <div className="text-xs text-zinc-500">Отсекает рекламу и трекеры на уровне DNS</div>
+                  <div className="text-xs text-muted">Отсекает рекламу и трекеры на уровне DNS</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.adblock_dns_enabled)}
@@ -379,8 +375,8 @@ export function SettingsPage() {
 
               <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Telegram (WS-прокси)</div>
-                  <div className="text-xs text-zinc-500 font-mono">
+                  <div className="text-sm font-medium text-primary">Telegram (WS-прокси)</div>
+                  <div className="font-mono text-xs text-muted tabular-nums">
                     127.0.0.1:{status?.telegram_proxy?.port ?? settings.tg_ws_port ?? 10808}
                     {status?.telegram_proxy?.running ? " · активен" : " · остановлен"}
                   </div>
@@ -389,7 +385,7 @@ export function SettingsPage() {
                   <button
                     type="button"
                     onClick={() => void handleOpenTelegramProxy()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#3B82F6]/35 bg-[#3B82F6]/15 px-3 py-1.5 text-xs font-medium text-[#60A5FA] transition-colors hover:bg-[#3B82F6]/25"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 text-xs font-medium text-blue-300 transition-colors duration-150 hover:bg-blue-500/20"
                   >
                     <Send className="h-3.5 w-3.5" />
                     <span>Подключить Telegram</span>
@@ -399,7 +395,7 @@ export function SettingsPage() {
                     onClick={() => void handleCopyTelegramProxy()}
                     title="Скопировать ссылку"
                     aria-label="Скопировать ссылку"
-                    className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                   >
                     <Copy className="h-3.5 w-3.5" />
                   </button>
@@ -408,13 +404,13 @@ export function SettingsPage() {
 
               <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Обновления</div>
-                  <div className="text-xs text-zinc-500 font-mono">
+                  <div className="text-sm font-medium text-primary">Обновления</div>
+                  <div className="font-mono text-xs text-muted tabular-nums">
                     {updateInfo
                       ? updateInfo.update_available
                         ? `Доступна версия ${String(updateInfo.latest_version ?? "")} (текущая v${status?.version ?? ""})`
                         : `Актуальная версия (v${String(updateInfo.current_version ?? status?.version ?? "")})`
-                      : `Текущая версия: v${status?.version ?? "0.6.1"}`}
+                      : `Текущая версия: v${status?.version ?? "0.7.11"}`}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -423,7 +419,7 @@ export function SettingsPage() {
                       type="button"
                       disabled={applyingUpdate}
                       onClick={() => void handleApplyUpdate()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#10B981]/40 bg-[#10B981]/15 px-3 py-1.5 text-xs font-medium text-[#34D399] transition-all hover:bg-[#10B981]/25 disabled:opacity-50"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 text-xs font-medium text-emerald-300 transition-colors duration-150 hover:bg-emerald-500/25 disabled:opacity-50"
                     >
                       {applyingUpdate ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -437,7 +433,7 @@ export function SettingsPage() {
                     type="button"
                     disabled={checkingUpdates}
                     onClick={() => void handleCheckUpdates()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
                     <span>Проверить</span>
@@ -447,8 +443,8 @@ export function SettingsPage() {
 
               <div className="space-y-2.5 p-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Диагностика и файлы</div>
-                  <div className="text-xs text-zinc-500">
+                  <div className="text-sm font-medium text-primary">Диагностика и файлы</div>
+                  <div className="text-xs text-muted">
                     Создать очищенный от секретов ZIP-архив или открыть рабочие папки
                   </div>
                 </div>
@@ -460,25 +456,25 @@ export function SettingsPage() {
                       setBundleComment("");
                       setBundleModalOpen(true);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
                   >
-                    <Bug className="h-3.5 w-3.5" />
+                    <Bug className="h-3.5 w-3.5 text-secondary" />
                     <span>Создать баг-репорт</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleRevealFolder(settings.configs_dir)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-all hover:bg-zinc-800 active:scale-[0.98]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
+                    <FolderOpen className="h-3.5 w-3.5 text-muted" />
                     <span>Открыть папку конфигов</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleRevealFolder(settings.logs_dir)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-all hover:bg-zinc-800 active:scale-[0.98]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
+                    <FolderOpen className="h-3.5 w-3.5 text-muted" />
                     <span>Открыть папку логов</span>
                   </button>
                 </div>
@@ -486,11 +482,11 @@ export function SettingsPage() {
             </section>
 
             {/* Expert mode master switch */}
-            <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4">
+            <section className="rounded-xl border border-subtle bg-surface p-4">
               <div className="flex items-center justify-between gap-4">
                 <div>
-                  <div className="text-sm font-medium text-zinc-100">Режим эксперта</div>
-                  <div className="text-xs text-zinc-500">
+                  <div className="text-sm font-medium text-primary">Режим эксперта</div>
+                  <div className="text-xs text-muted">
                     Открывает маршрутизацию, монитор, DNS/DPI и тонкие параметры
                   </div>
                 </div>
@@ -506,19 +502,19 @@ export function SettingsPage() {
           {/* Column 2: Expert Settings */}
           {settings.expert_mode && (
             <div className="space-y-5 animate-fade-slide-in">
-              <section className="rounded-lg border border-[#27272A] bg-[#111114] divide-y divide-[#27272A]">
+              <section className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
                 <div className="px-4 py-2.5">
-                  <h2 className="text-xs font-medium uppercase tracking-wider text-[#C084FC]">
+                  <h2 className="text-[11px] font-medium uppercase tracking-wider text-violet-300">
                     Экспертные настройки сети и стека
                   </h2>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">
+                    <div className="text-sm font-medium text-primary">
                       Автообновление VPN-подписок
                     </div>
-                    <div className="text-xs text-zinc-500">
+                    <div className="text-xs text-muted">
                       Интервал фонового обновления списка серверов
                     </div>
                   </div>
@@ -533,7 +529,7 @@ export function SettingsPage() {
                       onChange={(e) =>
                         patch({ vpn_sub_auto_update_hours: Number.parseInt(e.target.value, 10) })
                       }
-                      className="rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-[#A855F7] focus:outline-none disabled:opacity-50"
+                      className="h-8 rounded-lg border border-subtle bg-canvas px-2.5 font-mono text-xs text-primary tabular-nums transition-colors duration-150 focus-visible:border-violet-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30 disabled:opacity-50"
                     >
                       {SUB_INTERVAL_OPTIONS.map((h) => (
                         <option key={h} value={h}>
@@ -551,8 +547,8 @@ export function SettingsPage() {
 
                 <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">Регион провайдера</div>
-                    <div className="text-xs text-zinc-500 font-mono">
+                    <div className="text-sm font-medium text-primary">Регион провайдера</div>
+                    <div className="font-mono text-xs text-muted">
                       Определён: {settings.direct_country ?? "не определён"}
                     </div>
                     {isRunning && (
@@ -571,8 +567,8 @@ export function SettingsPage() {
 
                 <div className="flex items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">Автовосстановление доменов</div>
-                    <div className="text-xs text-zinc-500">
+                    <div className="text-sm font-medium text-primary">Автовосстановление доменов</div>
+                    <div className="text-xs text-muted">
                       Переподбирает обход, если текущая стратегия перестала работать
                     </div>
                   </div>
@@ -585,11 +581,11 @@ export function SettingsPage() {
 
                 <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                    <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                       <span>TUN-стек sing-box</span>
                       <InfoTip text="Системный драйвер перехвата трафика. mixed — лучший баланс скорости и стабильности; gvisor — безопаснее при конфликтах; system — минимальная нагрузка." />
                     </div>
-                    <div className="text-xs text-zinc-500">Режим виртуального адаптера (mixed — по умолчанию)</div>
+                    <div className="text-xs text-muted">Режим виртуального адаптера (mixed — по умолчанию)</div>
                   </div>
                   <SegmentedControl
                     value={settings.tun_stack}
@@ -600,11 +596,11 @@ export function SettingsPage() {
 
                 <div className="flex items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                    <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                       <span>Game Filter (UDP DPI)</span>
                       <InfoTip text="Расширяет перехват UDP-портов (1024–65535) для онлайн-игр и голосовых чатов Discord." />
                     </div>
-                    <div className="text-xs text-zinc-500">
+                    <div className="text-xs text-muted">
                       Расширенный диапазон UDP-портов для игр и Discord
                     </div>
                   </div>
@@ -617,10 +613,10 @@ export function SettingsPage() {
 
                 <div className="flex items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">
+                    <div className="text-sm font-medium text-primary">
                       Подробный лог winws2
                     </div>
-                    <div className="text-xs text-zinc-500">
+                    <div className="text-xs text-muted">
                       Пишет отладку в winws2-tcp.log и winws2-udp.log
                     </div>
                   </div>
@@ -633,10 +629,10 @@ export function SettingsPage() {
 
                 <form onSubmit={handleSaveTgPort} className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">
+                    <div className="text-sm font-medium text-primary">
                       Порт MTProto-прокси Telegram
                     </div>
-                    <div className="text-xs text-zinc-500 font-mono">
+                    <div className="font-mono text-xs text-muted tabular-nums">
                       127.0.0.1:{settings.tg_ws_port || 10808}
                     </div>
                   </div>
@@ -647,12 +643,12 @@ export function SettingsPage() {
                       max={65535}
                       value={tgPortDraft}
                       onChange={(e) => setTgPortDraft(e.target.value)}
-                      className="w-24 rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-[#A855F7] focus:outline-none"
+                      className="h-8 w-24 rounded-lg border border-subtle bg-canvas px-2.5 font-mono text-xs text-primary tabular-nums transition-colors duration-150 focus-visible:border-violet-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
                     />
                     <button
                       type="submit"
                       disabled={savingPort}
-                      className="rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+                      className="h-8 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                     >
                       {savingPort ? "..." : "Сохранить"}
                     </button>
@@ -662,11 +658,11 @@ export function SettingsPage() {
                 <div className="space-y-3 p-4">
                   <div className="flex items-center justify-between gap-4">
                     <div>
-                      <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                      <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                         <span>Защита от перехвата (Unlocker Guard)</span>
                         <InfoTip text="Не даёт сторонним обходам и правкам hosts (Antigravity, Cursor, ag_dns, xray/happ) конфликтовать с программой." />
                       </div>
-                      <div className="text-xs text-zinc-500">
+                      <div className="text-xs text-muted">
                         Обходит сторонние обходы и правки hosts
                       </div>
                     </div>
@@ -682,12 +678,12 @@ export function SettingsPage() {
                       value={exclusionsDraft}
                       onChange={(e) => setExclusionsDraft(e.target.value)}
                       placeholder="Доп. исключения (через запятую: app.exe, example.com, 1.2.3.4)"
-                      className="min-w-0 flex-1 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#A855F7] focus:outline-none"
+                      className="h-8 min-w-0 flex-1 rounded-lg border border-subtle bg-canvas px-3 font-mono text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-violet-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
                     />
                     <button
                       type="submit"
                       disabled={savingExclusions}
-                      className="shrink-0 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+                      className="h-8 shrink-0 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                     >
                       {savingExclusions ? "..." : "Сохранить"}
                     </button>
@@ -695,8 +691,8 @@ export function SettingsPage() {
                 </div>
               </section>
 
-              <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-3">
-                <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+              <section className="space-y-3 rounded-xl border border-subtle bg-surface p-4">
+                <h2 className="text-[11px] font-medium uppercase tracking-wider text-muted">
                   Обслуживание
                 </h2>
                 <div className="flex flex-wrap gap-2">
@@ -704,25 +700,25 @@ export function SettingsPage() {
                     type="button"
                     disabled={flushingDns}
                     onClick={() => void handleFlushDns()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                   >
-                    <Trash2 className="h-3.5 w-3.5 text-zinc-400" />
+                    <Trash2 className="h-3.5 w-3.5 text-muted" />
                     <span>Сбросить DNS-кэш Windows</span>
                   </button>
                   <button
                     type="button"
                     disabled={resettingDpi}
                     onClick={() => void handleResetDpiStats()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-all hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                   >
-                    <RotateCcw className="h-3.5 w-3.5 text-zinc-400" />
+                    <RotateCcw className="h-3.5 w-3.5 text-muted" />
                     <span>Сбросить статистику DPI</span>
                   </button>
                   <button
                     type="button"
                     disabled={clearingCache}
                     onClick={() => void handleClearUnpinned()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#EF4444]/30 bg-[#EF4444]/10 px-3 py-1.5 text-xs font-medium text-[#F87171] transition-all hover:bg-[#EF4444]/20 active:scale-[0.98] disabled:opacity-50"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 text-xs font-medium text-rose-300 transition-colors duration-150 hover:bg-rose-500/20 disabled:opacity-50"
                   >
                     <Eraser className="h-3.5 w-3.5" />
                     <span>Очистить неподтверждённый кэш доменов</span>
@@ -735,29 +731,29 @@ export function SettingsPage() {
       </div>
 
       {bundleModalOpen && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded-lg border border-[#27272A] bg-[#111114] p-5 space-y-4 animate-fade-slide-in">
-            <h3 className="text-base font-medium text-zinc-100">Создать баг-репорт</h3>
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-md space-y-4 rounded-xl border border-strong bg-surface p-5 shadow-2xl animate-fade-slide-in">
+            <h3 className="text-base font-medium text-primary">Создать баг-репорт</h3>
             {bundleResult ? (
               <div className="space-y-3">
-                <div className="rounded-md border border-[#10B981]/30 bg-[#10B981]/10 p-3 text-xs text-zinc-200 space-y-1">
-                  <div className="font-medium text-[#10B981]">Архив успешно создан</div>
-                  <div className="font-mono break-all text-zinc-300">{bundleResult.path}</div>
+                <div className="space-y-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-primary">
+                  <div className="font-medium text-emerald-300">Архив успешно создан</div>
+                  <div className="break-all font-mono text-secondary">{bundleResult.path}</div>
                 </div>
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setBundleModalOpen(false)}
-                    className="rounded-md border border-[#27272A] px-3 py-1.5 text-sm text-zinc-300 hover:bg-[#18181B]"
+                    className="h-8 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                   >
                     Закрыть
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleRevealFolder(bundleResult.path)}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#3B82F6] px-3.5 py-1.5 text-sm font-medium text-white hover:bg-blue-500"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500"
                   >
-                    <FolderOpen className="h-4 w-4" />
+                    <FolderOpen className="h-3.5 w-3.5" />
                     <span>Открыть папку</span>
                   </button>
                 </div>
@@ -769,22 +765,22 @@ export function SettingsPage() {
                   value={bundleComment}
                   onChange={(e) => setBundleComment(e.target.value)}
                   placeholder="Опишите проблему (необязательно)..."
-                  className="w-full rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                  className="w-full rounded-lg border border-subtle bg-canvas px-3 py-2 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
                 />
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setBundleModalOpen(false)}
-                    className="rounded-md border border-[#27272A] px-3 py-1.5 text-sm text-zinc-300 hover:bg-[#18181B]"
+                    className="h-8 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                   >
                     Отмена
                   </button>
                   <button
                     type="submit"
                     disabled={bundleBusy}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#3B82F6] px-3.5 py-1.5 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
                   >
-                    {bundleBusy && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {bundleBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     <span>Собрать ZIP</span>
                   </button>
                 </div>
