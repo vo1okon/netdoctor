@@ -8,7 +8,7 @@ import time
 import urllib.parse
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -40,6 +40,7 @@ from netdoctor.api.schemas import (
     RoutingConfigResponse,
 )
 from netdoctor.clash_api import classify_clash_connection
+from netdoctor.core.domain_utils import LAYER_RU_MAP, lookup_dpi_slot
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.core.services import (
@@ -337,7 +338,13 @@ def _list_monitor_sites(
     direct_cdn_set = {str(d).strip().lower().rstrip(".") for d in get_direct_cdn_domains() if str(d).strip()}
     last_seen_map = host_last_seen or {}
 
-    def _compute_last_seen(dom: str, updated_at_iso: str, u_row: dict[str, Any] | None) -> float | None:
+    def _compute_last_seen(
+        dom: str,
+        updated_at_iso: str,
+        u_row: dict[str, Any] | None,
+        *,
+        decision_source: str = "runtime",
+    ) -> float | None:
         cands: list[float] = []
         ls_mem = last_seen_map.get(dom)
         if isinstance(ls_mem, (int, float)) and ls_mem > 0.0:
@@ -349,9 +356,10 @@ def _list_monitor_sites(
             u_vis = u_row.get("last_visit_at")
             if isinstance(u_vis, (int, float)) and u_vis > 0.0:
                 cands.append(float(u_vis))
-        ts_iso = _parse_ts_safe(updated_at_iso)
-        if ts_iso is not None:
-            cands.append(ts_iso)
+        if decision_source != "calibration":
+            ts_iso = _parse_ts_safe(updated_at_iso)
+            if ts_iso is not None:
+                cands.append(ts_iso)
         return max(cands) if cands else None
 
     by_domain: dict[str, MonitorSiteItem] = {}
@@ -401,6 +409,7 @@ def _list_monitor_sites(
         item_vpn_bytes = int(u_row.get("vpn_bytes_total") or 0) if u_row else None
         upd_iso = str(r.get("updated_at") or "")
         grp_key, grp_label = get_domain_group(dom, catalog)
+        dec_source = str(r.get("source") or "runtime").strip().lower() or "runtime"
         by_domain[dom] = MonitorSiteItem(
             domain=dom,
             effective_layer=eff_layer,
@@ -418,7 +427,7 @@ def _list_monitor_sites(
             vpn_bytes_total=item_vpn_bytes,
             group_key=grp_key,
             group_label=grp_label,
-            last_seen_at=_compute_last_seen(dom, upd_iso, u_row),
+            last_seen_at=_compute_last_seen(dom, upd_iso, u_row, decision_source=dec_source),
         )
 
     for p in pols:
@@ -768,10 +777,11 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
             dpi_map = engine._read_current_dpi_routes_map()[0]
         except Exception:  # noqa: BLE001
             dpi_map = {}
-    dpi_domains = {
-        str(d).strip().lower().rstrip(".")
-        for d in (dpi_map or {}).keys()
-        if str(d).strip()
+    if not isinstance(dpi_map, Mapping):
+        dpi_map = {}
+    slot_to_sid = {
+        int(v): str(k)
+        for k, v in (getattr(engine, "_dpi_palette_index", None) or {}).items()
     }
     ai_domains_conn: set[str] | None = None
     try:
@@ -803,13 +813,25 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         if (raw_chains or c.get("clash_rule") or c.get("rule")) and eff_layer != "unlocker":
             c_layer, matched_outbound = classify_clash_connection(
                 c,
-                dpi_domains=dpi_domains,
                 ai_domains=ai_domains_conn,
+                dpi_routes_map=dpi_map or {},
             )
             if raw_chains or c_layer in ("ai", "vpn", "dpi"):
                 eff_layer = c_layer
                 if c_layer in ("vpn", "ai") and (not strat or strat.lower() in ("direct", "direct-out", "auto_demotion")):
                     strat = matched_outbound
+                elif c_layer == "dpi":
+                    if not strat or strat.lower() in (
+                        "direct",
+                        "direct-out",
+                        "auto_demotion",
+                        "vpn-select",
+                        "vpn-auto",
+                        "vpn-ai",
+                    ):
+                        matched_slot = lookup_dpi_slot(host, dpi_map or {})
+                        slot_sid = slot_to_sid.get(matched_slot) if (matched_slot is not None and matched_slot > 0) else None
+                        strat = slot_sid or "dpi"
                 elif c_layer == "direct":
                     # Never show a VPN node tag in Strategy for DIRECT rows.
                     if strat and strat.lower() not in ("direct", "direct-out", "auto_demotion"):
@@ -1173,7 +1195,7 @@ def create_expert_router() -> APIRouter:
         clean = _clean_domain_input(domain)
         if not clean:
             raise HTTPException(status_code=400, detail="Домен не может быть пустым")
-        layer_ru_map = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}
+        layer_ru_map = LAYER_RU_MAP
 
         def _do() -> MonitorSiteAutopickResponse:
             raw = ctx.engine.find_best_bypass_for_domain(clean, respect_pinned=False)

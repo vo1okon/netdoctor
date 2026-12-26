@@ -12,6 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from netdoctor.core.domain_utils import (
+    MULTI_LABEL_TLDS as _MULTI_LABEL_TLDS,
+    SKIP_ETLD_SUFFIXES as _SKIP_ETLD_SUFFIXES,
+    extract_etld1,
+    is_ip_address,
+    normalize_host,
+)
 from netdoctor.core.services import get_default_probe_host, is_multi_tenant_cdn_host
 from netdoctor.self_exclusion import is_barrier_process, is_generic_install_root, is_wrapper_service_exe
 from netdoctor.models import (
@@ -28,41 +35,9 @@ from netdoctor.models import (
 )
 
 
-CURRENT_DB_VERSION = 15
+CURRENT_DB_VERSION = 16
 
-_MULTI_LABEL_TLDS: frozenset[str] = frozenset(
-    {
-        "co.uk",
-        "org.uk",
-        "ac.uk",
-        "gov.uk",
-        "com.au",
-        "net.au",
-        "org.au",
-        "com.br",
-        "com.tr",
-        "com.ua",
-        "co.jp",
-        "ne.jp",
-        "or.jp",
-        "com.cn",
-        "net.cn",
-        "org.cn",
-        "co.kr",
-        "com.mx",
-        "com.ar",
-        "co.in",
-        "com.sg",
-        "com.hk",
-        "co.nz",
-        "co.za",
-        "msk.ru",
-        "spb.ru",
-        "org.ru",
-        "net.ru",
-        "pp.ru",
-    }
-)
+# _MULTI_LABEL_TLDS and _SKIP_ETLD_SUFFIXES are imported from netdoctor.core.domain_utils.
 
 _PRESERVED_FUNCTIONAL_DOMAINS: frozenset[str] = frozenset(
     {
@@ -91,13 +66,6 @@ _PRESERVED_FUNCTIONAL_DOMAINS: frozenset[str] = frozenset(
     }
 )
 
-_SKIP_ETLD_SUFFIXES: tuple[str, ...] = (
-    ".in-addr.arpa",
-    ".ip6.arpa",
-    ".local",
-    ".localhost",
-)
-
 _PRESERVED_AUTH_SUBDOMAINS: frozenset[str] = frozenset(
     {
         "login",
@@ -114,14 +82,11 @@ _PRESERVED_AUTH_SUBDOMAINS: frozenset[str] = frozenset(
 
 def normalize_domain_etld1(domain: str) -> str:
     """Normalize a hostname to eTLD+1 while preserving shared cloud hosts, functional API/CDN/auth subdomains, and IP/rDNS tokens."""
-    clean = (domain or "").strip().lower().strip(".")
+    clean = normalize_host(domain)
     if not clean or "." not in clean:
         return clean
-    try:
-        ipaddress.ip_address(clean)
+    if is_ip_address(clean):
         return clean
-    except ValueError:
-        pass
     if any(clean.endswith(sfx) for sfx in _SKIP_ETLD_SUFFIXES):
         return clean
     if is_multi_tenant_cdn_host(clean):
@@ -130,14 +95,9 @@ def normalize_domain_etld1(domain: str) -> str:
         if clean == preserved or clean.endswith("." + preserved):
             return preserved
     parts = [p for p in clean.split(".") if p]
-    if len(parts) <= 2:
-        return ".".join(parts)
-    tail2 = ".".join(parts[-2:])
-    if tail2 in _MULTI_LABEL_TLDS and len(parts) >= 3:
-        return ".".join(parts[-3:])
     if len(parts) == 3 and parts[0] in _PRESERVED_AUTH_SUBDOMAINS:
         return ".".join(parts)
-    return tail2
+    return extract_etld1(clean)
 
 
 def resolve_probe_host(
@@ -216,6 +176,7 @@ class Storage:
 
         self.conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._closed = False
         try:
             with self._lock:
                 self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -298,6 +259,7 @@ class Storage:
                         consecutive_fails INTEGER NOT NULL DEFAULT 0,
                         status TEXT NOT NULL DEFAULT 'active',
                         pinned INTEGER NOT NULL DEFAULT 0,
+                        source TEXT NOT NULL DEFAULT 'runtime',
                         updated_at TEXT NOT NULL,
                         ttl_sec INTEGER NOT NULL DEFAULT 21600,
                         PRIMARY KEY (network_key, domain, protocol)
@@ -490,61 +452,25 @@ class Storage:
                 ver = 5
 
             if ver < 6:
-                existing_tables = {
-                    str(r["name"])
-                    for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                }
-                with self.conn:
-                    if "app_edges" in existing_tables:
-                        self.conn.execute("DELETE FROM app_edges WHERE kind IN ('shared_domain', 'publisher')")
-                    if "apps" in existing_tables:
-                        self.conn.execute("DELETE FROM apps WHERE lower(exe_path) NOT LIKE '%.exe'")
-                    if "decisions" in existing_tables:
-                        self.conn.execute(
-                            "DELETE FROM decisions WHERE lower(domain) = 'discord.gg' AND layer = 'direct' AND pinned = 0"
-                        )
-                    self.conn.execute("PRAGMA user_version = 6")
-                ver = 6
-
-            if ver < 7:
-                has_apps = (
-                    self.conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='apps'"
-                    ).fetchone()
-                    is not None
-                )
-                with self.conn:
-                    if has_apps:
-                        self.conn.execute(
-                            """
-                            CREATE TABLE apps_new (
-                                exe_path TEXT PRIMARY KEY,
-                                install_root TEXT NOT NULL DEFAULT '',
-                                publisher TEXT NOT NULL DEFAULT '',
-                                mtime INTEGER NOT NULL DEFAULT 0,
-                                size INTEGER NOT NULL DEFAULT 0,
-                                has_raw_sockets INTEGER NOT NULL DEFAULT 0,
-                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
-                                last_seen TEXT NOT NULL DEFAULT ''
+                if ver > 0:
+                    existing_tables = {
+                        str(r["name"])
+                        for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    with self.conn:
+                        if "app_edges" in existing_tables:
+                            self.conn.execute("DELETE FROM app_edges WHERE kind IN ('shared_domain', 'publisher')")
+                        if "apps" in existing_tables:
+                            self.conn.execute("DELETE FROM apps WHERE lower(exe_path) NOT LIKE '%.exe'")
+                        if "decisions" in existing_tables:
+                            self.conn.execute(
+                                "DELETE FROM decisions WHERE lower(domain) = 'discord.gg' AND layer = 'direct' AND pinned = 0"
                             )
-                            """
-                        )
-                        self.conn.execute(
-                            """
-                            INSERT INTO apps_new (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
-                            SELECT exe_path, install_root, publisher, mtime, size, has_raw_sockets,
-                                   CASE WHEN route_mode IN ('auto', 'vpn', 'tcp_vpn_udp_direct') THEN route_mode ELSE 'auto' END,
-                                   last_seen
-                            FROM apps
-                            """
-                        )
-                        self.conn.execute("DROP TABLE apps")
-                        self.conn.execute("ALTER TABLE apps_new RENAME TO apps")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root)")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher)")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
-                    self.conn.execute("PRAGMA user_version = 7")
-                ver = 7
+                        self.conn.execute("PRAGMA user_version = 6")
+                else:
+                    with self.conn:
+                        self.conn.execute("PRAGMA user_version = 6")
+                ver = 6
 
             if ver < 8:
                 self.normalize_legacy_smartdns_decisions()
@@ -552,144 +478,30 @@ class Storage:
                     self.conn.execute("PRAGMA user_version = 8")
                 ver = 8
 
-            if ver < 9:
-                sub_cols_v9 = {
-                    str(r["name"])
-                    for r in self.conn.execute("PRAGMA table_info(subscriptions)").fetchall()
-                }
-                with self.conn:
-                    if sub_cols_v9:
-                        if "name" not in sub_cols_v9:
-                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN name TEXT NOT NULL DEFAULT ''")
-                        if "update_interval_hours" not in sub_cols_v9:
-                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN update_interval_hours REAL")
-                        if "last_status" not in sub_cols_v9:
-                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
-                        if "last_attempt_at" not in sub_cols_v9:
-                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_attempt_at TEXT NOT NULL DEFAULT ''")
-                        if "nodes_hash" not in sub_cols_v9:
-                            self.conn.execute("ALTER TABLE subscriptions ADD COLUMN nodes_hash TEXT NOT NULL DEFAULT ''")
-                    self.conn.execute("PRAGMA user_version = 9")
-                ver = 9
-
             if ver < 10:
                 self.normalize_legacy_vpn_decisions()
                 with self.conn:
                     self.conn.execute("PRAGMA user_version = 10")
                 ver = 10
 
-            if ver < 11:
-                vnh_cols_v11 = {
-                    str(r["name"])
-                    for r in self.conn.execute("PRAGMA table_info(vpn_node_health)").fetchall()
-                }
-                with self.conn:
-                    if vnh_cols_v11:
-                        if "effective_geo" not in vnh_cols_v11:
-                            self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN effective_geo TEXT NOT NULL DEFAULT ''")
-                        if "geo_ru_tainted" not in vnh_cols_v11:
-                            self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_ru_tainted INTEGER NOT NULL DEFAULT 0")
-                        if "geo_checked_at" not in vnh_cols_v11:
-                            self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_checked_at TEXT NOT NULL DEFAULT ''")
-                    self.conn.execute("PRAGMA user_version = 11")
-                ver = 11
-
-            if ver < 12:
-                has_apps_v12 = (
-                    self.conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='apps'"
-                    ).fetchone()
-                    is not None
-                )
-                with self.conn:
-                    if has_apps_v12:
-                        self.conn.execute(
-                            """
-                            CREATE TABLE apps_new (
-                                exe_path TEXT PRIMARY KEY,
-                                install_root TEXT NOT NULL DEFAULT '',
-                                publisher TEXT NOT NULL DEFAULT '',
-                                mtime INTEGER NOT NULL DEFAULT 0,
-                                size INTEGER NOT NULL DEFAULT 0,
-                                has_raw_sockets INTEGER NOT NULL DEFAULT 0,
-                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
-                                last_seen TEXT NOT NULL DEFAULT ''
-                            )
-                            """
-                        )
-                        self.conn.execute(
-                            """
-                            INSERT INTO apps_new (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
-                            SELECT exe_path, install_root, publisher, mtime, size, has_raw_sockets,
-                                   CASE WHEN route_mode IN ('auto', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn') THEN route_mode ELSE 'auto' END,
-                                   last_seen
-                            FROM apps
-                            """
-                        )
-                        self.conn.execute("DROP TABLE apps")
-                        self.conn.execute("ALTER TABLE apps_new RENAME TO apps")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root)")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher)")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
-                    self.conn.execute("PRAGMA user_version = 12")
-                ver = 12
-
             if ver < 13:
-                has_apps_v13 = (
-                    self.conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='apps'"
-                    ).fetchone()
-                    is not None
-                )
+                self._rebuild_apps_table_if_needed()
                 with self.conn:
-                    if has_apps_v13:
-                        self.conn.execute(
-                            """
-                            CREATE TABLE apps_new (
-                                exe_path TEXT PRIMARY KEY,
-                                install_root TEXT NOT NULL DEFAULT '',
-                                publisher TEXT NOT NULL DEFAULT '',
-                                mtime INTEGER NOT NULL DEFAULT 0,
-                                size INTEGER NOT NULL DEFAULT 0,
-                                has_raw_sockets INTEGER NOT NULL DEFAULT 0,
-                                route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
-                                last_seen TEXT NOT NULL DEFAULT ''
-                            )
-                            """
-                        )
-                        self.conn.execute(
-                            """
-                            INSERT INTO apps_new (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
-                            SELECT exe_path, install_root, publisher, mtime, size, has_raw_sockets,
-                                   CASE WHEN route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn') THEN route_mode ELSE 'auto' END,
-                                   last_seen
-                            FROM apps
-                            """
-                        )
-                        self.conn.execute("DROP TABLE apps")
-                        self.conn.execute("ALTER TABLE apps_new RENAME TO apps")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root)")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher)")
-                        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
                     self.conn.execute("PRAGMA user_version = 13")
                 ver = 13
 
-            sub_cols = {
-                str(r["name"])
-                for r in self.conn.execute("PRAGMA table_info(subscriptions)").fetchall()
-            }
-            if sub_cols:
-                with self.conn:
-                    if "name" not in sub_cols:
-                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN name TEXT NOT NULL DEFAULT ''")
-                    if "update_interval_hours" not in sub_cols:
-                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN update_interval_hours REAL")
-                    if "last_status" not in sub_cols:
-                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
-                    if "last_attempt_at" not in sub_cols:
-                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN last_attempt_at TEXT NOT NULL DEFAULT ''")
-                    if "nodes_hash" not in sub_cols:
-                        self.conn.execute("ALTER TABLE subscriptions ADD COLUMN nodes_hash TEXT NOT NULL DEFAULT ''")
+            # Single idempotent column-migration pass per table.
+            self._ensure_column("subscriptions", "name", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("subscriptions", "update_interval_hours", "REAL")
+            self._ensure_column("subscriptions", "last_status", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("subscriptions", "last_attempt_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("subscriptions", "nodes_hash", "TEXT NOT NULL DEFAULT ''")
+
+            self._ensure_column("vpn_node_health", "effective_geo", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("vpn_node_health", "geo_ru_tainted", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column("vpn_node_health", "geo_checked_at", "TEXT NOT NULL DEFAULT ''")
+
+            self._ensure_column("domain_tests", "layer", "TEXT NOT NULL DEFAULT ''")
 
             # Migrate legacy v14 strategy_stats (wins/attempts) to EWMA/Bayes schema if needed.
             ss_cols = {
@@ -784,45 +596,62 @@ class Storage:
                 );
                 """
             )
-            dec_cols = {
-                str(r["name"])
-                for r in self.conn.execute("PRAGMA table_info(decisions)").fetchall()
-            }
-            if dec_cols and "probe_host" not in dec_cols:
+            self._ensure_column("decisions", "probe_host", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column("decisions", "source", "TEXT NOT NULL DEFAULT 'runtime'")
+            if ver < CURRENT_DB_VERSION:
                 with self.conn:
-                    self.conn.execute("ALTER TABLE decisions ADD COLUMN probe_host TEXT NOT NULL DEFAULT ''")
-            vnh_cols = {
-                str(r["name"])
-                for r in self.conn.execute("PRAGMA table_info(vpn_node_health)").fetchall()
-            }
-            if vnh_cols:
-                with self.conn:
-                    if "effective_geo" not in vnh_cols:
-                        self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN effective_geo TEXT NOT NULL DEFAULT ''")
-                    if "geo_ru_tainted" not in vnh_cols:
-                        self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_ru_tainted INTEGER NOT NULL DEFAULT 0")
-                    if "geo_checked_at" not in vnh_cols:
-                        self.conn.execute("ALTER TABLE vpn_node_health ADD COLUMN geo_checked_at TEXT NOT NULL DEFAULT ''")
-            if ver < 14:
-                with self.conn:
-                    dt_cols = {
-                        str(r["name"])
-                        for r in self.conn.execute("PRAGMA table_info(domain_tests)").fetchall()
-                    }
-                    if dt_cols and "layer" not in dt_cols:
-                        self.conn.execute("ALTER TABLE domain_tests ADD COLUMN layer TEXT NOT NULL DEFAULT ''")
-                    self.conn.execute("PRAGMA user_version = 14")
-            dt_cols_guard = {
-                str(r["name"])
-                for r in self.conn.execute("PRAGMA table_info(domain_tests)").fetchall()
-            }
-            if dt_cols_guard and "layer" not in dt_cols_guard:
-                with self.conn:
-                    self.conn.execute("ALTER TABLE domain_tests ADD COLUMN layer TEXT NOT NULL DEFAULT ''")
-            if ver < 15:
-                with self.conn:
-                    self.conn.execute("PRAGMA user_version = 15")
+                    self.conn.execute(f"PRAGMA user_version = {CURRENT_DB_VERSION}")
             self.migrate_legacy_policies_if_empty()
+
+    def _ensure_column(self, table: str, column: str, ddl_type: str) -> None:
+        """Idempotently add `column` to `table` if the table exists and lacks it."""
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if cols and column not in cols:
+            with self.conn:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+
+    def _rebuild_apps_table_if_needed(self) -> None:
+        """Rebuild legacy `apps` table once when `route_mode` CHECK constraint lacks `'direct'`."""
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='apps'"
+        ).fetchone()
+        if row is None:
+            return
+        create_sql = str(row["sql"] or "")
+        if "'direct'" in create_sql and "'direct_dpi'" in create_sql and "'tcp_vpn_udp_direct'" in create_sql:
+            return
+        with self.conn:
+            self.conn.execute(
+                """
+                CREATE TABLE apps_new (
+                    exe_path TEXT PRIMARY KEY,
+                    install_root TEXT NOT NULL DEFAULT '',
+                    publisher TEXT NOT NULL DEFAULT '',
+                    mtime INTEGER NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    has_raw_sockets INTEGER NOT NULL DEFAULT 0,
+                    route_mode TEXT NOT NULL DEFAULT 'auto' CHECK (route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn')),
+                    last_seen TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT INTO apps_new (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
+                SELECT exe_path, install_root, publisher, mtime, size, has_raw_sockets,
+                       CASE WHEN route_mode IN ('auto', 'direct', 'direct_dpi', 'tcp_vpn_udp_direct', 'vpn') THEN route_mode ELSE 'auto' END,
+                       last_seen
+                FROM apps
+                """
+            )
+            self.conn.execute("DROP TABLE apps")
+            self.conn.execute("ALTER TABLE apps_new RENAME TO apps")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_install_root ON apps (install_root)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_publisher ON apps (publisher)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_route_mode ON apps (route_mode)")
 
     def upsert_network(self, net: NetworkFingerprint) -> str:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -991,7 +820,13 @@ class Storage:
             ttl_sec=row["ttl_sec"],
         )
 
-    def save_decision(self, decision: Decision, *, preserve_subdomain: bool = False) -> None:
+    def save_decision(
+        self,
+        decision: Decision,
+        *,
+        preserve_subdomain: bool = False,
+        source: str | None = None,
+    ) -> None:
         raw_domain = (decision.domain or "").strip().lower().rstrip(".")
         norm_domain = raw_domain if (getattr(decision, "pinned", False) or preserve_subdomain) else normalize_domain_etld1(raw_domain)
         explicit_probe = (getattr(decision, "probe_host", None) or "").strip().lower().rstrip(".")
@@ -999,14 +834,15 @@ class Storage:
         eff_strategy_id = (
             "vpn-select" if decision.layer == "vpn" and decision.strategy_id == "vpn-ai" else decision.strategy_id
         )
+        eff_source = str(source or getattr(decision, "source", None) or "runtime").strip() or "runtime"
         with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO decisions (
                     network_key, domain, protocol, layer, strategy_id, probe_host, fallback_json,
-                    ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, updated_at, ttl_sec
+                    ttfb_ms, throughput_kbps, consecutive_fails, status, pinned, source, updated_at, ttl_sec
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(network_key, domain, protocol) DO UPDATE SET
                     layer = excluded.layer,
                     strategy_id = excluded.strategy_id,
@@ -1017,6 +853,7 @@ class Storage:
                     consecutive_fails = excluded.consecutive_fails,
                     status = excluded.status,
                     pinned = MAX(decisions.pinned, excluded.pinned),
+                    source = excluded.source,
                     updated_at = excluded.updated_at,
                     ttl_sec = excluded.ttl_sec
                 """,
@@ -1033,6 +870,7 @@ class Storage:
                     decision.consecutive_fails,
                     decision.status,
                     1 if decision.pinned else 0,
+                    eff_source,
                     decision.updated_at,
                     decision.ttl_sec,
                 ),
@@ -1093,6 +931,7 @@ class Storage:
                 consecutive_fails=r["consecutive_fails"],
                 status=r["status"],
                 pinned=bool(r["pinned"]) if "pinned" in r.keys() else False,
+                source=(str(r["source"]).strip() or "runtime") if "source" in r.keys() and r["source"] else "runtime",
                 updated_at=r["updated_at"],
                 ttl_sec=r["ttl_sec"],
             )
@@ -3184,6 +3023,7 @@ class Storage:
                     d.updated_at,
                     d.ttl_sec,
                     d.pinned,
+                    d.source,
                     v.verdicts_json,
                     v.confidence,
                     v.probes_json,
@@ -3215,7 +3055,7 @@ class Storage:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT fallback_json, ttfb_ms, throughput_kbps, ttl_sec, pinned
+                SELECT fallback_json, ttfb_ms, throughput_kbps, ttl_sec, pinned, source
                 FROM decisions
                 WHERE network_key = ? AND domain = ? AND protocol = ?
                 """,
@@ -3460,4 +3300,5 @@ class Storage:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self.conn.close()

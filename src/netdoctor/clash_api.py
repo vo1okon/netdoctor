@@ -9,10 +9,11 @@ import subprocess
 import threading
 import urllib.parse
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import httpx
 
+from netdoctor.core.domain_utils import lookup_dpi_slot, normalize_host
 from netdoctor.paths import hidden_subprocess_kwargs
 
 _NON_VPN_OUTBOUND_TAGS: frozenset[str] = frozenset(
@@ -52,6 +53,8 @@ def classify_clash_connection(
     dpi_domains: Iterable[str] | None = None,
     ai_domains: Iterable[str] | None = None,
     smartdns_domains: Iterable[str] | None = None,
+    *,
+    dpi_routes_map: Mapping[str, int] | None = None,
 ) -> tuple[str, str]:
     """Classify a Clash API `/connections` object into `(effective_layer, matched_outbound)`.
 
@@ -60,10 +63,16 @@ def classify_clash_connection(
       2) VPN: `vpn-select`/`vpn-auto` OR any real VPN node tag (not direct/block/dns-out/dpi*)
          in chains -> `"vpn"` (or `"ai"` if `host` matches `ai_domains`)
       3) DPI: `dpi*`/`winws*`/`byedpi*` outbound OR `rs-dpi`/`dpi` in rule OR host matches
-         active `dpi_domains` -> `"dpi"`
+         active DPI slot > 0 in `dpi_routes_map` (slot == 0 strictly means DIRECT/PASS)
+         or `dpi_domains` -> `"dpi"`
       3b) DNS (SmartDNS): `rs-smartdns`/`smartdns` in rule OR host matches `smartdns_domains` -> `"dns"`
       4) DIRECT: everything else -> `"direct"`
     """
+    eff_dpi_map: Mapping[str, int] | None = dpi_routes_map
+    eff_dpi_domains: Iterable[str] | None = dpi_domains
+    if eff_dpi_map is None and isinstance(dpi_domains, Mapping):
+        eff_dpi_map = dpi_domains
+        eff_dpi_domains = None
     raw_chains = [
         str(x).strip()
         for x in (conn.get("chains") or conn.get("clash_chains") or [])
@@ -75,18 +84,13 @@ def classify_clash_connection(
         for k in ("rule", "clash_rule", "rule_display", "rulePayload", "clash_rule_payload")
     )
     meta = conn.get("metadata") if isinstance(conn.get("metadata"), dict) else {}
-    host = (
-        str(
-            meta.get("host")
-            or meta.get("sniffHost")
-            or conn.get("host")
-            or conn.get("domain")
-            or conn.get("matched_domain")
-            or ""
-        )
-        .strip()
-        .lower()
-        .rstrip(".")
+    host = normalize_host(
+        meta.get("host")
+        or meta.get("sniffHost")
+        or conn.get("host")
+        or conn.get("domain")
+        or conn.get("matched_domain")
+        or ""
     )
     if host == "—":
         host = ""
@@ -110,11 +114,22 @@ def classify_clash_connection(
         return "vpn", (raw_chains[0] if raw_chains else "vpn-select")
 
     # 3) DPI layer
+    if eff_dpi_map is not None:
+        dpi_slot = lookup_dpi_slot(host, eff_dpi_map)
+        if dpi_slot == 0:
+            dpi_host_match = False
+        elif dpi_slot is not None and dpi_slot > 0:
+            dpi_host_match = True
+        else:
+            dpi_host_match = _host_matches_any_suffix(host, eff_dpi_domains)
+    else:
+        dpi_host_match = _host_matches_any_suffix(host, eff_dpi_domains)
+
     if (
         any(tag.startswith(_DPI_OUTBOUND_PREFIXES) for tag in chains_low)
         or "rs-dpi" in rule_low
         or "dpi" in rule_low
-        or _host_matches_any_suffix(host, dpi_domains)
+        or dpi_host_match
     ):
         return "dpi", (raw_chains[0] if raw_chains else "dpi")
 

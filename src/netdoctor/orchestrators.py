@@ -19,7 +19,7 @@ from collections import Counter, deque
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 import dns.asyncresolver
 import dns.message
@@ -34,6 +34,7 @@ from netdoctor.classifier import (
     is_geoblock_or_ai_domain,
 )
 from netdoctor.config_gen import build_dpi_palette, is_game_process, parse_process_list, update_dpi_routes_atomic
+from netdoctor.core.domain_utils import is_ip_address, lookup_dpi_slot, normalize_host
 from netdoctor.core.services import (
     OffloadTarget,
     get_domain_aliases,
@@ -551,15 +552,7 @@ def _is_telemetry_noise_domain(domain: str | None) -> bool:
     return any(low == s or low.endswith("." + s) for s in _TELEMETRY_NOISE_SUFFIXES)
 
 
-def _is_ip_literal(value: str) -> bool:
-    clean = (value or "").strip().strip("[]")
-    if not clean:
-        return False
-    try:
-        ipaddress.ip_address(clean)
-        return True
-    except ValueError:
-        return False
+_is_ip_literal = is_ip_address
 
 
 _SINGBOX_IP_PORT_RE = re.compile(
@@ -1753,11 +1746,7 @@ class DnsLayerOrchestrator:
 
     @staticmethod
     def _is_ip_literal(value: str) -> bool:
-        try:
-            ipaddress.ip_address((value or "").strip().strip("[]"))
-            return True
-        except ValueError:
-            return False
+        return is_ip_address(value)
 
     def _pick_clean_doh_url(self, storage: Storage | None = None) -> str:
         """Pick an unfiltered standard DoH URL for empirical SmartDNS baseline resolution."""
@@ -2488,12 +2477,7 @@ async def _probe_node_tls_handshake(
                 pass
 
 
-def _is_ip_literal(host: str) -> bool:
-    try:
-        ipaddress.ip_address(str(host or "").strip().strip("[]"))
-        return True
-    except ValueError:
-        return False
+_is_ip_literal = is_ip_address
 
 
 class VpnLayerOrchestrator:
@@ -6260,6 +6244,9 @@ class RealtimeConnectionMonitor:
         clash_client: ClashApiClient | None = None,
         clash_connections: list[dict[str, Any]] | None = None,
         dpi_domains: Iterable[str] | None = None,
+        *,
+        dpi_routes_map: Mapping[str, int] | None = None,
+        dpi_slot_to_strategy: Mapping[int, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Inspect active outbound sockets & Clash flows, resolve process/domain/strategy, and classify health."""
         clash_conns: list[dict[str, Any]] = []
@@ -6294,16 +6281,23 @@ class RealtimeConnectionMonitor:
         decisions_map: dict[tuple[str, str], Decision] = {
             (d.domain.lower(), d.protocol.value): d for d in decisions
         }
-        eff_dpi_domains: set[str] = {
-            str(d).strip().lower().rstrip(".")
-            for d in (dpi_domains or ())
-            if str(d).strip()
-        }
-        eff_dpi_domains.update(
-            d.domain.lower()
-            for d in decisions
-            if d.layer == "dpi" and d.status in ("active", "offloaded") and d.domain
-        )
+        eff_dpi_routes_map: dict[str, int] = {}
+        if dpi_routes_map is not None:
+            for k, v in dpi_routes_map.items():
+                nk = normalize_host(k)
+                if nk:
+                    eff_dpi_routes_map[nk] = int(v)
+        elif dpi_domains is not None:
+            for d in dpi_domains:
+                nk = normalize_host(d)
+                if nk:
+                    eff_dpi_routes_map[nk] = 1
+        for d in decisions:
+            if d.layer == "dpi" and d.status in ("active", "offloaded") and d.domain:
+                nk = normalize_host(d.domain)
+                if nk:
+                    eff_dpi_routes_map.setdefault(nk, 1)
+        eff_slot_to_sid = {int(k): str(v) for k, v in (dpi_slot_to_strategy or {}).items()}
         raw_vpn_procs = storage.get_setting(f"vpn_processes:{resolved_key}", "")
         if not raw_vpn_procs:
             raw_vpn_procs = storage.get_setting("vpn_processes", "")
@@ -6665,7 +6659,7 @@ class RealtimeConnectionMonitor:
                         "rulePayload": clash_rule_payload,
                         "metadata": {"host": display_domain if display_domain != "—" else ""},
                     },
-                    dpi_domains=eff_dpi_domains,
+                    dpi_routes_map=eff_dpi_routes_map,
                 )
                 layer = clash_layer
                 eff_layer = clash_layer
@@ -6679,6 +6673,25 @@ class RealtimeConnectionMonitor:
                         health = "protected"
                     if row_route_disp.lower() in ("", "direct", "direct-out"):
                         row_route_disp = "dpi"
+                    if not strategy_id or strategy_id.strip().lower() in (
+                        "direct",
+                        "direct-out",
+                        "auto_demotion",
+                        "vpn-select",
+                        "vpn-auto",
+                        "vpn-ai",
+                    ):
+                        matched_slot = lookup_dpi_slot(display_domain if display_domain != "—" else "", eff_dpi_routes_map)
+                        slot_sid = eff_slot_to_sid.get(matched_slot) if (matched_slot is not None and matched_slot > 0) else None
+                        dec_dpi_sid = (
+                            dec.strategy_id
+                            if dec is not None
+                            and dec.layer == "dpi"
+                            and dec.strategy_id
+                            and dec.strategy_id.strip().lower() != "auto_demotion"
+                            else None
+                        )
+                        strategy_id = slot_sid or dec_dpi_sid or "dpi"
                 else:
                     # Direct connection must never display a VPN node tag as strategy/route.
                     if strategy_id and (

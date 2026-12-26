@@ -13,6 +13,12 @@ from typing import Any, Iterable, Mapping, NamedTuple
 
 import yaml
 
+from netdoctor.core.domain_utils import (
+    MULTI_LABEL_TLDS as _MULTI_LABEL_TLDS,
+    extract_etld1 as _extract_etld1,
+    is_ip_address,
+    normalize_host as _clean_dom,
+)
 from netdoctor.paths import resolve_workspace_root
 
 _CANDIDATE_ROOT = Path(__file__).resolve().parents[3]
@@ -110,29 +116,7 @@ _GROUP_LABEL_OVERRIDES: dict[str, str] = {
 
 _LEADING_NON_WORD_RE = re.compile(r"^[^\wА-Яа-яЁё]+", re.UNICODE)
 
-_MULTI_LABEL_TLDS: frozenset[str] = frozenset(
-    {
-        "co.uk",
-        "org.uk",
-        "gov.uk",
-        "ac.uk",
-        "com.au",
-        "net.au",
-        "org.au",
-        "co.jp",
-        "ne.jp",
-        "or.jp",
-        "com.br",
-        "com.ua",
-        "org.ua",
-        "net.ua",
-        "co.in",
-        "com.tr",
-        "com.mx",
-        "co.kr",
-        "com.cn",
-    }
-)
+# Multi-label TLDs, _extract_etld1, and _clean_dom are imported from netdoctor.core.domain_utils.
 
 
 class OffloadTarget(NamedTuple):
@@ -212,22 +196,7 @@ def is_service_active_for_country(
     return str(country_cc).strip().upper() in regions
 
 
-def _extract_etld1(host: str) -> str:
-    """Self-contained eTLD+1 extractor (avoids importing storage.py)."""
-    clean = _clean_dom(host)
-    if not clean or "." not in clean:
-        return clean
-    parts = [p for p in clean.split(".") if p]
-    if len(parts) <= 2:
-        return ".".join(parts)
-    tail2 = ".".join(parts[-2:])
-    if tail2 in _MULTI_LABEL_TLDS and len(parts) >= 3:
-        return ".".join(parts[-3:])
-    return tail2
-
-
-def _clean_dom(raw: Any) -> str:
-    return str(raw or "").strip().lower().strip(".")
+# Canonical eTLD+1 and host normalization live in netdoctor.core.domain_utils.
 
 
 def _parse_catalog_version(raw: Any) -> int:
@@ -545,13 +514,8 @@ def resolve_offload_target(
 ) -> OffloadTarget:
     """Resolve `domain` to a declarative OffloadTarget(policy, key, domains)."""
     low = _clean_dom(domain)
-    if not low or "." not in low:
+    if not low or "." not in low or is_ip_address(low):
         return OffloadTarget("never", low, ())
-    try:
-        ipaddress.ip_address(low)
-        return OffloadTarget("never", low, ())
-    except ValueError:
-        pass
 
     cat = load_service_catalog(path)
     ru_direct = cat.get("ru_direct_domains") or DEFAULT_RU_DIRECT_DOMAINS
@@ -1049,11 +1013,8 @@ def get_domain_group(
     low = _clean_dom(host)
     if not low:
         return ("host:", "")
-    try:
-        ipaddress.ip_address(low.strip("[]"))
+    if is_ip_address(low):
         return (f"host:{low}", low)
-    except ValueError:
-        pass
 
     cat = catalog if catalog is not None else load_service_catalog()
     shared_cdn = frozenset(cat.get("shared_cdn_roots") or DEFAULT_SHARED_CDN_ROOTS)

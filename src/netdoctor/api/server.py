@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -131,12 +131,15 @@ class ApiContext:
         dpi_domains: set[str] | frozenset[str] | None = None,
         ai_domains: set[str] | frozenset[str] | None = None,
         smartdns_domains: set[str] | frozenset[str] | None = None,
+        *,
+        dpi_routes_map: dict[str, int] | None = None,
     ) -> str:
         layer, _ = classify_clash_connection(
             conn,
             dpi_domains=dpi_domains,
             ai_domains=ai_domains,
             smartdns_domains=smartdns_domains,
+            dpi_routes_map=dpi_routes_map,
         )
         return layer
 
@@ -215,11 +218,8 @@ class ApiContext:
                             dpi_map = self.engine._read_current_dpi_routes_map()[0]
                         except Exception:  # noqa: BLE001
                             dpi_map = {}
-                    dpi_domains = {
-                        str(d).strip().lower().rstrip(".")
-                        for d in (dpi_map or {}).keys()
-                        if str(d).strip()
-                    }
+                    if not isinstance(dpi_map, Mapping):
+                        dpi_map = {}
                     smartdns_domains = self._read_smartdns_domains_cached()
                     is_dpi_only = str(snap.get("stack_mode") or "hybrid").strip().lower() == "dpi_only"
                     ai_domains: set[str] | None = None
@@ -260,9 +260,9 @@ class ApiContext:
                             seen_hosts_batch.append(raw_h)
                         bucket = self._classify_clash_layer(
                             c,
-                            dpi_domains=dpi_domains,
                             ai_domains=ai_domains,
                             smartdns_domains=smartdns_domains,
+                            dpi_routes_map=dpi_map or {},
                         )
                         if bucket not in layers:
                             bucket = "direct"

@@ -24,6 +24,7 @@ from typing import Any, Iterable, NamedTuple
 import dns.resolver
 import psutil
 
+from netdoctor.core.domain_utils import is_ip_address, normalize_host
 from netdoctor.core.geo_region import is_valid_geoip_srs, normalize_country_code
 from netdoctor.core.services import (
     get_ai_cluster_domains,
@@ -459,14 +460,17 @@ def extract_blob_args(args: list[str], bin_dir: str | Path | None = None) -> lis
 
 
 def _is_ip_address(value: str) -> bool:
-    clean = (value or "").strip().strip("[]")
-    if not clean:
+    return is_ip_address(value)
+
+
+def _is_targeted_auto_demotion(d: Decision) -> bool:
+    """Return True for unpinned per-subdomain auto-demotion/offloaded decisions."""
+    if bool(getattr(d, "pinned", False)):
         return False
-    try:
-        ipaddress.ip_address(clean)
-        return True
-    except ValueError:
-        return False
+    strat_low = str(getattr(d, "strategy_id", None) or "").strip().lower()
+    src_low = str(getattr(d, "source", None) or "").strip().lower()
+    status_low = str(getattr(d, "status", None) or "").strip().lower()
+    return strat_low == "auto_demotion" or src_low == "auto_demotion" or status_low == "offloaded"
 
 
 _VPN_DNS_LOCK = threading.Lock()
@@ -1073,15 +1077,21 @@ def generate_winws2_tcp_config(
 
     routes: dict[str, int] = {}
     explicit_pass_doms: set[str] = set()
+    targeted_demotion_doms: set[str] = set()
     for d in decisions:
         dom = (d.domain or "").strip().lower()
         if not dom or _is_vpn_dom(dom):
             continue
         if d.layer == "dpi" and d.status in ("active", "offloaded") and d.strategy_id in palette_index and not _is_stale_failed_dpi(d):
             routes[dom] = palette_index[d.strategy_id]
+            if _is_targeted_auto_demotion(d):
+                targeted_demotion_doms.add(dom)
+            else:
+                targeted_demotion_doms.discard(dom)
         elif d.layer in ("direct", "dns") and d.status in ("active", "offloaded"):
             routes[dom] = 0
             explicit_pass_doms.add(dom)
+            targeted_demotion_doms.discard(dom)
     for raw_srv in vpn_only_raw:
         srv_clean = (raw_srv or "").strip().lower()
         if srv_clean and "." in srv_clean and "/" not in srv_clean and not _is_ip_address(srv_clean):
@@ -1117,9 +1127,9 @@ def generate_winws2_tcp_config(
             if any((r_dom == r_clean or r_dom.endswith("." + r_clean)) and r_sid > 0 for r_dom, r_sid in routes.items()):
                 continue
             routes.setdefault(r_clean, 0)
-    # Generically propagate active DPI slots to cluster companions (without service-specific hacks)
+    # Generically propagate active DPI slots to cluster companions (skip targeted auto_demotion subdomains)
     for dom, sid in list(routes.items()):
-        if sid > 0:
+        if sid > 0 and dom not in targeted_demotion_doms:
             for comp_dom in get_companion_domains(dom):
                 if (
                     not _is_vpn_dom(comp_dom)
@@ -2096,7 +2106,7 @@ def generate_xray_bridge_config(
 
 
 def _norm_domain(raw: str) -> str:
-    return str(raw or "").strip().lower().lstrip(".")
+    return normalize_host(raw)
 
 
 def _conflicts_with_ai_domains(domain: str, ai_domains: set[str]) -> bool:
@@ -2408,7 +2418,8 @@ def _collect_singbox_domain_buckets(
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
         if d.layer in ("dns", "dpi", "vpn") and norm_dom and not _is_bypassed(norm_dom):
-            for cand in (norm_dom, *get_companion_domains(norm_dom)):
+            expand_cands = (norm_dom,) if _is_targeted_auto_demotion(d) else (norm_dom, *get_companion_domains(norm_dom))
+            for cand in expand_cands:
                 clean_c = _norm_domain(cand)
                 if (
                     clean_c
@@ -2434,7 +2445,8 @@ def _collect_singbox_domain_buckets(
                 or d.layer in ("dpi", "vpn", "dns")
             )
         ):
-            for cand in (norm_dom, *get_companion_domains(norm_dom)):
+            expand_cands = (norm_dom,) if _is_targeted_auto_demotion(d) else (norm_dom, *get_companion_domains(norm_dom))
+            for cand in expand_cands:
                 clean_c = _norm_domain(cand)
                 if clean_c and not _is_bypassed(clean_c):
                     quic_reject_set.add(clean_c)
@@ -2478,7 +2490,8 @@ def _collect_singbox_domain_buckets(
                 )
             )
         ):
-            for cand in (norm_dom, *get_companion_domains(norm_dom)):
+            expand_cands = (norm_dom,) if _is_targeted_auto_demotion(d) else (norm_dom, *get_companion_domains(norm_dom))
+            for cand in expand_cands:
                 clean_c = _norm_domain(cand)
                 if clean_c and not _is_bypassed(clean_c) and clean_c not in all_vpn_route_domains:
                     dpi_domains_set.add(clean_c)

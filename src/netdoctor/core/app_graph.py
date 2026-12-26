@@ -23,6 +23,7 @@ from netdoctor.self_exclusion import (
     is_self_excluded_process,
     is_wrapper_service_exe,
 )
+from netdoctor.core.domain_utils import is_ip_address, normalize_host
 from netdoctor.storage import Storage, normalize_domain_etld1
 
 APP_ROUTE_MODES: tuple[str, ...] = ("auto", "direct", "direct_dpi", "tcp_vpn_udp_direct", "vpn")
@@ -376,14 +377,9 @@ def should_link_parent_edge(
 
 def normalize_app_domain(domain: str) -> str:
     """Normalize a domain to eTLD+1 for app_domains, returning '' for IPs, local names, or shared CDNs."""
-    clean = (domain or "").strip().lower().strip(".")
-    if not clean or "." not in clean:
+    clean = normalize_host(domain)
+    if not clean or "." not in clean or is_ip_address(clean):
         return ""
-    try:
-        ipaddress.ip_address(clean)
-        return ""
-    except ValueError:
-        pass
     if clean.endswith((".local", ".localhost", ".arpa", ".lan", ".home", ".internal")):
         return ""
     norm = normalize_domain_etld1(clean)

@@ -197,7 +197,10 @@ async def calibrate_network(
                         layer="dpi",
                         strategy_id=dom_tls_id,
                         fallback_strategies=tls_fallbacks,
-                    )
+                        source="calibration",
+                    ),
+                    preserve_subdomain=True,
+                    source="calibration",
                 )
             elif VerdictClass.DNS_POISON in rep.verdicts:
                 storage.save_decision(
@@ -207,7 +210,10 @@ async def calibrate_network(
                         protocol=Protocol.TLS,
                         layer="dns",
                         strategy_id="doh",
-                    )
+                        source="calibration",
+                    ),
+                    preserve_subdomain=True,
+                    source="calibration",
                 )
             elif VerdictClass.GEO_BLOCK in rep.verdicts and dom.lower() not in geo_sensitive_set:
                 storage.save_decision(
@@ -217,7 +223,10 @@ async def calibrate_network(
                         protocol=Protocol.TLS,
                         layer="dns",
                         strategy_id="smartdns",
-                    )
+                        source="calibration",
+                    ),
+                    preserve_subdomain=True,
+                    source="calibration",
                 )
         if quic_blocked and VerdictClass.QUIC_BLOCK in rep.verdicts and (dom.lower(), Protocol.QUIC) not in existing_pinned:
             storage.save_decision(
@@ -227,7 +236,10 @@ async def calibrate_network(
                     protocol=Protocol.QUIC,
                     layer="dpi",
                     strategy_id="quic_fallback_tcp",
-                )
+                    source="calibration",
+                ),
+                preserve_subdomain=True,
+                source="calibration",
             )
         if any(v in rep.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE)):
             for comp_dom in get_companion_domains(dom):
@@ -240,7 +252,10 @@ async def calibrate_network(
                             layer="dpi",
                             strategy_id=dom_tls_id,
                             fallback_strategies=tls_fallbacks,
-                        )
+                            source="calibration",
+                        ),
+                        preserve_subdomain=True,
+                        source="calibration",
                     )
                 if quic_blocked and (comp_dom, Protocol.QUIC) not in existing_pinned:
                     storage.save_decision(
@@ -250,11 +265,18 @@ async def calibrate_network(
                             protocol=Protocol.QUIC,
                             layer="dpi",
                             strategy_id="quic_fallback_tcp",
-                        )
+                            source="calibration",
+                        ),
+                        preserve_subdomain=True,
+                        source="calibration",
                     )
 
-    if geo_block_detected:
-        has_vpn_geo = storage.has_usable_vpn()
+    stack_mode = storage.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+    has_vpn_geo = storage.has_usable_vpn()
+    is_vpn_first = stack_mode not in ("dpi_only", "no_vpn") and has_vpn_geo
+    # In vpn_first mode, _collect_singbox_domain_buckets() reads geo_vpn/ai clusters directly
+    # from services.yaml, so we do NOT seed geo_sensitive/geo_vendors into `decisions`.
+    if geo_block_detected and not is_vpn_first:
         geo_clusters = [
             cl for cl in (load_service_catalog().get("clusters") or ())
             if cl.get("geo_sensitive") and cl.get("domains")
@@ -303,7 +325,10 @@ async def calibrate_network(
                                 protocol=Protocol.TLS,
                                 layer=eff_layer,
                                 strategy_id=eff_strat,
-                            )
+                                source="calibration",
+                            ),
+                            preserve_subdomain=True,
+                            source="calibration",
                         )
         for ai_dom in get_geo_seed_domains():
             if ai_dom not in seeded_geo and (ai_dom, Protocol.TLS) not in existing_pinned:
@@ -319,7 +344,10 @@ async def calibrate_network(
                             protocol=Protocol.TLS,
                             layer="dns",
                             strategy_id="smartdns",
-                        )
+                            source="calibration",
+                        ),
+                        preserve_subdomain=True,
+                        source="calibration",
                     )
 
     # A1: Do not auto-assign static bundles.yaml modes during calibration;

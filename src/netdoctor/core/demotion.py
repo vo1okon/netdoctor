@@ -13,10 +13,10 @@ from typing import Any, Callable
 import httpx
 
 from netdoctor.clash_api import classify_clash_connection
+from netdoctor.core.domain_utils import extract_etld1, is_ip_address
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.core.services import (
     SHARED_ROOT_DOMAINS,
-    _extract_etld1,
     get_ai_cluster_domains,
     get_geo_vpn_domains,
     get_locked_session_roots,
@@ -73,11 +73,8 @@ def is_ip_or_local_host(host: str) -> bool:
     if not host or "." not in host:
         return True
     clean = host.strip("[]")
-    try:
-        ipaddress.ip_address(clean)
+    if is_ip_address(clean):
         return True
-    except ValueError:
-        pass
     if clean in ("localhost", "local") or clean.endswith((".local", ".lan", ".internal", ".home.arpa")):
         return True
     return False
@@ -107,7 +104,7 @@ def _compute_root_domain(host: str) -> str:
     shared_all = SHARED_CLOUD_ROOTS | set(get_multi_tenant_cdn_suffixes())
     if _matches_suffix(norm, shared_all):
         return norm
-    return _extract_etld1(norm)
+    return extract_etld1(norm)
 
 
 def _is_clean_probe_result(res: dict[str, Any] | None, *, max_latency_ms: float) -> bool:
@@ -735,8 +732,9 @@ class AdaptiveDemotionManager:
                 status="active",
                 updated_at=_now_iso(),
                 pinned=False,
+                source=DEMOTION_SOURCE,
             )
-            storage.save_decision(dec, preserve_subdomain=True)
+            storage.save_decision(dec, preserve_subdomain=True, source=DEMOTION_SOURCE)
             storage.update_vpn_usage_status(
                 clean,
                 "demoted_direct",
@@ -801,8 +799,9 @@ class AdaptiveDemotionManager:
                         status="offloaded",
                         updated_at=_now_iso(),
                         pinned=False,
+                        source=DEMOTION_SOURCE,
                     )
-                    storage.save_decision(dec, preserve_subdomain=True)
+                    storage.save_decision(dec, preserve_subdomain=True, source=DEMOTION_SOURCE)
                     storage.update_vpn_usage_status(
                         clean,
                         "demoted_dpi",
@@ -921,8 +920,9 @@ class AdaptiveDemotionManager:
             status="active",
             updated_at=_now_iso(),
             pinned=False,
+            source=DEMOTION_SOURCE,
         )
-        storage.save_decision(dec, preserve_subdomain=True)
+        storage.save_decision(dec, preserve_subdomain=True, source=DEMOTION_SOURCE)
         storage.update_vpn_usage_status(
             clean,
             "cooldown",

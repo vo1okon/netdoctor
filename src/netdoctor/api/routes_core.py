@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from netdoctor import __version__
+from netdoctor.core.domain_utils import LAYER_RU_MAP
 from netdoctor.api.schemas import (
     ActionResult,
     DefaultPolicyInfo,
@@ -466,7 +467,7 @@ def create_core_router() -> APIRouter:
         domain = _clean_domain_input(body.domain)
         if not domain:
             raise HTTPException(status_code=400, detail="Домен не может быть пустым")
-        layer_ru_map = {"direct": "Напрямую", "dpi": "DPI", "dns": "SmartDNS", "vpn": "VPN", "ai": "AI VPN"}
+        layer_ru_map = LAYER_RU_MAP
         if body.mode in ("dpi", "dns", "vpn", "direct"):
             try:
                 strat_override = "smartdns" if body.mode == "dns" else None

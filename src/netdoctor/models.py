@@ -140,6 +140,7 @@ class Decision(BaseModel):
     consecutive_fails: int = 0
     status: str = "active"  # "active", "degraded", "expired"
     pinned: bool = False
+    source: str = "runtime"
     updated_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     )

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from netdoctor.core.domain_utils import lookup_dpi_slot_match, normalize_host
 from netdoctor.core.services import (
     get_service_specs,
     is_service_active_for_country,
@@ -45,8 +46,7 @@ def flush_windows_dns_cache() -> bool:
         return False
 
 
-def _norm_host(raw: str | None) -> str:
-    return str(raw or "").strip().lower().rstrip(".")
+_norm_host = normalize_host
 
 
 def _norm_proc(raw: str | None) -> str:
@@ -65,18 +65,8 @@ def _domain_matches(domain: str, pattern: str) -> bool:
 
 
 def _match_dpi_slot(domain: str, active_dpi_routes: Mapping[str, int] | None) -> tuple[str, int] | None:
-    if not active_dpi_routes:
-        return None
-    d = _norm_host(domain)
-    if not d:
-        return None
-    parts = d.split(".")
-    for i in range(len(parts)):
-        cand = ".".join(parts[i:])
-        slot = active_dpi_routes.get(cand)
-        if slot is not None and int(slot) > 0:
-            return cand, int(slot)
-    return None
+    """Delegate DPI slot lookup to canonical Lua-compatible helper (stops immediately on slot == 0)."""
+    return lookup_dpi_slot_match(domain, active_dpi_routes)
 
 
 def _action_to_layer(action: str) -> str:
@@ -372,12 +362,13 @@ class PolicyEngine:
         dom = _norm_host(domain)
         proc = _norm_proc(process_name)
         dpi_hit = _match_dpi_slot(dom, active_dpi_routes)
+        dpi_active = dpi_hit is not None and dpi_hit[1] > 0
         dpi_sid = (
-            strategy_palette.get(dpi_hit[1]) if (dpi_hit is not None and strategy_palette) else None
+            strategy_palette.get(dpi_hit[1]) if (dpi_active and strategy_palette) else None
         )
 
         def _apply_dpi_overlay(route: EffectiveRoute) -> EffectiveRoute:
-            if route.layer == "direct" and dpi_hit is not None:
+            if route.layer == "direct" and dpi_active:
                 return EffectiveRoute(
                     layer="dpi",
                     reason="dpi_routes_slot",
@@ -386,9 +377,9 @@ class PolicyEngine:
                 )
             return route
 
-        # If caller provides explicit sing-box outbound="direct" and DPI slot covers host, report dpi immediately.
+        # If caller provides explicit sing-box outbound="direct" and DPI slot > 0 covers host, report dpi immediately.
         sb_out = str(singbox_outbound or "").strip().lower()
-        if sb_out in ("direct", "direct-out") and dpi_hit is not None:
+        if sb_out in ("direct", "direct-out") and dpi_active:
             return EffectiveRoute(
                 layer="dpi",
                 reason="dpi_routes_slot",
