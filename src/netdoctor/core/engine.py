@@ -207,6 +207,14 @@ T = TypeVar("T")
 MAX_PREVIEW_BYTES = 128 * 1024
 DEFAULT_NETWORK_KEY = "AS12389:home:default"
 LOG_FILENAMES: tuple[str, ...] = ("winws2-tcp.log", "winws2-udp.log", "winws2.log", "sing-box.log", "tg-ws-proxy.log")
+DPI_CALIBRATION_TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("youtube", "YouTube", "www.youtube.com"),
+    ("discord", "Discord", "discord.com"),
+    ("cloudflare", "Cloudflare", "cloudflare.com"),
+)
+DPI_ONLY_NEEDS_VPN_REASON: str = (
+    "Блокировка по IP или региону — DPI и SmartDNS здесь не помогут, нужен VPN"
+)
 
 
 def _is_winws_running(procs: dict[str, dict[str, Any]] | None) -> bool:
@@ -842,6 +850,7 @@ class NetdoctorEngine:
         self.demotion = AdaptiveDemotionManager(db_path=self.db_path)
         self._demotion_stop_event = threading.Event()
         self._demotion_thread: threading.Thread | None = None
+        self._dpi_calib_in_progress: bool = False
         self.orchestrator = MasterRoutingOrchestrator()
         self.orchestrator.monitor.app_graph = self.app_graph
 
@@ -1233,6 +1242,12 @@ class NetdoctorEngine:
             vpn_health_map = storage.get_vpn_node_health_map()
             vpn_policy = storage.get_vpn_selection_policy()
             active_dns = self.orchestrator.dns.get_active_dns(storage)
+            net_prof = storage.get_network_profile(net_key)
+            dpi_calib_strat = storage.get_setting(f"dpi_only_calibrated:{net_key}", "").strip()
+            active_dpi_strategy = (
+                dpi_calib_strat
+                or str((net_prof or {}).get("best_tls_strategy") or "").strip()
+            )
             with storage._lock:
                 domains_count = int(
                     storage.conn.execute(
@@ -1351,6 +1366,7 @@ class NetdoctorEngine:
                 else ""
             ),
             "vpn_refresh_phase": vpn_refresh_phase,
+            "active_dpi_strategy": active_dpi_strategy,
         }
 
     def get_status_snapshot(self) -> dict[str, Any]:
@@ -1586,6 +1602,7 @@ class NetdoctorEngine:
             "ui_theme": ui_theme,
             "telegram_mode": telegram_mode,
             "network_profile": network_profile,
+            "active_dpi_strategy": str((network_profile or {}).get("best_tls_strategy") or "").strip(),
             "bundles": bundles_status,
             "app_groups": app_groups,
             "pending_bundle_alerts": self.get_pending_bundle_alerts(),
@@ -2330,7 +2347,8 @@ class NetdoctorEngine:
         else:
             applied = self.trigger_apply_configs(iface=iface)
             srv_res = self.start_services(iface=iface, force=force)
-        self._ensure_auto_ai_node(sync_clash=bool(srv_res.get("started")))
+        if self.get_stack_mode() != "dpi_only":
+            self._ensure_auto_ai_node(sync_clash=bool(srv_res.get("started")))
         orchestrators = self.get_orchestrators_summary(probe_live=False, use_clash=False)
 
         storage = Storage(self.db_path)
@@ -5312,12 +5330,17 @@ class NetdoctorEngine:
             return _test(proxy_url=p_url)
 
         offload_tgt = resolve_offload_target(dom)
+        in_dpi_only = stack_mode == "dpi_only"
         is_geo_cluster = bool(
             is_geoblock_or_ai_domain(dom)
             or (offload_tgt.policy == "never" and offload_tgt.key.startswith("cluster:"))
         )
-        eff_layers = layers if layers is not None else (("dns", "vpn") if is_geo_cluster else None)
-        eff_vpn_avail = foreign_vpn_ok if is_geoblock_or_ai_domain(dom) else has_real_vpn
+        if in_dpi_only:
+            eff_layers: tuple[str, ...] | None = layers if layers is not None else ("direct", "dpi", "dns")
+            eff_vpn_avail = False
+        else:
+            eff_layers = layers if layers is not None else (("dns", "vpn") if is_geo_cluster else None)
+            eff_vpn_avail = foreign_vpn_ok if is_geoblock_or_ai_domain(dom) else has_real_vpn
         winner: Decision | None = None
         pipe_res: dict[str, Any] = {"tried": [], "budget": budget, "requires_admin": False, "skipped": None}
         st_pipe = Storage(self.db_path)
@@ -5533,17 +5556,24 @@ class NetdoctorEngine:
                 _save_and_apply(winner, reload_winws=False, reload_sb=True)
 
         failure_reason = ""
+        needs_vpn = False
+        verdict_reason = ""
         if winner is None:
-            dns_failed = any(t.get("layer") == "dns" and not t.get("ok") for t in tried)
-            if dns_failed or is_geoblock_or_ai_domain(dom):
-                if foreign_vpn_reason == "no_vpn":
-                    failure_reason = "SmartDNS недоступен, VPN не настроен"
-                elif foreign_vpn_reason == "only_ru_vpn":
-                    failure_reason = "SmartDNS недоступен, нет зарубежных VPN-нод (только RU)"
-                elif foreign_vpn_reason == "all_foreign_dead" or any(t.get("layer") == "vpn" and not t.get("ok") for t in tried):
-                    failure_reason = "SmartDNS недоступен, нет живых зарубежных VPN-нод"
-                elif dns_failed:
-                    failure_reason = "SmartDNS недоступен"
+            if in_dpi_only and pipe_res.get("skipped") != "unresolvable_dns":
+                needs_vpn = True
+                verdict_reason = DPI_ONLY_NEEDS_VPN_REASON
+                failure_reason = DPI_ONLY_NEEDS_VPN_REASON
+            else:
+                dns_failed = any(t.get("layer") == "dns" and not t.get("ok") for t in tried)
+                if dns_failed or is_geoblock_or_ai_domain(dom):
+                    if foreign_vpn_reason == "no_vpn":
+                        failure_reason = "SmartDNS недоступен, VPN не настроен"
+                    elif foreign_vpn_reason == "only_ru_vpn":
+                        failure_reason = "SmartDNS недоступен, нет зарубежных VPN-нод (только RU)"
+                    elif foreign_vpn_reason == "all_foreign_dead" or any(t.get("layer") == "vpn" and not t.get("ok") for t in tried):
+                        failure_reason = "SmartDNS недоступен, нет живых зарубежных VPN-нод"
+                    elif dns_failed:
+                        failure_reason = "SmartDNS недоступен"
             if failure_reason:
                 st_err = Storage(self.db_path)
                 try:
@@ -5551,8 +5581,12 @@ class NetdoctorEngine:
                         net_key,
                         dom,
                         ok=False,
-                        layer=("vpn" if foreign_vpn_reason in ("all_foreign_dead", "only_ru_vpn") else "dns"),
-                        stage="geo_escalation",
+                        layer=(
+                            "dpi"
+                            if needs_vpn
+                            else ("vpn" if foreign_vpn_reason in ("all_foreign_dead", "only_ru_vpn") else "dns")
+                        ),
+                        stage=("needs_vpn" if needs_vpn else "geo_escalation"),
                         error=failure_reason,
                     )
                 except Exception:  # noqa: BLE001
@@ -5568,6 +5602,8 @@ class NetdoctorEngine:
                 if winner is not None
                 else None
             ),
+            "needs_vpn": needs_vpn,
+            "verdict_reason": verdict_reason,
             "tried": tried,
             "budget": pipe_res.get("budget"),
             "hot_reloaded": hot_reloaded,
@@ -7528,6 +7564,7 @@ class NetdoctorEngine:
             sb_running = bool((procs.get("sing-box") or {}).get("running"))
             logger.info("Stack mode switched to %s", clean)
             if clean == "dpi_only":
+                self._stop_demotion_loop()
                 if self._supervisor is None:
                     self._supervisor = ProcessSupervisor(
                         bin_dir=self.bin_dir.resolve(),
@@ -8248,27 +8285,28 @@ class NetdoctorEngine:
             cleanup_stale_wf_probe_files(self.configs_dir)
             clear_vpn_dns_cache()
             clear_network_fingerprint_cache()
-            # Auto-recover from total-quarantine protocol_block deadlocks on stack start.
+            # Auto-recover from total-quarantine protocol_block deadlocks on stack start (VPN modes only).
             try:
                 st_heal = Storage(self.db_path)
                 try:
-                    real_tags = [
-                        str(n.get("tag") or "").strip()
-                        for n in st_heal.get_all_subscription_nodes()
-                        if n.get("enabled", True)
-                        and not is_placeholder_node(n)
-                        and str(n.get("tag") or "").strip()
-                    ]
-                    if real_tags:
-                        hmap = st_heal.get_vpn_node_health_map()
-                        active_states = [hmap.get(t) or {} for t in real_tags]
-                        if active_states and all(
-                            str(r.get("cb_state") or "") == "open"
-                            and str(r.get("last_error") or "") == "protocol_block"
-                            and not _is_tls_cert_error(str(r.get("last_error") or ""))
-                            for r in active_states
-                        ):
-                            st_heal.reset_protocol_block_health_to_half_open(real_tags)
+                    if stack_mode != "dpi_only":
+                        real_tags = [
+                            str(n.get("tag") or "").strip()
+                            for n in st_heal.get_all_subscription_nodes()
+                            if n.get("enabled", True)
+                            and not is_placeholder_node(n)
+                            and str(n.get("tag") or "").strip()
+                        ]
+                        if real_tags:
+                            hmap = st_heal.get_vpn_node_health_map()
+                            active_states = [hmap.get(t) or {} for t in real_tags]
+                            if active_states and all(
+                                str(r.get("cb_state") or "") == "open"
+                                and str(r.get("last_error") or "") == "protocol_block"
+                                and not _is_tls_cert_error(str(r.get("last_error") or ""))
+                                for r in active_states
+                            ):
+                                st_heal.reset_protocol_block_health_to_half_open(real_tags)
                     try:
                         nk_boot, _, _, _ = self._resolve_network_info(st_heal)
                         if (
@@ -8443,9 +8481,12 @@ class NetdoctorEngine:
                     name="netdoctor-vpn-sync",
                     daemon=True,
                 ).start()
-            self._schedule_stale_subscription_refresh()
+                self._schedule_stale_subscription_refresh()
+                self._start_demotion_loop()
+            else:
+                self._stop_demotion_loop()
+                self._schedule_dpi_only_calibration_if_needed()
             self._schedule_clock_drift_check()
-            self._start_demotion_loop()
             logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
             start_res: dict[str, Any] = {
                 "ok": True,
@@ -8462,6 +8503,8 @@ class NetdoctorEngine:
 
     def _start_demotion_loop(self) -> None:
         """Start background AdaptiveDemotion polling loop (works even when UI v2 is minimized to tray)."""
+        if self.get_stack_mode() == "dpi_only":
+            return
         if self._demotion_thread is not None and self._demotion_thread.is_alive():
             return
         self._demotion_stop_event.clear()
@@ -8496,6 +8539,8 @@ class NetdoctorEngine:
     def schedule_demotion_tick_if_due(self) -> bool:
         """Schedule a non-blocking AdaptiveDemotion tick with live DPI/VPN differential probes and reload."""
         if self._shutting_down or self._stopping:
+            return False
+        if self._last_singbox_reload_ts > 0.0 and (time.monotonic() - self._last_singbox_reload_ts) < 15.0:
             return False
         try:
             procs = self._collect_processes_state()
@@ -8580,6 +8625,384 @@ class NetdoctorEngine:
             post_demote_cb=_post_demote,
             apply_configs_cb=_apply_and_reload,
         )
+
+    def _schedule_dpi_only_calibration_if_needed(self) -> bool:
+        """Start background winws2 strategy calibration on first run in dpi_only for a new network_key."""
+        if self._shutting_down or self._stopping:
+            return False
+        with self._lock:
+            if self._dpi_calib_in_progress:
+                return False
+        try:
+            st = Storage(self.db_path)
+            try:
+                net_key = self._resolve_network_info(st)[0]
+                if st.get_setting(f"dpi_only_calibrated:{net_key}", "").strip():
+                    return False
+            finally:
+                st.close()
+        except Exception:  # noqa: BLE001
+            return False
+
+        def _worker() -> None:
+            try:
+                self.calibrate_dpi_only(force=False)
+            except Exception:  # noqa: BLE001
+                logger.debug("Background dpi_only calibration failed", exc_info=True)
+
+        threading.Thread(target=_worker, name="netdoctor-dpi-calibrate", daemon=True).start()
+        return True
+
+    def calibrate_dpi_only(
+        self,
+        *,
+        force: bool = False,
+        probe_fn: Any | None = None,
+        timeout_sec: float = 11.0,
+    ) -> dict[str, Any]:
+        """Fast auto-calibration of base winws2 TLS strategy across YouTube, Discord, and Cloudflare."""
+        import httpx
+        from netdoctor.core.strategy_ranker import StrategyRanker
+
+        t_start = time.monotonic()
+        deadline = t_start + min(max(2.0, float(timeout_sec)), 12.0)
+
+        with self._lock:
+            if self._dpi_calib_in_progress:
+                return {
+                    "ok": False,
+                    "network_key": "",
+                    "strategy_id": "",
+                    "strategy_name": "",
+                    "passed": 0,
+                    "total": len(DPI_CALIBRATION_TARGETS),
+                    "elapsed_ms": 0.0,
+                    "cached": False,
+                    "targets": [],
+                    "message": "Калибровка уже выполняется",
+                }
+            self._dpi_calib_in_progress = True
+
+        try:
+            st = Storage(self.db_path)
+            try:
+                self._seed_default_strategies(st)
+                net_key = self._resolve_network_info(st)[0]
+                calib_flag_key = f"dpi_only_calibrated:{net_key}"
+                saved_id = st.get_setting(calib_flag_key, "").strip()
+                all_tls = [
+                    s
+                    for s in _ordered_pool(st.get_strategies(protocol=Protocol.TLS), Protocol.TLS)
+                    if getattr(s, "id", None)
+                    and str(s.id) not in ("direct", "vpn-select", "vpn-ai", "quic_fallback_tcp")
+                    and getattr(s, "args_template", None)
+                ]
+                strat_names = {str(s.id): str(getattr(s, "name", "") or s.id) for s in all_tls}
+                if not force and saved_id:
+                    return {
+                        "ok": True,
+                        "network_key": net_key,
+                        "strategy_id": saved_id,
+                        "strategy_name": strat_names.get(saved_id, saved_id),
+                        "passed": len(DPI_CALIBRATION_TARGETS),
+                        "total": len(DPI_CALIBRATION_TARGETS),
+                        "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+                        "cached": True,
+                        "targets": [],
+                        "message": f"Используется сохранённая стратегия: {saved_id}",
+                    }
+                ranker = StrategyRanker(st)
+                ordered_ids = [str(s.id) for s in all_tls]
+                ranked_ids = ranker.rank_candidates(net_key, "general", ordered_ids) if ordered_ids else []
+                candidates = list(ranked_ids[:5]) if ranked_ids else ordered_ids[:5]
+                if not candidates:
+                    candidates = ["tls_alt1_199_fake_fakedsplit"]
+            finally:
+                st.close()
+
+            def _default_target_probe(host: str, _strat_id: str, req_timeout: float) -> dict[str, Any]:
+                t0 = time.perf_counter()
+                try:
+                    with httpx.Client(
+                        timeout=httpx.Timeout(req_timeout, read=req_timeout),
+                        follow_redirects=False,
+                        trust_env=False,
+                    ) as client:
+                        resp = client.get(
+                            f"https://{host}/",
+                            headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"},
+                        )
+                        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        sc = int(resp.status_code)
+                        ok = 200 <= sc < 500
+                        return {"ok": ok, "status_code": sc, "latency_ms": lat_ms, "error": "" if ok else f"HTTP {sc}"}
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "ok": False,
+                        "status_code": None,
+                        "latency_ms": None,
+                        "error": str(exc)[:100],
+                    }
+
+            best_tuple: tuple[int, float] | None = None
+            best_strat_id = candidates[0]
+            best_targets: list[dict[str, Any]] = []
+            target_hosts = [t[2] for t in DPI_CALIBRATION_TARGETS]
+
+            for strat_id in candidates:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.4:
+                    break
+                per_req_timeout = min(2.0, max(0.5, remaining - 0.1))
+                snap: dict[str, Any] = {"ok": False}
+                if probe_fn is None:
+                    try:
+                        snap = self.stage_dpi_routes_temporary(target_hosts, strat_id)
+                        if snap.get("ok"):
+                            time.sleep(0.12)
+                    except Exception:  # noqa: BLE001
+                        snap = {"ok": False}
+                try:
+                    target_results: list[dict[str, Any]] = []
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(DPI_CALIBRATION_TARGETS)) as pool:
+                        futs = {
+                            pool.submit(
+                                (lambda h=host, sid=strat_id: probe_fn(h, sid))
+                                if probe_fn is not None
+                                else (lambda h=host, sid=strat_id, rt=per_req_timeout: _default_target_probe(h, sid, rt))
+                            ): (tid, label, host)
+                            for tid, label, host in DPI_CALIBRATION_TARGETS
+                        }
+                        for fut in concurrent.futures.as_completed(futs, timeout=max(0.6, per_req_timeout + 0.5)):
+                            tid, label, host = futs[fut]
+                            try:
+                                r = fut.result() or {}
+                            except Exception as exc:  # noqa: BLE001
+                                r = {"ok": False, "error": str(exc)[:100]}
+                            lat = r.get("latency_ms")
+                            target_results.append(
+                                {
+                                    "id": tid,
+                                    "label": label,
+                                    "host": host,
+                                    "ok": bool(r.get("ok")),
+                                    "latency_ms": float(lat) if isinstance(lat, (int, float)) else None,
+                                    "status_code": int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
+                                    "error": str(r.get("error") or ""),
+                                }
+                            )
+                except concurrent.futures.TimeoutError:
+                    target_results = []
+                finally:
+                    if probe_fn is None and snap.get("ok"):
+                        try:
+                            self.restore_dpi_routes_snapshot(snap)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                # Preserve deterministic order
+                order_idx = {tid: idx for idx, (tid, _, _) in enumerate(DPI_CALIBRATION_TARGETS)}
+                target_results.sort(key=lambda x: order_idx.get(str(x.get("id")), 99))
+                passed_items = [x for x in target_results if x.get("ok")]
+                passed_count = len(passed_items)
+                lats = [float(x["latency_ms"]) for x in passed_items if isinstance(x.get("latency_ms"), (int, float))]
+                avg_lat = (sum(lats) / len(lats)) if lats else 9999.0
+                score = (passed_count, -avg_lat)
+                if best_tuple is None or score > best_tuple:
+                    best_tuple = score
+                    best_strat_id = strat_id
+                    best_targets = target_results
+                if passed_count == len(DPI_CALIBRATION_TARGETS) and avg_lat < 1200.0:
+                    break
+
+            passed_best = sum(1 for x in best_targets if x.get("ok"))
+            now_iso = _now_iso()
+            st_save = Storage(self.db_path)
+            try:
+                existing_prof = st_save.get_network_profile(net_key) or {}
+                meta = dict(existing_prof.get("meta") or {})
+                meta["dpi_only_calibrated_at"] = now_iso
+                meta["dpi_only_passed"] = passed_best
+                meta["dpi_only_total"] = len(DPI_CALIBRATION_TARGETS)
+                st_save.save_network_profile(
+                    net_key,
+                    base_dns_id=str(existing_prof.get("base_dns_id") or ""),
+                    best_tls_strategy=best_strat_id,
+                    quic_blocked=bool(existing_prof.get("quic_blocked", True)),
+                    calibrated_at=str(existing_prof.get("calibrated_at") or now_iso),
+                    meta=meta,
+                )
+                st_save.set_setting(calib_flag_key, best_strat_id)
+            finally:
+                st_save.close()
+
+            try:
+                self.trigger_apply_configs()
+                procs = self._collect_processes_state()
+                if _is_admin() and _is_winws_running(procs):
+                    self.reload_winws2_if_changed(min_interval_sec=0.0)
+            except Exception:  # noqa: BLE001
+                logger.debug("Failed to apply calibrated DPI strategy", exc_info=True)
+
+            elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+            msg = (
+                f"Выбрана стратегия {best_strat_id} ({passed_best}/{len(DPI_CALIBRATION_TARGETS)} целей)"
+                if passed_best > 0
+                else f"Установлена стратегия по умолчанию: {best_strat_id}"
+            )
+            logger.info("dpi_only calibration complete for %s: %s", net_key, msg)
+            return {
+                "ok": passed_best > 0 or bool(best_strat_id),
+                "network_key": net_key,
+                "strategy_id": best_strat_id,
+                "strategy_name": strat_names.get(best_strat_id, best_strat_id),
+                "passed": passed_best,
+                "total": len(DPI_CALIBRATION_TARGETS),
+                "elapsed_ms": elapsed_ms,
+                "cached": False,
+                "targets": best_targets,
+                "message": msg,
+            }
+        finally:
+            with self._lock:
+                self._dpi_calib_in_progress = False
+
+    def run_dpi_health_check(
+        self,
+        *,
+        timeout_sec: float = 3.0,
+        probe_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Parallel 4-point health check for dpi_only (<= 3s): YouTube, Discord, Telegram WS, SmartDNS."""
+        import httpx
+
+        t_start = time.monotonic()
+        eff_timeout = min(max(0.5, float(timeout_sec)), 3.0)
+
+        st = Storage(self.db_path)
+        try:
+            tg_mode = self.get_telegram_mode(st)
+            tg_port = self.get_tg_ws_port(st)
+            smartdns_enabled = st.get_setting("smartdns_enabled", "1") == "1"
+            pref_smartdns = st.get_setting("preferred_smartdns_id", "").strip()
+            all_dns = self.orchestrator.dns.get_all_dns_servers(st)
+        finally:
+            st.close()
+
+        smartdns_servers = [s for s in all_dns if is_smartdns_server(s)]
+        active_sd = next((s for s in smartdns_servers if s.get("id") == pref_smartdns), None) or (
+            smartdns_servers[0] if smartdns_servers else None
+        )
+
+        def _http_check(url: str) -> dict[str, Any]:
+            t0 = time.perf_counter()
+            try:
+                with httpx.Client(
+                    timeout=httpx.Timeout(eff_timeout - 0.15, read=eff_timeout - 0.15),
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client:
+                    resp = client.get(url, headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"})
+                    lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    sc = int(resp.status_code)
+                    if 200 <= sc < 400:
+                        return {"status": "ok", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
+                    if sc in (403, 429, 451):
+                        return {"status": "warn", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
+                    return {"status": "fail", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "fail", "latency_ms": None, "detail": str(exc)[:80]}
+
+        def _check_youtube() -> dict[str, Any]:
+            if probe_fn is not None:
+                return dict(probe_fn("youtube"))
+            return _http_check("https://www.youtube.com/generate_204")
+
+        def _check_discord() -> dict[str, Any]:
+            if probe_fn is not None:
+                return dict(probe_fn("discord"))
+            return _http_check("https://discord.com/api/v10/gateway")
+
+        def _check_telegram() -> dict[str, Any]:
+            if probe_fn is not None:
+                return dict(probe_fn("telegram"))
+            if tg_mode != "mtproto":
+                return {"status": "warn", "latency_ms": None, "detail": "WS-прокси отключён"}
+            t0 = time.perf_counter()
+            try:
+                with socket.create_connection(("127.0.0.1", int(tg_port)), timeout=min(1.0, eff_timeout)):
+                    lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    return {"status": "ok", "latency_ms": lat_ms, "detail": f"127.0.0.1:{tg_port}"}
+            except OSError:
+                return {"status": "fail", "latency_ms": None, "detail": f"Порт {tg_port} недоступен"}
+
+        def _check_smartdns() -> dict[str, Any]:
+            if probe_fn is not None:
+                return dict(probe_fn("smartdns"))
+            if not smartdns_enabled or not active_sd:
+                return {"status": "warn", "latency_ms": None, "detail": "SmartDNS отключён"}
+            ip = str(active_sd.get("ip") or "").strip()
+            doh_url = str(active_sd.get("doh_url") or "").strip()
+            t0 = time.perf_counter()
+            if ip:
+                try:
+                    with socket.create_connection((ip, 443), timeout=min(1.5, eff_timeout)):
+                        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        return {"status": "ok", "latency_ms": lat_ms, "detail": str(active_sd.get("name") or ip)}
+                except OSError:
+                    pass
+                try:
+                    with socket.create_connection((ip, 53), timeout=min(1.0, eff_timeout)):
+                        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        return {"status": "ok", "latency_ms": lat_ms, "detail": str(active_sd.get("name") or ip)}
+                except OSError:
+                    pass
+            if doh_url.startswith("https://"):
+                res = _http_check(doh_url)
+                if res["status"] in ("ok", "warn"):
+                    return {"status": "ok", "latency_ms": res["latency_ms"], "detail": str(active_sd.get("name") or "SmartDNS")}
+            return {"status": "fail", "latency_ms": None, "detail": f"{active_sd.get('name', 'SmartDNS')} недоступен"}
+
+        checks = {
+            "youtube": _check_youtube,
+            "discord": _check_discord,
+            "telegram": _check_telegram,
+            "smartdns": _check_smartdns,
+        }
+        results: dict[str, dict[str, Any]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {pool.submit(fn): key for key, fn in checks.items()}
+            try:
+                for fut in concurrent.futures.as_completed(futs, timeout=eff_timeout):
+                    key = futs[fut]
+                    try:
+                        raw = fut.result() or {}
+                        st_val = str(raw.get("status") or "fail")
+                        if st_val not in ("ok", "warn", "fail"):
+                            st_val = "fail"
+                        lat = raw.get("latency_ms")
+                        results[key] = {
+                            "status": st_val,
+                            "latency_ms": float(lat) if isinstance(lat, (int, float)) else None,
+                            "detail": str(raw.get("detail") or ""),
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        results[key] = {"status": "fail", "latency_ms": None, "detail": str(exc)[:80]}
+            except concurrent.futures.TimeoutError:
+                pass
+        for key in checks:
+            results.setdefault(key, {"status": "fail", "latency_ms": None, "detail": "Таймаут"})
+
+        elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+        overall_ok = all(results[k]["status"] != "fail" for k in ("youtube", "discord"))
+        return {
+            "ok": overall_ok,
+            "elapsed_ms": elapsed_ms,
+            "youtube": results["youtube"],
+            "discord": results["discord"],
+            "telegram": results["telegram"],
+            "smartdns": results["smartdns"],
+        }
 
     def stop_services(self) -> list[str]:
         """Stop all active processes held by ProcessSupervisor and any persisted PIDs."""

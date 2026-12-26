@@ -12,6 +12,7 @@ import {
   Power,
   Search,
   Send,
+  Sparkles,
   Wrench,
   X,
   XCircle,
@@ -22,7 +23,13 @@ import { ProgressBar } from "../components/ui/ProgressBar";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { useAppState } from "../context/AppStateContext";
 import { cleanNodeName } from "../utils/vpnFormat";
-import type { DiagnosticCheckItem, DomainFixMode, NavTab, StackMode } from "../types";
+import type {
+  DiagnosticCheckItem,
+  DomainFixMode,
+  DpiHealthCheckResponse,
+  NavTab,
+  StackMode,
+} from "../types";
 
 interface HomePageProps {
   onNavigate: (tab: NavTab) => void;
@@ -168,14 +175,67 @@ export function HomePage({ onNavigate }: HomePageProps) {
   const [fixBusy, setFixBusy] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState<boolean | null>(null);
   const [liveNowSec, setLiveNowSec] = useState(() => Date.now() / 1000);
+  const [dpiCalibBusy, setDpiCalibBusy] = useState(false);
+  const [dpiHealthBusy, setDpiHealthBusy] = useState(false);
+  const [dpiHealth, setDpiHealth] = useState<DpiHealthCheckResponse | null>(null);
 
   const expertMode = Boolean(status?.expert_mode);
   const isRunning = Boolean(status?.running);
   const stackMode: StackMode = status?.stack_mode ?? "hybrid";
+  const isDpiOnly = stackMode === "dpi_only";
   const hasSubs = (status?.counts.subscriptions ?? 0) > 0 || (status?.counts.vpn_nodes ?? 0) > 0;
   const activeNode = status?.active_main_node;
   const showDetails = detailsExpanded ?? expertMode;
   const tgProxy = status?.telegram_proxy;
+
+  const availableFixModes = useMemo(
+    () =>
+      isDpiOnly
+        ? DOMAIN_FIX_MODES.filter((opt) => opt.value !== "vpn")
+        : DOMAIN_FIX_MODES,
+    [isDpiOnly]
+  );
+
+  useEffect(() => {
+    if (isDpiOnly && fixMode === "vpn") {
+      setFixMode("auto");
+    }
+  }, [isDpiOnly, fixMode]);
+
+  const handleDpiCalibrate = async () => {
+    if (dpiCalibBusy) return;
+    setDpiCalibBusy(true);
+    try {
+      const res = await api.calibrateDpi();
+      pushToast(res.ok ? "info" : "warn", res.message || "Подбор обхода завершён");
+      await refreshStatus();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка подбора обхода");
+    } finally {
+      setDpiCalibBusy(false);
+    }
+  };
+
+  const handleDpiHealthCheck = async () => {
+    if (dpiHealthBusy) return;
+    setDpiHealthBusy(true);
+    try {
+      const res = await api.checkDpiHealth();
+      setDpiHealth(res);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : "Ошибка проверки сервисов");
+    } finally {
+      setDpiHealthBusy(false);
+    }
+  };
+
+  const handleSwitchToVpnMode = async () => {
+    if (!isRunning && hasSubs) {
+      await handleModeChange("hybrid");
+      return;
+    }
+    onNavigate("vpn");
+  };
 
   useEffect(() => {
     if (!isRunning) return;
@@ -382,7 +442,88 @@ export function HomePage({ onNavigate }: HomePageProps) {
             )}
           </div>
 
-          {stackMode === "hybrid" && !hasSubs ? (
+          {isDpiOnly ? (
+            <div className="space-y-3 border-t border-[#27272A] pt-3.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-[#10B981]/30 bg-[#10B981]/10 px-2.5 py-1.5 font-mono text-[11px] text-[#34D399]">
+                  <span>DPI:</span>
+                  <strong className="font-semibold">
+                    {status?.active_dpi_strategy || "Авто"}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleDpiCalibrate()}
+                  disabled={dpiCalibBusy}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {dpiCalibBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5 text-[#10B981]" />
+                  )}
+                  <span>Подобрать обход</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDpiHealthCheck()}
+                  disabled={dpiHealthBusy}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {dpiHealthBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Activity className="h-3.5 w-3.5 text-[#60A5FA]" />
+                  )}
+                  <span>Проверить сервисы</span>
+                </button>
+                <span className="ml-auto font-mono text-[11px] text-zinc-500 tabular-nums">
+                  Сокеты: <strong className="text-zinc-300">{status?.counts.live_sockets ?? 0}</strong>
+                </span>
+              </div>
+
+              {dpiHealth && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      { key: "youtube", label: "YouTube", item: dpiHealth.youtube },
+                      { key: "discord", label: "Discord", item: dpiHealth.discord },
+                      { key: "telegram", label: "Telegram", item: dpiHealth.telegram },
+                      { key: "smartdns", label: "SmartDNS", item: dpiHealth.smartdns },
+                    ] as const
+                  ).map(({ key, label, item }) => {
+                    const dotColor =
+                      item.status === "ok"
+                        ? "bg-[#10B981]"
+                        : item.status === "warn"
+                          ? "bg-amber-400"
+                          : "bg-[#EF4444]";
+                    const borderColor =
+                      item.status === "ok"
+                        ? "border-[#10B981]/30 bg-[#10B981]/10 text-zinc-100"
+                        : item.status === "warn"
+                          ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                          : "border-[#EF4444]/35 bg-[#EF4444]/10 text-red-200";
+                    return (
+                      <span
+                        key={key}
+                        title={item.detail}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] ${borderColor}`}
+                      >
+                        <span className={`h-2 w-2 rounded-full ${dotColor}`} />
+                        <span>{label}</span>
+                        {item.latency_ms !== null && (
+                          <span className="text-zinc-400 tabular-nums">
+                            {Math.round(item.latency_ms)} ms
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : stackMode === "hybrid" && !hasSubs ? (
             <div className="flex items-center justify-between gap-3 rounded-md border border-[#3B82F6]/25 bg-[#3B82F6]/10 px-3.5 py-2.5 text-xs text-zinc-200">
               <span>Нет VPN-подписки — добавьте ссылку для гибридного режима.</span>
               <button
@@ -399,9 +540,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <div>
                 <div className="text-zinc-500">Активная нода</div>
                 <div className="mt-1 flex items-center gap-2 font-mono text-zinc-200">
-                  {stackMode === "dpi_only" ? (
-                    <span className="text-[#10B981]">Только DPI</span>
-                  ) : activeNode ? (
+                  {activeNode ? (
                     <>
                       <span className="truncate text-[#3B82F6]">
                         {cleanNodeName(activeNode.display_name, activeNode.tag)}
@@ -420,9 +559,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <div>
                 <div className="text-zinc-500">Задержка</div>
                 <div className="mt-1 font-mono text-zinc-200 tabular-nums">
-                  {stackMode === "hybrid" && activeNode?.ping_ms != null
-                    ? `${Math.round(activeNode.ping_ms)} ms`
-                    : "—"}
+                  {activeNode?.ping_ms != null ? `${Math.round(activeNode.ping_ms)} ms` : "—"}
                 </div>
               </div>
               <div>
@@ -457,13 +594,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
             : (traffic?.uptime_sec ?? 0)
           : 0;
         const layers = isRunning
-          ? (traffic?.layers ?? { dpi: 0, vpn: 0, ai: 0, direct: 0 })
-          : { dpi: 0, vpn: 0, ai: 0, direct: 0 };
+          ? (traffic?.layers ?? { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 })
+          : { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 };
         const layerBytes = isRunning
-          ? (traffic?.layer_bytes ?? { dpi: 0, vpn: 0, ai: 0, direct: 0 })
-          : { dpi: 0, vpn: 0, ai: 0, direct: 0 };
-        const totalLayerBytes =
-          layerBytes.direct + layerBytes.dpi + layerBytes.vpn + layerBytes.ai;
+          ? (traffic?.layer_bytes ?? { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 })
+          : { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 };
         const bypassPct = isRunning ? (traffic?.bypass_vpn_percent ?? null) : null;
         const demotedCount = Number(traffic?.demoted_count ?? 0);
 
@@ -491,44 +626,75 @@ export function HomePage({ onNavigate }: HomePageProps) {
         const upPts = toPts("up");
         const downArea = `0,${H} ${downPts} ${W},${H}`;
 
-        const layerSegments = [
-          {
-            key: "direct",
-            label: "Напрямую",
-            bytes: layerBytes.direct,
-            sockets: layers.direct,
-            tip: "Локальные сайты, банки, игры и CDN — родная скорость без VPN",
-            dot: "bg-zinc-400",
-            bar: "bg-zinc-400",
-          },
-          {
-            key: "dpi",
-            label: "DPI",
-            bytes: layerBytes.dpi,
-            sockets: layers.dpi,
-            tip: "YouTube, Discord и др. — обход без VPN на полной скорости",
-            dot: "bg-[#10B981]",
-            bar: "bg-[#10B981]",
-          },
-          {
-            key: "vpn",
-            label: "VPN",
-            bytes: layerBytes.vpn,
-            sockets: layers.vpn,
-            tip: "Сайты с блокировкой по IP и гео-ограничениями",
-            dot: "bg-[#3B82F6]",
-            bar: "bg-[#3B82F6]",
-          },
-          {
-            key: "ai",
-            label: "AI",
-            bytes: layerBytes.ai,
-            sockets: layers.ai,
-            tip: "ChatGPT, Claude, Gemini — выделенный чистый маршрут для нейросетей",
-            dot: "bg-[#A855F7]",
-            bar: "bg-[#A855F7]",
-          },
-        ];
+        const layerSegments = isDpiOnly
+          ? [
+              {
+                key: "direct",
+                label: "Напрямую",
+                bytes: layerBytes.direct,
+                sockets: layers.direct,
+                tip: "Локальные сайты, банки, игры и CDN — родная скорость",
+                dot: "bg-zinc-400",
+                bar: "bg-zinc-400",
+              },
+              {
+                key: "dpi",
+                label: "DPI",
+                bytes: layerBytes.dpi,
+                sockets: layers.dpi,
+                tip: "YouTube, Discord и др. — обход блокировок через winws2",
+                dot: "bg-[#10B981]",
+                bar: "bg-[#10B981]",
+              },
+              {
+                key: "dns",
+                label: "DNS (SmartDNS)",
+                bytes: layerBytes.dns ?? 0,
+                sockets: layers.dns ?? 0,
+                tip: "Сервисы, открывающиеся через SmartDNS как запасной 3-й шаг",
+                dot: "bg-[#06B6D4]",
+                bar: "bg-[#06B6D4]",
+              },
+            ]
+          : [
+              {
+                key: "direct",
+                label: "Напрямую",
+                bytes: layerBytes.direct,
+                sockets: layers.direct,
+                tip: "Локальные сайты, банки, игры и CDN — родная скорость без VPN",
+                dot: "bg-zinc-400",
+                bar: "bg-zinc-400",
+              },
+              {
+                key: "dpi",
+                label: "DPI",
+                bytes: layerBytes.dpi,
+                sockets: layers.dpi,
+                tip: "YouTube, Discord и др. — обход без VPN на полной скорости",
+                dot: "bg-[#10B981]",
+                bar: "bg-[#10B981]",
+              },
+              {
+                key: "vpn",
+                label: "VPN",
+                bytes: layerBytes.vpn,
+                sockets: layers.vpn,
+                tip: "Сайты с блокировкой по IP и гео-ограничениями",
+                dot: "bg-[#3B82F6]",
+                bar: "bg-[#3B82F6]",
+              },
+              {
+                key: "ai",
+                label: "AI",
+                bytes: layerBytes.ai,
+                sockets: layers.ai,
+                tip: "ChatGPT, Claude, Gemini — выделенный чистый маршрут для нейросетей",
+                dot: "bg-[#A855F7]",
+                bar: "bg-[#A855F7]",
+              },
+            ];
+        const totalLayerBytes = layerSegments.reduce((acc, seg) => acc + seg.bytes, 0);
 
         return (
           <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 sm:p-5">
@@ -659,7 +825,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
             </div>
             <SegmentedControl
               value={fixMode}
-              options={DOMAIN_FIX_MODES}
+              options={availableFixModes}
               onChange={setFixMode}
               disabled={fixBusy}
             />
@@ -686,28 +852,52 @@ export function HomePage({ onNavigate }: HomePageProps) {
           </form>
 
           {fixResult && (
-            <div
-              className={`flex items-start gap-2.5 rounded-md border px-3.5 py-2.5 text-sm transition-colors ${
-                fixResult.ok
-                  ? "border-[#10B981]/30 bg-[#10B981]/10 text-zinc-100"
-                  : "border-[#EF4444]/30 bg-[#EF4444]/10 text-red-200"
-              }`}
-            >
-              {fixResult.ok ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#10B981]" />
-              ) : (
-                <XCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#EF4444]" />
-              )}
-              <div className="space-y-0.5">
-                <div className="font-mono text-xs text-zinc-300">{fixResult.domain}</div>
-                <div className="text-sm">{fixResult.detail}</div>
-                {fixResult.latency_ms !== null && (
-                  <div className="font-mono text-xs text-zinc-400 tabular-nums">
-                    Время ответа: {Math.round(fixResult.latency_ms)} ms
+            fixResult.needs_vpn ? (
+              <div className="rounded-md border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-3.5 py-3 text-sm space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#60A5FA]" />
+                  <div className="space-y-0.5">
+                    <div className="font-mono text-xs text-zinc-300">{fixResult.domain}</div>
+                    <div className="text-sm text-zinc-100">
+                      {fixResult.verdict_reason ||
+                        fixResult.detail ||
+                        "Блокировка по IP или региону — DPI и SmartDNS здесь не помогут, нужен VPN"}
+                    </div>
                   </div>
-                )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchToVpnMode()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#3B82F6]/40 bg-[#3B82F6]/20 px-3 py-1.5 text-xs font-medium text-[#60A5FA] transition-colors hover:bg-[#3B82F6]/30"
+                >
+                  <span>Перейти в режим с VPN</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
               </div>
-            </div>
+            ) : (
+              <div
+                className={`flex items-start gap-2.5 rounded-md border px-3.5 py-2.5 text-sm transition-colors ${
+                  fixResult.ok
+                    ? "border-[#10B981]/30 bg-[#10B981]/10 text-zinc-100"
+                    : "border-[#EF4444]/30 bg-[#EF4444]/10 text-red-200"
+                }`}
+              >
+                {fixResult.ok ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#10B981]" />
+                ) : (
+                  <XCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#EF4444]" />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-mono text-xs text-zinc-300">{fixResult.domain}</div>
+                  <div className="text-sm">{fixResult.detail}</div>
+                  {fixResult.latency_ms !== null && (
+                    <div className="font-mono text-xs text-zinc-400 tabular-nums">
+                      Время ответа: {Math.round(fixResult.latency_ms)} ms
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
           )}
 
           {userDomainRules.length > 0 && (

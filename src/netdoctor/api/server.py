@@ -67,8 +67,10 @@ class ApiContext:
         self._traffic_cache_ts: float = 0.0
         self._traffic_cache: dict[str, Any] | None = None
         self._session_started_ts: float | None = None
-        self.session_layer_bytes: dict[str, int] = {"direct": 0, "dpi": 0, "vpn": 0, "ai": 0}
+        self.session_layer_bytes: dict[str, int] = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
         self.conn_bytes_seen: dict[str, tuple[str, int]] = {}
+        self._smartdns_domains_cache_ts: float = 0.0
+        self._smartdns_domains_cache: set[str] = set()
 
     def reset_session_traffic(self) -> None:
         with self._traffic_lock:
@@ -78,16 +80,47 @@ class ApiContext:
             self._traffic_cache_ts = 0.0
             self._traffic_cache = None
             self._session_started_ts = None
-            self.session_layer_bytes = {"direct": 0, "dpi": 0, "vpn": 0, "ai": 0}
+            self.session_layer_bytes = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
             self.conn_bytes_seen = {}
+
+    def _read_smartdns_domains_cached(self) -> set[str]:
+        now_mono = time.monotonic()
+        if self._smartdns_domains_cache_ts > 0.0 and (now_mono - self._smartdns_domains_cache_ts) < 10.0:
+            return self._smartdns_domains_cache
+        domains: set[str] = set()
+        try:
+            cfg_dir = getattr(self.engine, "configs_dir", None)
+            if cfg_dir is not None:
+                import json
+
+                rs_file = Path(cfg_dir) / "rules" / "rs-smartdns.json"
+                if rs_file.is_file():
+                    data = json.loads(rs_file.read_text(encoding="utf-8"))
+                    for rule in data.get("rules") or []:
+                        if isinstance(rule, dict):
+                            for d in rule.get("domain_suffix") or []:
+                                clean = str(d).strip().lower().rstrip(".")
+                                if clean:
+                                    domains.add(clean)
+        except Exception:  # noqa: BLE001
+            pass
+        self._smartdns_domains_cache = domains
+        self._smartdns_domains_cache_ts = now_mono
+        return domains
 
     @staticmethod
     def _classify_clash_layer(
         conn: dict[str, Any],
         dpi_domains: set[str] | frozenset[str] | None = None,
         ai_domains: set[str] | frozenset[str] | None = None,
+        smartdns_domains: set[str] | frozenset[str] | None = None,
     ) -> str:
-        layer, _ = classify_clash_connection(conn, dpi_domains=dpi_domains, ai_domains=ai_domains)
+        layer, _ = classify_clash_connection(
+            conn,
+            dpi_domains=dpi_domains,
+            ai_domains=ai_domains,
+            smartdns_domains=smartdns_domains,
+        )
         return layer
 
     def _resolve_session_started_ts(self, snap: dict[str, Any], now_wall: float) -> float:
@@ -118,8 +151,8 @@ class ApiContext:
             "uptime_sec": 0,
             "started_at": None,
             "bypass_vpn_percent": None,
-            "layers": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
-            "layer_bytes": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layers": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layer_bytes": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
             "live_sockets": 0,
         }
         if not running:
@@ -140,7 +173,7 @@ class ApiContext:
         now_wall = time.time()
         up_total = 0
         down_total = 0
-        layers = {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0}
+        layers = {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
         live_sockets = 0
         clash_ok = False
         conn_totals: dict[str, tuple[str, int]] = {}
@@ -168,11 +201,16 @@ class ApiContext:
                             for d in (dpi_map or {}).keys()
                             if str(d).strip()
                         }
+                        smartdns_domains = self._read_smartdns_domains_cached()
                         live_sockets = len(conns)
                         for c in conns:
                             if not isinstance(c, dict):
                                 continue
-                            bucket = self._classify_clash_layer(c, dpi_domains=dpi_domains)
+                            bucket = self._classify_clash_layer(
+                                c,
+                                dpi_domains=dpi_domains,
+                                smartdns_domains=smartdns_domains,
+                            )
                             layers[bucket] += 1
                             cid = str(c.get("id") or "").strip()
                             if cid:
@@ -185,19 +223,20 @@ class ApiContext:
                                 except (TypeError, ValueError):
                                     c_dn = 0
                                 conn_totals[cid] = (bucket, c_up + c_dn)
-                        demotion_mgr = getattr(self.engine, "demotion", None)
-                        if demotion_mgr is not None:
-                            try:
-                                demotion_mgr.record_clash_connections(conns)
-                                demotion_mgr.flush_to_storage(force=False)
-                            except Exception:  # noqa: BLE001
-                                pass
-                        sched_demotion = getattr(self.engine, "schedule_demotion_tick_if_due", None)
-                        if callable(sched_demotion):
-                            try:
-                                sched_demotion()
-                            except Exception:  # noqa: BLE001
-                                pass
+                        if str(snap.get("stack_mode") or "hybrid").strip().lower() != "dpi_only":
+                            demotion_mgr = getattr(self.engine, "demotion", None)
+                            if demotion_mgr is not None:
+                                try:
+                                    demotion_mgr.record_clash_connections(conns)
+                                    demotion_mgr.flush_to_storage(force=False)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            sched_demotion = getattr(self.engine, "schedule_demotion_tick_if_due", None)
+                            if callable(sched_demotion):
+                                try:
+                                    sched_demotion()
+                                except Exception:  # noqa: BLE001
+                                    pass
                     clash_ok = True
             except Exception:  # noqa: BLE001
                 clash_ok = False
@@ -243,12 +282,13 @@ class ApiContext:
             layer_bytes = {
                 "direct": int(self.session_layer_bytes.get("direct") or 0),
                 "dpi": int(self.session_layer_bytes.get("dpi") or 0),
+                "dns": int(self.session_layer_bytes.get("dns") or 0),
                 "vpn": int(self.session_layer_bytes.get("vpn") or 0),
                 "ai": int(self.session_layer_bytes.get("ai") or 0),
             }
             total_lb = sum(layer_bytes.values())
             bypass_vpn_percent: float | None = (
-                round(((layer_bytes["direct"] + layer_bytes["dpi"]) / total_lb) * 100.0, 1)
+                round(((layer_bytes["direct"] + layer_bytes["dpi"] + layer_bytes["dns"]) / total_lb) * 100.0, 1)
                 if total_lb > 0
                 else None
             )

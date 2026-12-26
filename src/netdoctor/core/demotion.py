@@ -35,6 +35,7 @@ VISIT_DEBOUNCE_SEC: float = 300.0  # 5 minutes
 FLUSH_INTERVAL_SEC: float = 30.0
 CANDIDATE_RATE_LIMIT_SEC: float = 20.0
 COOLDOWN_SEC: float = 7 * 86400.0  # 7 days
+VPN_REF_RETRY_COOLDOWN_SEC: float = 600.0  # 10 minutes
 DIRECT_MAX_LATENCY_MS: float = 1800.0
 DPI_MAX_LATENCY_MS: float = 2200.0
 DEMOTION_SOURCE: str = "auto_demotion"
@@ -520,7 +521,7 @@ class AdaptiveDemotionManager:
             return []
         try:
             ranker = StrategyRanker(storage)
-            ranked = ranker.rank_strategies(network_key, "general", all_strats)
+            ranked = ranker.rank_candidates(network_key, "general", all_strats)
             return list(ranked[:limit])
         except Exception:  # noqa: BLE001
             return all_strats[:limit]
@@ -549,6 +550,32 @@ class AdaptiveDemotionManager:
             return reset_count
         except Exception:  # noqa: BLE001
             logger.debug("reset_legacy_vpn_verified_once failed", exc_info=True)
+            return 0
+
+    def reset_vpn_ref_bug_v074_once(self, storage: Storage) -> int:
+        """One-time reset of v0.7.3 `vpn_verified` rows potentially locked when `vpn_ref` returned None."""
+        flag_key = "demotion_vpn_ref_fix_v074"
+        try:
+            if storage.get_setting(flag_key, "") == "1":
+                return 0
+            with storage._lock, storage.conn:
+                cur = storage.conn.execute(
+                    """
+                    UPDATE domain_vpn_usage
+                    SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
+                    WHERE status = 'vpn_verified'
+                    """
+                )
+                reset_count = int(cur.rowcount or 0)
+            storage.set_setting(flag_key, "1")
+            if reset_count > 0:
+                logger.info(
+                    "AdaptiveDemotion: reset %d vpn_verified rows for v0.7.4 vpn_ref=none fix re-check",
+                    reset_count,
+                )
+            return reset_count
+        except Exception:  # noqa: BLE001
+            logger.debug("reset_vpn_ref_bug_v074_once failed", exc_info=True)
             return 0
 
     def probe_and_demote_host(
@@ -723,7 +750,40 @@ class AdaptiveDemotionManager:
                         "vpn_ref_status": (vpn_ref_state["result"] or {}).get("status_code"),
                     }
 
-        # Step 3: Both Direct and DPI failed -> mark vpn_verified for 7 days
+        # Step 3: Both Direct and DPI failed to demote.
+        # If differential comparison was attempted and vpn_ref itself failed (None/timeout/no status_code),
+        # we have NO proof VPN beats Direct -> short 10-minute retry cooldown while staying in 'tracking'.
+        vpn_ref_res = vpn_ref_state["result"]
+        vpn_ref_unavailable = bool(vpn_ref_state["fetched"]) and (
+            not isinstance(vpn_ref_res, dict)
+            or bool(vpn_ref_res.get("timeout"))
+            or not isinstance(vpn_ref_res.get("status_code"), int)
+        )
+        if vpn_ref_unavailable:
+            cd_until = eff_now + VPN_REF_RETRY_COOLDOWN_SEC
+            storage.update_vpn_usage_status(
+                clean,
+                "tracking",
+                demoted_strategy_id="",
+                last_probe_at=eff_now,
+                cooldown_until=cd_until,
+                updated_at=eff_now,
+            )
+            logger.info(
+                "Demotion probe result: %s direct=%s dpi=%s vpn_ref=%s -> retry_later (vpn_ref_unavailable, cooldown=600s)",
+                clean,
+                _fmt_probe(d_res),
+                _fmt_probe(last_dpi_res),
+                _fmt_probe(vpn_ref_res),
+            )
+            return {
+                "host": clean,
+                "action": "retry_later",
+                "reason": "vpn_ref_unavailable",
+                "cooldown_until": cd_until,
+                "vpn_ref_status": None,
+            }
+
         cd_until = eff_now + self.cooldown_sec
         storage.update_vpn_usage_status(
             clean,
@@ -738,13 +798,13 @@ class AdaptiveDemotionManager:
             clean,
             _fmt_probe(d_res),
             _fmt_probe(last_dpi_res),
-            _fmt_probe(vpn_ref_state["result"]),
+            _fmt_probe(vpn_ref_res),
         )
         return {
             "host": clean,
             "action": "vpn_verified",
             "cooldown_until": cd_until,
-            "vpn_ref_status": (vpn_ref_state["result"] or {}).get("status_code"),
+            "vpn_ref_status": (vpn_ref_res or {}).get("status_code"),
         }
 
     def rollback_host(
@@ -849,6 +909,7 @@ class AdaptiveDemotionManager:
             self._last_tick_ts = eff_now
 
         self.reset_legacy_vpn_verified_once(storage)
+        self.reset_vpn_ref_bug_v074_once(storage)
 
         candidates = storage.list_demotion_candidates(
             min_bytes=BYTES_THRESHOLD,

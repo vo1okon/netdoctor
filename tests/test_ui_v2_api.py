@@ -1152,7 +1152,7 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         assert t0["session_up_bytes"] == 0
         assert t0["session_down_bytes"] == 0
         assert t0["uptime_sec"] == 0
-        assert t0["layers"] == {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0}
+        assert t0["layers"] == {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
 
     # Running -> delta speed + layers + session totals + uptime
     payloads = iter([
@@ -1196,7 +1196,7 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         t1 = r1.json()["traffic"]
         assert t1["session_up_bytes"] == 1000
         assert t1["session_down_bytes"] == 5000
-        assert t1["layers"] == {"dpi": 1, "vpn": 1, "ai": 1, "direct": 1}
+        assert t1["layers"] == {"dpi": 1, "dns": 0, "vpn": 1, "ai": 1, "direct": 1}
         assert r1.json()["counts"]["live_sockets"] == 4
 
         # Advance monotonic clock past cache TTL (0.8s)
@@ -1208,7 +1208,7 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         assert t2["down_bps"] == 10000
         assert t2["session_up_bytes"] == 3000
         assert t2["session_down_bytes"] == 25000
-        assert t2["layers"] == {"dpi": 0, "vpn": 1, "ai": 1, "direct": 1}
+        assert t2["layers"] == {"dpi": 0, "dns": 0, "vpn": 1, "ai": 1, "direct": 1}
 
 
 def test_monitor_site_details_and_probe_persistence(tmp_path: Path) -> None:
@@ -1614,7 +1614,7 @@ def test_ai_layer_classification_and_session_layer_bytes(tmp_path: Path) -> None
         ):
             r = client.post("/api/v1/stack/restart", headers=headers)
             assert r.status_code == 200
-        assert ctx.session_layer_bytes == {"direct": 0, "dpi": 0, "vpn": 0, "ai": 0}
+        assert ctx.session_layer_bytes == {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
         assert ctx.conn_bytes_seen == {}
     finally:
         engine.clash_api = orig_clash
@@ -1950,6 +1950,77 @@ def test_monitor_and_telemetry_classify_vpn_node_and_dpi_consistently(tmp_path: 
     finally:
         engine.clash_api = orig_clash
         engine._dpi_routes_cache = orig_dpi_cache
+
+
+def test_v074_dpi_calibrate_health_check_and_diagnose_needs_vpn(tmp_path: Path) -> None:
+    """POST /api/v1/dpi/calibrate, /dpi/health-check, and /domains/fix (/diagnose) needs_vpn payload."""
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    fake_calib = {
+        "ok": True,
+        "network_key": "AS1:home",
+        "strategy_id": "tls_alt1_199_fake_fakedsplit",
+        "strategy_name": "Alt1 Fake",
+        "passed": 3,
+        "total": 3,
+        "elapsed_ms": 420.5,
+        "cached": False,
+        "targets": [
+            {"id": "youtube", "label": "YouTube", "host": "www.youtube.com", "ok": True, "latency_ms": 110.0},
+            {"id": "discord", "label": "Discord", "host": "discord.com", "ok": True, "latency_ms": 140.0},
+            {"id": "cloudflare", "label": "Cloudflare", "host": "cloudflare.com", "ok": True, "latency_ms": 80.0},
+        ],
+        "message": "Выбрана стратегия tls_alt1_199_fake_fakedsplit (3/3 целей)",
+    }
+    with patch.object(engine, "calibrate_dpi_only", return_value=fake_calib):
+        r_cal = client.post("/api/v1/dpi/calibrate", headers=headers)
+    assert r_cal.status_code == 200
+    body_cal = r_cal.json()
+    assert body_cal["ok"] is True
+    assert body_cal["strategy_id"] == "tls_alt1_199_fake_fakedsplit"
+    assert body_cal["passed"] == 3
+    assert len(body_cal["targets"]) == 3
+
+    fake_hc = {
+        "ok": True,
+        "elapsed_ms": 210.0,
+        "youtube": {"status": "ok", "latency_ms": 95.0, "detail": "HTTP 204"},
+        "discord": {"status": "ok", "latency_ms": 120.0, "detail": "HTTP 200"},
+        "telegram": {"status": "ok", "latency_ms": 3.0, "detail": "127.0.0.1:10808"},
+        "smartdns": {"status": "warn", "latency_ms": None, "detail": "SmartDNS отключён"},
+    }
+    with patch.object(engine, "run_dpi_health_check", return_value=fake_hc):
+        r_hc = client.post("/api/v1/dpi/health-check", headers=headers)
+    assert r_hc.status_code == 200
+    body_hc = r_hc.json()
+    assert body_hc["ok"] is True
+    assert body_hc["youtube"]["status"] == "ok"
+    assert body_hc["discord"]["status"] == "ok"
+    assert body_hc["telegram"]["status"] == "ok"
+    assert body_hc["smartdns"]["status"] == "warn"
+
+    reason = "Блокировка по IP или региону — DPI и SmartDNS здесь не помогут, нужен VPN"
+    fake_fix = {
+        "ok": False,
+        "domain": "gemini.google.com",
+        "winner": None,
+        "needs_vpn": True,
+        "verdict_reason": reason,
+        "failure_reason": reason,
+        "requires_admin": False,
+    }
+    with patch.object(engine, "find_best_bypass_for_domain", return_value=fake_fix):
+        r_fix = client.post("/api/v1/domains/fix", headers=headers, json={"domain": "gemini.google.com", "mode": "auto"})
+        r_diag = client.post("/api/v1/diagnose", headers=headers, json={"domain": "gemini.google.com", "mode": "auto"})
+    for resp in (r_fix, r_diag):
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["ok"] is False
+        assert d["needs_vpn"] is True
+        assert d["verdict_reason"] == reason
+        assert d["detail"] == reason
+
 
 
 

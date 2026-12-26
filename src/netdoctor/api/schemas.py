@@ -47,6 +47,7 @@ class StatusCounts(BaseModel):
 
 class TrafficLayers(BaseModel):
     dpi: int = 0
+    dns: int = 0
     vpn: int = 0
     ai: int = 0
     direct: int = 0
@@ -89,6 +90,7 @@ class StatusResponse(BaseModel):
     pending_changes_count: int = 0
     restart_required: bool = False
     restart_reason: str | None = None
+    active_dpi_strategy: str = ""
     telegram_proxy: TelegramProxyInfo | None = None
 
 
@@ -156,8 +158,48 @@ class DomainFixResponse(BaseModel):
     strategy_id: str | None = None
     latency_ms: float | None = None
     detail: str = ""
+    needs_vpn: bool = False
+    verdict_reason: str = ""
     requires_admin: bool = False
     raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class DpiCalibrateTargetResult(BaseModel):
+    id: str
+    label: str
+    host: str
+    ok: bool = False
+    latency_ms: float | None = None
+    status_code: int | None = None
+    error: str = ""
+
+
+class DpiCalibrateResponse(BaseModel):
+    ok: bool = False
+    network_key: str = ""
+    strategy_id: str = ""
+    strategy_name: str = ""
+    passed: int = 0
+    total: int = 0
+    elapsed_ms: float = 0.0
+    cached: bool = False
+    targets: list[DpiCalibrateTargetResult] = Field(default_factory=list)
+    message: str = ""
+
+
+class DpiHealthItem(BaseModel):
+    status: Literal["ok", "warn", "fail"] = "fail"
+    latency_ms: float | None = None
+    detail: str = ""
+
+
+class DpiHealthCheckResponse(BaseModel):
+    ok: bool = False
+    elapsed_ms: float = 0.0
+    youtube: DpiHealthItem = Field(default_factory=DpiHealthItem)
+    discord: DpiHealthItem = Field(default_factory=DpiHealthItem)
+    telegram: DpiHealthItem = Field(default_factory=DpiHealthItem)
+    smartdns: DpiHealthItem = Field(default_factory=DpiHealthItem)
 
 
 ApiAppRouteMode = Literal["auto", "direct", "dpi", "tcp_vpn", "vpn"]

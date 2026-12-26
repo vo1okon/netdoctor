@@ -195,6 +195,9 @@ clusters:
       - download.microsoft.com
       - delivery.mp.microsoft.com
       - dl.delivery.mp.microsoft.com
+      - visualstudio.com
+      - download.visualstudio.microsoft.com
+      - msedge.net
     companion_domains: []
 
   - id: ea_cdn

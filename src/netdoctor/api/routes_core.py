@@ -20,6 +20,10 @@ from netdoctor.api.schemas import (
     DiagnosticCheckResponse,
     DomainFixRequest,
     DomainFixResponse,
+    DpiCalibrateResponse,
+    DpiCalibrateTargetResult,
+    DpiHealthCheckResponse,
+    DpiHealthItem,
     ProcessState,
     StackModeRequest,
     StatusCounts,
@@ -166,8 +170,8 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
             "uptime_sec": 0,
             "started_at": None,
             "bypass_vpn_percent": None,
-            "layers": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
-            "layer_bytes": {"dpi": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layers": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layer_bytes": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
             "live_sockets": 0,
         }
     )
@@ -250,12 +254,14 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
             demoted_count=demoted_count,
             layers=TrafficLayers(
                 dpi=int(t_layers.get("dpi") or 0),
+                dns=int(t_layers.get("dns") or 0),
                 vpn=int(t_layers.get("vpn") or 0),
                 ai=int(t_layers.get("ai") or 0),
                 direct=int(t_layers.get("direct") or 0),
             ),
             layer_bytes=TrafficLayers(
                 dpi=int(t_layer_bytes.get("dpi") or 0),
+                dns=int(t_layer_bytes.get("dns") or 0),
                 vpn=int(t_layer_bytes.get("vpn") or 0),
                 ai=int(t_layer_bytes.get("ai") or 0),
                 direct=int(t_layer_bytes.get("direct") or 0),
@@ -268,6 +274,7 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         pending_changes_count=int(pending.get("count") or 0),
         restart_required=restart_req,
         restart_reason=restart_reason,
+        active_dpi_strategy=str(snap.get("active_dpi_strategy") or ""),
         telegram_proxy=tg_proxy_info,
     )
 
@@ -392,8 +399,69 @@ def create_core_router() -> APIRouter:
         await ctx.broadcast_toast("info", f"Баг-репорт сохранён: {p.name}")
         return DiagnosticBundleResponse(ok=True, path=str(p), filename=p.name, folder=str(p.parent))
 
-    @router.post("/domains/fix", response_model=DomainFixResponse)
-    async def fix_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
+    @router.post("/dpi/calibrate", response_model=DpiCalibrateResponse)
+    async def dpi_calibrate(request: Request) -> DpiCalibrateResponse:
+        ctx = request.app.state.ctx
+        raw = await asyncio.to_thread(ctx.engine.calibrate_dpi_only, force=True)
+        await ctx.push_status_now()
+        targets = [
+            DpiCalibrateTargetResult(
+                id=str(t.get("id") or ""),
+                label=str(t.get("label") or ""),
+                host=str(t.get("host") or ""),
+                ok=bool(t.get("ok")),
+                latency_ms=float(t["latency_ms"]) if isinstance(t.get("latency_ms"), (int, float)) else None,
+                status_code=int(t["status_code"]) if isinstance(t.get("status_code"), int) else None,
+                error=str(t.get("error") or ""),
+            )
+            for t in (raw.get("targets") or [])
+            if isinstance(t, dict)
+        ]
+        msg = str(raw.get("message") or "")
+        if msg:
+            await ctx.broadcast_toast("info" if raw.get("ok") else "warn", msg)
+        return DpiCalibrateResponse(
+            ok=bool(raw.get("ok")),
+            network_key=str(raw.get("network_key") or ""),
+            strategy_id=str(raw.get("strategy_id") or ""),
+            strategy_name=str(raw.get("strategy_name") or ""),
+            passed=int(raw.get("passed") or 0),
+            total=int(raw.get("total") or 0),
+            elapsed_ms=float(raw.get("elapsed_ms") or 0.0),
+            cached=bool(raw.get("cached")),
+            targets=targets,
+            message=msg,
+        )
+
+    @router.post("/dpi/health-check", response_model=DpiHealthCheckResponse)
+    async def dpi_health_check(request: Request) -> DpiHealthCheckResponse:
+        ctx = request.app.state.ctx
+        raw = await asyncio.to_thread(ctx.engine.run_dpi_health_check)
+
+        def _item(key: str) -> DpiHealthItem:
+            entry = raw.get(key) if isinstance(raw, dict) else None
+            if not isinstance(entry, dict):
+                return DpiHealthItem(status="fail", detail="Нет данных")
+            st_val = str(entry.get("status") or "fail")
+            if st_val not in ("ok", "warn", "fail"):
+                st_val = "fail"
+            lat = entry.get("latency_ms")
+            return DpiHealthItem(
+                status=st_val,  # type: ignore[arg-type]
+                latency_ms=float(lat) if isinstance(lat, (int, float)) else None,
+                detail=str(entry.get("detail") or ""),
+            )
+
+        return DpiHealthCheckResponse(
+            ok=bool(raw.get("ok")) if isinstance(raw, dict) else False,
+            elapsed_ms=float(raw.get("elapsed_ms") or 0.0) if isinstance(raw, dict) else 0.0,
+            youtube=_item("youtube"),
+            discord=_item("discord"),
+            telegram=_item("telegram"),
+            smartdns=_item("smartdns"),
+        )
+
+    async def _handle_fix_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
         ctx = request.app.state.ctx
         domain = _clean_domain_input(body.domain)
         if not domain:
@@ -417,6 +485,8 @@ def create_core_router() -> APIRouter:
                 strategy_id=strategy_id,
                 latency_ms=None,
                 detail=detail,
+                needs_vpn=False,
+                verdict_reason="",
                 requires_admin=bool(raw.get("requires_admin")) if isinstance(raw, dict) else False,
                 raw=raw if isinstance(raw, dict) else {},
             )
@@ -435,9 +505,13 @@ def create_core_router() -> APIRouter:
             if isinstance(winner, dict) and isinstance(winner.get("latency_ms"), (int, float))
             else None
         )
+        needs_vpn = bool(raw.get("needs_vpn")) if isinstance(raw, dict) else False
+        verdict_reason = str(raw.get("verdict_reason") or "") if isinstance(raw, dict) else ""
         if ok and layer:
             layer_ru = layer_ru_map.get(layer, layer)
             detail = f"Применён слой: {layer_ru}" + (f" ({strategy_id})" if strategy_id else "")
+        elif needs_vpn and verdict_reason:
+            detail = verdict_reason
         else:
             detail = str(raw.get("failure_reason") or "Не удалось подобрать рабочий обход")
         return DomainFixResponse(
@@ -447,9 +521,19 @@ def create_core_router() -> APIRouter:
             strategy_id=strategy_id,
             latency_ms=latency_ms,
             detail=detail,
+            needs_vpn=needs_vpn,
+            verdict_reason=verdict_reason,
             requires_admin=bool(raw.get("requires_admin")),
             raw={k: v for k, v in raw.items() if k != "rows"} if isinstance(raw, dict) else {},
         )
+
+    @router.post("/domains/fix", response_model=DomainFixResponse)
+    async def fix_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
+        return await _handle_fix_domain(body, request)
+
+    @router.post("/diagnose", response_model=DomainFixResponse)
+    async def diagnose_domain(body: DomainFixRequest, request: Request) -> DomainFixResponse:
+        return await _handle_fix_domain(body, request)
 
     @router.get("/domains/user-rules", response_model=list[UserDomainRuleItem])
     async def list_user_domain_rules(request: Request) -> list[UserDomainRuleItem]:

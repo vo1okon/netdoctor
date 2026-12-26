@@ -9,6 +9,8 @@ import type {
   DnsOverviewResponse,
   DomainFixMode,
   DomainFixResponse,
+  DpiCalibrateResponse,
+  DpiHealthCheckResponse,
   DpiStatsResponse,
   MonitorConnectionsResponse,
   MonitorLogsDirResponse,
@@ -280,4 +282,8 @@ export const api = {
     const suffix = networkKey ? `?network_key=${encodeURIComponent(networkKey)}` : "";
     return request<ActionResult>(`/api/v1/dpi/stats/reset${suffix}`, { method: "POST" });
   },
+  calibrateDpi: () =>
+    request<DpiCalibrateResponse>("/api/v1/dpi/calibrate", { method: "POST" }),
+  checkDpiHealth: () =>
+    request<DpiHealthCheckResponse>("/api/v1/dpi/health-check", { method: "POST" }),
 };

@@ -51,6 +51,7 @@ def classify_clash_connection(
     conn: dict[str, Any],
     dpi_domains: Iterable[str] | None = None,
     ai_domains: Iterable[str] | None = None,
+    smartdns_domains: Iterable[str] | None = None,
 ) -> tuple[str, str]:
     """Classify a Clash API `/connections` object into `(effective_layer, matched_outbound)`.
 
@@ -60,6 +61,7 @@ def classify_clash_connection(
          in chains -> `"vpn"` (or `"ai"` if `host` matches `ai_domains`)
       3) DPI: `dpi*`/`winws*`/`byedpi*` outbound OR `rs-dpi`/`dpi` in rule OR host matches
          active `dpi_domains` -> `"dpi"`
+      3b) DNS (SmartDNS): `rs-smartdns`/`smartdns` in rule OR host matches `smartdns_domains` -> `"dns"`
       4) DIRECT: everything else -> `"direct"`
     """
     raw_chains = [
@@ -115,6 +117,14 @@ def classify_clash_connection(
         or _host_matches_any_suffix(host, dpi_domains)
     ):
         return "dpi", (raw_chains[0] if raw_chains else "dpi")
+
+    # 3b) SmartDNS layer
+    if (
+        "rs-smartdns" in rule_low
+        or "smartdns" in rule_low
+        or _host_matches_any_suffix(host, smartdns_domains)
+    ):
+        return "dns", (raw_chains[0] if raw_chains else "direct")
 
     # 4) Direct layer
     return "direct", (raw_chains[0] if raw_chains else "direct")

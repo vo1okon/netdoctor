@@ -21,6 +21,7 @@ export interface VpnNodeBrief {
 
 export interface TrafficLayers {
   dpi: number;
+  dns?: number;
   vpn: number;
   ai: number;
   direct: number;
@@ -80,6 +81,7 @@ export interface StatusResponse {
   pending_changes_count: number;
   restart_required: boolean;
   restart_reason: string | null;
+  active_dpi_strategy?: string;
   telegram_proxy?: TelegramProxyInfo | null;
 }
 
@@ -131,7 +133,47 @@ export interface DomainFixResponse {
   strategy_id: string | null;
   latency_ms: number | null;
   detail: string;
+  needs_vpn?: boolean;
+  verdict_reason?: string;
   requires_admin: boolean;
+}
+
+export interface DpiCalibrateTargetResult {
+  id: string;
+  label: string;
+  host: string;
+  ok: boolean;
+  latency_ms: number | null;
+  status_code: number | null;
+  error: string;
+}
+
+export interface DpiCalibrateResponse {
+  ok: boolean;
+  network_key: string;
+  strategy_id: string;
+  strategy_name: string;
+  passed: number;
+  total: number;
+  elapsed_ms: number;
+  cached: boolean;
+  targets: DpiCalibrateTargetResult[];
+  message: string;
+}
+
+export interface DpiHealthItem {
+  status: "ok" | "warn" | "fail";
+  latency_ms: number | null;
+  detail: string;
+}
+
+export interface DpiHealthCheckResponse {
+  ok: boolean;
+  elapsed_ms: number;
+  youtube: DpiHealthItem;
+  discord: DpiHealthItem;
+  telegram: DpiHealthItem;
+  smartdns: DpiHealthItem;
 }
 
 export interface AppGroupItem {

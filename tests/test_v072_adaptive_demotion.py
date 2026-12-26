@@ -631,3 +631,120 @@ def test_demotion_calls_apply_configs_cb_and_resets_legacy_vpn_verified_once(tmp
         assert post_calls == [("v.redd.it", "direct", DEMOTION_SOURCE)]
     finally:
         st.close()
+
+
+def test_v074_vpn_ref_none_sets_short_retry_cooldown_instead_of_vpn_verified(tmp_path: Path) -> None:
+    """When vpn_ref returns None/timeout on a 403 host like v.redd.it, stay in tracking with ~10m cooldown."""
+    from netdoctor.core.demotion import VPN_REF_RETRY_COOLDOWN_SEC
+
+    db_path = str(tmp_path / "demotion_v074.db")
+    st = Storage(db_path)
+    mgr = AdaptiveDemotionManager(db_path=db_path)
+    nk = "AS1:home"
+    t0 = 1_700_000_000.0
+    try:
+        st.upsert_vpn_usage_batch(
+            [{"host": "v.redd.it", "bytes_delta": BYTES_THRESHOLD + 500, "visits_delta": 3, "updated_at": t0}]
+        )
+        res = mgr.probe_and_demote_host(
+            "v.redd.it",
+            storage=st,
+            network_key=nk,
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 671.0, "body_head": "forbidden"},
+            dpi_probe_fn=lambda _h, _s: {"ok": False, "status_code": 403, "latency_ms": 1632.0, "body_head": "forbidden"},
+            vpn_probe_fn=lambda _h: None,  # type: ignore[return-value]
+            now=t0,
+        )
+        assert res["action"] == "retry_later"
+        assert res["reason"] == "vpn_ref_unavailable"
+        assert res["cooldown_until"] == pytest.approx(t0 + VPN_REF_RETRY_COOLDOWN_SEC)
+
+        row = st.get_vpn_usage("v.redd.it")
+        assert row is not None
+        assert row["status"] == "tracking"
+        assert row["status"] != "vpn_verified"
+        assert row["cooldown_until"] == pytest.approx(t0 + 600.0)
+
+        # Also test timeout dict from vpn_ref
+        st.update_vpn_usage_status("v.redd.it", "tracking", cooldown_until=0.0, updated_at=t0)
+        res_to = mgr.probe_and_demote_host(
+            "v.redd.it",
+            storage=st,
+            network_key=nk,
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 500.0, "body_head": "forbidden"},
+            dpi_probe_fn=lambda _h, _s: {"ok": False, "status_code": 403, "latency_ms": 900.0, "body_head": "forbidden"},
+            vpn_probe_fn=lambda _h: {"ok": False, "status_code": None, "timeout": True},
+            now=t0,
+        )
+        assert res_to["action"] == "retry_later"
+        assert st.get_vpn_usage("v.redd.it")["status"] == "tracking"
+
+        # One-time v0.7.4 reset unlocks vpn_verified rows and persists flag
+        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        assert mgr.reset_vpn_ref_bug_v074_once(st) == 1
+        assert st.get_setting("demotion_vpn_ref_fix_v074", "") == "1"
+        assert st.get_vpn_usage("v.redd.it")["status"] == "tracking"
+        assert st.get_vpn_usage("v.redd.it")["cooldown_until"] == 0.0
+        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        assert mgr.reset_vpn_ref_bug_v074_once(st) == 0
+    finally:
+        st.close()
+
+
+def test_v074_microsoft_vs_cdn_in_direct_cdn_and_traffic_preserved_across_reload(tmp_path: Path) -> None:
+    """download.visualstudio.microsoft.com matches direct_cdn; ApiContext preserves started_at & layer_bytes."""
+    from unittest.mock import MagicMock
+
+    from netdoctor.api.server import ApiContext
+    from netdoctor.core.services import get_direct_cdn_domains
+
+    direct_cdn = set(get_direct_cdn_domains(country_cc="ru"))
+    for host in (
+        "visualstudio.com",
+        "download.visualstudio.microsoft.com",
+        "download.microsoft.com",
+        "msedge.net",
+    ):
+        assert any(host == d or host.endswith("." + d) for d in direct_cdn), f"{host} missing from direct_cdn"
+
+    # ApiContext preserves started_at and session_layer_bytes while sing-box reloads (running=True)
+    fake_engine = MagicMock()
+    fake_engine.clash_api.get_connections_sync.return_value = {
+        "uploadTotal": 1000,
+        "downloadTotal": 5000,
+        "connections": [
+            {
+                "id": "conn-1",
+                "upload": 1000,
+                "download": 5000,
+                "chains": ["direct"],
+                "metadata": {"host": "download.visualstudio.microsoft.com"},
+            }
+        ],
+    }
+    fake_engine._dpi_routes_cache = {}
+    ctx = ApiContext(fake_engine)
+    s1 = ctx.sample_traffic(running=True, snap={"stack_mode": "hybrid", "processes": {}})
+    orig_started_at = s1["started_at"]
+    assert orig_started_at is not None
+    assert s1["layer_bytes"]["direct"] == 6000
+
+    # Simulate sing-box PID restart while running remains True
+    ctx._traffic_cache_ts = 0.0
+    fake_engine.clash_api.get_connections_sync.return_value = {
+        "uploadTotal": 1500,
+        "downloadTotal": 6000,
+        "connections": [
+            {
+                "id": "conn-2",
+                "upload": 500,
+                "download": 1000,
+                "chains": ["direct"],
+                "metadata": {"host": "www.google.com"},
+            }
+        ],
+    }
+    s2 = ctx.sample_traffic(running=True, snap={"stack_mode": "hybrid", "processes": {"sing-box": {"pid": 99999}}})
+    assert s2["started_at"] == orig_started_at
+    assert s2["layer_bytes"]["direct"] == 7500
+
