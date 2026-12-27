@@ -385,3 +385,165 @@ def test_build_native_launcher_and_shortcut(tmp_path: Path) -> None:
     assert res[0]["ok"] is True
     assert Path(res[0]["target"]).resolve() == exe.resolve()
     assert res[0]["run_as_admin"] is True
+
+
+# ---------------------------------------------------------------------------
+# Block 6: dpi_only YouTube <64KB/read_cap, full-pool waves, Discord probe
+# ---------------------------------------------------------------------------
+
+
+def test_youtube_page_under_64kb_not_rejected_and_probe_stall_read_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from netdoctor import probes as probes_mod
+
+    tls_strats = [s for s in DEFAULT_STRATEGIES if s.protocol == Protocol.TLS]
+
+    async def _short_page_probe(_dom, _ip, _strat, **_kw):
+        return {"ok": True, "ttfb_ms": 80.0, "throughput_kbps": 0.0}
+
+    yt_win = asyncio.run(
+        evaluate_domain_parallel_waves(
+            "www.youtube.com",
+            "142.250.1.1",
+            "AS42610:home:default",
+            candidates=tls_strats[:4],
+            probe_fn=_short_page_probe,
+            wave_timeout=0.5,
+            wave_size=4,
+            max_waves=1,
+        )
+    )
+    assert yt_win is not None
+    assert yt_win.layer == "dpi"
+
+    # probe_stall must read beyond the old 32768 cap when expected_min_bytes=65536
+    payload = b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n" + (b"x" * 70000)
+
+    class _FakeWriter:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    async def _fake_open(*_a, **_kw):
+        reader = asyncio.StreamReader()
+        reader.feed_data(payload)
+        reader.feed_eof()
+        return reader, _FakeWriter()
+
+    monkeypatch.setattr(probes_mod, "_open_physical_connection", _fake_open)
+    sres = asyncio.run(
+        probes_mod.probe_stall(
+            "142.250.1.1",
+            "rr1---sn-test.googlevideo.com",
+            expected_min_bytes=65536,
+            timeout=2.0,
+        )
+    )
+    assert sres.result == "ok"
+    assert sres.bytes_read >= 65536
+
+
+def test_deep_search_continues_beyond_two_waves() -> None:
+    tls_strats = [s for s in DEFAULT_STRATEGIES if s.protocol == Protocol.TLS]
+    assert len(tls_strats) > 16
+
+    waves = build_parallel_dpi_waves(
+        tls_strats,
+        domain="www.youtube.com",
+        wave_size=8,
+        max_waves=2,
+        deep_search=True,
+    )
+    assert len(waves) > 2
+    flat_ids = [s.id for w in waves for s in w]
+    assert len(flat_ids) == len(tls_strats)
+
+    # First 16 strategies fail; 20th strategy (wave 3) succeeds.
+    winning_id = flat_ids[19]
+    tried_ids: list[str] = []
+
+    async def _late_winner_probe(_dom, _ip, strat, **_kw):
+        tried_ids.append(strat.id)
+        if strat.id == winning_id:
+            return {"ok": True, "ttfb_ms": 95.0, "throughput_kbps": 1500.0}
+        return {"ok": False, "ttfb_ms": 0.0, "throughput_kbps": 0.0}
+
+    dec = asyncio.run(
+        evaluate_domain_parallel_waves(
+            "www.youtube.com",
+            "142.250.1.1",
+            "AS42610:home:default",
+            candidates=tls_strats,
+            probe_fn=_late_winner_probe,
+            wave_timeout=0.5,
+            wave_size=8,
+            max_waves=2,
+            deep_search=True,
+        )
+    )
+    assert dec is not None
+    assert dec.layer == "dpi"
+    assert dec.strategy_id == winning_id
+    assert len(tried_ids) > 16
+
+
+def test_discord_health_check_uses_lightweight_endpoint_and_no_em_dash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from netdoctor.core.engine import DPI_ONLY_NEEDS_VPN_REASON
+
+    assert "—" not in DPI_ONLY_NEEDS_VPN_REASON
+
+    seen: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, code: int) -> None:
+            self.status_code = code
+
+    class _FakeClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        @contextmanager
+        def stream(self, method: str, url: str, **_kw):
+            seen.append((method, url))
+            if method == "HEAD" and url == "https://discord.com/robots.txt" and len(seen) == 1:
+                yield _FakeResp(405)
+                return
+            yield _FakeResp(204 if "generate_204" in url else 200)
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "netdoctor.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    res = eng.run_dpi_health_check(timeout_sec=2.0)
+    assert res["youtube"]["status"] == "ok"
+    assert res["discord"]["status"] == "ok"
+    assert any(u == "https://discord.com/robots.txt" and m == "HEAD" for m, u in seen)
+    assert not any("api/v10/gateway" in u for _m, u in seen)
+    assert any(u == "https://www.youtube.com/generate_204" and m == "GET" for m, u in seen)
+    # 405 on HEAD triggers GET fallback
+    if ("HEAD", "https://discord.com/robots.txt") in seen and seen[0][1] == "https://discord.com/robots.txt":
+        assert ("GET", "https://discord.com/robots.txt") in seen
