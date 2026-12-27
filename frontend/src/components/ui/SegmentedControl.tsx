@@ -29,8 +29,8 @@ function splitActiveClasses(cls: string): { pillClass: string; textClass: string
     }
   }
   return {
-    pillClass: pillTokens.join(" ") || "bg-zinc-700/80 shadow-sm",
-    textClass: textTokens.join(" ") || "text-zinc-100",
+    pillClass: pillTokens.join(" ") || "bg-elevated",
+    textClass: textTokens.join(" ") || "text-primary",
   };
 }
 
@@ -51,10 +51,11 @@ export function SegmentedControl<T extends string>({
     ready: false,
   });
 
-  const pad = size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-xs";
+  const heightClass = size === "sm" ? "h-8" : "h-9";
+  const pad = size === "sm" ? "px-2.5 text-xs" : "px-3 text-xs";
   const activeOpt = options.find((o) => o.value === value);
   const { pillClass, textClass } = splitActiveClasses(
-    activeOpt?.activeClass ?? "bg-zinc-700/80 text-zinc-100 shadow-sm"
+    activeOpt?.activeClass ?? "bg-elevated text-primary"
   );
 
   useLayoutEffect(() => {
@@ -85,8 +86,8 @@ export function SegmentedControl<T extends string>({
       ref={containerRef}
       role="group"
       title={disabled && disabledReason ? disabledReason : undefined}
-      className={`relative inline-flex items-center gap-0.5 rounded-md border border-[#27272A] bg-[#09090B] p-0.5 ${
-        disabled ? "opacity-50 cursor-not-allowed" : ""
+      className={`relative inline-flex ${heightClass} items-center gap-0.5 rounded-lg border border-subtle bg-canvas p-0.5 ${
+        disabled ? "cursor-not-allowed opacity-50" : ""
       } ${className}`}
     >
       {indicator.width > 0 && (
@@ -96,9 +97,9 @@ export function SegmentedControl<T extends string>({
             left: `${indicator.left}px`,
             width: `${indicator.width}px`,
           }}
-          className={`pointer-events-none absolute top-0.5 bottom-0.5 z-0 rounded ${
+          className={`pointer-events-none absolute top-0.5 bottom-0.5 z-0 rounded-md ${
             indicator.ready
-              ? "transition-[left,width] duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)]"
+              ? "transition-[left,width] duration-150 ease-[cubic-bezier(0.2,0.9,0.3,1)]"
               : ""
           } ${pillClass}`}
         />
@@ -117,8 +118,8 @@ export function SegmentedControl<T extends string>({
             onClick={() => {
               if (!active) onChange(opt.value);
             }}
-            className={`relative z-10 rounded font-medium transition-colors duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)] disabled:cursor-not-allowed ${pad} ${
-              active ? textClass : "text-zinc-400 hover:text-zinc-200"
+            className={`relative z-10 inline-flex h-full items-center whitespace-nowrap rounded-md font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 disabled:cursor-not-allowed ${pad} ${
+              active ? textClass : "text-secondary hover:text-primary"
             } ${!disabled && opt.disabled ? "opacity-50" : ""}`}
           >
             {opt.label}

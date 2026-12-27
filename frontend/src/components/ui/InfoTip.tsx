@@ -97,7 +97,7 @@ export function InfoTip({ text, label = "Подсказка", className = "" }: 
         onBlur={() => {
           if (!pinned) setOpen(false);
         }}
-        className="inline-flex h-4 w-4 items-center justify-center rounded-full text-zinc-500 transition-colors hover:text-zinc-300 focus:text-zinc-200 focus:outline-none"
+        className="inline-flex h-4 w-4 items-center justify-center rounded-full text-muted transition-colors duration-150 hover:text-primary focus-visible:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45"
       >
         <HelpCircle className="h-3.5 w-3.5" />
       </button>
@@ -112,7 +112,7 @@ export function InfoTip({ text, label = "Подсказка", className = "" }: 
               left: coords ? `${coords.left}px` : "-9999px",
               visibility: coords ? "visible" : "hidden",
             }}
-            className="pointer-events-none fixed z-[100] max-w-[260px] rounded-lg border border-[#27272A] bg-[#18181B] px-2.5 py-2 text-[11px] leading-relaxed text-zinc-200 shadow-2xl"
+            className="pointer-events-none fixed z-[100] max-w-[260px] rounded-lg border border-strong bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-primary shadow-xl"
           >
             {text}
           </div>,

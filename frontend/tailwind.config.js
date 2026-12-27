@@ -4,11 +4,19 @@ export default {
   theme: {
     extend: {
       colors: {
-        bg: "#09090B",
-        sidebar: "#0D0D10",
-        card: "#111114",
-        hover: "#18181B",
-        border: "#27272A",
+        canvas: "var(--bg-canvas)",
+        sidebar: "var(--bg-sidebar)",
+        surface: "var(--bg-surface)",
+        elevated: "var(--bg-elevated)",
+        hover: "var(--bg-hover)",
+        subtle: "var(--border-subtle)",
+        strong: "var(--border-strong)",
+        primary: "var(--text-primary)",
+        secondary: "var(--text-secondary)",
+        muted: "var(--text-muted)",
+        bg: "var(--bg-canvas)",
+        card: "var(--bg-surface)",
+        border: "var(--border-subtle)",
         layer: {
           dpi: "#10B981",
           vpn: "#3B82F6",
@@ -18,8 +26,8 @@ export default {
         },
       },
       fontFamily: {
-        sans: ['"Inter"', '"Segoe UI Variable"', '"Segoe UI"', "system-ui", "sans-serif"],
-        mono: ['"JetBrains Mono"', '"Cascadia Mono"', "Consolas", "monospace"],
+        sans: ['"Segoe UI Variable Text"', '"Inter"', "system-ui", "sans-serif"],
+        mono: ['"JetBrains Mono"', '"Cascadia Mono"', "ui-monospace", "monospace"],
       },
     },
   },

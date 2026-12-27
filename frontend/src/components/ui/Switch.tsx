@@ -9,9 +9,9 @@ interface SwitchProps {
 }
 
 const ACCENT_BG: Record<NonNullable<SwitchProps["accent"]>, string> = {
-  emerald: "bg-[#10B981] border-transparent",
-  purple: "bg-[#A855F7] border-transparent",
-  blue: "bg-[#3B82F6] border-transparent",
+  emerald: "bg-emerald-500/90 border-transparent",
+  purple: "bg-violet-500/85 border-transparent",
+  blue: "bg-blue-500/90 border-transparent",
 };
 
 export function Switch({
@@ -38,12 +38,12 @@ export function Switch({
         e.stopPropagation();
         if (!disabled) onChange(!checked);
       }}
-      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
-        checked ? ACCENT_BG[accent] : "border-zinc-500/80 bg-zinc-800"
+      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 disabled:cursor-not-allowed disabled:opacity-50 ${trackSize} ${
+        checked ? ACCENT_BG[accent] : "border-strong bg-elevated hover:border-zinc-500/80"
       }`}
     >
       <span
-        className={`pointer-events-none inline-block rounded-full bg-white shadow-sm transition-transform duration-[150ms] ease-[cubic-bezier(0.2,0.9,0.3,1)] ${thumbSize} ${
+        className={`pointer-events-none inline-block rounded-full bg-white shadow-sm transition-transform duration-150 ease-[cubic-bezier(0.2,0.9,0.3,1)] ${thumbSize} ${
           checked ? thumbShift : "translate-x-0.5"
         }`}
       />
@@ -58,12 +58,12 @@ export function Switch({
       onClick={() => {
         if (!disabled) onChange(!checked);
       }}
-      className={`inline-flex items-center gap-2 text-xs text-zinc-300 select-none ${
-        disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+      className={`inline-flex items-center gap-2 text-xs text-secondary select-none ${
+        disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:text-primary transition-colors duration-150"
       }`}
     >
       {button}
-      <span>{label}</span>
+      <span className="whitespace-nowrap">{label}</span>
     </span>
   );
 }

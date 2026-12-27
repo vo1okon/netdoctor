@@ -3,13 +3,39 @@
 @tailwind utilities;
 
 @layer base {
+  :root,
+  .dark {
+    --bg-canvas: #090a0d;
+    --bg-sidebar: #0c0e13;
+    --bg-surface: #111318;
+    --bg-elevated: #171a21;
+    --bg-hover: #1e222b;
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.12);
+    --text-primary: #f4f5f7;
+    --text-secondary: #a1a7b5;
+    --text-muted: #6e7484;
+    --brand-frame: #2b2f3a;
+    --brand-bg: #14161c;
+    --brand-fg: #e4e4e7;
+  }
+
   html,
   body,
   #root {
     height: 100%;
-    background-color: #09090b;
-    color: #f4f4f5;
-    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Segoe UI Variable Text", "Inter", system-ui, -apple-system, sans-serif;
+  }
+
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgba(59, 130, 246, 0.55);
+    outline-offset: 1px;
   }
 
   .tabular-nums {
@@ -17,7 +43,7 @@
   }
 }
 
-/* Subtle Obsidian scrollbar */
+/* Subtle WebView2 scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -28,12 +54,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: rgba(255, 255, 255, 0.24);
 }
 
 @keyframes fadeSlideIn {

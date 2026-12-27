@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Gauge, RefreshCw, Search, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  Gauge,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { api } from "../api/client";
+import { EmptyState } from "../components/ui/EmptyState";
 import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
@@ -11,24 +22,24 @@ type FamilyFilter = "all" | "general" | "video" | "cloudflare";
 type DnsTagFilter = "all" | "fast" | "adblock" | "private" | "antivirus";
 
 const DNS_TAG_FILTER_OPTS: Array<{ value: DnsTagFilter; label: string; activeClass: string }> = [
-  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "fast", label: "Быстрые", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "adblock", label: "Без рекламы", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "private", label: "Приватные", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "antivirus", label: "Антивирус", activeClass: "bg-amber-500/20 text-amber-300" },
+  { value: "all", label: "Все", activeClass: "bg-elevated text-primary" },
+  { value: "fast", label: "Быстрые", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "adblock", label: "Без рекламы", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "private", label: "Приватные", activeClass: "bg-blue-500/15 text-blue-300" },
+  { value: "antivirus", label: "Антивирус", activeClass: "bg-amber-500/15 text-amber-300" },
 ];
 
 const DNS_MODE_OPTS: Array<{ value: DnsSelectionMode; label: string; activeClass: string }> = [
-  { value: "auto_fast", label: "Авто (быстрый)", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "auto_adblock", label: "Авто (без рекламы)", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
-  { value: "manual", label: "Вручную", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
+  { value: "auto_fast", label: "Авто (быстрый)", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "auto_adblock", label: "Авто (без рекламы)", activeClass: "bg-violet-500/15 text-violet-300" },
+  { value: "manual", label: "Вручную", activeClass: "bg-blue-500/15 text-blue-300" },
 ];
 
 const FAMILY_OPTS: Array<{ value: FamilyFilter; label: string; activeClass: string }> = [
-  { value: "all", label: "Все", activeClass: "bg-zinc-700/70 text-zinc-100" },
-  { value: "general", label: "general", activeClass: "bg-[#10B981]/20 text-[#34D399]" },
-  { value: "video", label: "video", activeClass: "bg-[#3B82F6]/20 text-[#60A5FA]" },
-  { value: "cloudflare", label: "cloudflare", activeClass: "bg-[#A855F7]/20 text-[#C084FC]" },
+  { value: "all", label: "Все", activeClass: "bg-elevated text-primary" },
+  { value: "general", label: "general", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "video", label: "video", activeClass: "bg-blue-500/15 text-blue-300" },
+  { value: "cloudflare", label: "cloudflare", activeClass: "bg-violet-500/15 text-violet-300" },
 ];
 
 function formatCooldown(sec: number): string {
@@ -39,6 +50,13 @@ function formatCooldown(sec: number): string {
 
 function formatPing(ping: number | null | undefined): string {
   return typeof ping === "number" && Number.isFinite(ping) ? `${Math.round(ping)} ms` : "—";
+}
+
+function dnsPingColorClass(ping: number | null | undefined): string {
+  if (typeof ping !== "number" || !Number.isFinite(ping)) return "text-muted";
+  if (ping < 80) return "text-emerald-400";
+  if (ping < 200) return "text-amber-400";
+  return "text-rose-400";
 }
 
 export function DnsDpiPage() {
@@ -277,446 +295,476 @@ export function DnsDpiPage() {
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto w-full max-w-[1520px] space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-zinc-100">DNS и DPI</h1>
-        <p className="text-sm text-zinc-500">DoH-серверы, SmartDNS и стратегии</p>
-      </div>
-
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
-      {/* Block 1: Protected DNS */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-4 xl:col-span-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-medium text-zinc-100">Защищённый DNS</h2>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={autoPicking || !dns}
-              onClick={() => void handleAutoPick()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#10B981]/30 bg-[#10B981]/10 px-3 py-1.5 text-xs font-medium text-[#34D399] transition-colors hover:bg-[#10B981]/20 disabled:opacity-50"
-            >
-              <Sparkles className={`h-3.5 w-3.5 ${autoPicking ? "animate-pulse" : ""}`} />
-              <span>{autoPicking ? "Подбор..." : "Подобрать лучший"}</span>
-            </button>
-            <button
-              type="button"
-              disabled={flushingDns}
-              onClick={() => void handleFlushDns()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Сбросить DNS-кэш</span>
-            </button>
-          </div>
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-primary">DNS и DPI</h1>
+          <p className="text-sm text-muted">DoH-серверы, SmartDNS и стратегии</p>
         </div>
 
-        {dnsLoading && !dns ? (
-          <SkeletonRows count={3} heightClass="h-12" />
-        ) : (
-          dns && (
-            <>
-              {/* Status banner */}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#27272A] bg-[#09090B] px-3.5 py-2.5 text-xs">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="font-medium text-zinc-100">{dns.active_dns_name || dns.active_dns_id}</span>
-                  <span className="font-mono text-zinc-400 tabular-nums">
-                    {formatPing(dns.active_dns_ping_ms)}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 font-mono text-[10px]">
-                  <span
-                    className={`rounded border px-1.5 py-0.5 ${
-                      dns.dns_vpn_status === "ok"
-                        ? "border-[#3B82F6]/30 bg-[#3B82F6]/15 text-[#60A5FA]"
-                        : "border-[#27272A] bg-[#18181B] text-zinc-500"
-                    }`}
-                  >
-                    dns-vpn: {dns.dns_vpn_status === "ok" ? "active" : "idle"}
-                  </span>
-                  <span
-                    className={`rounded border px-1.5 py-0.5 ${
-                      dns.dns_local_status === "ok"
-                        ? "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]"
-                        : "border-[#27272A] bg-[#18181B] text-zinc-500"
-                    }`}
-                  >
-                    dns-local: {dns.dns_local_status === "ok" ? "active" : "idle"}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <SegmentedControl value={dns.mode} options={DNS_MODE_OPTS} onChange={handleModeChange} />
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+          {/* Block 1: Protected DNS */}
+          <section className="space-y-4 rounded-xl border border-subtle bg-surface p-5 xl:col-span-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm font-medium text-primary">Защищённый DNS</h2>
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={benchmarking}
-                  onClick={() => void handleBenchmarkAll()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                  disabled={autoPicking || !dns}
+                  onClick={() => void handleAutoPick()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-300 transition-colors duration-150 hover:bg-emerald-500/20 disabled:opacity-50"
                 >
-                  <Gauge className={`h-3.5 w-3.5 ${benchmarking ? "animate-pulse" : ""}`} />
-                  <span>{benchmarking ? "Замер..." : "Замерить все"}</span>
+                  <Sparkles className={`h-3.5 w-3.5 ${autoPicking ? "animate-pulse" : ""}`} />
+                  <span>{autoPicking ? "Подбор..." : "Подобрать лучший"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={flushingDns}
+                  onClick={() => void handleFlushDns()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-secondary" />
+                  <span>Сбросить DNS-кэш</span>
                 </button>
               </div>
+            </div>
 
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative min-w-[180px] flex-1">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                    <input
-                      type="text"
-                      value={dnsQuery}
-                      onChange={(e) => setDnsQuery(e.target.value)}
-                      placeholder="Поиск DNS по названию или домену..."
-                      className="w-full rounded-md border border-[#27272A] bg-[#09090B] py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+            {dnsLoading && !dns ? (
+              <SkeletonRows count={3} heightClass="h-12" roundedClass="rounded-lg" />
+            ) : (
+              dns && (
+                <>
+                  {/* Status banner */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-subtle bg-canvas px-3.5 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="font-medium text-primary">
+                        {dns.active_dns_name || dns.active_dns_id}
+                      </span>
+                      <span
+                        className={`font-mono tabular-nums ${dnsPingColorClass(
+                          dns.active_dns_ping_ms
+                        )}`}
+                      >
+                        {formatPing(dns.active_dns_ping_ms)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 leading-none ${
+                          dns.dns_vpn_status === "ok"
+                            ? "border-blue-500/25 bg-blue-500/10 text-blue-300"
+                            : "border-subtle bg-elevated text-muted"
+                        }`}
+                      >
+                        dns-vpn: {dns.dns_vpn_status === "ok" ? "active" : "idle"}
+                      </span>
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 leading-none ${
+                          dns.dns_local_status === "ok"
+                            ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                            : "border-subtle bg-elevated text-muted"
+                        }`}
+                      >
+                        dns-local: {dns.dns_local_status === "ok" ? "active" : "idle"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <SegmentedControl value={dns.mode} options={DNS_MODE_OPTS} onChange={handleModeChange} />
+                    <button
+                      type="button"
+                      disabled={benchmarking}
+                      onClick={() => void handleBenchmarkAll()}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
+                    >
+                      <Gauge className={`h-3.5 w-3.5 text-secondary ${benchmarking ? "animate-pulse" : ""}`} />
+                      <span>{benchmarking ? "Замер..." : "Замерить все"}</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                      <input
+                        type="text"
+                        value={dnsQuery}
+                        onChange={(e) => setDnsQuery(e.target.value)}
+                        placeholder="Поиск DNS по названию или домену..."
+                        className="h-8 w-full rounded-lg border border-subtle bg-canvas pl-8 pr-3 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
+                      />
+                    </div>
+                    <SegmentedControl
+                      value={dnsTagFilter}
+                      options={DNS_TAG_FILTER_OPTS}
+                      onChange={setDnsTagFilter}
                     />
                   </div>
-                </div>
-                <SegmentedControl
-                  value={dnsTagFilter}
-                  options={DNS_TAG_FILTER_OPTS}
-                  onChange={setDnsTagFilter}
-                />
-              </div>
 
-              {/* Top-5 providers */}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {visibleTopProviders.map((prov) => {
-                  const active = dns.active_dns_id === prov.id;
-                  const shortTag = prov.tags?.[0] ?? (prov.is_adblock ? "Без рекламы" : "");
-                  return (
-                    <button
-                      key={prov.id}
-                      type="button"
-                      onClick={() => handleSelectDns(prov.id)}
-                      className={`flex flex-col justify-between gap-1.5 rounded-md border px-3 py-2.5 text-left transition-colors ${
-                        active
-                          ? "border-[#3B82F6]/50 bg-[#3B82F6]/10"
-                          : "border-[#27272A] bg-[#09090B] hover:border-zinc-700 hover:bg-[#18181B]/60"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-xs font-medium text-zinc-100">{prov.name}</span>
-                        <span className="shrink-0 font-mono text-[10px] text-zinc-400 tabular-nums">
-                          {formatPing(prov.ping_ms)}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        {shortTag ? (
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] ${
-                              prov.is_adblock
-                                ? "border-[#A855F7]/30 bg-[#A855F7]/10 text-[#C084FC]"
-                                : "border-[#27272A] bg-[#18181B] text-zinc-400"
-                            }`}
-                          >
-                            {shortTag}
-                          </span>
-                        ) : (
-                          <span />
-                        )}
-                        {active && dns.mode !== "manual" && (
-                          <span className="text-[10px] text-[#34D399]">авто</span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+                  {/* Top DoH providers (even 6-card grid) */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {visibleTopProviders.map((prov) => {
+                      const active = dns.active_dns_id === prov.id;
+                      const shortTag = prov.tags?.[0] ?? (prov.is_adblock ? "Без рекламы" : "");
+                      return (
+                        <button
+                          key={prov.id}
+                          type="button"
+                          onClick={() => handleSelectDns(prov.id)}
+                          className={`flex min-h-[68px] flex-col justify-between gap-1.5 rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 ${
+                            active
+                              ? "border-blue-500/40 bg-blue-500/10"
+                              : "border-subtle bg-canvas hover:border-strong hover:bg-hover/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-medium text-primary">
+                              {prov.name}
+                            </span>
+                            <span
+                              className={`shrink-0 font-mono text-[10px] tabular-nums ${dnsPingColorClass(
+                                prov.ping_ms
+                              )}`}
+                            >
+                              {formatPing(prov.ping_ms)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            {shortTag ? (
+                              <span
+                                className={`rounded-md border px-1.5 py-0.5 text-[10px] leading-none ${
+                                  prov.is_adblock
+                                    ? "border-violet-500/25 bg-violet-500/10 text-violet-300"
+                                    : "border-subtle bg-elevated text-secondary"
+                                }`}
+                              >
+                                {shortTag}
+                              </span>
+                            ) : (
+                              <span />
+                            )}
+                            {active && dns.mode !== "manual" && (
+                              <span className="text-[10px] font-medium text-emerald-400">авто</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-              {/* Custom DoH URL + optional extra DNS (only show accordion when extras exist) */}
-              {visibleOtherProviders.length === 0 ? (
-                <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3">
-                  <div className="mb-2 text-xs font-medium text-zinc-300">Свой DoH URL</div>
-                  <form onSubmit={handleSaveCustomDoh} className="flex flex-wrap gap-2">
-                    <input
-                      type="url"
-                      value={customDoh}
-                      onChange={(e) => setCustomDoh(e.target.value)}
-                      placeholder="https://dns.example.com/dns-query"
-                      className="min-w-[220px] flex-1 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={savingCustom || !customDoh.trim()}
-                      className="rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-                    >
-                      Применить
-                    </button>
-                  </form>
-                </div>
-              ) : (
-                <div className="rounded-md border border-[#27272A] bg-[#09090B]">
-                  <button
-                    type="button"
-                    onClick={() => setMoreDnsOpen((v) => !v)}
-                    className="flex w-full items-center justify-between px-3 py-2 text-xs text-zinc-300 transition-colors hover:bg-[#18181B]/60"
-                  >
-                    <span className="flex items-center gap-1.5 font-medium">
-                      {moreDnsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                      Ещё DNS / Свой DoH URL
-                    </span>
-                    <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                      {visibleOtherProviders.length}
-                    </span>
-                  </button>
-
-                  {moreDnsOpen && (
-                    <div className="space-y-3 border-t border-[#27272A] p-3">
+                  {/* Custom DoH URL + optional extra DNS */}
+                  {visibleOtherProviders.length === 0 ? (
+                    <div className="rounded-lg border border-subtle bg-canvas p-3">
+                      <div className="mb-2 text-xs font-medium text-secondary">Свой DoH URL</div>
                       <form onSubmit={handleSaveCustomDoh} className="flex flex-wrap gap-2">
                         <input
                           type="url"
                           value={customDoh}
                           onChange={(e) => setCustomDoh(e.target.value)}
                           placeholder="https://dns.example.com/dns-query"
-                          className="min-w-[220px] flex-1 rounded-md border border-[#27272A] bg-[#111114] px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#3B82F6] focus:outline-none"
+                          className="h-8 min-w-[220px] flex-1 rounded-lg border border-subtle bg-surface px-3 font-mono text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
                         />
                         <button
                           type="submit"
                           disabled={savingCustom || !customDoh.trim()}
-                          className="rounded-md bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                          className="inline-flex h-8 shrink-0 items-center rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
                         >
                           Применить
                         </button>
                       </form>
-
-                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                        {visibleOtherProviders.map((prov) => {
-                          const active = dns.active_dns_id === prov.id;
-                          return (
-                            <button
-                              key={prov.id}
-                              type="button"
-                              onClick={() => handleSelectDns(prov.id)}
-                              className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                active
-                                  ? "border-[#3B82F6]/50 bg-[#3B82F6]/10 text-zinc-100"
-                                  : "border-[#27272A] bg-[#111114] text-zinc-300 hover:bg-[#18181B]"
-                              }`}
-                            >
-                              <span className="truncate">{prov.name}</span>
-                              <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                                {formatPing(prov.ping_ms)}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
                     </div>
-                  )}
-                </div>
-              )}
-
-              {/* Separate SmartDNS card */}
-              <div
-                className={`rounded-md border p-3.5 space-y-2.5 transition-opacity ${
-                  dns.smartdns_active_in_routing
-                    ? "border-[#A855F7]/35 bg-[#A855F7]/8"
-                    : "border-[#27272A] bg-[#09090B]/70 opacity-70"
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-100">
-                        <span>SmartDNS</span>
-                        <InfoTip text="Подменяет DNS для сервисов с гео-блоком (AI). Нужен в режиме «Без VPN» или если выбран SmartDNS для нейросетей." />
-                      </span>
-                      {dns.smartdns_active_in_routing ? (
-                        <span className="rounded border border-[#A855F7]/30 bg-[#A855F7]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#C084FC]">
-                          Активен в маршрутизации
-                        </span>
-                      ) : (
-                        <span className="rounded border border-[#27272A] bg-[#18181B] px-1.5 py-0.5 text-[10px] text-zinc-400">
-                          Не используется · AI идёт через VPN
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-zinc-500">
-                      Нужен только если выбран SmartDNS для нейросетей или в режиме «Без VPN»
-                    </div>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {dns.smartdns_providers.map((prov) => {
-                    const active = dns.active_smartdns_id === prov.id;
-                    return (
+                  ) : (
+                    <div className="overflow-hidden rounded-lg border border-subtle bg-canvas">
                       <button
-                        key={prov.id}
                         type="button"
-                        onClick={() => handleSelectSmartDns(prov.id)}
-                        className={`inline-flex items-center gap-2 rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                          active && dns.smartdns_active_in_routing
-                            ? "border-[#A855F7]/50 bg-[#A855F7]/20 text-[#C084FC]"
-                            : active
-                            ? "border-zinc-600 bg-zinc-800 text-zinc-200"
-                            : "border-[#27272A] bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                        }`}
+                        onClick={() => setMoreDnsOpen((v) => !v)}
+                        className="flex h-9 w-full items-center justify-between px-3 text-xs text-secondary transition-colors duration-150 hover:bg-hover/60 hover:text-primary"
                       >
-                        <span>{prov.name}</span>
-                        <span className="font-mono text-[10px] opacity-75 tabular-nums">
-                          {formatPing(prov.ping_ms)}
+                        <span className="flex items-center gap-1.5 font-medium">
+                          {moreDnsOpen ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-muted" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 text-muted" />
+                          )}
+                          Ещё DNS / Свой DoH URL
+                        </span>
+                        <span className="font-mono text-[10px] text-muted tabular-nums">
+                          {visibleOtherProviders.length}
                         </span>
                       </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </>
-          )
-        )}
-      </section>
 
-      {/* Block 2: DPI Engine (StrategyRanker) */}
-      <section className="rounded-lg border border-[#27272A] bg-[#111114] p-4 space-y-3 xl:col-span-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
-            <h2 className="text-sm font-medium text-zinc-100">Движок DPI (StrategyRanker)</h2>
-            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
-              <span className="rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 text-zinc-400">
-                {dpi?.network_key || "—"}
-              </span>
-              <span
-                className={`rounded border px-1.5 py-0.5 ${
-                  tcpRunning
-                    ? "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]"
-                    : "border-[#27272A] bg-[#18181B] text-zinc-500"
-                }`}
-              >
-                winws2-tcp: {tcpRunning ? "on" : "off"}
-              </span>
-              <span
-                className={`rounded border px-1.5 py-0.5 ${
-                  udpRunning
-                    ? "border-[#10B981]/30 bg-[#10B981]/15 text-[#34D399]"
-                    : "border-[#27272A] bg-[#18181B] text-zinc-500"
-                }`}
-              >
-                winws2-udp: {udpRunning ? "on" : "off"}
-              </span>
-              {(dpi?.tcp_pool_size || dpi?.total_pool_size) ? (
-                <span className="rounded border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-1.5 py-0.5 text-[#60A5FA] tabular-nums">
-                  Проверено {dpi?.tested_count ?? dpi?.items.length ?? 0} из {dpi?.tcp_pool_size || dpi?.total_pool_size} в пуле
-                </span>
-              ) : null}
-            </div>
-          </div>
+                      {moreDnsOpen && (
+                        <div className="space-y-3 border-t border-subtle p-3">
+                          <form onSubmit={handleSaveCustomDoh} className="flex flex-wrap gap-2">
+                            <input
+                              type="url"
+                              value={customDoh}
+                              onChange={(e) => setCustomDoh(e.target.value)}
+                              placeholder="https://dns.example.com/dns-query"
+                              className="h-8 min-w-[220px] flex-1 rounded-lg border border-subtle bg-surface px-3 font-mono text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
+                            />
+                            <button
+                              type="submit"
+                              disabled={savingCustom || !customDoh.trim()}
+                              className="inline-flex h-8 shrink-0 items-center rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
+                            >
+                              Применить
+                            </button>
+                          </form>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void loadDpi()}
-              className="rounded-md border border-[#27272A] bg-[#18181B] p-1.5 text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-              title="Обновить статистику"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${dpiLoading ? "animate-spin" : ""}`} />
-            </button>
-            {confirmReset ? (
-              <div className="inline-flex items-center gap-1.5 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-1 text-xs">
-                <ShieldAlert className="h-3.5 w-3.5 text-[#F87171]" />
-                <button
-                  type="button"
-                  disabled={resettingDpi}
-                  onClick={() => void handleResetDpiStats()}
-                  className="font-medium text-[#F87171] hover:underline disabled:opacity-50"
-                >
-                  Подтвердить
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmReset(false)}
-                  className="text-zinc-400 hover:text-zinc-200"
-                >
-                  Отмена
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmReset(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-[#EF4444]/40 hover:text-[#F87171]"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Сбросить статистику сети</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        <SegmentedControl value={familyFilter} options={FAMILY_OPTS} onChange={setFamilyFilter} />
-
-        {dpiLoading && !dpi ? (
-          <SkeletonRows count={5} heightClass="h-10" />
-        ) : filteredStats.length === 0 ? (
-          <div className="rounded-md border border-dashed border-[#27272A] bg-[#09090B] py-8 text-center text-xs text-zinc-500">
-            Статистика стратегий для этой сети пока не накоплена
-          </div>
-        ) : (
-          <div className="overflow-x-auto rounded-md border border-[#27272A] bg-[#09090B]">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[#27272A] bg-[#111114] text-[11px] uppercase tracking-wider text-zinc-500">
-                <tr>
-                  <th className="px-3 py-2 font-medium">Стратегия</th>
-                  <th className="px-3 py-2 font-medium">Семейство</th>
-                  <th className="px-3 py-2 font-medium">
-                    <span className="inline-flex items-center gap-1">
-                      <span>EWMA Win-rate</span>
-                      <InfoTip text="Скользящая оценка успешности стратегии на твоём провайдере: свежие результаты весят больше старых." />
-                    </span>
-                  </th>
-                  <th className="px-3 py-2 text-right font-medium">W / F</th>
-                  <th className="px-3 py-2 text-right font-medium">TTFB</th>
-                  <th className="px-3 py-2 text-right font-medium">Статус</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#27272A]">
-                {filteredStats.map((row) => {
-                  const pct = Math.max(0, Math.min(100, row.win_rate));
-                  const barColor =
-                    pct >= 70 ? "bg-[#10B981]" : pct >= 40 ? "bg-amber-400" : "bg-[#EF4444]";
-                  return (
-                    <tr
-                      key={`${row.network_key}:${row.strategy_family}:${row.strategy_id}`}
-                      className="transition-colors hover:bg-[#18181B]/60"
-                    >
-                      <td className="px-3 py-2 font-mono text-zinc-100">{row.strategy_id}</td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
-                        {row.strategy_family}
-                      </td>
-                      <td className="px-3 py-2">
-                        <div className="flex items-center gap-2 min-w-[140px]">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#18181B]">
-                            <div className={`h-full rounded-full ${barColor}`} style={{ width: `${pct}%` }} />
+                          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                            {visibleOtherProviders.map((prov) => {
+                              const active = dns.active_dns_id === prov.id;
+                              return (
+                                <button
+                                  key={prov.id}
+                                  type="button"
+                                  onClick={() => handleSelectDns(prov.id)}
+                                  className={`flex h-9 items-center justify-between gap-2 rounded-lg border px-2.5 text-left text-xs transition-colors duration-150 ${
+                                    active
+                                      ? "border-blue-500/40 bg-blue-500/10 text-primary"
+                                      : "border-subtle bg-surface text-secondary hover:border-strong hover:bg-hover/60 hover:text-primary"
+                                  }`}
+                                >
+                                  <span className="truncate">{prov.name}</span>
+                                  <span
+                                    className={`shrink-0 font-mono text-[10px] tabular-nums ${dnsPingColorClass(
+                                      prov.ping_ms
+                                    )}`}
+                                  >
+                                    {formatPing(prov.ping_ms)}
+                                  </span>
+                                </button>
+                              );
+                            })}
                           </div>
-                          <span className="w-10 text-right font-mono text-[11px] text-zinc-300 tabular-nums">
-                            {row.win_rate.toFixed(0)}%
-                          </span>
                         </div>
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums">
-                        {row.ewma_wins.toFixed(1)} / {row.ewma_fails.toFixed(1)}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-zinc-400 tabular-nums">
-                        {row.ewma_ttfb_ms !== null ? `${Math.round(row.ewma_ttfb_ms)} ms` : "—"}
-                      </td>
-                      <td className="px-3 py-2 text-right">
-                        {row.in_cooldown ? (
-                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
-                            Cooldown {formatCooldown(row.cooldown_remaining_sec)}
+                      )}
+                    </div>
+                  )}
+
+                  {/* Separate SmartDNS card (even 3-column grid) */}
+                  <div
+                    className={`space-y-3 rounded-lg border p-3.5 transition-opacity duration-150 ${
+                      dns.smartdns_active_in_routing
+                        ? "border-violet-500/25 bg-violet-500/[0.06]"
+                        : "border-subtle bg-canvas/70 opacity-80"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
+                          <span>SmartDNS</span>
+                          <InfoTip text="Подменяет DNS для сервисов с гео-блоком (AI). Нужен в режиме «Без VPN» или если выбран SmartDNS для нейросетей." />
+                        </span>
+                        {dns.smartdns_active_in_routing ? (
+                          <span className="rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-violet-300">
+                            Активен в маршрутизации
                           </span>
                         ) : (
-                          <span className="rounded border border-[#10B981]/30 bg-[#10B981]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#34D399]">
-                            Активна
+                          <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 text-[10px] leading-none text-muted">
+                            Не используется · AI идёт через VPN
                           </span>
                         )}
-                      </td>
+                      </div>
+                      <div className="mt-1 text-[11px] text-muted">
+                        Нужен только если выбран SmartDNS для нейросетей или в режиме «Без VPN»
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {dns.smartdns_providers.map((prov) => {
+                        const active = dns.active_smartdns_id === prov.id;
+                        return (
+                          <button
+                            key={prov.id}
+                            type="button"
+                            onClick={() => handleSelectSmartDns(prov.id)}
+                            className={`flex h-9 items-center justify-between gap-2 rounded-lg border px-2.5 text-xs transition-colors duration-150 ${
+                              active && dns.smartdns_active_in_routing
+                                ? "border-violet-500/40 bg-violet-500/15 text-violet-200"
+                                : active
+                                  ? "border-strong bg-elevated text-primary"
+                                  : "border-subtle bg-canvas text-secondary hover:border-strong hover:text-primary"
+                            }`}
+                          >
+                            <span className="truncate font-medium">{prov.name}</span>
+                            <span
+                              className={`shrink-0 font-mono text-[10px] tabular-nums ${dnsPingColorClass(
+                                prov.ping_ms
+                              )}`}
+                            >
+                              {formatPing(prov.ping_ms)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )
+            )}
+          </section>
+
+          {/* Block 2: DPI Engine (StrategyRanker) */}
+          <section className="space-y-3.5 rounded-xl border border-subtle bg-surface p-5 xl:col-span-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1.5">
+                <h2 className="text-sm font-medium text-primary">Движок DPI (StrategyRanker)</h2>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  <span className="rounded-md border border-subtle bg-canvas px-1.5 py-0.5 leading-none text-secondary">
+                    {dpi?.network_key || "—"}
+                  </span>
+                  <span
+                    className={`rounded-md border px-1.5 py-0.5 leading-none ${
+                      tcpRunning
+                        ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                        : "border-subtle bg-elevated text-muted"
+                    }`}
+                  >
+                    winws2-tcp: {tcpRunning ? "on" : "off"}
+                  </span>
+                  <span
+                    className={`rounded-md border px-1.5 py-0.5 leading-none ${
+                      udpRunning
+                        ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                        : "border-subtle bg-elevated text-muted"
+                    }`}
+                  >
+                    winws2-udp: {udpRunning ? "on" : "off"}
+                  </span>
+                  {(dpi?.tcp_pool_size || dpi?.total_pool_size) ? (
+                    <span className="rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 leading-none text-blue-300 tabular-nums">
+                      Проверено {dpi?.tested_count ?? dpi?.items.length ?? 0} из{" "}
+                      {dpi?.tcp_pool_size || dpi?.total_pool_size} в пуле
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadDpi()}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
+                  title="Обновить статистику"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${dpiLoading ? "animate-spin" : ""}`} />
+                </button>
+                {confirmReset ? (
+                  <div className="inline-flex h-8 items-center gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 text-xs">
+                    <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
+                    <button
+                      type="button"
+                      disabled={resettingDpi}
+                      onClick={() => void handleResetDpiStats()}
+                      className="font-medium text-rose-300 hover:underline disabled:opacity-50"
+                    >
+                      Подтвердить
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReset(false)}
+                      className="text-secondary transition-colors duration-150 hover:text-primary"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(true)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:border-rose-500/35 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Сбросить статистику сети</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <SegmentedControl value={familyFilter} options={FAMILY_OPTS} onChange={setFamilyFilter} />
+
+            {dpiLoading && !dpi ? (
+              <SkeletonRows count={5} heightClass="h-10" roundedClass="rounded-lg" />
+            ) : filteredStats.length === 0 ? (
+              <EmptyState
+                icon={Activity}
+                title="Статистика пока не накоплена"
+                description="Стратегии появятся здесь после первых проверок обхода в текущей сети."
+              />
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-subtle bg-canvas">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="px-3 py-2.5 font-medium">Стратегия</th>
+                      <th className="px-3 py-2.5 font-medium">Семейство</th>
+                      <th className="px-3 py-2.5 font-medium">
+                        <span className="inline-flex items-center gap-1">
+                          <span>EWMA Win-rate</span>
+                          <InfoTip text="Скользящая оценка успешности стратегии на твоём провайдере: свежие результаты весят больше старых." />
+                        </span>
+                      </th>
+                      <th className="px-3 py-2.5 text-right font-medium">W / F</th>
+                      <th className="px-3 py-2.5 text-right font-medium">TTFB</th>
+                      <th className="px-3 py-2.5 text-right font-medium">Статус</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-      </div>
+                  </thead>
+                  <tbody className="divide-y divide-subtle">
+                    {filteredStats.map((row) => {
+                      const pct = Math.max(0, Math.min(100, row.win_rate));
+                      const barColor =
+                        pct >= 70
+                          ? "bg-emerald-400/85"
+                          : pct >= 40
+                            ? "bg-amber-400/85"
+                            : "bg-rose-400/85";
+                      return (
+                        <tr
+                          key={`${row.network_key}:${row.strategy_family}:${row.strategy_id}`}
+                          className="transition-colors duration-150 hover:bg-hover/55"
+                        >
+                          <td className="px-3 py-2 font-mono text-primary">{row.strategy_id}</td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-secondary">
+                            {row.strategy_family}
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="flex min-w-[140px] items-center gap-2">
+                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
+                                <div
+                                  className={`h-full rounded-full ${barColor}`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span className="w-10 text-right font-mono text-[11px] text-secondary tabular-nums">
+                                {row.win_rate.toFixed(0)}%
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums">
+                            {row.ewma_wins.toFixed(1)} / {row.ewma_fails.toFixed(1)}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums">
+                            {row.ewma_ttfb_ms !== null ? `${Math.round(row.ewma_ttfb_ms)} ms` : "—"}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {row.in_cooldown ? (
+                              <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-amber-300 tabular-nums">
+                                Cooldown {formatCooldown(row.cooldown_remaining_sec)}
+                              </span>
+                            ) : (
+                              <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-emerald-300">
+                                Активна
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
       </div>
     </div>
   );
