@@ -576,10 +576,17 @@ export function HomePage({ onNavigate }: HomePageProps) {
                           : item.status === "warn"
                             ? "border-amber-500/25 bg-amber-500/10 text-amber-200"
                             : "border-rose-500/25 bg-rose-500/10 text-rose-200";
+                      const metricTip =
+                        key === "telegram"
+                          ? "Отклик локального WS-прокси (127.0.0.1), не игровой пинг"
+                          : key === "smartdns"
+                            ? "TCP-отклик сервера SmartDNS, не игровой пинг"
+                            : "HTTPS-отклик (TLS + TTFB), не игровой ICMP-пинг";
+                      const fullTitle = item.detail ? `${metricTip} · ${item.detail}` : metricTip;
                       return (
                         <span
                           key={key}
-                          title={item.detail}
+                          title={fullTitle}
                           className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] ${borderColor}`}
                         >
                           <span className={`h-2 w-2 rounded-full ${dotColor}`} />

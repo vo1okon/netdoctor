@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -88,6 +88,14 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
   );
 
   const [startBusy, setStartBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isRunning = Boolean(status?.running);
   const existingSubsCount = Math.max(
@@ -120,14 +128,14 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !startBusy && !modeBusy && !subBusy) {
+      if (e.key === "Escape" && !startBusy && !modeBusy) {
         finishAndClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, startBusy, modeBusy, subBusy]);
+  }, [open, startBusy, modeBusy]);
 
   if (!open) return null;
 
@@ -184,36 +192,40 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
     try {
       const res = await api.addVpnSubscription(cleanUrl, "");
       if (!res.ok) {
-        setSubResult({
-          ok: false,
-          text: res.message || "Не удалось добавить подписку",
-          count: 0,
-        });
+        if (mountedRef.current) {
+          setSubResult({
+            ok: false,
+            text: res.message || "Не удалось добавить подписку",
+            count: 0,
+          });
+          setSubBusy(false);
+        }
         return;
       }
-      let freshCount = 0;
-      try {
-        const ov = await api.getVpnOverview();
-        freshCount = ov.nodes.filter((n) => !n.is_placeholder).length;
-      } catch {
-        freshCount = existingNodesCount;
+      const found = extractNodeCount(res.data, existingNodesCount);
+      if (mountedRef.current) {
+        setSubBusy(false);
+        setSubResult({
+          ok: true,
+          text:
+            found > 0
+              ? `Добавлено ${found} ${pluralServers(found)}, проверка идёт в фоне`
+              : "Подписка добавлена, проверка идёт в фоне",
+          count: found,
+        });
       }
-      const found = extractNodeCount(res.data, freshCount);
-      await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
+      void refreshVpnOverview({ silent: true });
+      void refreshStatus();
       void testVpnNodes();
-      setSubResult({
-        ok: true,
-        text: `Подписка добавлена · найдено ${found} ${pluralServers(found)}. Запущена проверка серверов.`,
-        count: found,
-      });
     } catch (err) {
-      setSubResult({
-        ok: false,
-        text: err instanceof Error ? err.message : "Не удалось добавить подписку",
-        count: 0,
-      });
-    } finally {
-      setSubBusy(false);
+      if (mountedRef.current) {
+        setSubResult({
+          ok: false,
+          text: err instanceof Error ? err.message : "Не удалось добавить подписку",
+          count: 0,
+        });
+        setSubBusy(false);
+      }
     }
   };
 
@@ -272,7 +284,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
           </div>
           <button
             type="button"
-            disabled={busyAny}
+            disabled={modeBusy || startBusy}
             onClick={finishAndClose}
             className="shrink-0 rounded-md px-2 py-1 text-xs text-muted transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
           >
@@ -424,7 +436,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                     className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
                   >
                     {subBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span>{subBusy ? "Проверяем..." : "Добавить и проверить"}</span>
+                    <span>{subBusy ? "Добавляем..." : "Добавить и проверить"}</span>
                   </button>
                 </div>
               </form>
@@ -449,9 +461,8 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <button
                   type="button"
-                  disabled={subBusy}
                   onClick={() => setStep("mode")}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   <span>Назад</span>
@@ -469,9 +480,8 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                 ) : (
                   <button
                     type="button"
-                    disabled={subBusy}
                     onClick={() => setStep("ready")}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3.5 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3.5 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                   >
                     <span>Добавить позже</span>
                   </button>
