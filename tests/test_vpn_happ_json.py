@@ -198,7 +198,13 @@ def test_fetch_subscription_user_agent_fallback_after_html(monkeypatch: pytest.M
     assert len(res["nodes"]) == 1
     assert res["nodes"][0].tag == "🇩🇪 Германия VLESS"
     assert res["profile_update_interval_hours"] == 6.0
-    assert seen_uas == ["v2rayN/7.0", "Happ/3.0", "ClashMeta", "v2rayNG/1.9.0"]
+    assert seen_uas == [
+        "v2rayN/7.0",
+        "v2rayN/7.0",
+        "Happ/3.0",
+        "ClashMeta",
+        "HiddifyNext/2.5.7",
+    ]
 
 
 def test_encrypted_happ_url_returns_clear_error() -> None:

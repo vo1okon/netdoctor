@@ -40,6 +40,7 @@ def test_app_paths_and_cli_gui_ignore_system32_cwd(tmp_path: Path, monkeypatch: 
     captured: dict[str, object] = {}
     monkeypatch.setattr(cli_mod.sys, "platform", "win32")
     monkeypatch.setattr(cli_mod, "_is_admin", lambda: False)
+    monkeypatch.setattr(cli_mod, "is_single_instance_running", lambda: False)
 
     def _fake_elevate(**kwargs):
         captured.update(kwargs)
