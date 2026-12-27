@@ -14,12 +14,13 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { BugReportModal } from "../components/BugReportModal";
 import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { SkeletonRows } from "../components/ui/Skeleton";
 import { Switch } from "../components/ui/Switch";
 import { useAppState } from "../context/AppStateContext";
-import type { DiagnosticBundleResponse, SettingsResponse, UpdatesInfo } from "../types";
+import type { SettingsResponse, UpdatesInfo } from "../types";
 
 const COUNTRY_OPTIONS = [
   { value: "auto", label: "Авто", activeClass: "bg-violet-500/15 text-violet-300" },
@@ -72,9 +73,6 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
   const [savingExclusions, setSavingExclusions] = useState(false);
 
   const [bundleModalOpen, setBundleModalOpen] = useState(false);
-  const [bundleComment, setBundleComment] = useState("");
-  const [bundleBusy, setBundleBusy] = useState(false);
-  const [bundleResult, setBundleResult] = useState<DiagnosticBundleResponse | null>(null);
 
   useEffect(() => {
     void refreshSettings({ silent: settings !== null });
@@ -216,19 +214,6 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось сохранить исключения");
     } finally {
       setSavingExclusions(false);
-    }
-  };
-
-  const handleCreateBundle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBundleBusy(true);
-    try {
-      const res = await api.createDiagnosticsBundle(bundleComment.trim());
-      setBundleResult(res);
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Не удалось собрать баг-репорт");
-    } finally {
-      setBundleBusy(false);
     }
   };
 
@@ -476,8 +461,6 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      setBundleResult(null);
-                      setBundleComment("");
                       setBundleModalOpen(true);
                     }}
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
@@ -760,68 +743,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         </div>
       </div>
 
-      {bundleModalOpen && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-md space-y-4 rounded-xl border border-strong bg-surface p-5 shadow-2xl animate-fade-slide-in">
-            <h3 className="text-base font-medium text-primary">Собрать баг-репорт</h3>
-            {bundleResult ? (
-              <div className="space-y-3">
-                <div className="space-y-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-primary">
-                  <div className="font-medium text-emerald-300">Архив готов</div>
-                  <div className="break-all font-mono text-secondary">{bundleResult.path}</div>
-                </div>
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setBundleModalOpen(false)}
-                    className="h-8 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
-                  >
-                    Закрыть
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleRevealFolder(bundleResult.path)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    <span>Открыть папку</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <form onSubmit={handleCreateBundle} className="space-y-3">
-                <p className="text-xs text-muted">
-                  В tako_report_*.zip попадут логи, конфиги и сводка проверок. Подписки, ключи, токены и имя пользователя Windows вырезаются автоматически.
-                </p>
-                <textarea
-                  rows={3}
-                  value={bundleComment}
-                  onChange={(e) => setBundleComment(e.target.value)}
-                  placeholder="Что не работает и на каких сайтах (необязательно)"
-                  className="w-full rounded-lg border border-subtle bg-canvas px-3 py-2 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setBundleModalOpen(false)}
-                    className="h-8 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
-                  >
-                    Отмена
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={bundleBusy}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 disabled:opacity-50"
-                  >
-                    {bundleBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span>Собрать ZIP</span>
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </div>
-      )}
+      <BugReportModal open={bundleModalOpen} onClose={() => setBundleModalOpen(false)} />
     </div>
   );
 }

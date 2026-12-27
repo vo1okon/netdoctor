@@ -168,6 +168,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
     userDomainRules,
     refreshUserDomainRules,
     deleteUserDomainRule,
+    vpnOverview,
   } = useAppState();
 
   const [toggleBusy, setToggleBusy] = useState(false);
@@ -189,6 +190,19 @@ export function HomePage({ onNavigate }: HomePageProps) {
   const activeNode = status?.active_main_node;
   const showDetails = detailsExpanded ?? expertMode;
   const tgProxy = status?.telegram_proxy;
+  const aliveVpnNodesCount = useMemo(() => {
+    if (!vpnOverview) return null;
+    return vpnOverview.nodes.filter(
+      (n) => !n.is_placeholder && n.alive && !n.quarantined && n.status === "alive" && n.ping_ms !== null
+    ).length;
+  }, [vpnOverview]);
+  const showFailClosedBanner = Boolean(
+    isRunning &&
+      !isDpiOnly &&
+      (status?.vpn_degraded ||
+        (status?.counts.vpn_nodes ?? 0) === 0 ||
+        aliveVpnNodesCount === 0)
+  );
 
   const availableFixModes = useMemo(
     () =>
@@ -290,6 +304,34 @@ export function HomePage({ onNavigate }: HomePageProps) {
     }
   };
 
+  const handleSwitchToDpiOnly = async () => {
+    if (modeBusy || toggleBusy) return;
+    setModeBusy(true);
+    setToggleBusy(true);
+    lockField("stack_mode", "dpi_only");
+    if (status) {
+      setStatus({ ...status, stack_mode: "dpi_only" });
+    }
+    try {
+      if (isRunning) {
+        await api.stopStack();
+      }
+      await api.setStackMode("dpi_only");
+      releaseLock("stack_mode", 1200);
+      if (isRunning) {
+        await api.startStack();
+      }
+      await refreshStatus();
+    } catch (err) {
+      clearLock("stack_mode");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось перейти в режим «Без VPN»");
+      await refreshStatus();
+    } finally {
+      setModeBusy(false);
+      setToggleBusy(false);
+    }
+  };
+
   const handleModeChange = async (mode: StackMode) => {
     if (isRunning || mode === stackMode || modeBusy) return;
     const prevMode = stackMode;
@@ -355,6 +397,34 @@ export function HomePage({ onNavigate }: HomePageProps) {
             </span>
           )}
         </div>
+
+        {showFailClosedBanner && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-3 text-xs text-amber-100">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span className="leading-snug">
+                В гибриде нет рабочих VPN-серверов — ИИ-сервисы заблокированы (Fail-Closed), чтобы не светить ваш IP.
+              </span>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate("vpn")}
+                className="inline-flex h-8 items-center rounded-lg bg-amber-500 px-3 text-xs font-medium text-zinc-950 transition-colors duration-150 hover:bg-amber-400"
+              >
+                Добавить подписку
+              </button>
+              <button
+                type="button"
+                disabled={modeBusy || toggleBusy}
+                onClick={() => void handleSwitchToDpiOnly()}
+                className="inline-flex h-8 items-center rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 text-xs font-medium text-amber-200 transition-colors duration-150 hover:bg-amber-500/20 disabled:opacity-50"
+              >
+                Перейти в «Без VPN»
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Main controller card */}
         <section className="overflow-hidden rounded-xl border border-subtle bg-surface">

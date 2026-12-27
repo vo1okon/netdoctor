@@ -310,6 +310,8 @@ def create_core_router() -> APIRouter:
         await ctx.push_status_now()
         ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
         msg = "Защита запущена" if ok else str((res or {}).get("error") or "Не удалось запустить защиту")
+        if not ok:
+            logger.error("POST /api/v1/stack/start failed: %s", msg)
         await ctx.broadcast_toast("info" if ok else "error", msg)
         return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
 
@@ -343,6 +345,8 @@ def create_core_router() -> APIRouter:
         await ctx.push_status_now()
         ok = bool(res.get("ok", True))
         msg = "Защита перезапущена" if ok else str(res.get("error") or "Не удалось перезапустить защиту")
+        if not ok:
+            logger.error("POST /api/v1/stack/restart failed: %s", msg)
         await ctx.broadcast_toast("info" if ok else "error", msg)
         return ActionResult(ok=ok, message=msg, data=res)
 

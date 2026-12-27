@@ -266,12 +266,34 @@ def _read_tail_text(path: Path, max_bytes: int = _TAIL_MAX_BYTES) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _tail_warn_error_lines(text: str, limit: int = 50) -> list[str]:
+_SESSION_MARKERS: tuple[str, ...] = (
+    "Tako logging initialized",
+    "Netdoctor logging initialized",
+)
+
+
+def _extract_current_session_log(text: str) -> str:
+    """Return log lines starting from the last session initialization marker."""
+    if not text:
+        return ""
+    last_idx = -1
+    for marker in _SESSION_MARKERS:
+        pos = text.rfind(marker)
+        if pos > last_idx:
+            last_idx = pos
+    if last_idx == -1:
+        return text
+    line_start = text.rfind("\n", 0, last_idx)
+    return text[line_start + 1 :] if line_start != -1 else text
+
+
+def _tail_warn_error_lines(text: str, limit: int = 50, *, current_session_only: bool = False) -> list[str]:
     if not text:
         return []
+    scope = _extract_current_session_log(text) if current_session_only else text
     hits = [
         line.strip()
-        for line in text.splitlines()
+        for line in scope.splitlines()
         if any(lvl in line for lvl in ("WARNING", "WARN", "ERROR", "FATAL", "CRITICAL", "Traceback"))
     ]
     return hits[-limit:]
@@ -425,6 +447,10 @@ def _read_db_snapshot(db_path: Path) -> tuple[dict[str, Any], dict[str, int]]:
                 "egress_country",
                 "effective_geo",
                 "geo_ru_tainted",
+                "https_verified",
+                "verified_country",
+                "http_ttfb_ms",
+                "ru_egress",
                 "last_error",
                 "last_checked_at",
             ]
@@ -441,8 +467,8 @@ def _read_db_snapshot(db_path: Path) -> tuple[dict[str, Any], dict[str, int]]:
                         stats["transient_timeout"] += 1
                     if str(d.get("cb_state") or "") == "closed" and not err:
                         stats["alive"] += 1
-                    geo = str(d.get("effective_geo") or d.get("egress_country") or "").upper()
-                    if geo == "RU" or d.get("geo_ru_tainted"):
+                    geo = str(d.get("verified_country") or d.get("effective_geo") or d.get("egress_country") or "").upper()
+                    if geo == "RU" or d.get("geo_ru_tainted") or d.get("ru_egress"):
                         stats["ru_exit"] += 1
 
         return (
@@ -638,7 +664,7 @@ def _build_summary_md(
             "## Recent WARNING/ERROR (netdoctor.log)",
         ]
     )
-    nd_errs = _tail_warn_error_lines(netdoctor_log_text, limit=50)
+    nd_errs = _tail_warn_error_lines(netdoctor_log_text, limit=50, current_session_only=True)
     lines.extend(
         f"- {scrub_secrets(l, extra_literals=extra_literals)[:220]}" for l in nd_errs
     ) if nd_errs else lines.append("- (none)")

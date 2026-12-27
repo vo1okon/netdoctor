@@ -54,7 +54,7 @@ function extractNodeCount(
   data: Record<string, unknown> | undefined,
   fallbackNodesCount: number
 ): number {
-  const candidates = [data?.nodes_count, data?.added_count, data?.count];
+  const candidates = [data?.nodes_added, data?.nodes_count, data?.added_count, data?.count];
   for (const c of candidates) {
     if (typeof c === "number" && Number.isFinite(c) && c >= 0) {
       return Math.round(c);
@@ -70,6 +70,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
     setStatus,
     refreshStatus,
     refreshVpnOverview,
+    testVpnNodes,
     pushToast,
     lockField,
     releaseLock,
@@ -199,9 +200,10 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
       }
       const found = extractNodeCount(res.data, freshCount);
       await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
+      void testVpnNodes();
       setSubResult({
         ok: true,
-        text: `Подписка добавлена · найдено ${found} ${pluralServers(found)}`,
+        text: `Подписка добавлена · найдено ${found} ${pluralServers(found)}. Запущена проверка серверов.`,
         count: found,
       });
     } catch (err) {

@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { BugReportModal } from "../components/BugReportModal";
 import { EmptyState } from "../components/ui/EmptyState";
 import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
@@ -232,7 +233,7 @@ export function MonitorPage() {
   const [logData, setLogData] = useState<MonitorLogsResponse | null>(null);
   const [logLoading, setLogLoading] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
-  const [bundleBusy, setBundleBusy] = useState(false);
+  const [bundleModalOpen, setBundleModalOpen] = useState(false);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
 
   const loadSites = useCallback(
@@ -846,27 +847,8 @@ export function MonitorPage() {
     }
   };
 
-  const createBugReport = async () => {
-    setBundleBusy(true);
-    try {
-      const res = await api.createDiagnosticsBundle("Собрано из вкладки «Логи»");
-      pushToast("info", `Баг-репорт создан: ${res.path}`);
-      if (res.path) {
-        try {
-          const opened = await api.openDiagnosticsFolder(res.path);
-          if (opened.ok) return;
-        } catch {
-          // fall through to pywebview bridge
-        }
-        if (window.pywebview?.api?.reveal_path) {
-          await window.pywebview.api.reveal_path(res.path);
-        }
-      }
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Не удалось создать баг-репорт");
-    } finally {
-      setBundleBusy(false);
-    }
+  const createBugReport = () => {
+    setBundleModalOpen(true);
   };
 
   return (
@@ -1486,9 +1468,8 @@ export function MonitorPage() {
             </button>
             <button
               type="button"
-              disabled={bundleBusy}
-              onClick={() => void createBugReport()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-2.5 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
+              onClick={createBugReport}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-2.5 text-xs text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
             >
               <Bug className="h-3.5 w-3.5" />
               <span>Баг-репорт</span>
@@ -2094,6 +2075,7 @@ export function MonitorPage() {
           </div>
         </div>
       )}
+      <BugReportModal open={bundleModalOpen} onClose={() => setBundleModalOpen(false)} />
     </div>
   );
 }

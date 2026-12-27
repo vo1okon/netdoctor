@@ -71,10 +71,35 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
-      const data = (await resp.json()) as { detail?: string };
-      if (data?.detail) detail = data.detail;
+      const text = await resp.text();
+      if (text) {
+        try {
+          const data = JSON.parse(text) as { detail?: unknown; message?: string };
+          if (typeof data?.detail === "string" && data.detail.trim()) {
+            detail = data.detail.trim();
+          } else if (Array.isArray(data?.detail)) {
+            const msgs = data.detail
+              .map((item) =>
+                item && typeof item === "object" && "msg" in item
+                  ? String((item as { msg?: unknown }).msg || "").trim()
+                  : ""
+              )
+              .filter(Boolean);
+            if (msgs.length > 0) detail = msgs.join("; ");
+          } else if (typeof data?.message === "string" && data.message.trim()) {
+            detail = data.message.trim();
+          } else if (!text.trim().startsWith("{")) {
+            detail = text.trim().slice(0, 240);
+          }
+        } catch {
+          const trimmed = text.trim();
+          if (trimmed && !trimmed.startsWith("<")) {
+            detail = trimmed.slice(0, 240);
+          }
+        }
+      }
     } catch {
-      // ignore json parse error
+      // ignore read error
     }
     throw new Error(detail);
   }

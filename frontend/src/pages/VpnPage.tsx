@@ -30,6 +30,15 @@ const FILTER_OPTIONS: Array<{ value: NodeFilter; label: string; activeClass: str
   { value: "all", label: "Все", activeClass: "bg-elevated text-primary" },
 ];
 
+function isNodeAlive(node: {
+  alive: boolean;
+  quarantined: boolean;
+  status: string;
+  ping_ms: number | null;
+}): boolean {
+  return Boolean(node.alive && !node.quarantined && node.status === "alive" && node.ping_ms !== null);
+}
+
 function pingColorClass(pingMs: number | null, quarantined: boolean): string {
   if (quarantined) return "text-rose-400";
   if (pingMs === null) return "text-muted";
@@ -101,6 +110,7 @@ export function VpnPage() {
       setSubName("");
       setFilter("all");
       await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
+      void testVpnNodes();
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось добавить подписку");
     } finally {
@@ -208,7 +218,7 @@ export function VpnPage() {
     [data?.nodes]
   );
   const aliveCount = useMemo(
-    () => visibleNodes.filter((n) => n.status === "alive").length,
+    () => visibleNodes.filter((n) => isNodeAlive(n)).length,
     [visibleNodes]
   );
 
@@ -230,7 +240,7 @@ export function VpnPage() {
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
     return visibleNodes.filter((node) => {
-      const isLiveNode = Boolean(node.alive && !node.quarantined && node.status === "alive");
+      const isLiveNode = isNodeAlive(node);
       if (filter === "alive" && !isLiveNode) return false;
       if (!q) return true;
       const cleanName = cleanNodeName(node.display_name, node.tag).toLowerCase();
@@ -353,10 +363,10 @@ export function VpnPage() {
             <div className="flex items-center justify-between gap-4 rounded-lg border border-subtle bg-canvas/70 px-3.5 py-2.5">
               <div className="space-y-0.5">
                 <div className="text-xs font-medium text-primary">
-                  Фиксированный сервер (Sticky IP)
+                  Не менять сервер без сбоя (Sticky IP)
                 </div>
                 <p className="text-[11px] leading-relaxed text-muted">
-                  Удерживает один сервер и не меняет страну на лету. Снижает риск проверок и блокировок в Claude, ChatGPT и банках; переключается только при сбое узла.
+                  Удерживает текущий сервер и не прыгает между странами из-за мелкой разницы в пинге. Если сервер упадёт, автопереключение сработает в любом случае.
                 </p>
               </div>
               <Switch
@@ -551,7 +561,7 @@ export function VpnPage() {
                         <CountryBadge code={cc} muted={isBad} />
                         <span
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            node.status === "alive"
+                            isNodeAlive(node)
                               ? "bg-emerald-400"
                               : isBad
                                 ? "bg-rose-400"

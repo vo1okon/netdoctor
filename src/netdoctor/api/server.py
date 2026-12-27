@@ -632,6 +632,12 @@ def create_app(
         else:
             response = await call_next(request)
 
+        if response.status_code >= 400 and (
+            path.startswith("/api/v1/stack/") or path == "/api/v1/vpn/subscriptions"
+        ):
+            log_fn = logger.error if response.status_code >= 500 else logger.warning
+            log_fn("API %s %s -> HTTP %d", request.method, path, response.status_code)
+
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

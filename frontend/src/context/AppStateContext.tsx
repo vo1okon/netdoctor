@@ -133,9 +133,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const pushToast = useCallback((level: ToastMessage["level"], message: string) => {
     const id = nextToastId.current++;
     setToasts((prev) => [...prev.slice(-3), { id, level, message }]);
+    const ttlMs = level === "error" ? 15000 : level === "warn" ? 6000 : 4500;
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, ttlMs);
   }, []);
 
   const runCoalescedMutation = useCallback(
