@@ -73,7 +73,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
           <BrandMark variant="icon" size={28} />
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-sm font-semibold tracking-tight text-primary">
-              Netdoctor
+              Tako
             </span>
             <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary tabular-nums">
               v{status?.version ?? "0.7.11"}

@@ -1,5 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { api } from "./api/client";
 import { AppShell } from "./components/AppShell";
+import {
+  isOnboardingCompleted,
+  markOnboardingCompleted,
+  OnboardingModal,
+} from "./components/OnboardingModal";
 import { ToastStack } from "./components/Toast";
 import { AppStateProvider, useAppState } from "./context/AppStateContext";
 import { AppsPage } from "./pages/AppsPage";
@@ -15,13 +21,51 @@ const EXPERT_TABS: ReadonlySet<NavTab> = new Set(["routing", "monitor", "dns_dpi
 
 function AppContent() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
-  const { status, toasts, dismissToast } = useAppState();
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const onboardingCheckedRef = useRef(false);
+  const { status, setVpnOverview, toasts, dismissToast } = useAppState();
 
   useEffect(() => {
     if (status && !status.expert_mode && EXPERT_TABS.has(activeTab)) {
       setActiveTab("home");
     }
   }, [status, activeTab]);
+
+  useEffect(() => {
+    if (onboardingCheckedRef.current || !status) return;
+    if (isOnboardingCompleted()) {
+      onboardingCheckedRef.current = true;
+      return;
+    }
+
+    if (status.running || (status.counts?.subscriptions ?? 0) > 0) {
+      onboardingCheckedRef.current = true;
+      markOnboardingCompleted();
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const overview = await api.getVpnOverview();
+        if (cancelled) return;
+        onboardingCheckedRef.current = true;
+        setVpnOverview((prev) => prev ?? overview);
+        const hasSubs = (overview.subscriptions?.length ?? 0) > 0;
+        if (hasSubs) {
+          markOnboardingCompleted();
+        } else {
+          setOnboardingOpen(true);
+        }
+      } catch {
+        // Do not nag user if VPN overview failed to load on startup
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [status, setVpnOverview]);
 
   const renderContent = () => {
     if (activeTab === "home") {
@@ -34,7 +78,7 @@ function AppContent() {
       return <VpnPage />;
     }
     if (activeTab === "settings") {
-      return <SettingsPage />;
+      return <SettingsPage onOpenOnboarding={() => setOnboardingOpen(true)} />;
     }
     if (activeTab === "routing") {
       return <RoutingPage />;
@@ -52,6 +96,7 @@ function AppContent() {
           {renderContent()}
         </div>
       </AppShell>
+      <OnboardingModal open={onboardingOpen} onClose={() => setOnboardingOpen(false)} />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </>
   );

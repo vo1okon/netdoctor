@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Send,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
 import { InfoTip } from "../components/ui/InfoTip";
@@ -40,7 +41,11 @@ const TUN_STACK_OPTIONS: Array<{
 
 const SUB_INTERVAL_OPTIONS = [1, 3, 6, 12, 24];
 
-export function SettingsPage() {
+interface SettingsPageProps {
+  onOpenOnboarding?: () => void;
+}
+
+export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
   const {
     status,
     setStatus,
@@ -311,7 +316,7 @@ export function SettingsPage() {
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div className="text-sm font-medium text-primary">Автозапуск с Windows</div>
-                  <div className="text-xs text-muted">Запускает Netdoctor при входе в систему</div>
+                  <div className="text-xs text-muted">Запускает Tako при входе в систему</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.windows_autostart)}
@@ -440,6 +445,25 @@ export function SettingsPage() {
                   </button>
                 </div>
               </div>
+
+              {onOpenOnboarding && (
+                <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+                  <div>
+                    <div className="text-sm font-medium text-primary">Мастер первого запуска</div>
+                    <div className="text-xs text-muted">
+                      Повторно выбрать режим работы и добавить подписку VPN
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenOnboarding}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
+                  >
+                    <Wand2 className="h-3.5 w-3.5 text-secondary" />
+                    <span>Запустить мастер настройки</span>
+                  </button>
+                </div>
+              )}
 
               <div className="space-y-2.5 p-4">
                 <div>
