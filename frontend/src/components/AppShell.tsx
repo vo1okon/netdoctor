@@ -1,9 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
   AppWindow,
   Globe,
+  HelpCircle,
   Home,
   Loader2,
   RotateCw,
@@ -15,7 +16,7 @@ import { api } from "../api/client";
 import { useAppState } from "../context/AppStateContext";
 import type { NavTab, StatusResponse } from "../types";
 import { formatNodeDisplayName } from "../utils/vpnFormat";
-import { BrandMark } from "./BrandMark";
+import { HelpGuideModal } from "./HelpGuideModal";
 
 interface AppShellProps {
   activeTab: NavTab;
@@ -40,7 +41,16 @@ const EXPERT_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Route }> = [
 export function AppShell({ activeTab, onSelectTab, status, children }: AppShellProps) {
   const { pushToast, refreshStatus } = useAppState();
   const [restarting, setRestarting] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const isRunning = Boolean(status?.running);
+
+  useEffect(() => {
+    // Prevent WebView2 initial auto-focus ring on the first nav button before Tab is pressed.
+    const el = document.activeElement;
+    if (el instanceof HTMLElement && el.closest("aside nav")) {
+      el.blur();
+    }
+  }, []);
   const expertMode = Boolean(status?.expert_mode);
   const activeNode = status?.active_main_node;
   const showRestartBanner = Boolean(status?.running && status?.restart_required);
@@ -69,19 +79,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
   return (
     <div className="flex h-screen w-full overflow-hidden bg-canvas text-primary select-none">
       <aside className="flex w-[224px] shrink-0 flex-col border-r border-subtle bg-sidebar">
-        <div className="flex h-14 items-center gap-2.5 border-b border-subtle px-4">
-          <BrandMark variant="icon" size={28} />
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-semibold tracking-tight text-primary">
-              Tako
-            </span>
-            <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary tabular-nums">
-              v{status?.version ?? "0.7.11"}
-            </span>
-          </div>
-        </div>
-
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3">
+        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 pt-3.5 pb-3">
           {BASIC_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -166,6 +164,19 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
               {status?.stack_mode === "dpi_only" ? "Режим: без VPN" : "VPN-нода не выбрана"}
             </div>
           )}
+          <div className="flex items-center justify-between gap-2 border-t border-subtle pt-2.5">
+            <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary tabular-nums">
+              v{status?.version ?? "0.7.11"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              <span>Справка</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -197,6 +208,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
           {children}
         </main>
       </div>
+      <HelpGuideModal open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 }

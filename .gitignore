@@ -53,6 +53,7 @@ lists/list-google.txt
 
 # Heavy external binaries & runtime tools
 bin/
+Tako.exe
 
 # Downloaded upstream presets (fetched by netdoctor fetch-bins)
 presets/zapret-discord-youtube/

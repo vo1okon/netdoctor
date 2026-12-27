@@ -117,8 +117,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [4/4] Создание ярлыков Tako ^(с правами администратора^)...
-".venv\Scripts\python.exe" -c "from pathlib import Path; from netdoctor.tray import ensure_gui_shortcuts; res = ensure_gui_shortcuts(Path.cwd()); [print('  OK:', x.get('path')) if x.get('ok') else print('  WARN:', x.get('path'), x.get('error')) for x in res]; raise SystemExit(0 if all(x.get('ok') for x in res) else 1)"
+echo [4/4] Сборка Tako.exe и создание ярлыков Tako ^(с правами администратора^)...
+".venv\Scripts\python.exe" -c "from pathlib import Path; from netdoctor.tray import build_native_launcher, ensure_gui_shortcuts; exe = build_native_launcher(Path.cwd()); print('  EXE:', exe) if exe else print('  WARN: Tako.exe skipped (csc.exe unavailable)'); res = ensure_gui_shortcuts(Path.cwd()); [print('  OK:', x.get('path')) if x.get('ok') else print('  WARN:', x.get('path'), x.get('error')) for x in res]; raise SystemExit(0 if all(x.get('ok') for x in res) else 1)"
 if errorlevel 1 (
     echo [ПРЕДУПРЕЖДЕНИЕ] Не удалось создать один из ярлыков Tako.lnk.
     echo Проверьте права записи на Рабочий стол или запускайте Tako через run.bat.

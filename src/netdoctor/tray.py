@@ -496,7 +496,7 @@ def terminate_pid_gracefully(pid: int, timeout: float = 2.5) -> bool:
     try:
         proc = psutil.Process(pid)
         pname = (proc.name() or "").strip().lower()
-        if pname not in {"python.exe", "pythonw.exe", "py.exe", "netdoctor.exe", "netdoctor-gui.exe", "python3.exe"}:
+        if pname not in {"python.exe", "pythonw.exe", "py.exe", "netdoctor.exe", "netdoctor-gui.exe", "tako.exe", "python3.exe"}:
             logger.warning("Refusing to terminate PID %d with unexpected process name %r", pid, pname)
             return False
         if pname in {"python.exe", "pythonw.exe", "py.exe", "python3.exe"}:
@@ -1737,16 +1737,105 @@ def _shortcut_points_to_dir(lnk_path: Path, app_root: Path) -> bool:
     return False
 
 
+def _find_windows_csc() -> Path | None:
+    """Locate the built-in .NET Framework 4 C# compiler (`csc.exe`)."""
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    for rel in (
+        r"Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+        r"Microsoft.NET\Framework\v4.0.30319\csc.exe",
+    ):
+        cand = Path(sys_root) / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_native_launcher(base_dir: str | Path) -> Path | None:
+    """Compile thin native `Tako.exe` launcher via built-in Windows `csc.exe` (no external deps)."""
+    if sys.platform != "win32":
+        return None
+    root = Path(base_dir).resolve()
+    csc = _find_windows_csc()
+    if csc is None:
+        logger.warning("build_native_launcher: csc.exe not found; skipping Tako.exe compilation")
+        return None
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    cs_src = assets_dir / "launcher_stub.cs"
+    manifest = assets_dir / "launcher_stub.manifest"
+    if not cs_src.is_file() or not manifest.is_file():
+        logger.warning("build_native_launcher: missing stub source or manifest in %s", assets_dir)
+        return None
+    ico = root / "src" / "netdoctor" / APP_ICON_FILENAME
+    if not ico.is_file():
+        ico = Path(__file__).resolve().parent / APP_ICON_FILENAME
+    out_exe = root / "Tako.exe"
+    cmd = [
+        str(csc),
+        "/nologo",
+        "/target:winexe",
+        "/optimize+",
+        "/utf8output",
+        f"/out:{out_exe}",
+        f"/win32manifest:{manifest}",
+        "/r:System.Windows.Forms.dll",
+    ]
+    if ico.is_file():
+        cmd.append(f"/win32icon:{ico}")
+    cmd.append(str(cs_src))
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
+            **hidden_subprocess_kwargs(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("build_native_launcher failed to invoke csc.exe: %s", exc)
+        return None
+    if proc.returncode != 0 or not out_exe.is_file():
+        logger.warning(
+            "build_native_launcher failed (rc=%s): %s %s",
+            proc.returncode,
+            (proc.stdout or "").strip(),
+            (proc.stderr or "").strip(),
+        )
+        return None
+    return out_exe
+
+
 def ensure_gui_shortcuts(
     root: str | Path | None = None,
     *,
     include_desktop: bool = True,
 ) -> list[dict[str, Any]]:
-    """Create or overwrite Tako.lnk shortcuts pointing to UI v2 launcher and prune stale Netdoctor.lnk."""
+    """Create or overwrite Tako.lnk shortcuts pointing to Tako.exe (or pythonw fallback) and prune stale Netdoctor.lnk."""
     app_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+    ico = app_root / "src" / "netdoctor" / APP_ICON_FILENAME
+    try:
+        if not ico.is_file():
+            write_app_icon(ico)
+    except Exception:  # noqa: BLE001
+        pass
+
+    native_exe = app_root / "Tako.exe"
+    if not native_exe.is_file() and (app_root / ".venv" / "Scripts" / "pythonw.exe").is_file():
+        try:
+            built = build_native_launcher(app_root)
+            if built is not None:
+                native_exe = built
+        except Exception:  # noqa: BLE001
+            pass
+
     pyw = app_root / ".venv" / "Scripts" / "pythonw.exe"
     gui_exe = app_root / ".venv" / "Scripts" / "netdoctor-gui.exe"
-    if pyw.is_file():
+    if native_exe.is_file():
+        target = native_exe
+        arguments = ""
+    elif pyw.is_file():
         target = pyw
         arguments = "-m netdoctor.ui_v2.launcher"
     elif gui_exe.is_file():
@@ -1755,13 +1844,6 @@ def ensure_gui_shortcuts(
     else:
         target = Path(sys.executable)
         arguments = "-m netdoctor.ui_v2.launcher"
-
-    ico = app_root / "src" / "netdoctor" / APP_ICON_FILENAME
-    try:
-        if not ico.is_file():
-            write_app_icon(ico)
-    except Exception:  # noqa: BLE001
-        pass
 
     shortcut_dirs = [app_root]
     if include_desktop:
