@@ -1098,12 +1098,24 @@ _THROTTLE_PRONE_DOMAINS: tuple[str, ...] = (
     "ytimg.com",
 )
 
+_HEAVY_CDN_DOMAINS: tuple[str, ...] = (
+    "googlevideo.com",
+    "ytimg.com",
+)
+
 
 def _is_throttle_prone_domain(domain: str | None) -> bool:
     clean = str(domain or "").strip().lower().rstrip(".")
     if not clean:
         return False
     return any(clean == base or clean.endswith("." + base) for base in _THROTTLE_PRONE_DOMAINS)
+
+
+def _is_heavy_cdn_domain(domain: str | None) -> bool:
+    clean = str(domain or "").strip().lower().rstrip(".")
+    if not clean:
+        return False
+    return any(clean == base or clean.endswith("." + base) for base in _HEAVY_CDN_DOMAINS)
 
 
 def build_parallel_dpi_waves(
@@ -1370,7 +1382,7 @@ async def evaluate_domain_parallel_waves(
 ) -> Decision | None:
     """Test DPI strategies in parallel waves (SrcPort 62000-62999, Happy Eyeballs FIRST_COMPLETED, early stop)."""
     eff_throttle = bool(verdicts and VerdictClass.THROTTLE in verdicts) or _is_throttle_prone_domain(domain)
-    eff_require_tp = bool(require_throughput or eff_throttle)
+    eff_require_tp = bool(require_throughput or _is_heavy_cdn_domain(domain))
     waves = build_parallel_dpi_waves(
         candidates,
         network_key=network_key,
@@ -1540,7 +1552,7 @@ async def evaluate_domain_parallel_waves(
                 await asyncio.gather(*pending, return_exceptions=True)
 
             if winners:
-                if eff_require_tp:
+                if eff_require_tp or eff_throttle:
                     winners.sort(
                         key=lambda item: (
                             1 if (eff_throttle and item[0].id in SIMPLE_SAFE_FRAGMENTATION_TLS) else 0,

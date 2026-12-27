@@ -1108,7 +1108,8 @@ async def probe_stall(
         writer.write(req)
         await asyncio.wait_for(writer.drain(), timeout=max(0.1, deadline - time.perf_counter()))
 
-        while total_read < 32768:
+        read_cap = max(32768, int(expected_min_bytes))
+        while total_read < read_cap:
             rem = deadline - time.perf_counter()
             if rem <= 0:
                 raise asyncio.TimeoutError

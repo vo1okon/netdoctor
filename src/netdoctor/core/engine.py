@@ -214,7 +214,7 @@ DPI_CALIBRATION_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("cloudflare", "Cloudflare", "cloudflare.com"),
 )
 DPI_ONLY_NEEDS_VPN_REASON: str = (
-    "DPI и текущий SmartDNS не пробили блокировку — вероятно, сайт заблокирован по IP или региону. Для надёжного доступа нужен VPN"
+    "DPI и SmartDNS не открыли сайт. Скорее всего, он заблокирован по IP или региону, поэтому нужен VPN."
 )
 
 
@@ -5409,6 +5409,7 @@ class NetdoctorEngine:
                     timeout=timeout,
                     existing_decision=existing,
                     respect_pinned=respect_pinned,
+                    deep_search=(budget == "interactive"),
                     layers=eff_layers,
                     probe_host=probe_host,
                     direct_probe_fn=_direct_probe,
@@ -5463,6 +5464,16 @@ class NetdoctorEngine:
             )
             if s_check.get("ok"):
                 stream_verified_shard = str(s_check.get("host") or cand_shard or "").strip().lower() or None
+            elif in_dpi_only:
+                tried.append(
+                    {
+                        "layer": "dpi",
+                        "strategy_id": dpi_strat_id,
+                        "ok": False,
+                        "latency_ms": s_check.get("latency_ms"),
+                        "error": f"stream_shard_unverified:{s_check.get('error') or s_check.get('stage') or 'failed'}",
+                    }
+                )
             else:
                 tried.append(
                     {
@@ -5584,6 +5595,57 @@ class NetdoctorEngine:
                 winner.strategy_id or "direct",
             )
             if winner.layer == "dpi":
+                yt_companions: list[str] = []
+                if dom in ("youtube.com", "www.youtube.com") and winner.strategy_id:
+                    sibling = "www.youtube.com" if dom == "youtube.com" else "youtube.com"
+                    yt_companions = [sibling, "googlevideo.com"]
+                    st_yt = self._get_storage()
+                    try:
+                        existing_tls_map = {
+                            (d.domain or "").strip().lower(): d
+                            for d in st_yt.get_decisions(net_key, active_only=False)
+                            if d.protocol == Protocol.TLS and d.domain
+                        }
+                        for yt_dom in yt_companions:
+                            prev_yt = existing_tls_map.get(yt_dom)
+                            if prev_yt is not None and getattr(prev_yt, "pinned", False):
+                                continue
+                            st_yt.save_decision(
+                                Decision(
+                                    network_key=net_key,
+                                    domain=yt_dom,
+                                    protocol=Protocol.TLS,
+                                    layer="dpi",
+                                    strategy_id=winner.strategy_id,
+                                    fallback_strategies=list(winner.fallback_strategies or []),
+                                    status="active",
+                                    consecutive_fails=0,
+                                    pinned=False,
+                                    source="runtime",
+                                ),
+                                preserve_subdomain=True,
+                                source="runtime",
+                            )
+                    finally:
+                        pass
+                if in_dpi_only and winner.strategy_id:
+                    st_badge = self._get_storage()
+                    try:
+                        now_iso = _now_iso()
+                        existing_prof = st_badge.get_network_profile(net_key) or {}
+                        meta = dict(existing_prof.get("meta") or {})
+                        meta["dpi_only_calibrated_at"] = now_iso
+                        st_badge.save_network_profile(
+                            net_key,
+                            base_dns_id=str(existing_prof.get("base_dns_id") or ""),
+                            best_tls_strategy=winner.strategy_id,
+                            quic_blocked=bool(existing_prof.get("quic_blocked", True)),
+                            calibrated_at=str(existing_prof.get("calibrated_at") or now_iso),
+                            meta=meta,
+                        )
+                        st_badge.set_setting(f"dpi_only_calibrated:{net_key}", winner.strategy_id)
+                    finally:
+                        pass
                 hr = self.apply_dpi_route_hot_reload(
                     dom,
                     winner.strategy_id,
@@ -5592,6 +5654,14 @@ class NetdoctorEngine:
                     probe_host=winner.probe_host,
                     pinned=pin_winner,
                 )
+                for yt_dom in yt_companions:
+                    self.apply_dpi_route_hot_reload(
+                        yt_dom,
+                        winner.strategy_id,
+                        layer="dpi",
+                        fallback_strategies=winner.fallback_strategies,
+                        save=False,
+                    )
                 hot_reloaded = bool(hr.get("hot_reloaded"))
                 self.trigger_apply_configs()
                 _sync_sb()
@@ -7032,10 +7102,32 @@ class NetdoctorEngine:
                     }
                     remapped: list[Decision] = []
                     to_persist: list[Decision] = []
+                    _dpi_only_protected = {
+                        "www.youtube.com",
+                        "youtube.com",
+                        "googlevideo.com",
+                        "ytimg.com",
+                        "discord.com",
+                    }
                     for d in decisions:
+                        if (
+                            stack_mode == "dpi_only"
+                            and d.layer == "direct"
+                            and d.strategy_id == "auto_demotion"
+                            and not getattr(d, "pinned", False)
+                            and (d.domain or "").strip().lower() in _dpi_only_protected
+                        ):
+                            continue
                         if d.layer == "vpn" and not getattr(d, "pinned", False):
                             proto_pool = pool_by_proto.get(d.protocol, [])
-                            fb_id = proto_pool[0].id if proto_pool else None
+                            if (
+                                d.protocol == Protocol.TLS
+                                and isp_best_tls
+                                and isp_best_tls in strategies
+                            ):
+                                fb_id = isp_best_tls
+                            else:
+                                fb_id = proto_pool[0].id if proto_pool else None
                             if fb_id:
                                 converted = d.model_copy(
                                     update={
@@ -8754,14 +8846,14 @@ class NetdoctorEngine:
         *,
         force: bool = False,
         probe_fn: Any | None = None,
-        timeout_sec: float = 11.0,
+        timeout_sec: float = 25.0,
     ) -> dict[str, Any]:
         """Fast auto-calibration of base winws2 TLS strategy across YouTube, Discord, and Cloudflare."""
         import httpx
         from netdoctor.core.strategy_ranker import StrategyRanker
 
         t_start = time.monotonic()
-        deadline = t_start + min(max(2.0, float(timeout_sec)), 12.0)
+        deadline = t_start + min(max(2.0, float(timeout_sec)), 35.0)
 
         with self._lock:
             if self._dpi_calib_in_progress:
@@ -8889,7 +8981,7 @@ class NetdoctorEngine:
                         if remaining <= 0.6:
                             break
                         target_ip = _resolve_target_ip(host)
-                        wave_to = min(2.2, max(0.8, remaining / 2.0))
+                        wave_to = min(2.2, max(1.0, remaining / 2.0))
                         is_yt_or_throttle = tid in ("youtube", "googlevideo") or _is_throttle_prone_domain(host)
                         dec = _run_coro_sync(
                             evaluate_domain_parallel_waves(
@@ -8902,8 +8994,8 @@ class NetdoctorEngine:
                                 configs_dir=self.configs_dir,
                                 wave_timeout=wave_to,
                                 wave_size=8,
-                                max_waves=2,
-                                require_throughput=is_yt_or_throttle,
+                                deep_search=True,
+                                require_throughput=(tid == "googlevideo"),
                                 verdicts=[VerdictClass.THROTTLE] if is_yt_or_throttle else None,
                             )
                         )
@@ -9051,6 +9143,54 @@ class NetdoctorEngine:
                     meta=meta,
                 )
                 st_save.set_setting(calib_flag_key, best_strat_id)
+                yt_win_strat = next(
+                    (
+                        str(t.get("strategy_id") or "")
+                        for t in best_targets
+                        if t.get("id") == "youtube" and t.get("ok") and t.get("strategy_id")
+                    ),
+                    best_strat_id,
+                )
+                discord_win_strat = next(
+                    (
+                        str(t.get("strategy_id") or "")
+                        for t in best_targets
+                        if t.get("id") == "discord" and t.get("ok") and t.get("strategy_id")
+                    ),
+                    best_strat_id,
+                )
+                existing_tls_dec = {
+                    (d.domain or "").strip().lower(): d
+                    for d in st_save.get_decisions(net_key, active_only=False)
+                    if d.protocol == Protocol.TLS and d.domain
+                }
+                for dom_to_save, sid_to_save in (
+                    ("youtube.com", yt_win_strat),
+                    ("www.youtube.com", yt_win_strat),
+                    ("googlevideo.com", yt_win_strat),
+                    ("ytimg.com", yt_win_strat),
+                    ("discord.com", discord_win_strat),
+                ):
+                    if not sid_to_save:
+                        continue
+                    prev_dec = existing_tls_dec.get(dom_to_save)
+                    if prev_dec is not None and getattr(prev_dec, "pinned", False):
+                        continue
+                    st_save.save_decision(
+                        Decision(
+                            network_key=net_key,
+                            domain=dom_to_save,
+                            protocol=Protocol.TLS,
+                            layer="dpi",
+                            strategy_id=sid_to_save,
+                            status="active",
+                            consecutive_fails=0,
+                            pinned=False,
+                            source="calibration",
+                        ),
+                        preserve_subdomain=True,
+                        source="calibration",
+                    )
             finally:
                 pass
 
@@ -9111,7 +9251,7 @@ class NetdoctorEngine:
             smartdns_servers[0] if smartdns_servers else None
         )
 
-        def _http_check(url: str) -> dict[str, Any]:
+        def _http_check(url: str, *, method: str = "GET") -> dict[str, Any]:
             t0 = time.perf_counter()
             try:
                 with httpx.Client(
@@ -9119,26 +9259,32 @@ class NetdoctorEngine:
                     follow_redirects=False,
                     trust_env=False,
                 ) as client:
-                    resp = client.get(url, headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"})
-                    lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                    sc = int(resp.status_code)
-                    if 200 <= sc < 400:
-                        return {"status": "ok", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
-                    if sc in (403, 429, 451):
-                        return {"status": "warn", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
-                    return {"status": "fail", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
+                    with client.stream(
+                        method,
+                        url,
+                        headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"},
+                    ) as resp:
+                        sc = int(resp.status_code)
+                        if method == "HEAD" and sc == 405:
+                            return _http_check(url, method="GET")
+                        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        if 200 <= sc < 400:
+                            return {"status": "ok", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
+                        if sc in (403, 429, 451):
+                            return {"status": "warn", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
+                        return {"status": "fail", "latency_ms": lat_ms, "detail": f"HTTP {sc}"}
             except Exception as exc:  # noqa: BLE001
                 return {"status": "fail", "latency_ms": None, "detail": str(exc)[:80]}
 
         def _check_youtube() -> dict[str, Any]:
             if probe_fn is not None:
                 return dict(probe_fn("youtube"))
-            return _http_check("https://www.youtube.com/generate_204")
+            return _http_check("https://www.youtube.com/generate_204", method="GET")
 
         def _check_discord() -> dict[str, Any]:
             if probe_fn is not None:
                 return dict(probe_fn("discord"))
-            return _http_check("https://discord.com/api/v10/gateway")
+            return _http_check("https://discord.com/robots.txt", method="HEAD")
 
         def _check_telegram() -> dict[str, Any]:
             if probe_fn is not None:
