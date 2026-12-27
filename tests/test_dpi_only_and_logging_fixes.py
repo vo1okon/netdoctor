@@ -328,4 +328,4 @@ def test_netdoctor_log_is_nonempty_and_exported_in_bundle(tmp_path: Path) -> Non
         assert "logs/netdoctor.log" in zf.namelist()
         content = zf.read("logs/netdoctor.log").decode("utf-8", errors="replace")
         assert len(content.strip()) > 0
-        assert "Netdoctor logging initialized" in content or "Configs applied" in content
+        assert "Tako logging initialized" in content or "Configs applied" in content

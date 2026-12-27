@@ -343,7 +343,7 @@ def test_wintun_ru_locale_and_windivert_foreign_service_cleanup(tmp_path: Path, 
     assert eng._is_wintun_exists_error() is True
 
     (eng.logs_dir / "sing-box.log").write_text("unrelated error\n", encoding="utf-8")
-    monkeypatch.setattr("netdoctor.core.engine.psutil.net_if_addrs", lambda: {"netdoctor-tun": []})
+    monkeypatch.setattr("netdoctor.core.engine.psutil.net_if_addrs", lambda: {"tako-tun": []})
     assert eng._is_wintun_exists_error() is True
 
     # Foreign WinDivert SCM cleanup

@@ -44,7 +44,7 @@ DEFAULT_MUTEX_NAME = "Local\\NetdoctorGuiMutex"
 DEFAULT_ACTIVATE_MESSAGE = "Netdoctor.ActivateWindow"
 TRAY_HOST_WINDOW_TITLE = "NetdoctorTrayHost"
 DEFAULT_AUTOSTART_TASK_NAME = "NetdoctorAutostart"
-DEFAULT_TRAY_TOOLTIP = "netdoctor — Обход блокировок"
+DEFAULT_TRAY_TOOLTIP = "Tako — Обход блокировок"
 SYNCHRONIZE = 0x00100000
 SW_RESTORE = 9
 MSGFLT_ALLOW = 1
@@ -102,12 +102,31 @@ MENU_ID_FLUSH_DNS = 1004
 MENU_ID_EXIT = 1005
 
 ICON_STATE_COLORS: dict[str, tuple[int, int, int]] = {
-    "green": (63, 185, 80),
-    "active": (63, 185, 80),
-    "blue": (96, 205, 255),
-    "idle": (96, 205, 255),
-    "amber": (210, 153, 34),
-    "warning": (210, 153, 34),
+    "green": (34, 197, 94),
+    "active": (34, 197, 94),
+    "running": (34, 197, 94),
+    "dpi_only": (245, 158, 11),
+    "amber": (245, 158, 11),
+    "warning": (245, 158, 11),
+    "stopped": (148, 163, 184),
+    "idle": (148, 163, 184),
+    "blue": (148, 163, 184),
+    "gray": (148, 163, 184),
+}
+
+APP_ICON_FILENAME = "tako.ico"
+DEFAULT_APP_ICON_SIZES: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256)
+TRAY_ICON_FILES: dict[str, str] = {
+    "active": "tray_active.ico",
+    "green": "tray_active.ico",
+    "running": "tray_active.ico",
+    "dpi_only": "tray_dpi_only.ico",
+    "amber": "tray_dpi_only.ico",
+    "warning": "tray_dpi_only.ico",
+    "stopped": "tray_stopped.ico",
+    "idle": "tray_stopped.ico",
+    "blue": "tray_stopped.ico",
+    "gray": "tray_stopped.ico",
 }
 
 # 64-bit safe LRESULT & WNDPROC definitions
@@ -428,11 +447,11 @@ def is_single_instance_running(name: str = DEFAULT_MUTEX_NAME) -> bool:
 
 
 def activate_existing_instance(
-    window_title: str = "Netdoctor",
+    window_title: str = "Tako",
     tray_title: str = TRAY_HOST_WINDOW_TITLE,
     message_name: str = DEFAULT_ACTIVATE_MESSAGE,
 ) -> bool:
-    """Wake and bring to foreground an already-running Netdoctor instance (including minimized to tray)."""
+    """Wake and bring to foreground an already-running Tako instance (including minimized to tray)."""
     api = _get_win32()
     if api is None:
         return False
@@ -829,22 +848,79 @@ def _create_badge_hicon(
     return (fallback or 0, False)
 
 
+def _resolve_small_icon_size(api: _Win32Api) -> int:
+    try:
+        get_sm = getattr(api.user32, "GetSystemMetrics", None)
+        if get_sm is not None:
+            get_sm.argtypes = [ctypes.c_int]
+            get_sm.restype = ctypes.c_int
+            sz = int(get_sm(49) or 0)  # SM_CXSMICON
+            if 16 <= sz <= 64:
+                return sz
+    except Exception:  # noqa: BLE001
+        pass
+    return 16
+
+
+def _resolve_tray_state_ico(state: str, base_dir: Path | None = None) -> Path | None:
+    fname = TRAY_ICON_FILES.get(state.lower().strip())
+    if not fname:
+        return None
+    root = base_dir if base_dir is not None else Path(__file__).resolve().parent
+    candidate = root / "assets" / fname
+    return candidate if candidate.is_file() else None
+
+
+def _load_ico_handle(api: _Win32Api, ico: Path, size: int = 16) -> int:
+    if not ico.is_file():
+        return 0
+    hicon = api.user32.LoadImageW(None, str(ico), 1, size, size, 0x0010)
+    return int(hicon) if hicon else 0
+
+
 def _load_app_hicon(
     api: _Win32Api,
     icon_path: Path | None,
-    fallback_rgb: tuple[int, int, int] = (63, 185, 80),
+    fallback_rgb: tuple[int, int, int] = (148, 163, 184),
+    *,
+    state: str = "stopped",
 ) -> tuple[int, bool]:
-    """Load the Netdoctor .ico file as a 16x16 HICON, falling back to an in-memory badge."""
-    ico = Path(icon_path) if icon_path is not None else (Path(__file__).resolve().parent / "netdoctor.ico")
-    try:
-        if not ico.is_file():
-            write_app_icon(ico)
-        if ico.is_file():
-            hicon = api.user32.LoadImageW(None, str(ico), 1, 16, 16, 0x0010)
+    """Load the Tako tray/app .ico file as a DPI-matched HICON, falling back to an in-memory badge."""
+    size = _resolve_small_icon_size(api)
+    pkg_dir = Path(__file__).resolve().parent
+    default_app_ico = pkg_dir / APP_ICON_FILENAME
+    explicit = Path(icon_path) if icon_path is not None else None
+
+    candidates: list[Path] = []
+    if explicit is not None and explicit.resolve() != default_app_ico.resolve():
+        candidates.append(explicit)
+    state_ico = _resolve_tray_state_ico(state, pkg_dir)
+    if state_ico is not None:
+        candidates.append(state_ico)
+    if explicit is not None:
+        candidates.append(explicit)
+    else:
+        candidates.append(default_app_ico)
+
+    seen: set[Path] = set()
+    for ico in candidates:
+        try:
+            resolved = ico.resolve()
+        except OSError:
+            resolved = ico
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            if not ico.is_file() and explicit is not None and resolved == explicit.resolve():
+                write_app_icon(ico)
+            hicon = _load_ico_handle(api, ico, size=size)
+            if not hicon and size != 16:
+                hicon = _load_ico_handle(api, ico, size=16)
             if hicon:
-                return (int(hicon), True)
-    except Exception as exc:
-        logger.warning("Failed to load tray .ico from %s: %s", ico, exc)
+                return (hicon, True)
+        except Exception as exc:
+            logger.warning("Failed to load tray .ico from %s: %s", ico, exc)
     return _create_badge_hicon(api, fallback_rgb)
 
 
@@ -884,7 +960,8 @@ class NetdoctorTrayIcon:
 
         self._tooltip = tooltip or DEFAULT_TRAY_TOOLTIP
         self._icon_path: Path | None = Path(icon_path) if icon_path is not None else None
-        self._icon_color: tuple[int, int, int] = ICON_STATE_COLORS["green"]
+        self._icon_state: str = "stopped"
+        self._icon_color: tuple[int, int, int] = ICON_STATE_COLORS["stopped"]
 
         self._lock = threading.RLock()
         self._ready_event = threading.Event()
@@ -980,7 +1057,7 @@ class NetdoctorTrayIcon:
         hmenu = api.user32.CreatePopupMenu()
         if not hmenu:
             return 0
-        api.user32.AppendMenuW(hmenu, MF_STRING, MENU_ID_SHOW, "Открыть netdoctor")
+        api.user32.AppendMenuW(hmenu, MF_STRING, MENU_ID_SHOW, "Открыть Tako")
         api.user32.AppendMenuW(
             hmenu,
             MF_STRING,
@@ -1088,7 +1165,7 @@ class NetdoctorTrayIcon:
             hinstance = int(api.kernel32.GetModuleHandleW(None) or 0)
             class_name = f"NetdoctorTrayWindow_{id(self)}_{threading.get_ident()}"
             wndproc = WNDPROC(self._wnd_proc)
-            hicon, owns_icon = _load_app_hicon(api, self._icon_path, self._icon_color)
+            hicon, owns_icon = _load_app_hicon(api, self._icon_path, self._icon_color, state=self._icon_state)
 
             with self._lock:
                 self._hinstance = hinstance
@@ -1244,11 +1321,13 @@ class NetdoctorTrayIcon:
         api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def set_icon_state(self, state: str) -> None:
-        """Update the tray badge icon color ('green'/'active', 'blue'/'idle', 'amber'/'warning')."""
-        rgb = ICON_STATE_COLORS.get(state.lower().strip(), ICON_STATE_COLORS["blue"])
+        """Update the tray icon ('active'/'green', 'dpi_only'/'amber', 'stopped'/'idle'/'blue')."""
+        norm = state.lower().strip()
+        rgb = ICON_STATE_COLORS.get(norm, ICON_STATE_COLORS["stopped"])
         old_hicon = 0
         old_owns = False
         with self._lock:
+            self._icon_state = norm
             self._icon_color = rgb
             hwnd = self._hwnd
             if not hwnd or os.name != "nt":
@@ -1256,7 +1335,15 @@ class NetdoctorTrayIcon:
             api = _get_win32()
             if api is None:
                 return
-            new_hicon, new_owns = _create_badge_hicon(api, rgb)
+            state_ico = _resolve_tray_state_ico(norm)
+            new_hicon = 0
+            new_owns = False
+            if state_ico is not None:
+                size = _resolve_small_icon_size(api)
+                new_hicon = _load_ico_handle(api, state_ico, size=size) or _load_ico_handle(api, state_ico, size=16)
+                new_owns = bool(new_hicon)
+            if not new_hicon:
+                new_hicon, new_owns = _create_badge_hicon(api, rgb)
             if not new_hicon:
                 return
             old_hicon = self._hicon
@@ -1387,10 +1474,15 @@ def _shield_pixel_rgba(x: int | float, y: int | float, size: int = 32) -> tuple[
     return (r, g, b, 255)
 
 
-def write_app_icon(path: str | Path, sizes: tuple[int, ...] = (16, 32, 48)) -> Path:
-    """Write a multi-size (16/32/48) 32-bit BGRA Windows .ico file using pure stdlib struct."""
+def write_app_icon(path: str | Path, sizes: tuple[int, ...] = DEFAULT_APP_ICON_SIZES) -> Path:
+    """Write the bundled multi-size Tako .ico (16/24/32/48/64/128/256), or synthesize fallback DIB frames."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    bundled = Path(__file__).resolve().parent / APP_ICON_FILENAME
+    if tuple(sizes) == DEFAULT_APP_ICON_SIZES and bundled.is_file():
+        if out_path.resolve() != bundled.resolve():
+            out_path.write_bytes(bundled.read_bytes())
+        return out_path
     frames: list[tuple[int, bytes]] = []
     for s in sizes:
         xor_bytes = bytearray()
@@ -1443,7 +1535,7 @@ def create_gui_shortcut(
     working_dir: str | Path,
     icon_path: str | Path | None = None,
     arguments: str = "",
-    description: str = "netdoctor — Панель управления (Admin)",
+    description: str = "Tako — Панель управления (Admin)",
     run_as_admin: bool = True,
 ) -> dict[str, Any]:
     """Create a Windows .lnk shortcut with full Unicode path support and optional UAC RunAs flag."""
@@ -1532,12 +1624,52 @@ def _resolve_desktop_dir() -> Path:
     return Path.home() / "Desktop"
 
 
+def _shortcut_points_to_dir(lnk_path: Path, app_root: Path) -> bool:
+    """Return True if an existing Windows .lnk shortcut targets the given installation directory."""
+    if os.name != "nt" or not lnk_path.is_file():
+        return False
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({_ps_single_quote(str(lnk_path.resolve()))}); "
+        "Write-Output ($sc.WorkingDirectory + '|' + $sc.TargetPath)"
+    )
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            **hidden_subprocess_kwargs(),
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    if proc.returncode != 0:
+        return False
+    raw = _decode_process_output(proc.stdout)
+    parts = raw.split("|", 1)
+    root_resolved = app_root.resolve()
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            p = Path(cleaned).resolve()
+            if p == root_resolved or p.is_relative_to(root_resolved):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def ensure_gui_shortcuts(
     root: str | Path | None = None,
     *,
     include_desktop: bool = True,
 ) -> list[dict[str, Any]]:
-    """Create or overwrite Netdoctor.lnk shortcuts pointing to UI v2 launcher."""
+    """Create or overwrite Tako.lnk shortcuts pointing to UI v2 launcher and prune stale Netdoctor.lnk."""
     app_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
     pyw = app_root / ".venv" / "Scripts" / "pythonw.exe"
     gui_exe = app_root / ".venv" / "Scripts" / "netdoctor-gui.exe"
@@ -1551,28 +1683,38 @@ def ensure_gui_shortcuts(
         target = Path(sys.executable)
         arguments = "-m netdoctor.ui_v2.launcher"
 
-    ico = app_root / "src" / "netdoctor" / "netdoctor.ico"
+    ico = app_root / "src" / "netdoctor" / APP_ICON_FILENAME
     try:
         if not ico.is_file():
             write_app_icon(ico)
     except Exception:  # noqa: BLE001
         pass
 
-    shortcut_paths = [app_root / "Netdoctor.lnk"]
+    shortcut_dirs = [app_root]
     if include_desktop:
         desktop = _resolve_desktop_dir()
-        desk_lnk = desktop / "Netdoctor.lnk"
-        if desk_lnk.resolve() != (app_root / "Netdoctor.lnk").resolve():
-            shortcut_paths.append(desk_lnk)
+        if desktop.resolve() != app_root.resolve():
+            shortcut_dirs.append(desktop)
 
-    return [
-        create_gui_shortcut(
-            p,
+    results: list[dict[str, Any]] = []
+    for folder in shortcut_dirs:
+        new_lnk = folder / "Tako.lnk"
+        res = create_gui_shortcut(
+            new_lnk,
             target,
             working_dir=app_root,
             icon_path=ico,
             arguments=arguments,
+            description="Tako — Панель управления (Admin)",
             run_as_admin=True,
         )
-        for p in shortcut_paths
-    ]
+        results.append(res)
+        if res.get("ok"):
+            legacy_lnk = folder / "Netdoctor.lnk"
+            if legacy_lnk.is_file() and _shortcut_points_to_dir(legacy_lnk, app_root):
+                try:
+                    legacy_lnk.unlink()
+                    logger.info("Removed stale shortcut %s", legacy_lnk)
+                except OSError as exc:
+                    logger.debug("Could not remove stale shortcut %s: %s", legacy_lnk, exc)
+    return results

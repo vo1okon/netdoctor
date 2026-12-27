@@ -230,6 +230,7 @@ def to_cygwin_safe_path(
 _VIRTUAL_IFACE_KEYWORDS: tuple[str, ...] = (
     "sing-tun",
     "wintun",
+    "tako-tun",
     "netdoctor-tun",
     "wireguard",
     "tap-windows",
@@ -2914,7 +2915,7 @@ def generate_singbox_config(
     write_rulesets: bool = True,
     quic_blocked_domains: list[str] | None = None,
     telegram_mode: str = "mtproto",
-    tun_interface_name: str = "netdoctor-tun",
+    tun_interface_name: str = "tako-tun",
     mixed_port: int = 2080,
     vpn_probe_port: int = 2081,
     enable_ipv6_tun: bool = True,
@@ -3672,7 +3673,7 @@ def generate_singbox_config(
             {
                 "type": "tun",
                 "tag": "tun-in",
-                "interface_name": (tun_interface_name or "netdoctor-tun").strip() or "netdoctor-tun",
+                "interface_name": (tun_interface_name or "tako-tun").strip() or "tako-tun",
                 "address": tun_addrs,
                 "mtu": 1380,
                 "auto_route": True,

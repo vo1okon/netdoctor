@@ -352,7 +352,7 @@ def live_apply_guard(
         try:
             if wait_for_tun:
                 tun_info = e2e_support.wait_for_tun_and_split_routes(
-                    tun_name="netdoctor-tun", timeout=startup_timeout
+                    tun_name="tako-tun", timeout=startup_timeout
                 )
             yield {
                 "proc": proc,

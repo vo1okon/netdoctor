@@ -882,7 +882,7 @@ class NetdoctorEngine:
         self._xray_bridge_ports: dict[str, int] = dict(self._running_xray_bridge_ports)
         self._tg_port_warning: str = ""
         self._shutting_down: bool = False
-        self._tun_interface_name: str = "netdoctor-tun"
+        self._tun_interface_name: str = "tako-tun"
         self._last_rulesets_payload_hash: str = ""
         self._last_ruleset_file_hashes: dict[str, str] = {}
         self._dpi_palette_index: dict[str, int] = {}
@@ -1687,7 +1687,7 @@ class NetdoctorEngine:
                     "id": "arch_32bit",
                     "severity": "error",
                     "title": "Обнаружен 32-битный Python",
-                    "detail": "Netdoctor требует 64-битный Python (x64). Переустановите окружение через install.bat.",
+                    "detail": "Tako требует 64-битный Python (x64). Переустановите окружение через install.bat.",
                 }
             )
 
@@ -1733,7 +1733,7 @@ class NetdoctorEngine:
                     "id": "external_bypass",
                     "severity": "warning",
                     "title": "Активен сторонний VPN или обход DPI",
-                    "detail": "Сторонний VPN/прокси или zapret/GoodbyeDPI может конфликтовать с защитой Netdoctor.",
+                    "detail": "Сторонний VPN/прокси или zapret/GoodbyeDPI может конфликтовать с защитой Tako.",
                 }
             )
 
@@ -8182,11 +8182,11 @@ class NetdoctorEngine:
             auto_start=False,
         )
 
-    _TUN_INTERFACE_CANDIDATES: tuple[str, ...] = ("netdoctor-tun", "netdoctor-tun2", "netdoctor-tun3")
+    _TUN_INTERFACE_CANDIDATES: tuple[str, ...] = ("tako-tun", "tako-tun2", "tako-tun3")
 
     @staticmethod
     def _tun_interface_exists(iface_name: str) -> bool:
-        target = (iface_name or "netdoctor-tun").strip().lower()
+        target = (iface_name or "tako-tun").strip().lower()
         try:
             return target in {k.lower() for k in psutil.net_if_addrs()}
         except Exception:  # noqa: BLE001
@@ -8194,7 +8194,7 @@ class NetdoctorEngine:
 
     @staticmethod
     def _wait_wintun_gone(iface_name: str, timeout: float = 1.5) -> None:
-        target = (iface_name or "netdoctor-tun").strip().lower()
+        target = (iface_name or "tako-tun").strip().lower()
         deadline = time.monotonic() + max(0.0, timeout)
         while time.monotonic() < deadline:
             try:
@@ -9231,6 +9231,8 @@ class NetdoctorEngine:
                     self.clash_api.close()
                 if "sing-box" in stopped:
                     self._wait_wintun_gone(self._tun_interface_name)
+                    if self._tun_interface_exists("netdoctor-tun"):
+                        self._wait_wintun_gone("netdoctor-tun")
                 return stopped
         finally:
             clear_network_fingerprint_cache()

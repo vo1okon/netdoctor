@@ -109,7 +109,7 @@ def setup_netdoctor_logging(logs_dir: str | Path | None = None, *, level: int = 
     handler.setLevel(level)
     handler.setFormatter(logging.Formatter(_LOG_FORMAT))
     root_log.addHandler(handler)
-    root_log.info("Netdoctor logging initialized (logs_dir=%s)", target_dir)
+    root_log.info("Tako logging initialized (logs_dir=%s)", target_dir)
     handler.flush()
     return root_log
 
@@ -474,7 +474,7 @@ def _build_summary_md(
     else:
         expert_on = str(settings_map.get("expert_mode", "0")).strip().lower() in ("1", "true", "yes", "on")
     lines = [
-        "# Netdoctor Diagnostic Report",
+        "# Tako Diagnostic Report",
         f"- **Generated:** {now_str}",
         f"- **Version:** {__version__}",
         f"- **OS:** {platform.platform()}",
@@ -565,7 +565,7 @@ def build_diagnostics_bundle(
     reports_dir: str | Path | None = None,
     engine_state: dict[str, Any] | None = None,
 ) -> Path:
-    """Create a sanitized diagnostics ZIP under `reports/netdoctor_report_YYYYMMDD_HHMMSS.zip`."""
+    """Create a sanitized diagnostics ZIP under `reports/tako_report_YYYYMMDD_HHMMSS.zip`."""
     root = Path(base_dir).resolve()
     cfg_dir = Path(configs_dir).resolve() if configs_dir else (root / "configs")
     log_dir = Path(logs_dir).resolve() if logs_dir else (root / "logs")
@@ -574,7 +574,7 @@ def build_diagnostics_bundle(
     rep_dir.mkdir(parents=True, exist_ok=True)
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    zip_path = rep_dir / f"netdoctor_report_{ts}.zip"
+    zip_path = rep_dir / f"tako_report_{ts}.zip"
 
     sb_cfg: dict[str, Any] | None = None
     sb_path = cfg_dir / "sing-box.json"

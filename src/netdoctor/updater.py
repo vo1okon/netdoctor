@@ -1132,7 +1132,7 @@ async def apply_app_update(
             return {
                 "ok": False,
                 "mode": "portable",
-                "error": "В архиве релиза не найдены файлы проекта netdoctor.",
+                "error": "В архиве релиза не найдены файлы проекта Tako.",
             }
         pip_proc = _run_pip_install(_build_pip_install_cmd(), cwd=root, timeout=max(timeout, 120.0))
         if pip_proc.returncode != 0:

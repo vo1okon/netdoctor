@@ -155,7 +155,7 @@ def test_diagnostics_bundle_contents_and_strict_scrubber(tmp_path: Path) -> None
         reports_dir=rep_dir,
     )
     assert zip_path.is_file()
-    assert zip_path.name.startswith("netdoctor_report_") and zip_path.suffix == ".zip"
+    assert zip_path.name.startswith("tako_report_") and zip_path.suffix == ".zip"
 
     forbidden = [
         fake_uuid,
@@ -173,6 +173,7 @@ def test_diagnostics_bundle_contents_and_strict_scrubber(tmp_path: Path) -> None
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
         assert "SUMMARY.md" in names
+        assert zf.read("SUMMARY.md").decode("utf-8").startswith("# Tako Diagnostic Report\n")
         assert "db_snapshot.json" in names
         assert "configs/sing-box.json" in names
         assert "configs/xray.json" in names

@@ -373,14 +373,14 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
         primary_is_smartdns=False,
         smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
         ruleset_dir=tmp_path / "rules",
-        tun_interface_name="netdoctor-tun2",
+        tun_interface_name="tako-tun2",
     )
     assert sb_cfg["dns"]["final"] == "dns-vpn"
     assert any(s["tag"] == "dns-vpn" and s.get("detour") == "vpn-select" for s in sb_cfg["dns"]["servers"])
     assert any("rs-vpn" in (r.get("rule_set") or []) for r in sb_cfg["dns"]["rules"])
     assert {"protocol": ["tls", "http"], "outbound": "vpn-select"} in sb_cfg["route"]["rules"]
     tun_ib = next(ib for ib in sb_cfg["inbounds"] if ib.get("tag") == "tun-in")
-    assert tun_ib["interface_name"] == "netdoctor-tun2"
+    assert tun_ib["interface_name"] == "tako-tun2"
     sb_exe = Path("bin/sing-box.exe")
     if sb_exe.is_file():
         proc = subprocess.run([str(sb_exe), "check", "-c", str(sb_path)], capture_output=True, text=True, timeout=15)
@@ -397,7 +397,7 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
         primary_is_smartdns=False,
         smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
         ruleset_dir=tmp_path / "rules_novpn",
-        tun_interface_name="netdoctor-tun2",
+        tun_interface_name="tako-tun2",
         routing_mode="no_vpn",
     )
     assert sb_no_vpn["dns"]["final"] == "dns-local"
@@ -557,9 +557,9 @@ def test_multisize_ico_and_win32_loadimage(tmp_path: Path) -> None:
     write_app_icon(ico_path)
     raw = ico_path.read_bytes()
     reserved, img_type, count = struct.unpack_from("<HHH", raw, 0)
-    assert (reserved, img_type, count) == (0, 1, 3)
-    sizes = [raw[6 + i * 16] for i in range(count)]
-    assert sizes == [16, 32, 48]
+    assert (reserved, img_type, count) == (0, 1, 7)
+    sizes = [(raw[6 + i * 16] or 256) for i in range(count)]
+    assert sizes == [16, 24, 32, 48, 64, 128, 256]
 
     if sys.platform == "win32":
         import ctypes
@@ -568,7 +568,7 @@ def test_multisize_ico_and_win32_loadimage(tmp_path: Path) -> None:
         u32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
         u32.LoadImageW.restype = ctypes.c_void_p
         u32.DestroyIcon.argtypes = [ctypes.c_void_p]
-        for sz in (16, 32, 48):
+        for sz in (16, 24, 32, 48, 64, 128, 256):
             h = u32.LoadImageW(None, str(ico_path.resolve()), 1, sz, sz, 0x0010)
             assert h
             u32.DestroyIcon(h)
