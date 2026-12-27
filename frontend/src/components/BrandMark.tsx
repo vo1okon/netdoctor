@@ -30,7 +30,7 @@ export function BrandMark({
       className={`block shrink-0 ${className}`}
       aria-hidden={decorative ? true : undefined}
       role={decorative ? undefined : "img"}
-      aria-label={decorative ? undefined : "Netdoctor"}
+      aria-label={decorative ? undefined : "Tako"}
     >
       {!isMono && (
         <>

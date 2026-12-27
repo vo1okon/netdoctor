@@ -63,7 +63,7 @@ const LAYER_OPTS: Array<{ value: LayerFilter; label: string; activeClass: string
 ];
 
 const LOG_SOURCE_OPTS: Array<{ value: LogSource; label: string; activeClass: string }> = [
-  { value: "netdoctor", label: "netdoctor", activeClass: "bg-elevated text-primary" },
+  { value: "netdoctor", label: "tako", activeClass: "bg-elevated text-primary" },
   { value: "sing-box", label: "sing-box", activeClass: "bg-blue-500/15 text-blue-300" },
   { value: "xray", label: "xray", activeClass: "bg-violet-500/15 text-violet-300" },
   { value: "winws2-tcp", label: "winws2-tcp", activeClass: "bg-emerald-500/15 text-emerald-300" },
