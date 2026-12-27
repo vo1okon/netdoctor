@@ -31,6 +31,7 @@ __all__ = [
     "ensure_gui_shortcuts",
     "get_autostart_status",
     "is_single_instance_running",
+    "is_windows_taskbar_light",
     "release_single_instance_mutex",
     "set_autostart_enabled",
     "terminate_pid_gracefully",
@@ -115,7 +116,8 @@ ICON_STATE_COLORS: dict[str, tuple[int, int, int]] = {
 }
 
 APP_ICON_FILENAME = "tako.ico"
-DEFAULT_APP_ICON_SIZES: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256)
+DEFAULT_APP_ICON_SIZES: tuple[int, ...] = (16, 20, 24, 32, 48, 64, 128, 256)
+_PERSONALIZE_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 TRAY_ICON_FILES: dict[str, str] = {
     "active": "tray_active.ico",
     "green": "tray_active.ico",
@@ -127,6 +129,18 @@ TRAY_ICON_FILES: dict[str, str] = {
     "idle": "tray_stopped.ico",
     "blue": "tray_stopped.ico",
     "gray": "tray_stopped.ico",
+}
+TRAY_LIGHT_ICON_FILES: dict[str, str] = {
+    "active": "tray_light_active.ico",
+    "green": "tray_light_active.ico",
+    "running": "tray_light_active.ico",
+    "dpi_only": "tray_light_dpi_only.ico",
+    "amber": "tray_light_dpi_only.ico",
+    "warning": "tray_light_dpi_only.ico",
+    "stopped": "tray_light_stopped.ico",
+    "idle": "tray_light_stopped.ico",
+    "blue": "tray_light_stopped.ico",
+    "gray": "tray_light_stopped.ico",
 }
 
 # 64-bit safe LRESULT & WNDPROC definitions
@@ -873,11 +887,38 @@ def _resolve_small_icon_size(api: _Win32Api) -> int:
     return 16
 
 
-def _resolve_tray_state_ico(state: str, base_dir: Path | None = None) -> Path | None:
-    fname = TRAY_ICON_FILES.get(state.lower().strip())
+def is_windows_taskbar_light() -> bool:
+    """Return True if Windows taskbar uses light theme (SystemUsesLightTheme == 1); defaults to False."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _PERSONALIZE_REG_SUBKEY) as key:
+            val, _ = winreg.QueryValueEx(key, "SystemUsesLightTheme")
+            return int(val) == 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _resolve_tray_state_ico(
+    state: str,
+    base_dir: Path | None = None,
+    *,
+    light_theme: bool | None = None,
+) -> Path | None:
+    norm = state.lower().strip()
+    root = base_dir if base_dir is not None else Path(__file__).resolve().parent
+    use_light = is_windows_taskbar_light() if light_theme is None else bool(light_theme)
+    if use_light:
+        light_name = TRAY_LIGHT_ICON_FILES.get(norm)
+        if light_name:
+            light_candidate = root / "assets" / light_name
+            if light_candidate.is_file():
+                return light_candidate
+    fname = TRAY_ICON_FILES.get(norm)
     if not fname:
         return None
-    root = base_dir if base_dir is not None else Path(__file__).resolve().parent
     candidate = root / "assets" / fname
     return candidate if candidate.is_file() else None
 
@@ -895,6 +936,7 @@ def _load_app_hicon(
     fallback_rgb: tuple[int, int, int] = (148, 163, 184),
     *,
     state: str = "stopped",
+    light_theme: bool | None = None,
 ) -> tuple[int, bool]:
     """Load the Tako tray/app .ico file as a DPI-matched HICON, falling back to an in-memory badge."""
     size = _resolve_small_icon_size(api)
@@ -905,7 +947,7 @@ def _load_app_hicon(
     candidates: list[Path] = []
     if explicit is not None and explicit.resolve() != default_app_ico.resolve():
         candidates.append(explicit)
-    state_ico = _resolve_tray_state_ico(state, pkg_dir)
+    state_ico = _resolve_tray_state_ico(state, pkg_dir, light_theme=light_theme)
     if state_ico is not None:
         candidates.append(state_ico)
     if explicit is not None:
@@ -973,6 +1015,7 @@ class NetdoctorTrayIcon:
         self._icon_path: Path | None = Path(icon_path) if icon_path is not None else None
         self._icon_state: str = "stopped"
         self._icon_color: tuple[int, int, int] = ICON_STATE_COLORS["stopped"]
+        self._light_taskbar: bool = is_windows_taskbar_light()
 
         self._lock = threading.RLock()
         self._ready_event = threading.Event()
@@ -1176,9 +1219,17 @@ class NetdoctorTrayIcon:
             hinstance = int(api.kernel32.GetModuleHandleW(None) or 0)
             class_name = f"NetdoctorTrayWindow_{id(self)}_{threading.get_ident()}"
             wndproc = WNDPROC(self._wnd_proc)
-            hicon, owns_icon = _load_app_hicon(api, self._icon_path, self._icon_color, state=self._icon_state)
+            light_theme = is_windows_taskbar_light()
+            hicon, owns_icon = _load_app_hicon(
+                api,
+                self._icon_path,
+                self._icon_color,
+                state=self._icon_state,
+                light_theme=light_theme,
+            )
 
             with self._lock:
+                self._light_taskbar = light_theme
                 self._hinstance = hinstance
                 self._class_name = class_name
                 self._wndproc_ref = wndproc
@@ -1331,22 +1382,24 @@ class NetdoctorTrayIcon:
         # Invoke Explorer RPC outside self._lock to prevent GUI/Explorer deadlocks
         api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
-    def set_icon_state(self, state: str) -> None:
+    def set_icon_state(self, state: str, *, light_theme: bool | None = None) -> None:
         """Update the tray icon ('active'/'green', 'dpi_only'/'amber', 'stopped'/'idle'/'blue')."""
         norm = state.lower().strip()
         rgb = ICON_STATE_COLORS.get(norm, ICON_STATE_COLORS["stopped"])
+        use_light = is_windows_taskbar_light() if light_theme is None else bool(light_theme)
         old_hicon = 0
         old_owns = False
         with self._lock:
             self._icon_state = norm
             self._icon_color = rgb
+            self._light_taskbar = use_light
             hwnd = self._hwnd
             if not hwnd or os.name != "nt":
                 return
             api = _get_win32()
             if api is None:
                 return
-            state_ico = _resolve_tray_state_ico(norm)
+            state_ico = _resolve_tray_state_ico(norm, light_theme=use_light)
             new_hicon = 0
             new_owns = False
             if state_ico is not None:
@@ -1486,7 +1539,7 @@ def _shield_pixel_rgba(x: int | float, y: int | float, size: int = 32) -> tuple[
 
 
 def write_app_icon(path: str | Path, sizes: tuple[int, ...] = DEFAULT_APP_ICON_SIZES) -> Path:
-    """Write the bundled multi-size Tako .ico (16/24/32/48/64/128/256), or synthesize fallback DIB frames."""
+    """Write the bundled multi-size Tako .ico (16/20/24/32/48/64/128/256), or synthesize fallback DIB frames."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     bundled = Path(__file__).resolve().parent / APP_ICON_FILENAME

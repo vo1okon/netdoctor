@@ -26,6 +26,7 @@ from netdoctor.tray import (
     acquire_single_instance_mutex,
     activate_existing_instance,
     is_single_instance_running,
+    is_windows_taskbar_light,
     release_single_instance_mutex,
     write_app_icon,
 )
@@ -44,6 +45,12 @@ _LR_LOADFROMFILE = 0x0010
 _GCLP_HICON = -14
 _GCLP_HICONSM = -34
 _GW_OWNER = 4
+_SM_CXICON = 11
+_SM_CYICON = 12
+_SM_CXSMICON = 49
+_SM_CYSMICON = 50
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
 _SMTO_NORMAL = 0x0000
 _SMTO_ABORTIFHUNG = 0x0002
 _SW_RESTORE = 9
@@ -229,21 +236,9 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
         if not ico_path.is_file():
             write_app_icon(ico_path)
         if ico_path.is_file():
-            native = getattr(window, "native", None)
-            if native is not None:
-                ico_str = str(ico_path)
-
-                def _set_native_icon() -> None:
-                    import System.Drawing  # type: ignore[import-not-found]
-
-                    native.Icon = System.Drawing.Icon(ico_str)
-                    if hasattr(native, "ShowIcon"):
-                        native.ShowIcon = True
-
-                if _begin_invoke_winforms(native, _set_native_icon):
-                    applied = True
-
             user32 = ctypes.windll.user32
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
             user32.LoadImageW.argtypes = [
                 wintypes.HINSTANCE,
                 wintypes.LPCWSTR,
@@ -260,9 +255,21 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
             set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
             set_class_long.restype = ctypes.c_void_p
 
-            h_small = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
-            h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 48, 48, _LR_LOADFROMFILE)
-            if not h_big:
+            raw_cx_sm = int(user32.GetSystemMetrics(_SM_CXSMICON) or 16)
+            raw_cy_sm = int(user32.GetSystemMetrics(_SM_CYSMICON) or raw_cx_sm)
+            cx_sm = raw_cx_sm if 16 <= raw_cx_sm <= 64 else 16
+            cy_sm = raw_cy_sm if 16 <= raw_cy_sm <= 64 else 16
+
+            raw_cx_big = int(user32.GetSystemMetrics(_SM_CXICON) or 32)
+            raw_cy_big = int(user32.GetSystemMetrics(_SM_CYICON) or raw_cx_big)
+            cx_big = raw_cx_big if 16 <= raw_cx_big <= 128 else 32
+            cy_big = raw_cy_big if 16 <= raw_cy_big <= 128 else 32
+
+            h_small = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, cx_sm, cy_sm, _LR_LOADFROMFILE)
+            if not h_small and (cx_sm, cy_sm) != (16, 16):
+                h_small = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
+            h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, cx_big, cy_big, _LR_LOADFROMFILE)
+            if not h_big and (cx_big, cy_big) != (32, 32):
                 h_big = user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, 32, 32, _LR_LOADFROMFILE)
             new_handles = [int(h) for h in (h_small, h_big) if h]
 
@@ -274,16 +281,18 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
             except Exception:  # noqa: BLE001
                 pass
 
-            msg_ok = False
-            for target_hwnd in targets:
-                if h_small:
-                    if _send_message_timeout(user32, target_hwnd, _WM_SETICON, _ICON_SMALL, h_small, timeout_ms=500):
-                        msg_ok = True
-                    set_class_long(target_hwnd, _GCLP_HICONSM, h_small)
-                if h_big:
-                    if _send_message_timeout(user32, target_hwnd, _WM_SETICON, _ICON_BIG, h_big, timeout_ms=500):
-                        msg_ok = True
-                    set_class_long(target_hwnd, _GCLP_HICON, h_big)
+            def _apply_win32_icons() -> bool:
+                ok_any = False
+                for target_hwnd in targets:
+                    if h_small:
+                        if _send_message_timeout(user32, target_hwnd, _WM_SETICON, _ICON_SMALL, h_small, timeout_ms=500):
+                            ok_any = True
+                        set_class_long(target_hwnd, _GCLP_HICONSM, h_small)
+                    if h_big:
+                        if _send_message_timeout(user32, target_hwnd, _WM_SETICON, _ICON_BIG, h_big, timeout_ms=500):
+                            ok_any = True
+                        set_class_long(target_hwnd, _GCLP_HICON, h_big)
+                return ok_any
 
             if new_handles:
                 old = list(icon_holders)
@@ -293,8 +302,30 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
                         user32.DestroyIcon(old_h)
                     except Exception:  # noqa: BLE001
                         pass
-                if msg_ok:
+
+            native = getattr(window, "native", None)
+            if native is not None:
+                ico_str = str(ico_path)
+
+                def _set_native_icon() -> None:
+                    import System.Drawing  # type: ignore[import-not-found]
+
+                    try:
+                        native.Icon = System.Drawing.Icon(ico_str, cx_big, cy_big)
+                    except Exception:  # noqa: BLE001
+                        native.Icon = System.Drawing.Icon(ico_str)
+                    if hasattr(native, "ShowIcon"):
+                        native.ShowIcon = True
+                    # Re-apply Win32 ICON_SMALL/ICON_BIG after WinForms sets native.Icon so the crisp micro layer is preserved.
+                    if new_handles and all(h in icon_holders for h in new_handles):
+                        _apply_win32_icons()
+
+                if _begin_invoke_winforms(native, _set_native_icon):
                     applied = True
+
+            msg_ok = _apply_win32_icons()
+            if new_handles and msg_ok:
+                applied = True
     except Exception as exc:  # noqa: BLE001
         logger.debug("Win32 WM_SETICON failed: %s", exc)
 
@@ -308,11 +339,19 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
         ]
         dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
         val = ctypes.c_int(1)
-        for attr in (20, 19):
-            res = dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
-            if res == 0:
-                applied = True
-                break
+        dwm_targets = [hwnd]
+        try:
+            owner = int(ctypes.windll.user32.GetWindow(hwnd, _GW_OWNER) or 0)
+            if owner and owner not in dwm_targets:
+                dwm_targets.append(owner)
+        except Exception:  # noqa: BLE001
+            pass
+        for target_hwnd in dwm_targets:
+            for attr in (_DWMWA_USE_IMMERSIVE_DARK_MODE, _DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY):
+                res = dwmapi.DwmSetWindowAttribute(target_hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+                if res == 0:
+                    applied = True
+                    break
     except Exception as exc:  # noqa: BLE001
         logger.debug("Win32 DWM dark titlebar failed: %s", exc)
     return applied
@@ -718,15 +757,17 @@ def launch_ui_v2(
     window.events.loaded += _apply_chrome_async
 
     def _sync_tray_state_loop(tray: NetdoctorTrayIcon) -> None:
-        last_key: tuple[str, str] | None = None
+        last_key: tuple[str, str, bool] | None = None
         while not exiting["flag"]:
             try:
                 snap = engine.get_status_snapshot()
                 state, tip = _tray_state_from_snapshot(snap)
-                if (state, tip) != last_key:
-                    tray.set_icon_state(state)
+                light_theme = is_windows_taskbar_light()
+                key = (state, tip, light_theme)
+                if key != last_key:
+                    tray.set_icon_state(state, light_theme=light_theme)
                     tray.update_tooltip(tip)
-                    last_key = (state, tip)
+                    last_key = key
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Tray state sync skipped: %s", exc)
             time.sleep(2.0)

@@ -279,17 +279,170 @@ def test_ensure_gui_shortcuts_prunes_only_matching_legacy_shortcut(tmp_path: Pat
 
 
 def test_tako_tray_state_icons_and_state_mapping() -> None:
-    from netdoctor.tray import DEFAULT_TRAY_TOOLTIP, TRAY_ICON_FILES, _resolve_tray_state_ico
+    import struct
+    import sys
+
+    from netdoctor.tray import (
+        DEFAULT_TRAY_TOOLTIP,
+        TRAY_ICON_FILES,
+        TRAY_LIGHT_ICON_FILES,
+        _resolve_tray_state_ico,
+        is_windows_taskbar_light,
+    )
     from netdoctor.ui_v2.launcher import _tray_state_from_snapshot
 
     assert "Tako" in DEFAULT_TRAY_TOOLTIP
     assert _tray_state_from_snapshot({"running": False})[0] == "stopped"
     assert _tray_state_from_snapshot({"running": True, "stack_mode": "dpi_only"})[0] == "dpi_only"
     assert _tray_state_from_snapshot({"running": True, "stack_mode": "hybrid"})[0] == "active"
+
+    # 1. Theme detection via registry
+    if sys.platform == "win32":
+        import winreg
+
+        class _FakeKey:
+            def __enter__(self) -> _FakeKey:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+        with (
+            patch.object(winreg, "OpenKey", return_value=_FakeKey()),
+            patch.object(winreg, "QueryValueEx", return_value=(1, 4)),
+        ):
+            assert is_windows_taskbar_light() is True
+        with (
+            patch.object(winreg, "OpenKey", return_value=_FakeKey()),
+            patch.object(winreg, "QueryValueEx", return_value=(0, 4)),
+        ):
+            assert is_windows_taskbar_light() is False
+        with patch.object(winreg, "OpenKey", side_effect=FileNotFoundError("missing")):
+            assert is_windows_taskbar_light() is False
+
+    # 2. Helper selects dark vs light tray icons and validates 5 transparent layers
+    def _read_ico_layers(path: Path) -> list[tuple[int, bytes]]:
+        raw = path.read_bytes()
+        reserved, img_type, count = struct.unpack_from("<HHH", raw, 0)
+        assert (reserved, img_type) == (0, 1)
+        out: list[tuple[int, bytes]] = []
+        for i in range(count):
+            w, _h, _cc, _res, _planes, _bpp, sz, off = struct.unpack_from("<BBBBHHII", raw, 6 + i * 16)
+            out.append((w or 256, raw[off : off + sz]))
+        return out
+
+    def _bmp_corner_alpha(payload: bytes, size: int) -> int:
+        # 40-byte BITMAPINFOHEADER + bottom-up BGRA; top-left pixel is row (size - 1), col 0
+        offset = 40 + (size - 1) * size * 4 + 3
+        return payload[offset]
+
+    def _bmp_has_rgb(payload: bytes, size: int, rgb: tuple[int, int, int]) -> bool:
+        r_t, g_t, b_t = rgb
+        xor_data = payload[40 : 40 + size * size * 4]
+        for idx in range(0, len(xor_data), 4):
+            b, g, r, a = xor_data[idx], xor_data[idx + 1], xor_data[idx + 2], xor_data[idx + 3]
+            if a == 255 and (r, g, b) == (r_t, g_t, b_t):
+                return True
+        return False
+
     for st in ("active", "dpi_only", "stopped"):
         assert st in TRAY_ICON_FILES
-        ico = _resolve_tray_state_ico(st)
-        assert ico is not None and ico.is_file()
+        assert st in TRAY_LIGHT_ICON_FILES
+        dark_ico = _resolve_tray_state_ico(st, light_theme=False)
+        light_ico = _resolve_tray_state_ico(st, light_theme=True)
+        assert dark_ico is not None and dark_ico.is_file() and not dark_ico.name.startswith("tray_light_")
+        assert light_ico is not None and light_ico.is_file() and light_ico.name.startswith("tray_light_")
+        for ico in (dark_ico, light_ico):
+            layers = _read_ico_layers(ico)
+            assert [s for s, _ in layers] == [16, 20, 24, 32, 48]
+            for s, payload in layers:
+                assert _bmp_corner_alpha(payload, s) == 0
+                if sys.platform == "win32":
+                    import ctypes
+
+                    u32 = ctypes.windll.user32
+                    u32.LoadImageW.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_wchar_p,
+                        ctypes.c_uint,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.c_uint,
+                    ]
+                    u32.LoadImageW.restype = ctypes.c_void_p
+                    u32.DestroyIcon.argtypes = [ctypes.c_void_p]
+                    h = u32.LoadImageW(None, str(ico.resolve()), 1, s, s, 0x0010)
+                    assert h
+                    u32.DestroyIcon(h)
+
+    # 3. tako.ico optical micro layers (transparent #F4F4F5 glyph) + preserved squircle large layers
+    tako_path = Path(__file__).resolve().parent.parent / "src" / "netdoctor" / "tako.ico"
+    tako_layers = _read_ico_layers(tako_path)
+    assert [s for s, _ in tako_layers] == [16, 20, 24, 32, 48, 64, 128, 256]
+    tako_map = dict(tako_layers)
+    for micro_sz in (16, 20, 24):
+        payload = tako_map[micro_sz]
+        assert _bmp_corner_alpha(payload, micro_sz) == 0
+        # No dark squircle border near top-center-left edge (row 0 has zero opaque pixels in glyph margin)
+        assert payload[40 + (micro_sz - 1) * micro_sz * 4 + (micro_sz // 2) * 4 + 3] == 0
+        assert _bmp_has_rgb(payload, micro_sz, (244, 244, 245))
+    # Large layers (32px+) keep the dark squircle near top-center (row 1, col 16)
+    p32 = tako_map[32]
+    assert p32[40 + (32 - 2) * 32 * 4 + 16 * 4 + 3] == 255
+
+
+def test_apply_win32_window_chrome_uses_system_metrics_and_dwm_fallback() -> None:
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+
+    if sys.platform != "win32":
+        pytest.skip("Win32-only window chrome check")
+
+    metrics_map = {49: 20, 50: 20, 11: 40, 12: 40}
+    load_calls: list[tuple[int, int]] = []
+    dwm_calls: list[int] = []
+    seticon_calls: list[tuple[int, int, int]] = []
+    destroy_calls: list[int] = []
+
+    fake_user32 = MagicMock()
+    fake_user32.GetSystemMetrics.side_effect = lambda idx: metrics_map.get(idx, 0)
+
+    def _fake_load(_inst: Any, _path: Any, _img_type: Any, cx: int, cy: int, _flags: Any) -> int:
+        load_calls.append((cx, cy))
+        return 1000 + len(load_calls)
+
+    fake_user32.LoadImageW.side_effect = _fake_load
+    fake_user32.GetWindow.return_value = 0
+    fake_user32.DestroyIcon.side_effect = lambda h: destroy_calls.append(int(h))
+
+    fake_dwmapi = MagicMock()
+    fake_dwmapi.DwmSetWindowAttribute.side_effect = lambda _hwnd, attr, _val, _sz: (
+        dwm_calls.append(int(attr)) or (1 if attr == 20 else 0)
+    )
+
+    def _fake_send(_u32: Any, hwnd: int, msg: int, wparam: int, lparam: int, timeout_ms: int = 500) -> bool:
+        if msg == ui_launcher._WM_SETICON:
+            seticon_calls.append((hwnd, wparam, lparam))
+        return True
+
+    fake_holders: list[int] = [777]
+    fake_window = SimpleNamespace(native=None)
+    with (
+        patch.object(ui_launcher, "_resolve_win32_hwnd", return_value=0xBEEF),
+        patch.object(ui_launcher, "_send_message_timeout", side_effect=_fake_send),
+        patch.object(ctypes.windll, "user32", fake_user32),
+        patch.object(ctypes.windll, "dwmapi", fake_dwmapi),
+    ):
+        ok = ui_launcher._apply_win32_window_chrome(fake_window, "Tako", fake_holders)
+
+    assert ok is True
+    assert load_calls == [(20, 20), (40, 40)]
+    assert (0xBEEF, ui_launcher._ICON_SMALL, 1001) in seticon_calls
+    assert (0xBEEF, ui_launcher._ICON_BIG, 1002) in seticon_calls
+    assert dwm_calls == [20, 19]
+    assert destroy_calls == [777]
+    assert fake_holders == [1001, 1002]
 
 
 # ---------------------------------------------------------------------------

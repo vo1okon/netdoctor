@@ -40,7 +40,7 @@ netdoctor-gui = "netdoctor.ui_v2.launcher:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-netdoctor = ["core/*.yaml", "core/data/*.srs", "tako.ico", "assets/*.ico", "ui_v2/dist/*", "ui_v2/dist/assets/*"]
+netdoctor = ["core/*.yaml", "core/data/*.srs", "tako.ico", "assets/*.ico", "assets/tray_light_*.ico", "ui_v2/dist/*", "ui_v2/dist/assets/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

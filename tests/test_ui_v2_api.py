@@ -1378,6 +1378,9 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
+    monkeypatch.setattr(launcher_mod, "acquire_single_instance_mutex", lambda: (True, None))
+    monkeypatch.setattr(launcher_mod, "release_single_instance_mutex", lambda _h: None)
+    monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: True)
     monkeypatch.setattr(launcher_mod.webbrowser, "open", lambda url: (opened_urls.append(url), True)[1])
     monkeypatch.setattr("builtins.__import__", _broken_webview_import)
     res = launcher_mod.launch_ui_v2(

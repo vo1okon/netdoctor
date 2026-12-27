@@ -13,7 +13,6 @@ Tako (package `netdoctor`) is licensed under the [MIT License](LICENSE). It orch
 | `Wintun` | WireGuard / Jason A. Donenfeld (embedded/loaded by `sing-box` TUN) | GPL-2.0 | Virtual Layer-3 TUN network adapter driver on Windows |
 | `tg-ws-proxy` | `Flowseal/tg-ws-proxy` `v1.11.4` | MIT (`bin/tg-ws-proxy/LICENSE`) | External local Telegram MTProto WebSocket proxy subprocess |
 | Seed lists, payload blobs & presets | `Flowseal/zapret-discord-youtube` `1.10.4` | MIT | Domain lists (`lists/*.txt`), fake payload blobs (`bin/files/*.bin`), reference presets (`presets/`) |
-| `byedpi` (`ciadpi.exe`, optional legacy fallback) | `hufrea/byedpi` `v0.17.3` | MIT | Legacy optional fallback SOCKS5 DPI bypass utility (not bundled by default) |
 
 ### Additional Notes
 - All pinned binary downloads and SHA-256 digests are recorded in `bin/manifest.json` and validated via `netdoctor fetch-bins --verify-only`.

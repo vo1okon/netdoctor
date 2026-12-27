@@ -557,9 +557,9 @@ def test_multisize_ico_and_win32_loadimage(tmp_path: Path) -> None:
     write_app_icon(ico_path)
     raw = ico_path.read_bytes()
     reserved, img_type, count = struct.unpack_from("<HHH", raw, 0)
-    assert (reserved, img_type, count) == (0, 1, 7)
+    assert (reserved, img_type, count) == (0, 1, 8)
     sizes = [(raw[6 + i * 16] or 256) for i in range(count)]
-    assert sizes == [16, 24, 32, 48, 64, 128, 256]
+    assert sizes == [16, 20, 24, 32, 48, 64, 128, 256]
 
     if sys.platform == "win32":
         import ctypes
@@ -568,7 +568,7 @@ def test_multisize_ico_and_win32_loadimage(tmp_path: Path) -> None:
         u32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
         u32.LoadImageW.restype = ctypes.c_void_p
         u32.DestroyIcon.argtypes = [ctypes.c_void_p]
-        for sz in (16, 24, 32, 48, 64, 128, 256):
+        for sz in (16, 20, 24, 32, 48, 64, 128, 256):
             h = u32.LoadImageW(None, str(ico_path.resolve()), 1, sz, sz, 0x0010)
             assert h
             u32.DestroyIcon(h)
