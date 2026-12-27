@@ -47,18 +47,18 @@ from netdoctor.supervisor import (
 from netdoctor.updater import apply_app_update, check_for_updates
 from netdoctor.vpn import fetch_subscription, refresh_all_subscriptions
 
-app = typer.Typer(help="netdoctor: adaptive censorship circumvention orchestrator")
+app = typer.Typer(help="Tako: adaptive censorship circumvention orchestrator")
 console = Console()
 
 
 @app.callback(invoke_without_command=True)
 def main_callback(
     ctx: typer.Context,
-    version: bool = typer.Option(False, "--version", "-V", is_eager=True, help="Show netdoctor version and exit"),
+    version: bool = typer.Option(False, "--version", "-V", is_eager=True, help="Show Tako version and exit"),
 ) -> None:
     """Root CLI callback supporting `--version`."""
     if version:
-        typer.echo(f"netdoctor {__version__}")
+        typer.echo(f"Tako {__version__}")
         raise typer.Exit(code=0)
     try:
         from netdoctor.diagnostics_bundle import setup_netdoctor_logging
@@ -428,7 +428,7 @@ def cmd_fetch_bins(
 
     report = asyncio.run(_run())
 
-    table = Table(title="netdoctor Dependency Verification")
+    table = Table(title="Tako Dependency Verification")
     table.add_column("Component")
     table.add_column("Status")
     table.add_column("Path")
@@ -475,11 +475,11 @@ def cmd_update(
     bin_dir: str = typer.Option("bin", "--bin-dir", help="Directory containing external binaries"),
     lists_dir: str = typer.Option("lists", "--lists-dir", help="Directory containing domain and IP lists"),
 ) -> None:
-    """Check for netdoctor updates via GitHub Releases and apply 1-click update + binary sync."""
+    """Check for Tako updates via GitHub Releases and apply 1-click update + binary sync."""
     storage = Storage(db_path)
     try:
         info = asyncio.run(check_for_updates(storage=storage, force=force or not check))
-        console.print(f"[bold]netdoctor[/bold] v{info.get('current_version')} (mode={info.get('install_mode')})")
+        console.print(f"[bold]Tako[/bold] v{info.get('current_version')} (mode={info.get('install_mode')})")
         if info.get("ok"):
             if info.get("update_available"):
                 console.print(
@@ -569,7 +569,7 @@ def cmd_status(
     finally:
         storage.close()
 
-    table = Table(title="netdoctor Decisions")
+    table = Table(title="Tako Decisions")
     table.add_column("Network")
     table.add_column("Domain")
     table.add_column("Proto")
@@ -710,7 +710,7 @@ def cmd_gui(
     foreground: bool = typer.Option(False, "--foreground", help="Keep GUI attached to current console instead of detaching"),
     v2: bool = typer.Option(False, "--v2", help="Deprecated: UI v2 (WebView2 + React) is the only GUI"),
 ) -> None:
-    """Launch Netdoctor desktop control panel (UI v2)."""
+    """Launch Tako desktop control panel."""
     # Allow direct Python calls in tests where Typer OptionInfo objects remain as defaults.
     def _opt(val: Any) -> Any:
         return val.default if type(val).__name__ == "OptionInfo" else val

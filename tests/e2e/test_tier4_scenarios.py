@@ -327,7 +327,7 @@ def test_t4_06_scenario_live_elevated_clean_teardown_and_route_restoration(
     run_netdoctor,
     repo_root: Path,
 ) -> None:
-    """Scenario 6: Active elevated apply -> graceful stop -> netdoctor-tun removed & physical default route restored."""
+    """Scenario 6: Active elevated apply -> graceful stop -> tako-tun removed & physical default route restored."""
     phys_ifidx = int(elevated_clean_host["phys_ifidx"])
     with live_apply_guard(extra_args=["--iface", str(phys_ifidx)]) as ctx:
         proc = ctx["proc"]

@@ -2278,7 +2278,7 @@ class ProcessSupervisor:
                     # Allow WinDivert64.sys kernel driver to finish releasing the filter handle cleanly
                     time.sleep(0.5)
                 elif was_running and name == "sing-box":
-                    # Allow Wintun adapter teardown to settle before re-creating netdoctor-tun
+                    # Allow Wintun adapter teardown to settle before re-creating tako-tun
                     time.sleep(0.25)
 
             prev_fp = self._log_files.pop(name, None)

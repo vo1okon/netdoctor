@@ -419,7 +419,7 @@ def test_t1_f3_03_singbox_json_gvisor_and_loop_exclusions(
     cfg = e2e_support.load_json_no_bom(e2e_workspace.configs_dir / "sing-box.json")
     tun_in = next((i for i in cfg["inbounds"] if i.get("type") == "tun"), None)
     assert tun_in is not None, "Missing tun inbound"
-    assert tun_in.get("interface_name") == "netdoctor-tun"
+    assert tun_in.get("interface_name") == "tako-tun"
     assert tun_in.get("stack") in ("mixed", "gvisor"), f"Expected stack in ('mixed', 'gvisor'), got {tun_in.get('stack')!r}"
     assert tun_in.get("auto_route") is True
 

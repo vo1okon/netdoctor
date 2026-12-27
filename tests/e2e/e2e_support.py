@@ -31,6 +31,7 @@ BYPASS_PROCESS_NAMES = {
 TUN_ADAPTER_KEYWORDS = (
     "happ-xray",
     "happ tunnel",
+    "tako-tun",
     "netdoctor-tun",
     "sing-tun",
     "wintun",
@@ -246,7 +247,7 @@ def get_physical_uplink_ifindex() -> int | None:
     return None
 
 
-def wait_for_tun_and_split_routes(tun_name: str = "netdoctor-tun", timeout: float = 15.0) -> dict[str, Any]:
+def wait_for_tun_and_split_routes(tun_name: str = "tako-tun", timeout: float = 15.0) -> dict[str, Any]:
     """Poll until the TUN adapter is Up and 0.0.0.0/1 + 128.0.0.0/1 split routes point to it."""
     deadline = time.monotonic() + timeout
     last_adapters: list[dict[str, Any]] = []

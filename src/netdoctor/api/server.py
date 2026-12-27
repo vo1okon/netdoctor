@@ -36,10 +36,10 @@ _FALLBACK_HTML = """<!doctype html>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Netdoctor</title>
+    <title>Tako</title>
   </head>
   <body style="background:#09090B;color:#FAFAFA;font-family:system-ui,sans-serif;padding:2rem;">
-    <h1>Netdoctor UI v2</h1>
+    <h1>Tako</h1>
     <p>Фронтенд не собран. Запустите <code>npm run build</code> в папке <code>frontend/</code>.</p>
   </body>
 </html>
@@ -491,7 +491,7 @@ def create_app(
             if loop is not None and not loop.is_closed():
                 asyncio.run_coroutine_threadsafe(ctx.broadcast_toast(level, message), loop)
         engine.set_toast_callback(_engine_toast)
-    app = FastAPI(title="Netdoctor Local API", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Tako Local API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ctx = ctx
 
     if dev_cors:

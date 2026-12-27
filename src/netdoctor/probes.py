@@ -173,6 +173,7 @@ _BYPASS_PROCESS_NAMES: frozenset[str] = frozenset(
 _BYPASS_TUN_KEYWORDS: tuple[str, ...] = (
     "happ-xray",
     "happ tunnel",
+    "tako-tun",
     "netdoctor-tun",
     "sing-tun",
     "wintun",
@@ -296,7 +297,7 @@ def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
             if stats.isup:
                 low_name = iface_name.lower()
                 if any(kw in low_name for kw in _BYPASS_TUN_KEYWORDS):
-                    if owns_singbox and "netdoctor-tun" in low_name:
+                    if owns_singbox and ("tako-tun" in low_name or "netdoctor-tun" in low_name):
                         continue
                     return True
     except Exception:

@@ -412,7 +412,7 @@ def create_core_router() -> APIRouter:
         target = Path(raw).expanduser().resolve() if raw else (base_dir / "reports").resolve()
         allowed_roots = (base_dir, logs_dir, configs_dir)
         if not any(target == r or target.is_relative_to(r) for r in allowed_roots):
-            raise HTTPException(status_code=400, detail="Путь вне разрешённой папки Netdoctor")
+            raise HTTPException(status_code=400, detail="Путь вне разрешённой папки Tako")
         res = await asyncio.to_thread(open_path_in_explorer, target)
         ok = bool(res.get("ok"))
         msg = "Папка открыта" if ok else str(res.get("error") or "Не удалось открыть папку")

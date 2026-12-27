@@ -1,6 +1,6 @@
 """Regression tests for v0.7.11 hotfixes:
 1. Clean-DB VPN subscription add/overview/refresh & health column reset.
-2. Launcher normal-launch window visibility, single-instance wake, and Netdoctor.lnk shortcuts.
+2. Launcher normal-launch window visibility, single-instance wake, and Tako.lnk shortcuts.
 3. Diagnostics bug-report open-folder endpoint & Explorer command construction.
 4. SoundCloud streaming cluster (`soundcloud.cloud`) & AdaptiveDemotion 403==403 guard.
 5. Expired DPI invalidation for `youtube.com` never writes slot=0 (direct).
@@ -149,6 +149,7 @@ def _run_launch_with_mocks(
     fake_webview = MagicMock()
 
     def _create_window(*args: Any, **kwargs: Any) -> MagicMock:
+        captured["create_window_args"] = args
         captured["create_window_kwargs"] = kwargs
         return fake_window
 
@@ -195,6 +196,7 @@ def test_launcher_normal_launch_shows_window_even_when_start_minimized_stored(tm
         autostart=False,
         stored_start_minimized="1",
     )
+    assert captured["create_window_args"][0] == "Tako"
     assert captured["create_window_kwargs"]["hidden"] is False
 
 
@@ -232,17 +234,62 @@ def test_ensure_gui_shortcuts_targets_ui_v2_launcher(tmp_path: Path) -> None:
     pyw = tmp_path / ".venv" / "Scripts" / "pythonw.exe"
     pyw.parent.mkdir(parents=True)
     pyw.write_bytes(b"")
-    ico = tmp_path / "src" / "netdoctor" / "netdoctor.ico"
+    ico = tmp_path / "src" / "netdoctor" / "tako.ico"
     ico.parent.mkdir(parents=True)
     ico.write_bytes(b"")
 
-    with patch("netdoctor.tray.create_gui_shortcut", return_value={"ok": True, "path": str(tmp_path / "Netdoctor.lnk")}) as mock_sc:
+    with patch("netdoctor.tray.create_gui_shortcut", return_value={"ok": True, "path": str(tmp_path / "Tako.lnk")}) as mock_sc:
         res = ensure_gui_shortcuts(tmp_path, include_desktop=False)
-    assert res == [{"ok": True, "path": str(tmp_path / "Netdoctor.lnk")}]
+    assert res == [{"ok": True, "path": str(tmp_path / "Tako.lnk")}]
     assert mock_sc.call_count == 1
+    assert Path(mock_sc.call_args.args[0]).name == "Tako.lnk"
     assert mock_sc.call_args.kwargs["arguments"] == "-m netdoctor.ui_v2.launcher"
+    assert mock_sc.call_args.kwargs["icon_path"] == ico.resolve()
     assert mock_sc.call_args.kwargs["run_as_admin"] is True
     assert Path(mock_sc.call_args.args[1]).resolve() == pyw.resolve()
+
+
+def test_ensure_gui_shortcuts_prunes_only_matching_legacy_shortcut(tmp_path: Path) -> None:
+    app_a = tmp_path / "app_a"
+    app_b = tmp_path / "app_b"
+    pyw = app_a / ".venv" / "Scripts" / "pythonw.exe"
+    pyw.parent.mkdir(parents=True)
+    pyw.write_bytes(b"")
+    ico = app_a / "src" / "netdoctor" / "tako.ico"
+    ico.parent.mkdir(parents=True)
+    ico.write_bytes(b"")
+    app_b.mkdir(parents=True)
+
+    legacy_a = app_a / "Netdoctor.lnk"
+    legacy_a.write_bytes(b"old-a")
+    with (
+        patch("netdoctor.tray.create_gui_shortcut", return_value={"ok": True, "path": str(app_a / "Tako.lnk")}),
+        patch("netdoctor.tray._shortcut_points_to_dir", return_value=True),
+    ):
+        ensure_gui_shortcuts(app_a, include_desktop=False)
+    assert not legacy_a.exists()
+
+    legacy_a.write_bytes(b"old-other")
+    with (
+        patch("netdoctor.tray.create_gui_shortcut", return_value={"ok": True, "path": str(app_a / "Tako.lnk")}),
+        patch("netdoctor.tray._shortcut_points_to_dir", return_value=False),
+    ):
+        ensure_gui_shortcuts(app_a, include_desktop=False)
+    assert legacy_a.exists()
+
+
+def test_tako_tray_state_icons_and_state_mapping() -> None:
+    from netdoctor.tray import DEFAULT_TRAY_TOOLTIP, TRAY_ICON_FILES, _resolve_tray_state_ico
+    from netdoctor.ui_v2.launcher import _tray_state_from_snapshot
+
+    assert "Tako" in DEFAULT_TRAY_TOOLTIP
+    assert _tray_state_from_snapshot({"running": False})[0] == "stopped"
+    assert _tray_state_from_snapshot({"running": True, "stack_mode": "dpi_only"})[0] == "dpi_only"
+    assert _tray_state_from_snapshot({"running": True, "stack_mode": "hybrid"})[0] == "active"
+    for st in ("active", "dpi_only", "stopped"):
+        assert st in TRAY_ICON_FILES
+        ico = _resolve_tray_state_ico(st)
+        assert ico is not None and ico.is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +300,7 @@ def test_ensure_gui_shortcuts_targets_ui_v2_launcher(tmp_path: Path) -> None:
 def test_open_path_in_explorer_and_endpoint(tmp_path: Path) -> None:
     rep_dir = tmp_path / "reports"
     rep_dir.mkdir(parents=True)
-    zip_file = rep_dir / "netdoctor_report_20261227_010000.zip"
+    zip_file = rep_dir / "tako_report_20261227_010000.zip"
     zip_file.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
 
     with (

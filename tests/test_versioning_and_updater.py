@@ -143,7 +143,7 @@ def test_app_version_matches_pyproject_and_cli_flag() -> None:
 
     res = CliRunner().invoke(app, ["--version"])
     assert res.exit_code == 0
-    assert res.output.strip() == f"netdoctor {netdoctor.__version__}"
+    assert res.output.strip() == f"Tako {netdoctor.__version__}"
 
 
 # ---------------------------------------------------------------- P3: Pinned binaries & manifest v2

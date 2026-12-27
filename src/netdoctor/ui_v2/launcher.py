@@ -32,6 +32,9 @@ from netdoctor.tray import (
 
 logger = logging.getLogger(__name__)
 
+APP_TITLE = "Tako"
+APP_ICON_FILENAME = "tako.ico"
+
 _WM_CLOSE = 0x0010
 _WM_SETICON = 0x0080
 _ICON_SMALL = 0
@@ -203,8 +206,17 @@ def _resolve_win32_hwnd(window: Any, title: str) -> int:
         return 0
 
 
+def _tray_state_from_snapshot(snap: dict[str, Any]) -> tuple[str, str]:
+    """Map an engine status snapshot to tray icon state and tooltip."""
+    if not snap.get("running"):
+        return ("stopped", "Tako — Остановлен")
+    if str(snap.get("stack_mode") or "").strip().lower() == "dpi_only":
+        return ("dpi_only", "Tako — Режим DPI")
+    return ("active", "Tako — Защита активна")
+
+
 def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int]) -> bool:
-    """Apply Netdoctor .ico asynchronously (BeginInvoke / SendMessageTimeoutW) and enable DWM dark titlebar."""
+    """Apply Tako .ico asynchronously (BeginInvoke / SendMessageTimeoutW) and enable DWM dark titlebar."""
     if sys.platform != "win32":
         return False
     hwnd = _resolve_win32_hwnd(window, title)
@@ -213,7 +225,7 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
 
     applied = False
     try:
-        ico_path = Path(__file__).resolve().parent.parent / "netdoctor.ico"
+        ico_path = Path(__file__).resolve().parent.parent / APP_ICON_FILENAME
         if not ico_path.is_file():
             write_app_icon(ico_path)
         if ico_path.is_file():
@@ -432,7 +444,7 @@ def launch_ui_v2(
         except Exception as s_exc:  # noqa: BLE001
             logger.warning("Failed to start browser fallback server: %s", s_exc)
         _show_error_dialog(
-            "Netdoctor",
+            APP_TITLE,
             "Не удалось открыть окно WebView2.\n"
             "Установите Microsoft Edge WebView2 Runtime и повторите запуск.\n\n"
             f"Подробности: {exc}",
@@ -465,7 +477,7 @@ def launch_ui_v2(
 
     if sys.platform == "win32":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vo1okon.Netdoctor.UI")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vo1okon.Tako.UI")
         except Exception as exc:  # noqa: BLE001
             logger.debug("SetCurrentProcessExplicitAppUserModelID failed: %s", exc)
 
@@ -543,7 +555,7 @@ def launch_ui_v2(
             _begin_invoke_winforms(native, _do_show)
 
         if sys.platform == "win32":
-            hwnd = _resolve_win32_hwnd(win, "Netdoctor")
+            hwnd = _resolve_win32_hwnd(win, APP_TITLE)
             if hwnd:
                 try:
                     user32 = ctypes.windll.user32
@@ -606,7 +618,7 @@ def launch_ui_v2(
             if native is not None:
                 invoked = _begin_invoke_winforms(native, lambda: native.Close())
             if not invoked and sys.platform == "win32":
-                hwnd = _resolve_win32_hwnd(win, "Netdoctor")
+                hwnd = _resolve_win32_hwnd(win, APP_TITLE)
                 if hwnd:
                     try:
                         user32 = ctypes.windll.user32
@@ -622,7 +634,7 @@ def launch_ui_v2(
                         logger.debug("Win32 PostMessageW(WM_CLOSE) failed: %s", exc)
 
     window = webview.create_window(
-        "Netdoctor",
+        APP_TITLE,
         target_url,
         js_api=js_api,
         width=1080,
@@ -670,12 +682,12 @@ def launch_ui_v2(
                 time.sleep(0.2)
                 if exiting["flag"]:
                     return
-                ok = _apply_win32_window_chrome(window, "Netdoctor", icon_holders)
+                ok = _apply_win32_window_chrome(window, APP_TITLE, icon_holders)
                 if not ok:
                     time.sleep(0.15)
                     if exiting["flag"]:
                         return
-                    ok = _apply_win32_window_chrome(window, "Netdoctor", icon_holders)
+                    ok = _apply_win32_window_chrome(window, APP_TITLE, icon_holders)
                 if ok:
                     with chrome_lock:
                         chrome_state["applied"] = True
@@ -695,11 +707,25 @@ def launch_ui_v2(
     window.events.shown += _on_shown
     window.events.loaded += _apply_chrome_async
 
+    def _sync_tray_state_loop(tray: NetdoctorTrayIcon) -> None:
+        last_key: tuple[str, str] | None = None
+        while not exiting["flag"]:
+            try:
+                snap = engine.get_status_snapshot()
+                state, tip = _tray_state_from_snapshot(snap)
+                if (state, tip) != last_key:
+                    tray.set_icon_state(state)
+                    tray.update_tooltip(tip)
+                    last_key = (state, tip)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Tray state sync skipped: %s", exc)
+            time.sleep(2.0)
+
     def _init_tray() -> None:
         if exiting["flag"]:
             return
         try:
-            ico_path = Path(__file__).resolve().parent.parent / "netdoctor.ico"
+            ico_path = Path(__file__).resolve().parent.parent / APP_ICON_FILENAME
             tray = NetdoctorTrayIcon(
                 on_show=_show_window,
                 on_toggle_protection=_toggle_protection,
@@ -717,6 +743,12 @@ def launch_ui_v2(
                 return
             if tray.is_running and tray.icon_added:
                 tray_ref["tray"] = tray
+                threading.Thread(
+                    target=_sync_tray_state_loop,
+                    args=(tray,),
+                    name="netdoctor-tray-sync",
+                    daemon=True,
+                ).start()
                 logger.info("ui_v2: tray_started")
             else:
                 logger.warning(
@@ -781,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     from netdoctor.selector import _is_admin
     from netdoctor.tray import terminate_pid_gracefully
 
-    parser = argparse.ArgumentParser(description="Launch Netdoctor UI v2 desktop control panel")
+    parser = argparse.ArgumentParser(description="Launch Tako desktop control panel")
     parser.add_argument("--db", default="netdoctor.db")
     parser.add_argument("--logs-dir", default="logs")
     parser.add_argument("--configs-dir", default="configs")
@@ -839,7 +871,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if res.get("ok") or res.get("cancelled"):
             return 0
-        _show_error_dialog("Netdoctor", f"Не удалось запустить от имени администратора: {res.get('error')}")
+        _show_error_dialog(APP_TITLE, f"Не удалось запустить от имени администратора: {res.get('error')}")
         return 1
 
     if args.replace_pid is not None:

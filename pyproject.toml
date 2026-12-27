@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "netdoctor"
 version = "0.7.11"
-description = "Adaptive censorship circumvention orchestrator (DPI, DoH, multi-VPN)"
+description = "Tako — adaptive censorship circumvention orchestrator (DPI, DoH, multi-VPN)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -40,7 +40,7 @@ netdoctor-gui = "netdoctor.ui_v2.launcher:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-netdoctor = ["core/*.yaml", "core/data/*.srs", "ui_v2/dist/*", "ui_v2/dist/assets/*"]
+netdoctor = ["core/*.yaml", "core/data/*.srs", "tako.ico", "assets/*.ico", "ui_v2/dist/*", "ui_v2/dist/assets/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
