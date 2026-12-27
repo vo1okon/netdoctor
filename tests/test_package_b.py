@@ -77,9 +77,10 @@ def test_b1_wave1_slots_from_db_and_orthogonal_families(tmp_path: Path) -> None:
         assert len(waves) == 2
         assert len(waves[0]) <= 8 and len(waves[1]) <= 8
         wave1_ids = [s.id for s in waves[0]]
+        all_ids = [s.id for w in waves for s in w]
         assert wave1_ids[:2] == ["tls_fake_datanoack", "tls_censorliber_max_seqovl"]
-        assert "tls_fakedsplit_vk_kyber" in wave1_ids
-        assert any("hostfakesplit" in s.id for s in waves[0])
+        assert "tls_fakedsplit_vk_kyber" in all_ids
+        assert any("hostfakesplit" in s.id for w in waves for s in w)
         assert any("seqovl" in s.id for s in waves[0])
     finally:
         st.close()

@@ -106,12 +106,13 @@ def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(t
     rules = cfg["route"]["rules"]
     out_tags = {o["tag"] for o in cfg["outbounds"]}
     assert "tg-ws-out" not in out_tags
-    assert "vpn-ai" in out_tags
+    assert "vpn-ai" not in out_tags
     assert "vpn-ai-auto" not in out_tags
     assert "ut-default-ru" not in out_tags
     proc_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "direct" and "process_name" in r)
-    vpn_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select" and "domain_suffix" in r)
-    byedpi_idx = next(i for i, r in enumerate(rules) if r.get("outbound") == "byedpi-out")
+    vpn_indices = [i for i, r in enumerate(rules) if r.get("outbound") == "vpn-select" and "domain_suffix" in r]
+    assert vpn_indices
+    vpn_domain_union = {d for i in vpn_indices for d in (rules[i].get("domain_suffix") or [])}
 
     assert rules[proc_idx]["inbound"] == ["tun-in"]
     assert any(
@@ -119,12 +120,11 @@ def test_singbox_vpn_precedes_tg_ws_out_expands_cdn_scopes_tun_and_excludes_ru(t
         for r in rules
         if r.get("outbound") == "direct" and "process_name" in r
     )
-    assert proc_idx < vpn_idx
-    assert proc_idx < byedpi_idx
-    assert "telegram.org" in rules[vpn_idx]["domain_suffix"]
-    assert "t.me" in rules[vpn_idx]["domain_suffix"]
-    assert "claude.ai" in rules[vpn_idx]["domain_suffix"]
-    assert "rutracker.org" in rules[byedpi_idx]["domain_suffix"]
+    assert proc_idx < min(vpn_indices)
+    assert "telegram.org" in vpn_domain_union
+    assert "t.me" in vpn_domain_union
+    assert "claude.ai" in vpn_domain_union
+    assert "rutracker.org" in vpn_domain_union
 
     # vpn-auto contains only non-RU nodes
     vpn_auto = next(o for o in cfg["outbounds"] if o["tag"] == "vpn-auto")
@@ -306,7 +306,7 @@ def test_watchdog_idle_stopping_guards_and_auto_heal_reloads_singbox(
         logs_dir=tmp_path / "logs",
         bin_dir=Path("bin").resolve(),
     )
-    monkeypatch.setattr("netdoctor.gui_backend._is_admin", lambda: True)
+    monkeypatch.setattr("netdoctor.core.engine._is_admin", lambda: True)
 
     # Explicit stack_desired_running="0" stays idle even if a leftover tg-ws-proxy reports running
     st = Storage(db_path)
@@ -828,7 +828,7 @@ def test_unified_vpn_migration_no_vpn_ai_and_no_ru_in_vpn_auto(tmp_path: Path) -
         [Decision(network_key=nk, domain="claude.ai", protocol=Protocol.TLS, layer="vpn", strategy_id="vpn-ai")]
     )
     assert "rs-vpn-ai" not in rs_payload
-    assert "claude.ai" in rs_payload["rs-vpn"][0]["domain_suffix"]
+    assert "claude.ai" in rs_payload["rs-ai"][0]["domain_suffix"]
 
     node_dicts = [n.model_dump(mode="json") for n in nodes]
     auto_ranked = [n["tag"] for n in VpnLayerOrchestrator().rank_candidates(node_dicts, mode="auto")]

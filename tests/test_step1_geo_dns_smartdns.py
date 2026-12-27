@@ -130,6 +130,9 @@ def test_probe_google_geo_via_proxy_parses_gl_and_soft_fallbacks(monkeypatch: py
         async def __aexit__(self, *args: Any) -> None:
             return None
 
+        async def aclose(self) -> None:
+            return None
+
         def stream(self, method: str, url: str, **kwargs: Any) -> _FakeStreamResp:
             return _FakeStreamResp(200, '{"INNERTUBE_CONTEXT_GL":"RU","hl":"en"}')
 
@@ -189,13 +192,13 @@ def test_dns_catalog_roles_and_clean_unfiltered_auto_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = {s["id"]: s for s in orch_mod.BUILTIN_DNS_CATALOG}
-    assert len(catalog) == 31
+    assert len(catalog) == 9
     for sid, srv in catalog.items():
         assert srv["role"] in ("standard", "smartdns"), sid
         assert isinstance(srv["filtered"], bool), sid
         assert "yandex" not in sid
 
-    for filt_id in ("cf_security", "adguard", "controld_adblock", "opendns"):
+    for filt_id in ("adguard", "controld_adblock"):
         assert catalog[filt_id]["role"] == "standard"
         assert catalog[filt_id]["filtered"] is True
     for sd_id in ("comss_dns", "malw_link_2", "xbox_dns"):
@@ -206,24 +209,24 @@ def test_dns_catalog_roles_and_clean_unfiltered_auto_selection(
 
     async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
         # Make filtered resolvers appear fastest; auto mode must still ignore them
-        if any(h in doh_url for h in ("security.cloudflare-dns.com", "dns.adguard-dns.com", "freedns.controld.com/p2", "doh.opendns.com")):
+        if any(h in doh_url for h in ("dns.adguard-dns.com", "freedns.controld.com/p2")):
             return True, 2.0
-        if "doh.dns.sb" in doh_url:
+        if "freedns.controld.com/p0" in doh_url:
             return True, 24.0
         return False, None
 
     monkeypatch.setattr(orch, "_probe_doh_realtime", fake_probe_doh)
     chosen = asyncio.run(orch.select_live_doh_server(preferred=None, timeout=2.0))
-    assert chosen["id"] == "dnssb"
+    assert chosen["id"] == "controld_free"
     assert chosen["filtered"] is False
 
     async def fake_roll_probe(srv: dict[str, Any]) -> dict[str, Any]:
-        rtt = 3.0 if srv["id"] in ("adguard", "opendns", "cf_security") else 22.0
-        return {"dns_id": srv["id"], "server": srv, "ok": srv["id"] in ("adguard", "cf_security", "dnssb"), "doh_ok": True, "rtt_ms": rtt}
+        rtt = 3.0 if srv["id"] in ("adguard", "controld_adblock") else 22.0
+        return {"dns_id": srv["id"], "server": srv, "ok": srv["id"] in ("adguard", "controld_adblock", "controld_free"), "doh_ok": True, "rtt_ms": rtt}
 
     roll = asyncio.run(orch.roll_base_dns(probe_fn=fake_roll_probe))
     assert roll["selected"] is not None
-    assert roll["selected"]["id"] == "dnssb"
+    assert roll["selected"]["id"] == "controld_free"
 
     # Engine in auto mode repairs stored adguard to clean unfiltered DoH and keeps dns-vpn/dns-local intact
     db_path = tmp_path / "dns_roles.db"
@@ -248,7 +251,7 @@ def test_dns_catalog_roles_and_clean_unfiltered_auto_selection(
     eng.trigger_apply_configs()
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     srvs = {s["tag"]: s for s in sb_cfg["dns"]["servers"]}
-    assert srvs["dns-doh"]["server"] == "185.222.222.222"
+    assert srvs["dns-doh"]["server"] == "76.76.2.0"
     assert srvs["dns-local"]["type"] == "local"
     assert srvs["dns-vpn"]["detour"] == "vpn-select"
 
@@ -349,7 +352,7 @@ def test_differential_smartdns_pool_cf_403_challenge_and_per_provider_rulesets(
     )
     assert "claude.ai" in payload["rs-smartdns-comss_dns"][0]["domain_suffix"]
     assert "chatgpt.com" in payload["rs-smartdns-malw_link_2"][0]["domain_suffix"]
-    assert "gemini.google.com" in payload["rs-vpn"][0]["domain_suffix"]
+    assert "gemini.google.com" in payload["rs-ai"][0]["domain_suffix"]
     assert "claude.ai" not in (payload["rs-smartdns"][0]["domain_suffix"] if payload["rs-smartdns"] else [])
 
     sb_cfg = generate_singbox_config(
@@ -365,8 +368,8 @@ def test_differential_smartdns_pool_cf_403_challenge_and_per_provider_rulesets(
     assert dns_srvs["dns-smartdns-malw_link_2"]["server"] == "164.5.224.81"
     rs_tags = {r["tag"] for r in sb_cfg["route"]["rule_set"]}
     assert {"rs-smartdns-comss_dns", "rs-smartdns-malw_link_2"} <= rs_tags
-    assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-    assert {"rule_set": ["rs-smartdns-malw_link_2"], "server": "dns-smartdns-malw_link_2", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-malw_link_2"], "server": "dns-smartdns-malw_link_2"} in sb_cfg["dns"]["rules"]
 
     sb_cfg_vpn = generate_singbox_config(
         decisions=decisions,

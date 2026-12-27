@@ -250,7 +250,8 @@ def test_cloud_game_udp_fooling_dns_vpn_and_ipv6_tun(tmp_path: Path) -> None:
     assert "dns-base" in servers_by_tag
     assert "dns-vpn" in servers_by_tag
     assert servers_by_tag["dns-vpn"]["detour"] == "vpn-select"
-    assert any(r.get("server") == "dns-vpn" and r.get("strategy") == "ipv4_only" for r in sb_cfg["dns"]["rules"])
+    assert sb_cfg["dns"]["strategy"] == "ipv4_only"
+    assert any(r.get("server") == "dns-vpn" for r in sb_cfg["dns"]["rules"])
 
     tun_in = next(ib for ib in sb_cfg["inbounds"] if ib["tag"] == "tun-in")
     assert "fdfe:dcba:9876::1/126" in tun_in["address"]
@@ -415,7 +416,6 @@ def test_httpx_trust_env_false_and_supervisor_meta_adoption(tmp_path: Path, monk
     assert eng.clash_api.controller_addr == "127.0.0.1:19123"
     assert eng._mixed_port == 2180
     assert eng._vpn_probe_port == 2181
-    assert eng._byedpi_port == 10909
 
 
 def test_reload_requires_admin_and_dynamic_ports_with_fixed_tg_port(

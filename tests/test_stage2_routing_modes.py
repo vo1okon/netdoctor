@@ -129,7 +129,7 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     i_apps_vpn = _idx(lambda r: r.get("rule_set") == ["rs-apps-vpn"] and r.get("outbound") == "vpn-select")
     i_ru_dir = _idx(lambda r: r.get("rule_set") == ["geosite-ru", "rs-direct"] and r.get("outbound") == "direct")
     i_quic_rej = _idx(lambda r: r.get("protocol") == "quic" and r.get("action") == "reject")
-    i_ai = _idx(lambda r: r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-ai")
+    i_ai = _idx(lambda r: r.get("rule_set") == ["rs-ai"] and r.get("outbound") == "vpn-select")
     i_rs_vpn = _idx(lambda r: r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select")
     i_catchall = _idx(lambda r: r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select")
 

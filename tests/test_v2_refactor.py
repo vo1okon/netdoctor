@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
-import tkinter as tk
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -26,7 +25,6 @@ from netdoctor.config_gen import (
 from netdoctor.core.bundles import compile_bundle_rules, expand_running_bundle_processes, load_bundles
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.config_gen import write_singbox_rulesets_atomic
-from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -44,13 +42,6 @@ from netdoctor.models import (
 from netdoctor.orchestrators import RealtimeConnectionMonitor, _is_shared_cdn_anycast_ip
 from netdoctor.selector import DEFAULT_STRATEGIES, _quick_non_dpi_decision
 from netdoctor.storage import CURRENT_DB_VERSION, Storage, normalize_domain_etld1
-
-
-def _has_tk_descendant(widget: tk.Misc, cls: type[tk.Widget]) -> bool:
-    for child in widget.winfo_children():
-        if isinstance(child, cls) or _has_tk_descendant(child, cls):
-            return True
-    return False
 
 
 def test_singbox_v2_config_and_live_ruleset_server_check(tmp_path: Path) -> None:
@@ -401,84 +392,6 @@ def test_start_autopilot_triggers_calibration_when_uncalibrated(tmp_path: Path, 
 
 
 def test_gui_progressive_disclosure_and_cleanliness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    eng = NetdoctorEngine(
-        db_path=tmp_path / "gui.db",
-        configs_dir=tmp_path / "configs",
-        lists_dir=tmp_path / "lists",
-        logs_dir=tmp_path / "logs",
-        bin_dir=tmp_path / "bin",
-    )
-    try:
-        app = NetdoctorGuiApp(backend=eng, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        assert app._expert_mode is False
-        assert not hasattr(app, "tab_apps")
-        # Basic mode: strictly 3 tabs (Главная, VPN, Настройки)
-        visible_basic = app.get_visible_nav_tabs()
-        assert visible_basic == [app.tab_home, app.tab_vpn, app.tab_settings]
-        assert len(visible_basic) == 3
-        assert _has_tk_descendant(app.tab_vpn, tk.Text) is False
-
-        # Screenshot 2/3 regression fix: log_console uses datetime cleanly
-        app.log_console("Тестовое сообщение в консоль")
-        assert "Тестовое сообщение" in app.console.get("1.0", "end-1c")
-
-        # Unified «Что-то не открывается?» block handles both domain and bundle/exe targets
-        calls: list[tuple[str, str]] = []
-        monkeypatch.setattr(app, "run_bg", lambda _title, fn, cb=None: cb(fn()) if cb else fn())
-        monkeypatch.setattr(
-            eng,
-            "find_best_bypass_for_domain",
-            lambda dom, **_kw: (
-                calls.append(("domain", dom)),
-                {"ok": True, "domain": dom, "winner": {"layer": "dpi", "strategy_id": "tls_multisplit_pos2", "latency_ms": 22.0}},
-            )[1],
-        )
-        monkeypatch.setattr(
-            eng,
-            "find_best_bypass_for_bundle",
-            lambda bid, **_kw: (
-                calls.append(("bundle", bid)),
-                {"ok": True, "bundle_id": bid, "bundle_name": "Ubisoft Connect", "mode": "direct_dpi", "restart_hint": ""},
-            )[1],
-        )
-
-        monkeypatch.setattr(
-            eng,
-            "find_best_bypass_for_app",
-            lambda exe, **_kw: (
-                calls.append(("app", exe)),
-                {"ok": True, "process": exe, "mode": "direct_dpi", "domains": []},
-            )[1],
-        )
-
-        app.set_home_fix_kind("domain")
-        app.home_fix_domain_var.set("rutracker.org")
-        app.on_home_fix_target()
-        assert ("domain", "rutracker.org") in calls
-        assert "rutracker.org" in app.home_fix_result_lbl.cget("text")
-
-        app.set_home_fix_kind("bundle")
-        app.home_fix_bundle_var.set("upc.exe")
-        app.on_home_fix_target()
-        assert ("app", "upc.exe") in calls
-        assert "DPI" in app.home_fix_result_lbl.cget("text")
-
-        # Expert mode: 7 tabs + Bundles live inside Monitor subview
-        app.set_expert_mode(True, persist=False)
-        app.update_idletasks()
-        assert app._expert_mode is True
-        assert len(app.get_visible_nav_tabs()) == 7
-        app._open_domains_subview("bundles")
-        assert app._domains_subview_mode == "bundles"
-    finally:
-        app.on_close()
-
     # Cleanliness assertions across src/
     assert not Path("src/netdoctor/ui/tab_apps.py").exists()
     cli_src = Path("src/netdoctor/cli.py").read_text(encoding="utf-8")
@@ -730,29 +643,3 @@ def test_telegram_two_layer_mode_winws2_singbox_and_settings_ui(tmp_path: Path, 
     ipset_lines = [line.split("=", 1)[1] for line in w2_tr.splitlines() if line.startswith("--ipset=")]
     assert any(Path(p).resolve().name == "ipset-telegram.txt" for p in ipset_lines)
     assert "--ipset=" in w2_tr
-
-    try:
-        app = NetdoctorGuiApp(backend=eng, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        assert hasattr(app, "settings_tg_mode_cb")
-        assert app.telegram_mode_var.get() == "transparent"
-        monkeypatch.setattr(app, "run_bg", lambda _t, fn, cb=None: cb(fn()) if cb else fn())
-        set_calls: list[str] = []
-        monkeypatch.setattr(eng, "set_telegram_mode", lambda m: (set_calls.append(m), {"telegram_mode": m, "applied": {}})[1])
-
-        app.settings_tg_mode_var.set(app._settings_tg_labels[0])
-        app.on_settings_telegram_mode_selected()
-        assert set_calls == ["mtproto"]
-        assert app.telegram_mode_var.get() == "mtproto"
-
-        app.settings_tg_mode_var.set(app._settings_tg_labels[1])
-        app.on_settings_telegram_mode_selected()
-        assert set_calls == ["mtproto", "transparent"]
-        assert app.telegram_mode_var.get() == "transparent"
-    finally:
-        app.on_close()

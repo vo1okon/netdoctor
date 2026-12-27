@@ -9,13 +9,11 @@ from typing import Any
 
 import pytest
 
-import netdoctor.gui as gui_mod
 import netdoctor.orchestrators as orch_mod
 from netdoctor.config_gen import generate_singbox_config
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.models import Decision, NetworkFingerprint, NetworkKind, Protocol, VpnNode
 from netdoctor.storage import Storage
-from netdoctor.ui.tab_dns import build_dns_tab
 
 
 def _node() -> VpnNode:
@@ -47,8 +45,8 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     try:
         nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
         st.set_setting("stack_mode", "dpi_only")
-        st.set_setting("active_dns_id", "dnssb")
-        st.set_setting(f"base_dns_id:{nk}", "dnssb")
+        st.set_setting("active_dns_id", "quad9")
+        st.set_setting(f"base_dns_id:{nk}", "quad9")
         st.set_setting("dns_selection_mode", "auto")
         st.save_subscription("sub1", "https://example.invalid/sub", [_node().model_dump()])
         st.save_decision(
@@ -63,6 +61,12 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     finally:
         st.close()
 
+    empty_hosts = {"domains": [], "proxy_ips": [], "domain_to_ips": {}, "path": ""}
+    import netdoctor.core.engine as engine_mod
+
+    monkeypatch.setattr(orch_mod, "parse_windows_hosts_file", lambda *a, **kw: empty_hosts)
+    monkeypatch.setattr(engine_mod, "parse_windows_hosts_file", lambda *a, **kw: empty_hosts)
+
     eng = NetdoctorEngine(
         db_path=db_path,
         configs_dir=tmp_path / "configs",
@@ -72,11 +76,11 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     )
 
     async def fake_probe_doh(_client: Any, _wire: bytes, doh_url: str, timeout: float = 2.5) -> tuple[bool, float | None]:
-        return ("doh.dns.sb" in doh_url), (18.0 if "doh.dns.sb" in doh_url else None)
+        return ("quad9.net" in doh_url), (18.0 if "quad9.net" in doh_url else None)
 
     monkeypatch.setattr(eng.orchestrator.dns, "_probe_doh_realtime", fake_probe_doh)
-    eng._cached_dns_pings["dnssb"] = {
-        **next(s for s in orch_mod.BUILTIN_DNS_CATALOG if s["id"] == "dnssb"),
+    eng._cached_dns_pings["quad9"] = {
+        **next(s for s in orch_mod.BUILTIN_DNS_CATALOG if s["id"] == "quad9"),
         "alive": True,
         "ping_ms": 18.0,
     }
@@ -96,9 +100,9 @@ def test_engine_generates_real_dns_smartdns_servers_and_sync_off_fallback(
     assert srv_by_tag["dns-smartdns-xbox_dns"]["server"] == "111.88.96.54"
     # Identical base_dns and active_dns should not emit duplicate dns-base
     assert "dns-base" not in srv_by_tag
-    assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-    assert {"rule_set": ["rs-smartdns-malw_link_2"], "server": "dns-smartdns-malw_link_2", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
-    assert {"rule_set": ["rs-smartdns-xbox_dns"], "server": "dns-smartdns-xbox_dns", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-comss_dns"], "server": "dns-smartdns-comss_dns"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-malw_link_2"], "server": "dns-smartdns-malw_link_2"} in sb_cfg["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns-xbox_dns"], "server": "dns-smartdns-xbox_dns"} in sb_cfg["dns"]["rules"]
 
     # In dpi_only mode, VPN outbounds are omitted even if subscription nodes exist
     assert not any(o["tag"] == "vpn-auto" for o in sb_cfg["outbounds"])
@@ -153,6 +157,12 @@ def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
     finally:
         st.close()
 
+    empty_hosts = {"domains": [], "proxy_ips": [], "domain_to_ips": {}, "path": ""}
+    import netdoctor.core.engine as engine_mod
+
+    monkeypatch.setattr(orch_mod, "parse_windows_hosts_file", lambda *a, **kw: empty_hosts)
+    monkeypatch.setattr(engine_mod, "parse_windows_hosts_file", lambda *a, **kw: empty_hosts)
+
     eng = NetdoctorEngine(
         db_path=db_path,
         configs_dir=tmp_path / "configs",
@@ -172,10 +182,6 @@ def test_honest_doh_selection_never_persists_dead_cloudflare_fallback(
 
 
 def test_tab_dns_clean_no_legacy_ai_references() -> None:
-    src_tab = inspect.getsource(build_dns_tab)
-    src_gui = inspect.getsource(gui_mod.NetdoctorGuiApp)
     src_eng = inspect.getsource(NetdoctorEngine)
     for dead_sym in ("roll_ai_dns_batch_sync", "on_roll_all_ai_dns", "smart_dns_pill", "✦ SmartDNS (ИИ)"):
-        assert dead_sym not in src_tab
-        assert dead_sym not in src_gui
         assert dead_sym not in src_eng

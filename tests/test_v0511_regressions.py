@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +13,6 @@ from netdoctor.config_gen import build_singbox_rulesets_payload, generate_singbo
 from netdoctor.core.app_graph import AppGraphIndexer
 from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.core.services import resolve_offload_target
-from netdoctor.gui import NetdoctorGuiApp
 from netdoctor.models import Decision, Protocol, VpnNode
 from netdoctor.orchestrators import VpnToDpiOffloadManager
 from netdoctor.storage import Storage
@@ -243,20 +241,3 @@ def test_singbox_rule_order_and_rs_direct_vpn_mutual_exclusion(tmp_path: Path) -
     disk_direct = _extract_domain_suffixes(json.loads((rs_dir / "rs-direct.json").read_text(encoding="utf-8"))["rules"])
     disk_vpn = _extract_domain_suffixes(json.loads((rs_dir / "rs-vpn.json").read_text(encoding="utf-8"))["rules"])
     assert (disk_direct & disk_vpn) == set()
-
-
-def test_gui_bg_failed_logs_exception(caplog: pytest.LogCaptureFixture) -> None:
-    app = object.__new__(NetdoctorGuiApp)
-    app._active_bg_labels = {"Тест задачи"}
-    app._busy = 1
-    app._progress_update = lambda: None
-    app.set_status = lambda *_a, **_kw: None
-    app.log_console = lambda *_a, **_kw: None
-
-    with caplog.at_level(logging.ERROR, logger="netdoctor.gui"):
-        try:
-            raise RuntimeError("boom-gui-error")
-        except RuntimeError as exc:
-            app._bg_failed("Тест задачи", exc, None)
-
-    assert any("boom-gui-error" in rec.getMessage() and rec.exc_info for rec in caplog.records)

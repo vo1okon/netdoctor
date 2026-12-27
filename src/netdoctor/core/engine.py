@@ -1285,15 +1285,7 @@ class NetdoctorEngine:
                 dpi_calib_strat
                 or str((net_prof or {}).get("best_tls_strategy") or "").strip()
             )
-            with storage._lock:
-                domains_count = int(
-                    storage.conn.execute(
-                        "SELECT COUNT(*) FROM decisions WHERE network_key = ? AND status != 'removed'",
-                        (net_key,),
-                    ).fetchone()[0]
-                )
-                apps_count = int(storage.conn.execute("SELECT COUNT(*) FROM apps").fetchone()[0])
-                subs_count = int(storage.conn.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0])
+            domains_count, apps_count, subs_count = storage.get_status_counts(net_key)
         finally:
             pass
 
@@ -2249,36 +2241,7 @@ class NetdoctorEngine:
         try:
             storage = self._get_storage()
             try:
-                with storage._lock, storage.conn:
-                    if clean_tag:
-                        cur = storage.conn.execute(
-                            """
-                            UPDATE vpn_node_health
-                            SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
-                            WHERE node_tag = ?
-                            """,
-                            (clean_tag,),
-                        )
-                        updated = int(cur.rowcount or 0)
-                        if updated == 0:
-                            storage.conn.execute(
-                                """
-                                INSERT OR REPLACE INTO vpn_node_health
-                                (node_tag, cb_state, consecutive_fails, quarantined_until, protocol_ok, last_error)
-                                VALUES (?, 'closed', 0, '', 1, '')
-                                """,
-                                (clean_tag,),
-                            )
-                            updated = 1
-                    else:
-                        cur = storage.conn.execute(
-                            """
-                            UPDATE vpn_node_health
-                            SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
-                            WHERE cb_state != 'closed' OR consecutive_fails > 0 OR COALESCE(quarantined_until, '') != ''
-                            """
-                        )
-                        updated = int(cur.rowcount or 0)
+                updated = storage.reset_vpn_node_quarantine(clean_tag or None)
             finally:
                 pass
         except Exception as exc:  # noqa: BLE001
@@ -2317,15 +2280,7 @@ class NetdoctorEngine:
                 if target is None:
                     raise ValueError(f"VPN node not found: {clean_tag}")
                 if reset_quarantine:
-                    with storage._lock, storage.conn:
-                        storage.conn.execute(
-                            """
-                            UPDATE vpn_node_health
-                            SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
-                            WHERE node_tag = ?
-                            """,
-                            (clean_tag,),
-                        )
+                    storage.mark_vpn_node_half_open(clean_tag)
                 health = _run_coro_sync(
                     self.orchestrator.vpn.check_health(
                         [target],
@@ -9548,7 +9503,7 @@ class NetdoctorEngine:
                 conn_data = self.clash_api.get_connections_sync()
             except Exception:  # noqa: BLE001
                 conn_data = {}
-            raw_conns = (conn_data.get("connections") or []) if isinstance(conn_data, dict) else None
+            raw_conns = conn_data.get("connections") if isinstance(conn_data, dict) else None
             if not isinstance(raw_conns, list):
                 fallback = self._scan_psutil_stateful_connections()
                 if fallback:

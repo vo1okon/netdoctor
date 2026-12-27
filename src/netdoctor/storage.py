@@ -3439,6 +3439,220 @@ class Storage:
                 )
             return int(cur.rowcount or 0)
 
+    def reset_vpn_verified_usage(self) -> int:
+        """Reset `vpn_verified` rows in `domain_vpn_usage` back to `tracking`."""
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE domain_vpn_usage
+                SET status = 'tracking', cooldown_until = 0.0, last_probe_at = 0.0
+                WHERE status = 'vpn_verified'
+                """
+            )
+            return int(cur.rowcount or 0)
+
+    def cleanup_locked_root_demotions(
+        self,
+        locked_roots: set[str],
+        normalize_host_fn: Any,
+        compute_root_fn: Any,
+        demotion_source: str,
+    ) -> int:
+        """Delete unpinned auto-demotion usage and decision rows belonging to `locked_roots`."""
+        cleaned = 0
+        with self._lock, self.conn:
+            usage_rows = self.conn.execute(
+                "SELECT host, status FROM domain_vpn_usage"
+            ).fetchall()
+            locked_usage_hosts: list[str] = []
+            demoted_locked_hosts: set[str] = set()
+            for row in usage_rows:
+                u_host = normalize_host_fn(str(row[0] or ""))
+                u_status = str(row[1] or "")
+                if u_host and compute_root_fn(u_host) in locked_roots:
+                    locked_usage_hosts.append(str(row[0]))
+                    if u_status in ("demoted_direct", "demoted_dpi"):
+                        demoted_locked_hosts.add(u_host)
+            for raw_h in locked_usage_hosts:
+                cur = self.conn.execute(
+                    "DELETE FROM domain_vpn_usage WHERE host = ?",
+                    (raw_h,),
+                )
+                cleaned += int(cur.rowcount or 0)
+
+            dec_rows = self.conn.execute(
+                "SELECT network_key, domain, protocol, strategy_id FROM decisions WHERE pinned = 0"
+            ).fetchall()
+            for d_row in dec_rows:
+                d_nk, d_dom, d_proto, d_strat = d_row[0], d_row[1], d_row[2], d_row[3]
+                norm_dom = normalize_host_fn(str(d_dom or ""))
+                if not norm_dom or compute_root_fn(norm_dom) not in locked_roots:
+                    continue
+                strat_low = str(d_strat or "").strip().lower()
+                if strat_low == demotion_source or norm_dom in demoted_locked_hosts:
+                    cur = self.conn.execute(
+                        """
+                        DELETE FROM decisions
+                        WHERE network_key = ? AND domain = ? AND protocol = ? AND pinned = 0
+                        """,
+                        (d_nk, d_dom, d_proto),
+                    )
+                    cleaned += int(cur.rowcount or 0)
+        return cleaned
+
+    def get_status_counts(self, network_key: str) -> tuple[int, int, int]:
+        """Return `(domains_count, apps_count, subs_count)` for status snapshot."""
+        with self._lock:
+            domains_count = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE network_key = ? AND status != 'removed'",
+                    (network_key,),
+                ).fetchone()[0]
+            )
+            apps_count = int(self.conn.execute("SELECT COUNT(*) FROM apps").fetchone()[0])
+            subs_count = int(self.conn.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0])
+        return domains_count, apps_count, subs_count
+
+    def reset_vpn_node_quarantine(self, node_tag: str | None = None) -> int:
+        """Reset quarantine/circuit-breaker state for one node or all unhealthy VPN nodes."""
+        clean_tag = str(node_tag or "").strip()
+        with self._lock, self.conn:
+            if clean_tag:
+                cur = self.conn.execute(
+                    """
+                    UPDATE vpn_node_health
+                    SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
+                    WHERE node_tag = ?
+                    """,
+                    (clean_tag,),
+                )
+                updated = int(cur.rowcount or 0)
+                if updated == 0:
+                    self.conn.execute(
+                        """
+                        INSERT OR REPLACE INTO vpn_node_health
+                        (node_tag, cb_state, consecutive_fails, quarantined_until, protocol_ok, last_error)
+                        VALUES (?, 'closed', 0, '', 1, '')
+                        """,
+                        (clean_tag,),
+                    )
+                    updated = 1
+                return updated
+            cur = self.conn.execute(
+                """
+                UPDATE vpn_node_health
+                SET cb_state = 'closed', consecutive_fails = 0, quarantined_until = '', protocol_ok = 1, last_error = ''
+                WHERE cb_state != 'closed' OR consecutive_fails > 0 OR COALESCE(quarantined_until, '') != ''
+                """
+            )
+            return int(cur.rowcount or 0)
+
+    def mark_vpn_node_half_open(self, node_tag: str) -> None:
+        """Move a VPN node's health row to half_open before a manual re-probe."""
+        clean_tag = str(node_tag or "").strip()
+        if not clean_tag:
+            return
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                UPDATE vpn_node_health
+                SET cb_state = 'half_open', consecutive_fails = 0, quarantined_until = ''
+                WHERE node_tag = ?
+                """,
+                (clean_tag,),
+            )
+
+    def record_strategy_stat_outcome(
+        self,
+        network_key: str,
+        strategy_family: str,
+        strategy_id: str,
+        *,
+        ok: bool,
+        ttfb_ms: float | None,
+        now: float,
+        ts_iso: str,
+        decay: float,
+        fail_streak_threshold: int,
+        fail_streak_cooldown_sec: float,
+        normalize_weights_fn: Any,
+    ) -> None:
+        """Atomically update EWMA win/fail stats for `(network_key, strategy_family, strategy_id)`."""
+        win_add = 1.0 if ok else 0.0
+        fail_add = 0.0 if ok else 1.0
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                """
+                SELECT ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms, cooldown_until
+                FROM strategy_stats
+                WHERE network_key = ? AND strategy_family = ? AND strategy_id = ?
+                """,
+                (network_key, strategy_family, strategy_id),
+            ).fetchone()
+            if row is None:
+                new_wins = win_add
+                new_fails = fail_add
+                new_streak = 0 if ok else 1
+                new_ttfb = float(ttfb_ms) if (ok and ttfb_ms is not None and ttfb_ms >= 0) else None
+                new_cooldown = 0.0
+            else:
+                prev_wins, prev_fails = normalize_weights_fn(row["ewma_wins"], row["ewma_fails"])
+                new_wins, new_fails = normalize_weights_fn(prev_wins * decay + win_add, prev_fails * decay + fail_add)
+                if ok:
+                    new_streak = 0
+                    new_cooldown = 0.0
+                else:
+                    new_streak = int(row["consecutive_fails"] or 0) + 1
+                    new_cooldown = (
+                        now + fail_streak_cooldown_sec
+                        if new_streak >= fail_streak_threshold
+                        else float(row["cooldown_until"] or 0.0)
+                    )
+                prev_ttfb = row["ewma_ttfb_ms"]
+                if ok and ttfb_ms is not None and ttfb_ms >= 0:
+                    new_ttfb = (
+                        float(ttfb_ms)
+                        if prev_ttfb is None
+                        else float(prev_ttfb) * 0.7 + float(ttfb_ms) * 0.3
+                    )
+                else:
+                    new_ttfb = float(prev_ttfb) if prev_ttfb is not None else None
+
+            if not ok and new_streak >= fail_streak_threshold:
+                new_cooldown = now + fail_streak_cooldown_sec
+
+            self.conn.execute(
+                """
+                INSERT INTO strategy_stats (
+                    network_key, strategy_family, strategy_id,
+                    ewma_wins, ewma_fails, consecutive_fails,
+                    ewma_ttfb_ms, cooldown_until, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(network_key, strategy_family, strategy_id) DO UPDATE SET
+                    ewma_wins = excluded.ewma_wins,
+                    ewma_fails = excluded.ewma_fails,
+                    consecutive_fails = excluded.consecutive_fails,
+                    ewma_ttfb_ms = excluded.ewma_ttfb_ms,
+                    cooldown_until = excluded.cooldown_until,
+                    updated_at = excluded.updated_at
+                """,
+                (network_key, strategy_family, strategy_id, new_wins, new_fails, new_streak, new_ttfb, new_cooldown, ts_iso),
+            )
+
+    def list_strategy_stats_for_family(self, network_key: str, strategy_family: str) -> list[dict[str, Any]]:
+        """Return `strategy_stats` rows for `(network_key, strategy_family)`."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT strategy_id, ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms, cooldown_until
+                FROM strategy_stats
+                WHERE network_key = ? AND strategy_family = ?
+                """,
+                (network_key, strategy_family),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

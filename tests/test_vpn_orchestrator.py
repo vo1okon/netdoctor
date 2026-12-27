@@ -6,19 +6,17 @@ import asyncio
 import http.server
 import json
 import threading
-import tkinter as tk
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-import netdoctor.gui_backend as backend_mod
+import netdoctor.core.engine as backend_mod
 import netdoctor.orchestrators as orch_mod
 import netdoctor.vpn as vpn_mod
 from netdoctor.clash_api import ClashApiClient
 from netdoctor.config_gen import generate_singbox_config
-from netdoctor.gui import NetdoctorGuiApp
-from netdoctor.gui_backend import GuiBackend
+from netdoctor.core.engine import NetdoctorEngine as GuiBackend
 from netdoctor.models import TcpProbeResult, VpnNode
 from netdoctor.orchestrators import VpnLayerOrchestrator
 from netdoctor.storage import Storage
@@ -235,16 +233,28 @@ def test_singbox_config_excludes_placeholders_respects_priority_and_validates(tm
     q1_by_tag = {o["tag"]: o for o in cfg_q1["outbounds"]}
     assert q1_by_tag["vpn-select"]["default"] == "BackupTwo"
 
-    # When all <100 priority nodes are quarantined, default falls back to vpn-auto
+    # When all <100 priority nodes are quarantined and sticky IP is off, default falls back to vpn-auto
     cfg_q_all = generate_singbox_config(
         decisions=[],
         vpn_nodes=nodes,
         quarantined_tags={"PriorityOne", "BackupTwo", "RU-Fallback"},
         vpn_selection_mode="priority",
         preferred_vpn_node="PriorityOne",
+        vpn_sticky_ip=False,
     )
     q_all_by_tag = {o["tag"]: o for o in cfg_q_all["outbounds"]}
     assert q_all_by_tag["vpn-select"]["default"] == "vpn-auto"
+
+    # With sticky IP enabled (default), vpn-select pins the first fallback node instead of urltest
+    cfg_q_all_sticky = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=nodes,
+        quarantined_tags={"PriorityOne", "BackupTwo", "RU-Fallback"},
+        vpn_selection_mode="priority",
+        preferred_vpn_node="PriorityOne",
+    )
+    q_all_sticky_by_tag = {o["tag"]: o for o in cfg_q_all_sticky["outbounds"]}
+    assert q_all_sticky_by_tag["vpn-select"]["default"] == "PriorityOne"
 
 
 class _MockClashController:
@@ -309,7 +319,8 @@ async def test_reconcile_active_node_auto_and_priority_modes(
         st.save_subscription("default", "https://sub.example", nodes)
         stored_nodes = st.get_all_subscription_nodes()
 
-        # 1. Auto mode: keeps healthy vpn-auto
+        # 1. Auto mode with sticky_ip=False: keeps healthy vpn-auto
+        st.set_vpn_selection_policy(mode="auto", sticky_ip=False)
         proxies = {
             "vpn-select": {"type": "Selector", "now": "vpn-auto"},
             "vpn-auto": {"type": "URLTest", "now": "NL-2"},
@@ -502,30 +513,20 @@ def test_gui_backend_priority_methods_startup_sync_and_gui_rendering(
     assert proxies["vpn-select"]["now"] == "direct"
 
     # Switch back to auto mode -> returns selector to vpn-auto when vpn-auto points to an alive node
+    st_auto = Storage(db_path)
+    try:
+        st_auto.set_vpn_selection_policy(mode="auto", sticky_ip=False)
+    finally:
+        st_auto.close()
     proxies["vpn-auto"]["now"] = "NL-Second"
     res_auto = backend.set_vpn_selection_mode("auto")
     assert res_auto["policy"]["mode"] == "auto"
     assert proxies["vpn-select"]["now"] == "vpn-auto"
 
-    # Verify GUI table rendering with priority, active, and placeholder indicators
     snap = backend.get_status_snapshot()
     assert snap["vpn_policy"]["mode"] == "auto"
-    try:
-        app = NetdoctorGuiApp(backend=backend, auto_start=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tcl/Tk display unavailable: {exc}")
-
-    try:
-        app.withdraw()
-        app.update_idletasks()
-        app.apply_snapshot(snap)
-        children = app.vpn_tree.get_children()
-        assert len(children) == 3
-        all_vals = [app.vpn_tree.item(iid, "values") for iid in children]
-        assert any("Служебный" in v[-1] for v in all_vals)
-        assert any("▶" in v[1] for v in all_vals)
-    finally:
-        app.on_close()
+    assert len(snap["vpn_nodes"]) == 3
+    assert any(n.get("is_placeholder") for n in snap["vpn_nodes"])
 
 
 def test_subscription_parser_and_config_gen_strip_fake_and_private_nodes(tmp_path: Path) -> None:

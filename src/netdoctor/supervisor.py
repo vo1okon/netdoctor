@@ -588,35 +588,6 @@ async def fetch_zapret_discord_youtube(
     }
 
 
-async def fetch_byedpi(
-    bin_dir: Path = DEFAULT_BIN_DIR,
-    *,
-    force: bool = False,
-    timeout: float = 60.0,
-    client: httpx.AsyncClient | None = None,
-) -> Path:
-    """Download hufrea/byedpi v0.17.3 Windows x64 zip and extract ciadpi.exe into bin_dir."""
-    bin_dir = Path(bin_dir)
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    target_exe = bin_dir / "ciadpi.exe"
-    if target_exe.is_file() and target_exe.stat().st_size > 0 and not force:
-        return target_exe
-
-    url = UPSTREAM_RELEASES["byedpi"]["release_archive"]
-    archive_bytes = await _download_bytes(url, timeout=timeout, client=client)
-
-    with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            if info.file_size > _MAX_UNCOMPRESSED_MEMBER_BYTES:
-                raise ValueError(f"Oversized archive member {info.filename}: {info.file_size} bytes")
-            rel = _safe_rel_path(info.filename, strip_root=False)
-            if rel is not None and rel.name.lower() == "ciadpi.exe":
-                return _safe_extract_file(bin_dir, PurePosixPath("ciadpi.exe"), zf.read(info.filename))
-    raise RuntimeError("ciadpi.exe not found inside hufrea/byedpi archive")
-
-
 def _file_record(root_kind: str, root_dir: Path, path: Path) -> dict[str, Any]:
     rel = path.resolve().relative_to(root_dir.resolve()).as_posix()
     return {
@@ -1055,55 +1026,7 @@ def verify_binaries(
         bc_info["detail"] = f"Missing blockcheck2 components: {', '.join(missing_bc)}"
     tools["blockcheck2"] = bc_info
 
-    # 4. ciadpi (byedpi)
-    ciadpi_exe = bin_path / "ciadpi.exe"
-    ciadpi_pe = _is_pe_binary(ciadpi_exe)
-    ciadpi_info: dict[str, Any] = {
-        "exists": ciadpi_exe.is_file(),
-        "pe_valid": ciadpi_pe,
-        "path": str(ciadpi_exe),
-        "size": ciadpi_exe.stat().st_size if ciadpi_exe.is_file() else 0,
-        "sha256": sha256_file(ciadpi_exe) if ciadpi_exe.is_file() else None,
-        "runnable": None,
-        "status": "missing",
-        "detail": "",
-    }
-    if ciadpi_pe:
-        if run_checks:
-            try:
-                proc = subprocess.run(
-                    [str(ciadpi_exe), "--help"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    **hidden_subprocess_kwargs(),
-                )
-                combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-                ciadpi_info["runnable"] = proc.returncode == 0 or ("usage" in combined.lower() or "--port" in combined.lower())
-                if ciadpi_info["runnable"]:
-                    ciadpi_info["status"] = "ok"
-                    ciadpi_info["detail"] = combined.splitlines()[0] if combined else "ok"
-                else:
-                    ciadpi_info["status"] = "error"
-                    ciadpi_info["detail"] = f"ciadpi --help exit {proc.returncode}"
-            except Exception as exc:
-                ciadpi_info["runnable"] = False
-                ciadpi_info["status"] = "error"
-                ciadpi_info["detail"] = str(exc)
-        else:
-            ciadpi_info["status"] = "ok"
-            ciadpi_info["detail"] = "PE present"
-    elif ciadpi_exe.is_file():
-        ciadpi_info["status"] = "error"
-        ciadpi_info["detail"] = "Invalid PE header"
-    else:
-        ciadpi_info["detail"] = "ciadpi.exe not found"
-    tools["ciadpi"] = ciadpi_info
-
-    # 5. tg-ws-proxy
+    # 4. tg-ws-proxy
     tg_dir = bin_path / "tg-ws-proxy"
     tg_exe = tg_dir / "TgWsProxy_windows.exe"
     tg_script = tg_dir / "proxy" / "tg_ws_proxy.py"
@@ -1232,6 +1155,8 @@ def verify_binaries(
             mismatches: list[str] = []
             present_entries: set[tuple[str, str, str]] = set()
             for art_name, art_val in artifacts.items():
+                if art_name == "byedpi":
+                    continue
                 if not isinstance(art_val, dict):
                     checked += 1
                     mismatches.append(f"{art_name}:invalid_artifact_entry")
@@ -1281,7 +1206,6 @@ def verify_binaries(
                 ("zapret-win-bundle", "bin", "WinDivert64.sys"),
                 ("zapret-win-bundle", "bin", "cygwin1.dll"),
                 ("zapret-win-bundle", "bin", "blockcheck/blockcheck2.cmd"),
-                ("byedpi", "bin", "ciadpi.exe"),
                 ("tg-ws-proxy", "bin", "tg-ws-proxy/TgWsProxy_windows.exe"),
                 ("tg-ws-proxy", "bin", "tg-ws-proxy/proxy/tg_ws_proxy.py"),
                 ("zapret-discord-youtube", "lists", "list-general.txt"),

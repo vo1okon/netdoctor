@@ -22,7 +22,6 @@ from netdoctor.supervisor import (
     UPSTREAM_RELEASES,
     _sync_blockcheck_fake_bins,
     fetch_all_bins,
-    fetch_byedpi,
     fetch_tg_ws_proxy,
     fetch_zapret_discord_youtube,
     fetch_zapret_win_bundle,
@@ -49,7 +48,6 @@ def _build_mock_transport(
     tg_exe_bytes: bytes | None = None,
     tg_src_bytes: bytes | None = None,
     zdy_bytes: bytes | None = None,
-    byedpi_bytes: bytes | None = None,
 ) -> httpx.MockTransport:
     zwb_zip = zwb_bytes or _make_zip_bytes(
         {
@@ -100,19 +98,11 @@ def _build_mock_transport(
             "zapret-discord-youtube-1.10.4/utils/targets.txt": b"Discord = https://discord.com\n",
         }
     )
-    byedpi_zip = byedpi_bytes or _make_zip_bytes(
-        {
-            "ciadpi.exe": _fake_pe(b"CIADPI"),
-            "byedpi.bat": b"ciadpi.exe\n",
-        }
-    )
-
     url_map = {
         UPSTREAM_RELEASES["zapret-win-bundle"]["branch_archive"]: zwb_zip,
         UPSTREAM_RELEASES["tg-ws-proxy"]["exe_url"]: tg_exe,
         UPSTREAM_RELEASES["tg-ws-proxy"]["source_archive"]: tg_src,
         UPSTREAM_RELEASES["zapret-discord-youtube"]["release_archive"]: zdy_zip,
-        UPSTREAM_RELEASES["byedpi"]["release_archive"]: byedpi_zip,
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -188,17 +178,6 @@ async def test_fetch_zapret_discord_youtube_preserves_existing_and_no_clobber(tm
 
 
 @pytest.mark.asyncio
-async def test_fetch_byedpi_extracts_ciadpi(tmp_path: Path) -> None:
-    bin_dir = tmp_path / "bin"
-    transport = _build_mock_transport()
-    async with httpx.AsyncClient(transport=transport) as client:
-        exe = await fetch_byedpi(bin_dir, client=client)
-
-    assert exe == bin_dir / "ciadpi.exe"
-    assert exe.read_bytes().startswith(b"MZCIADPI")
-
-
-@pytest.mark.asyncio
 async def test_fetch_all_bins_protects_existing_singbox_and_verifies_uac_740(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -244,10 +223,10 @@ async def test_fetch_all_bins_protects_existing_singbox_and_verifies_uac_740(
     assert report["manifest"]["status"] == "ok"
 
     # Missing file invalidates both manifest and tool status
-    (bin_dir / "ciadpi.exe").unlink()
+    (bin_dir / "winws2.exe").unlink()
     bad_report = verify_binaries(bin_dir, lists_dir, presets_dir, run_checks=True)
     assert bad_report["ok"] is False
-    assert bad_report["tools"]["ciadpi"]["status"] == "missing"
+    assert bad_report["tools"]["winws2"]["status"] == "missing"
     assert bad_report["manifest"]["status"] == "error"
 
 
@@ -299,7 +278,7 @@ def test_venv_dependencies_installed_and_consistent() -> None:
     assert proc.returncode == 0, f"pip check failed: {proc.stdout}\n{proc.stderr}"
 
 
-def test_local_r1_artifacts_verified() -> None:
+def test_local_r1_artifacts_verified(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     bin_dir = repo_root / "bin"
     lists_dir = repo_root / "lists"
@@ -309,7 +288,16 @@ def test_local_r1_artifacts_verified() -> None:
     assert report["ok"] is True, f"verify_binaries failed: {report}"
     assert report["tools"]["sing-box"]["runnable"] is True
     assert "1.14.4" in (report["tools"]["sing-box"]["version"] or "")
-    assert report["tools"]["sing-box"]["config_ok"] is True
+    if report["tools"]["sing-box"]["config_checked"]:
+        assert report["tools"]["sing-box"]["config_ok"] is True
+    else:
+        from netdoctor.config_gen import generate_singbox_config
+        from netdoctor.supervisor import validate_singbox_config
+
+        cfg_path = tmp_path / "sing-box.json"
+        generate_singbox_config(decisions=[], output_path=cfg_path, ruleset_dir=tmp_path / "rules")
+        ok, err = validate_singbox_config(bin_dir, cfg_path)
+        assert ok is True, f"sing-box check failed: {err}"
     assert report["tools"]["sing-box"]["sha256"] == "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9"
 
     assert report["tools"]["winws2"]["exists"] is True
@@ -318,7 +306,6 @@ def test_local_r1_artifacts_verified() -> None:
 
     assert report["tools"]["blockcheck2"]["exists"] is True
     assert report["tools"]["blockcheck2"]["runnable"] is True
-    assert report["tools"]["ciadpi"]["runnable"] is True
     assert report["tools"]["tg-ws-proxy"]["exe_exists"] is True
     assert report["tools"]["tg-ws-proxy"]["runnable"] is True
 

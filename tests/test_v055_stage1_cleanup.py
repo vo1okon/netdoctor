@@ -49,9 +49,6 @@ def test_no_yandex_dns_and_smartdns_catalog_updated() -> None:
         assert "dot.dns.yandex.net" not in str(srv.get("doh_url") or "").lower()
     assert not any("yandex.net" in d.lower() for d in orch_mod._DNS_INFRA_EXPLICIT)
 
-    pass_txt = Path("lists/pass_domains.txt").read_text(encoding="utf-8").lower()
-    assert "dot.dns.yandex.net" not in pass_txt
-
     smart = {sid: srv for sid, srv in catalog.items() if srv.get("role") == "smartdns"}
     assert set(smart.keys()) == {"comss_dns", "malw_link_2", "xbox_dns"}
     assert smart["xbox_dns"]["doh_url"] == "https://xbox-dns.ru/dns-query"

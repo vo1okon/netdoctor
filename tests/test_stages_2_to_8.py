@@ -18,7 +18,7 @@ from netdoctor.dynamics import (
     get_downshift_candidates,
     parse_circular_rotations,
 )
-from netdoctor.gui import NetdoctorController, launch_gui
+from netdoctor.core.engine import NetdoctorEngine
 from netdoctor.models import (
     Decision,
     DnsProbeResult,
@@ -325,19 +325,13 @@ def test_gui_controller_cli_daemon_and_licenses(tmp_path: Path) -> None:
     assert (REPO_ROOT / "LICENSES.md").is_file()
 
     db_path = tmp_path / "gui.db"
-    ctrl = NetdoctorController(
+    ctrl = NetdoctorEngine(
         db_path=db_path,
         configs_dir=tmp_path / "configs",
         lists_dir=tmp_path / "lists",
         logs_dir=tmp_path / "logs",
     )
-    snap = launch_gui(
-        db_path=str(db_path),
-        configs_dir=str(tmp_path / "configs"),
-        lists_dir=str(tmp_path / "lists"),
-        logs_dir=str(tmp_path / "logs"),
-        headless_check=True,
-    )
+    snap = ctrl.get_status_snapshot()
     assert snap["decisions_count"] == 0
     assert snap["running"] is False
 

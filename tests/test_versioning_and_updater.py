@@ -8,7 +8,6 @@ import json
 import re
 import sqlite3
 import subprocess
-import tkinter as tk
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,8 +20,6 @@ from typer.testing import CliRunner
 import netdoctor
 import netdoctor.supervisor as supervisor_mod
 from netdoctor.cli import app
-from netdoctor.gui import NetdoctorGuiApp
-from netdoctor.gui_backend import GuiBackend
 from netdoctor.storage import CURRENT_DB_VERSION, Storage
 from netdoctor.supervisor import (
     UPSTREAM_RELEASES,
@@ -232,13 +229,12 @@ async def test_manifest_v2_and_selective_upgrade_on_pinned_bump(
     )
     sb_v1 = _make_zip_bytes({"sing-box/sing-box.exe": _fake_pe(b"SB_V1")})
     sb_v2 = _make_zip_bytes({"sing-box/sing-box.exe": _fake_pe(b"SB_V2")})
-    byedpi_v1 = _make_zip_bytes({"ciadpi.exe": _fake_pe(b"BYEDPI_V1")})
-    byedpi_v2 = _make_zip_bytes({"ciadpi.exe": _fake_pe(b"BYEDPI_V2")})
     xray_v1 = _make_zip_bytes({"xray.exe": _fake_pe(b"XRAY_V1")})
+    xray_v2 = _make_zip_bytes({"xray.exe": _fake_pe(b"XRAY_V2")})
 
     requested: list[str] = []
     sb_v2_url = "https://github.com/SagerNet/sing-box/releases/download/v1.15.0/sing-box-1.15.0-windows-amd64.zip"
-    byedpi_v2_url = "https://github.com/hufrea/byedpi/releases/download/v0.18.0/byedpi-18.0-x86_64-w64.zip"
+    xray_v2_url = "https://github.com/XTLS/Xray-core/releases/download/v27.0.0/Xray-windows-64.zip"
 
     url_map = {
         patched_releases["sing-box"]["direct_archive"]: sb_v1,
@@ -246,10 +242,9 @@ async def test_manifest_v2_and_selective_upgrade_on_pinned_bump(
         patched_releases["tg-ws-proxy"]["exe_url"]: tg_exe,
         patched_releases["tg-ws-proxy"]["source_archive"]: tg_src,
         patched_releases["zapret-discord-youtube"]["release_archive"]: zdy_zip,
-        patched_releases["byedpi"]["release_archive"]: byedpi_v1,
         patched_releases["xray"]["direct_archive"]: xray_v1,
         sb_v2_url: sb_v2,
-        byedpi_v2_url: byedpi_v2,
+        xray_v2_url: xray_v2,
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -268,20 +263,20 @@ async def test_manifest_v2_and_selective_upgrade_on_pinned_bump(
     manifest = json.loads((bin_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == 2
     assert manifest["netdoctor_version"] == netdoctor.__version__
-    for comp in ("sing-box", "zapret-win-bundle", "tg-ws-proxy", "zapret-discord-youtube", "byedpi", "xray"):
+    for comp in ("sing-box", "zapret-win-bundle", "tg-ws-proxy", "zapret-discord-youtube", "xray"):
         assert manifest["artifacts"][comp]["tag"] == patched_releases[comp]["tag"]
     assert get_outdated_pinned_artifacts(bin_dir) == {}
     initial_report = verify_binaries(bin_dir, lists_dir, presets_dir, run_checks=False)
     assert initial_report["ok"] is True, initial_report
 
-    # Simulate netdoctor upgrade that bumps ONLY sing-box and byedpi pinned versions
+    # Simulate netdoctor upgrade that bumps ONLY sing-box and xray pinned versions
     patched_releases["sing-box"]["tag"] = "v1.15.0"
     patched_releases["sing-box"]["direct_archive"] = sb_v2_url
-    patched_releases["byedpi"]["tag"] = "v0.18.0"
-    patched_releases["byedpi"]["release_archive"] = byedpi_v2_url
+    patched_releases["xray"]["tag"] = "v27.0.0"
+    patched_releases["xray"]["direct_archive"] = xray_v2_url
 
     outdated = get_outdated_pinned_artifacts(bin_dir)
-    assert set(outdated.keys()) == {"sing-box", "byedpi"}
+    assert set(outdated.keys()) == {"sing-box", "xray"}
 
     bad_report = verify_binaries(bin_dir, lists_dir, presets_dir, run_checks=False)
     assert bad_report["ok"] is False
@@ -293,9 +288,9 @@ async def test_manifest_v2_and_selective_upgrade_on_pinned_bump(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         await fetch_all_bins(bin_dir, lists_dir, presets_dir, force=False, client=client)
 
-    assert set(requested) == {sb_v2_url, byedpi_v2_url}
+    assert set(requested) == {sb_v2_url, xray_v2_url}
     assert (bin_dir / "sing-box.exe").read_bytes().startswith(b"MZSB_V2")
-    assert (bin_dir / "ciadpi.exe").read_bytes().startswith(b"MZBYEDPI_V2")
+    assert (bin_dir / "xray.exe").read_bytes().startswith(b"MZXRAY_V2")
     assert verify_binaries(bin_dir, lists_dir, presets_dir, run_checks=False)["ok"] is True
 
 
@@ -540,61 +535,6 @@ def test_cli_update_check_prints_status_and_pinned_bins(
     assert "winws2" in UPSTREAM_RELEASES["zapret-win-bundle"]["binary_name"]
 
 
-def test_gui_update_bar_badge_and_service_tab_fit(tmp_path: Path) -> None:
-    backend = GuiBackend(
-        db_path=tmp_path / "gui_upd.db",
-        configs_dir=tmp_path / "configs",
-        lists_dir=tmp_path / "lists",
-        logs_dir=tmp_path / "logs",
-        bin_dir=tmp_path / "bin",
-    )
-    try:
-        gui_app = NetdoctorGuiApp(backend=backend, auto_start=False, enable_tray=False)
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-
-    try:
-        assert netdoctor.__version__ in gui_app.title()
-        assert netdoctor.__version__ in gui_app.version_info_label.cget("text")
-        assert not gui_app.update_badge_btn.winfo_manager()
-        assert not gui_app.apply_update_btn.winfo_manager()
-
-        gui_app._apply_update_check_result(
-            {
-                "ok": True,
-                "update_available": True,
-                "current_version": netdoctor.__version__,
-                "latest_version": "9.9.9",
-                "install_mode": "git",
-                "download_url": "https://github.com/vo1okon/netdoctor/archive/refs/tags/v9.9.9.zip",
-            },
-            silent=True,
-        )
-        assert gui_app.update_badge_btn.winfo_manager()
-        assert "9.9.9" in gui_app.update_badge_btn.cget("text")
-        assert gui_app.apply_update_btn.winfo_manager()
-
-        gui_app._select_tab(gui_app.tab_service)
-        gui_app.update_idletasks()
-        gui_app.update()
-        assert gui_app.tab_service.winfo_reqheight() <= gui_app.tab_service.winfo_height() + 5
-
-        gui_app._apply_update_check_result(
-            {
-                "ok": True,
-                "update_available": False,
-                "current_version": netdoctor.__version__,
-                "latest_version": netdoctor.__version__,
-                "install_mode": "git",
-            },
-            silent=True,
-        )
-        assert not gui_app.update_badge_btn.winfo_manager()
-        assert not gui_app.apply_update_btn.winfo_manager()
-    finally:
-        gui_app.on_close()
-
-
 def test_install_bat_reuses_system_packages_and_preserves_crlf(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     install_bat = repo_root / "install.bat"
@@ -618,8 +558,13 @@ def test_install_bat_reuses_system_packages_and_preserves_crlf(tmp_path: Path) -
     assert len(check_lines) == 3
 
     def _run_bat_line(name: str, line: str) -> int:
+        import sys
+
         bat = tmp_path / f"{name}.bat"
-        bat.write_bytes(f"@echo off\r\n{line}\r\nexit /b %ERRORLEVEL%\r\n".encode("utf-8"))
+        run_line = line
+        if not (repo_root / ".venv" / "Scripts" / "python.exe").is_file():
+            run_line = line.replace('".venv\\Scripts\\python.exe"', f'"{sys.executable}"')
+        bat.write_bytes(f"@echo off\r\n{run_line}\r\nexit /b %ERRORLEVEL%\r\n".encode("utf-8"))
         return subprocess.run(["cmd", "/c", str(bat)], cwd=str(repo_root), capture_output=True).returncode
 
     assert _run_bat_line("deps", check_lines[0]) == 0

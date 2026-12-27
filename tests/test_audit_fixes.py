@@ -228,15 +228,23 @@ def test_vpn_xhttp_smartdns_dns_vpn_subscription_and_bridge_unavailable(tmp_path
     async def _fake_proxies():
         return {"NL-Bridge": {"type": "Socks", "now": ""}}
 
-    async def _fake_delay(_client, _tag: str, timeout: float):
-        return False, None, 'Get "https://www.gstatic.com/generate_204": dial tcp 127.0.0.1:18100: connectex: connection refused'
+    async def _fake_delay(_tag: str, **_kw: Any):
+        return {
+            "ok": False,
+            "delay_ms": None,
+            "error": 'Get "https://www.gstatic.com/generate_204": dial tcp 127.0.0.1:18100: connectex: connection refused',
+        }
+
+    async def _fake_tcp(_node: dict[str, Any]) -> tuple[bool, float | None, str]:
+        return True, 15.0, "ok"
 
     fake_clash.get_proxies = _fake_proxies
-    vpn_orch._measure_clash_node_delay = _fake_delay  # type: ignore[method-assign]
+    fake_clash.measure_node_delay = _fake_delay
     probed = asyncio.run(
         vpn_orch.probe_vpn_nodes(
             [{"tag": "NL-Bridge", "protocol": "vless", "server": "198.51.100.22", "server_port": 443}],
             clash_client=fake_clash,
+            tcp_probe_fn=_fake_tcp,
         )
     )
     assert probed[0]["probe_result"] == "bridge_unavailable"
@@ -361,7 +369,7 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
         output_path=sb_path,
         doh_server="1.1.1.1",
         dns_catalog=cat_map,
-        base_dns=cat_map["cf_security"],
+        base_dns=cat_map["quad9"],
         primary_is_smartdns=False,
         smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
         ruleset_dir=tmp_path / "rules",
@@ -385,7 +393,7 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
         output_path=tmp_path / "sing-box-novpn.json",
         doh_server="1.1.1.1",
         dns_catalog=cat_map,
-        base_dns=cat_map["cf_security"],
+        base_dns=cat_map["quad9"],
         primary_is_smartdns=False,
         smartdns_domains=list(AI_GEOBLOCK_DOMAINS),
         ruleset_dir=tmp_path / "rules_novpn",
@@ -394,7 +402,7 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
     )
     assert sb_no_vpn["dns"]["final"] == "dns-local"
     assert any(s["tag"] == "dns-smartdns" for s in sb_no_vpn["dns"]["servers"])
-    assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns", "strategy": "ipv4_only"} in sb_no_vpn["dns"]["rules"]
+    assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns"} in sb_no_vpn["dns"]["rules"]
 
 
 def test_calibration_clean_ubisoft_mojang_pass_guard_and_cryptography_dep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

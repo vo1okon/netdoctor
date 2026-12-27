@@ -241,10 +241,10 @@ def test_defer_reloads_while_active_connections_live_and_flush_on_idle(
     sb_reloads = 0
     winws_reloads = 0
 
-    def fake_reload_singbox(iface: int | None = None) -> dict[str, Any]:
+    def fake_reload_singbox(iface: int | None = None, *, pre_applied: dict[str, Any] | None = None) -> dict[str, Any]:
         nonlocal sb_reloads
         sb_reloads += 1
-        applied = backend.trigger_apply_configs(iface=iface)
+        applied = pre_applied or backend.trigger_apply_configs(iface=iface)
         sb_path = Path(applied["singbox_config"])
         import hashlib
 
@@ -462,8 +462,8 @@ def test_vpn_reconciler_preserves_active_session_on_glitch_and_defers_failback(
         assert res_force["action"] == "failback_priority"
         assert res_force["selected"] == "Priority1"
 
-        # 3. Auto mode with sel_now != vpn-auto defers return_to_auto while traffic runs on Fallback2
-        st.set_vpn_selection_policy(mode="auto", priority_node="", priorities={"Priority1": 100, "Fallback2": 100})
+        # 3. Auto mode (sticky_ip=False) with sel_now != vpn-auto defers return_to_auto while traffic runs on Fallback2
+        st.set_vpn_selection_policy(mode="auto", priority_node="", priorities={"Priority1": 100, "Fallback2": 100}, sticky_ip=False)
         clash.sel_now = "Fallback2"
         clash.select_calls.clear()
         res_auto_keep = asyncio.run(orch.reconcile_active_node(st, nodes, clash_client=clash, force=False))  # type: ignore[arg-type]
@@ -1122,8 +1122,8 @@ def test_reconcile_deferred_optimal_switch_in_priority_and_auto_modes(
         assert res_idle["pending_node"] is None
         assert clash.select_calls == [("vpn-select", "Priority1")]
 
-        # Auto mode: failover Fallback2 holds while active traffic flows, queues pending_node == vpn-auto
-        st.set_vpn_selection_policy(mode="auto", priority_node="", priorities={"Priority1": 100, "Fallback2": 100})
+        # Auto mode (sticky_ip=False): failover Fallback2 holds while active traffic flows, queues pending_node == vpn-auto
+        st.set_vpn_selection_policy(mode="auto", priority_node="", priorities={"Priority1": 100, "Fallback2": 100}, sticky_ip=False)
         clash.sel_now = "Fallback2"
         clash.select_calls.clear()
         clash.conns = [{"id": "v-2", "upload": 2048, "download": 4096, "chains": ["Fallback2", "vpn-select"]}]
@@ -1423,7 +1423,11 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
         for s in sb_cfg["dns"]["servers"]
     )
     assert any(s["tag"] == "dns-doh" and s.get("server") != "141.133.184.24" for s in sb_cfg["dns"]["servers"])
-    assert {"process_name": ["RainbowSix.exe", "upc.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_cfg["dns"]["rules"]
+    assert sb_cfg["dns"]["strategy"] == "ipv4_only"
+    assert any(
+        r.get("process_name") == ["RainbowSix.exe", "upc.exe"] and r.get("server") == "dns-vpn"
+        for r in sb_cfg["dns"]["rules"]
+    )
 
     # SmartDNS split is active in no_vpn mode (dns.final == dns-local)
     sb_no_vpn = generate_singbox_config(
@@ -1466,7 +1470,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
     assert dns_vpn_srv["detour"] == "vpn-select"
     assert dns_vpn_srv["server"] == "1.1.1.1"
     assert not any(s.get("server") == "141.133.184.24" for s in sb_fallback_dns["dns"]["servers"])
-    assert {"process_name": ["AnyGame.exe"], "server": "dns-vpn", "strategy": "ipv4_only"} in sb_fallback_dns["dns"]["rules"]
+    assert {"process_name": ["AnyGame.exe"], "server": "dns-vpn"} in sb_fallback_dns["dns"]["rules"]
 
     rules = sb_cfg["route"]["rules"]
     vpn_proc_idx = next(i for i, r in enumerate(rules) if r.get("process_name") == ["RainbowSix.exe", "upc.exe"])
@@ -1674,9 +1678,9 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
         probed_ids.append(sid)
         if sid == "cloudflare":
             return {"ok": True, "doh_ok": True, "rtt_ms": 40.0}  # +35 bias -> 75.0
-        if sid == "dnssb":
+        if sid == "controld_free":
             return {"ok": True, "doh_ok": True, "rtt_ms": 50.0}  # +0 bias -> 50.0 (wins!)
-        if sid == "libredns":
+        if sid == "quad9":
             return {"ok": True, "doh_ok": True, "rtt_ms": 550.0}
         return {"ok": False, "doh_ok": False, "rtt_ms": None}
 
@@ -1685,14 +1689,14 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
     assert "adguard_family" not in probed_ids
     assert "yandex_family" not in probed_ids
     assert "yandex" not in probed_ids
-    assert roll["selected"] is not None and roll["selected"]["id"] == "dnssb"
+    assert roll["selected"] is not None and roll["selected"]["id"] == "controld_free"
 
     # Soft bias must NEVER push a 550ms server ahead of a fast 40ms working server when clean servers fail
     async def _fake_probe_blocked_vs_slow(srv: dict[str, Any]) -> dict[str, Any]:
         sid = str(srv["id"])
         if sid == "cloudflare":
             return {"ok": True, "doh_ok": True, "rtt_ms": 40.0}
-        if sid == "libredns":
+        if sid == "quad9":
             return {"ok": True, "doh_ok": True, "rtt_ms": 550.0}
         return {"ok": False, "doh_ok": False, "rtt_ms": None}
 
@@ -1716,13 +1720,13 @@ def test_roll_base_dns_skips_blocked_and_smartdns(tmp_path: Path, monkeypatch: p
     res = backend.roll_base_dns_sync()
     assert res["ok"] is True
     assert res["mode"] == "smartdns_split"
-    assert res["selected"]["id"] == "dnssb"
-    assert backend._cached_dns_pings["dnssb"]["ping_ms"] == 50.0
-    assert backend._cached_dns_pings["libredns"]["ping_ms"] == 550.0
-    assert backend._cached_dns_pings["gcore"]["alive"] is False
+    assert res["selected"]["id"] == "controld_free"
+    assert backend._cached_dns_pings["controld_free"]["ping_ms"] == 50.0
+    assert backend._cached_dns_pings["quad9"]["ping_ms"] == 550.0
+    assert backend._cached_dns_pings["google"]["alive"] is False
     snap = backend.get_status_snapshot()
     assert snap["active_dns_id"] == "comss_dns"
-    assert snap["base_dns_id"] == "dnssb"
+    assert snap["base_dns_id"] == "controld_free"
 
 
 def test_auto_heal_promotes_stalled_nonweb_process_to_vpn_per_network(
@@ -1963,7 +1967,7 @@ def test_reconcile_active_node_preserves_growing_rx_game_session(
             },
         ]
         st.save_subscription("s1", "https://sub.example/rx", nodes)
-        st.set_vpn_selection_policy(mode="auto")
+        st.set_vpn_selection_policy(mode="auto", sticky_ip=False)
 
         class _GrowingRxClash:
             def __init__(self) -> None:
@@ -2027,7 +2031,16 @@ def test_reconcile_active_node_preserves_growing_rx_game_session(
         # Tick 3 (NodeA frozen at 18500 -> 18500 and failing): failover closes dead NodeA sockets
         clash.sel_now = "NodeA"
         clash.select_calls.clear()
-        res3 = asyncio.run(orch.reconcile_active_node(st, nodes, clash_client=clash, force=False, failover_cooldown_sec=0.0))  # type: ignore[arg-type]
+        res3 = asyncio.run(
+            orch.reconcile_active_node(
+                st,
+                nodes,
+                clash_client=clash,  # type: ignore[arg-type]
+                force=False,
+                failover_cooldown_sec=0.0,
+                control_host_check_fn=lambda timeout=1.5: asyncio.sleep(0, result=True),
+            )
+        )
         assert res3["selected"] == "NodeB"
         assert clash.closed_nodes == ["NodeA"]
     finally:

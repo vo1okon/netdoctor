@@ -260,18 +260,28 @@ def test_vpn_first_rule_order_quic_vpn_ai_and_unpinned_isolation(tmp_path: Path)
         clean_egress_tags={"🇪🇺 🤖 AI"},
     )
 
-    # vpn-ai selector exists and picks the clean_egress/AI node
+    # unified vpn-select selector exists (no separate vpn-ai selector) and picks first non-RU node when sticky IP is on
     ob_by_tag = {o["tag"]: o for o in cfg["outbounds"]}
-    assert ob_by_tag["vpn-ai"]["type"] == "selector"
-    assert ob_by_tag["vpn-ai"]["default"] == "🇪🇺 🤖 AI"
+    assert ob_by_tag["vpn-select"]["type"] == "selector"
+    assert ob_by_tag["vpn-select"]["default"] == "Fast-NL"
+    assert "vpn-ai" not in ob_by_tag
 
-    # dns-ai exists with detour vpn-ai, and rs-apps-direct is NOT in dns.rules
-    dns_by_tag = {s["tag"]: s for s in cfg["dns"]["servers"]}
-    assert dns_by_tag["dns-ai"]["detour"] == "vpn-ai"
+    cfg_v5 = generate_singbox_config(
+        decisions=decisions,
+        vpn_nodes=vpn_nodes,
+        output_path=tmp_path / "sb_v5.json",
+        ruleset_dir=tmp_path / "rules_v5",
+        routing_mode="vpn_first",
+        verified_top5_tags=["🇪🇺 🤖 AI"],
+    )
+    ob_v5 = {o["tag"]: o for o in cfg_v5["outbounds"]}
+    assert ob_v5["vpn-select"]["default"] == "🇪🇺 🤖 AI"
+
+    # rs-apps-direct is NOT in dns.rules, and rs-ai routes to dns-vpn
     for dr in cfg["dns"]["rules"]:
         rs = dr.get("rule_set") or []
         assert "rs-apps-direct" not in rs
-    assert any(dr.get("rule_set") == ["rs-ai"] and dr.get("server") == "dns-ai" for dr in cfg["dns"]["rules"])
+    assert any("rs-ai" in (dr.get("rule_set") or []) and dr.get("server") == "dns-vpn" for dr in cfg["dns"]["rules"])
 
     # QUIC reject strictly ABOVE rs-ai and rs-vpn, strictly BELOW geosite-ru/rs-direct and rs-apps-direct
     rules = cfg["route"]["rules"]
@@ -284,7 +294,7 @@ def test_vpn_first_rule_order_quic_vpn_ai_and_unpinned_isolation(tmp_path: Path)
     idx_catchall = next(i for i, r in enumerate(rules) if isinstance(r.get("protocol"), list) and r.get("outbound") == "vpn-select")
 
     assert idx_apps_direct < idx_ru_direct < idx_quic < idx_udp443 < idx_ai < idx_vpn < idx_catchall
-    assert rules[idx_ai]["outbound"] == "vpn-ai"
+    assert rules[idx_ai]["outbound"] == "vpn-select"
     assert rules[idx_catchall]["protocol"] == ["tls", "http"]
     assert "quic" not in rules[idx_catchall]["protocol"]
 
@@ -682,10 +692,15 @@ def test_no_direct_proc_in_dns_games_ruleset_ipv4_strategy_and_ai_domains(tmp_pa
     # IPv4-only strategy when tun-in captures IPv4 only (prevents Teredo IPv6 leaks)
     assert cfg["dns"]["strategy"] == "ipv4_only"
 
-    # Gemini session companion domains are isolated in ai_google / rs-ai
+    # Gemini session companion domains are covered by ai_google / rs-ai
     ai_doms = set(get_ai_cluster_domains())
-    for dom in ("play.google.com", "www.googleapis.com", "lh3.googleusercontent.com", "www.gstatic.com"):
-        assert dom in ai_doms
+    for dom in (
+        "gemini.google.com",
+        "gemini.gstatic.com",
+        "generativelanguage.googleapis.com",
+        "proactivebackend-pa.googleapis.com",
+    ):
+        assert any(dom == d or dom.endswith("." + d) for d in ai_doms), dom
 
     rules = cfg["route"]["rules"]
     all_rule_procs = {p.lower() for r in rules for p in (r.get("process_name") or ())}
@@ -825,7 +840,6 @@ def test_unconditional_evacuation_of_already_ru_tainted_select_and_ai(tmp_path: 
     monkeypatch.setattr(eng.orchestrator.vpn, "check_health", _fake_check_health)
     eng.probe_all_vpn_nodes()
     assert ("vpn-select", "DE-Clean") in selected
-    assert ("vpn-ai", "DE-Clean") in selected
     assert "FI-Tainted" in closed_nodes
 
 
@@ -874,7 +888,7 @@ def test_vpn_auto_and_ut_exclude_ru_tainted_and_quarantined_with_safe_fallback(t
     assert obs_mixed["ut-sub1-eu"]["outbounds"] == ["DE-Clean"]
     assert "FI-Tainted" in obs_mixed["vpn-select"]["outbounds"]
     assert obs_mixed["vpn-select"]["default"] not in ("FI-Tainted", "NL-Open", "RU-Moscow")
-    assert obs_mixed["vpn-select"]["default"] == "vpn-auto"
+    assert obs_mixed["vpn-select"]["default"] == "DE-Clean"
 
     # Fallback tier 1: only RU-tainted active node + quarantined non-RU node -> fall back to non-RU ignoring cb_state.
     cfg_fb1 = generate_singbox_config(
@@ -970,7 +984,6 @@ def test_vpn_first_config_has_zero_smartdns_tails(tmp_path: Path) -> None:
 
 
 def test_split_real_ru_egress_vs_google_only_geoip_ru(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from netdoctor.gui import classify_vpn_node_display
     from netdoctor.orchestrators import select_best_ai_node
     from netdoctor.vpn import is_ai_ru_tainted, is_egress_ru_tainted
 
@@ -1024,28 +1037,6 @@ def test_split_real_ru_egress_vs_google_only_geoip_ru(tmp_path: Path, monkeypatc
     assert is_egress_ru_tainted(nl_ai_ok) is False
     assert is_ai_ru_tainted(nl_ai_ok) is False
 
-    # GUI shows live foreign Google-GeoIP=RU node as green with neat AI label, not RU-exit.
-    lbl, row_tag, _tier = classify_vpn_node_display(
-        {
-            "tag": "DE-GoogleRU",
-            "protocol": "vless",
-            "server": "198.51.100.1",
-            "server_port": 443,
-            "region": "eu",
-            "alive": True,
-            "ping_ms": 130.0,
-            "egress_country": "DE",
-            "effective_geo": "DE",
-            "geo_ru_tainted": 0,
-            "clean_egress": False,
-            "clean_egress_reason": "gemini_google_geo=RU",
-        }
-    )
-    assert row_tag == "ok"
-    assert "AI блок" in lbl
-    assert "Google GeoIP=RU" in lbl
-    assert "RU-выход" not in lbl
-
     raw_nodes = [
         {"tag": "DE-GoogleRU", "protocol": "vless", "server": "198.51.100.1", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "DE-GoogleRU", "server": "198.51.100.1", "server_port": 443, "uuid": "1"}},
         {"tag": "Auto-2", "protocol": "vless", "server": "198.51.100.2", "server_port": 443, "region": "eu", "enabled": True, "raw_outbound": {"type": "vless", "tag": "Auto-2", "server": "198.51.100.2", "server_port": 443, "uuid": "2"}},
@@ -1077,16 +1068,15 @@ def test_split_real_ru_egress_vs_google_only_geoip_ru(tmp_path: Path, monkeypatc
     assert "Auto-2" in obs["vpn-auto"]["outbounds"]
     assert "NL-Clean" in obs["vpn-auto"]["outbounds"]
     assert "FI-RealRU" not in obs["vpn-auto"]["outbounds"]
-    assert obs["vpn-ai"]["default"] == "NL-Clean"
+    assert obs["vpn-select"]["default"] == "DE-GoogleRU"
 
     picked_ai, _ = select_best_ai_node(raw_nodes, hmap)
     assert picked_ai == "NL-Clean"
 
-    # Evacuation: DE-GoogleRU does NOT evacuate vpn-select, DOES evacuate vpn-ai when unpinned.
+    # Evacuation: DE-GoogleRU does NOT evacuate vpn-select when unpinned.
     selected: list[tuple[str, str]] = []
     px_google_ru = {
         "vpn-select": {"type": "Selector", "now": "DE-GoogleRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
-        "vpn-ai": {"type": "Selector", "now": "DE-GoogleRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
         "DE-GoogleRU": {"type": "VLESS"},
         "Auto-2": {"type": "VLESS"},
         "FI-RealRU": {"type": "VLESS"},
@@ -1099,13 +1089,11 @@ def test_split_real_ru_egress_vs_google_only_geoip_ru(tmp_path: Path, monkeypatc
 
     sw = eng._evacuate_ru_tainted_selectors(raw_nodes, hmap, {"mode": "auto", "priority_node": "", "ai_node": ""}, px_google_ru)
     assert "vpn-select" not in sw
-    assert sw.get("vpn-ai") == "NL-Clean"
 
-    # Evacuation: FI-RealRU evacuates BOTH vpn-select and vpn-ai when unpinned.
+    # Evacuation: FI-RealRU evacuates vpn-select when unpinned.
     selected.clear()
     px_real_ru = {
         "vpn-select": {"type": "Selector", "now": "FI-RealRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
-        "vpn-ai": {"type": "Selector", "now": "FI-RealRU", "all": ["vpn-auto", "DE-GoogleRU", "Auto-2", "FI-RealRU", "NL-Clean"]},
         "DE-GoogleRU": {"type": "VLESS"},
         "Auto-2": {"type": "VLESS"},
         "FI-RealRU": {"type": "VLESS"},
@@ -1113,7 +1101,6 @@ def test_split_real_ru_egress_vs_google_only_geoip_ru(tmp_path: Path, monkeypatc
     }
     sw2 = eng._evacuate_ru_tainted_selectors(raw_nodes, hmap, {"mode": "auto", "priority_node": "", "ai_node": ""}, px_real_ru)
     assert sw2.get("vpn-select") == "NL-Clean"
-    assert sw2.get("vpn-ai") == "NL-Clean"
 
 
 def test_manual_preferred_ai_node_never_evacuated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1222,9 +1209,9 @@ def test_manual_preferred_ai_node_never_evacuated(tmp_path: Path, monkeypatch: p
         )
     finally:
         st3.close()
-    assert res_main["action"] == "keep_auto"
+    assert res_main["action"] == "keep_sticky"
     assert res_main["selected"] == "AI-Pinned"
-    assert selected == []
+    assert selected == [("vpn-select", "AI-Pinned")]
 
 
 def test_youtube_vpn_ipv4_only_and_cluster_escalation_with_ipv6_tun(tmp_path: Path) -> None:

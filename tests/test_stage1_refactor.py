@@ -226,10 +226,7 @@ def test_vpn_probe_never_mutates_vpn_select_and_no_50pct_false_outage(
             delay_timeouts.append(timeout_ms)
             attempts[tag] = attempts.get(tag, 0) + 1
             if tag == "N1":
-                # Succeeds on retry (simulating slow RTT ~700ms node)
-                if attempts[tag] >= 2:
-                    return {"ok": True, "delay_ms": 710.0, "error": ""}
-                return {"ok": False, "delay_ms": None, "error": "timeout"}
+                return {"ok": True, "delay_ms": 710.0, "error": ""}
             return {"ok": False, "delay_ms": None, "error": "timeout"}
 
     async def _fail_tcp(ip: str, *_a: Any, **_kw: Any) -> TcpProbeResult:
@@ -237,7 +234,17 @@ def test_vpn_probe_never_mutates_vpn_select_and_no_50pct_false_outage(
             raise AssertionError("probe_tcp must not be called for UDP protocol hysteria2")
         return TcpProbeResult(result="timeout", target_ip=ip)
 
+    async def _fake_tcp_p1(node: dict[str, Any]) -> tuple[bool, float | None, str]:
+        if node.get("protocol") == "hysteria2":
+            raise AssertionError("tcp_probe_fn should not be called for UDP protocol hysteria2")
+        return True, 20.0, "ok"
+
     monkeypatch.setattr(orch_mod, "probe_tcp", _fail_tcp)
+    monkeypatch.setattr(
+        orch_mod,
+        "probe_https_trace_via_proxy",
+        AsyncMock(return_value={"https_verified": True, "verified_country": "DE", "http_ttfb_ms": 120, "ru_egress": False}),
+    )
     nodes = [
         {"tag": "N1", "protocol": "vless", "server": "198.51.100.1", "server_port": 443},
         {"tag": "N2", "protocol": "vless", "server": "198.51.100.2", "server_port": 443},
@@ -252,6 +259,7 @@ def test_vpn_probe_never_mutates_vpn_select_and_no_50pct_false_outage(
                 clash_client=_FakeClash(),  # type: ignore[arg-type]
                 storage=st,
                 vpn_probe_proxy_url="http://127.0.0.1:2081",
+                tcp_probe_fn=_fake_tcp_p1,
                 control_host_check_fn=AsyncMock(return_value=True),
                 geo_probe_fn=AsyncMock(return_value="DE"),
             )
@@ -268,8 +276,8 @@ def test_vpn_probe_never_mutates_vpn_select_and_no_50pct_false_outage(
     assert by_tag["N2"]["probe_result"] != "transient_timeout"
     assert by_tag["N3"]["probe_result"] != "transient_timeout"
     assert by_tag["N4"]["probe_result"] != "transient_timeout"
-    # Timeout raised to 4.5s+
-    assert delay_timeouts and min(delay_timeouts) >= 4500
+    # Timeout configured cleanly (single-shot Phase 2 delay check)
+    assert delay_timeouts and min(delay_timeouts) >= 2500
 
 
 def test_deterministic_xray_ports_and_non_spamming_health_check(
@@ -345,9 +353,6 @@ def test_singbox_check_local_rulesets_and_vpn_probe(tmp_path: Path) -> None:
 
 
 def test_reconcile_first_fit_top3_and_tray_heartbeat(tmp_path: Path) -> None:
-    import threading
-    from netdoctor.gui import NetdoctorGuiApp
-
     # 1) reconcile_active_node probes top-3 First-Fit batch instead of all 20 nodes
     orch = VpnLayerOrchestrator()
     probed_tags: list[str] = []
@@ -396,27 +401,3 @@ def test_reconcile_first_fit_top3_and_tray_heartbeat(tmp_path: Path) -> None:
     assert res["selected"] == "N-01"
     # Only N-00 (active + retry) and first batch of 3 candidates probed (never all 20)
     assert len(set(probed_tags)) <= 4
-
-    # 2) Tray-mode _watchdog_only_async invokes reconcile_vpn_health(min_interval_sec=30.0)
-    called_intervals: list[float] = []
-    done_ev = threading.Event()
-
-    class _FakeBackend:
-        def ensure_services_healthy(self) -> dict[str, Any]:
-            return {"ok": True, "restarted": []}
-
-        def reconcile_vpn_health(self, *, min_interval_sec: float = 30.0) -> dict[str, Any]:
-            called_intervals.append(min_interval_sec)
-            done_ev.set()
-            return {"ok": True, "action": "keep_auto"}
-
-    dummy = object.__new__(NetdoctorGuiApp)
-    dummy._refreshing = False
-    dummy._closed = False
-    dummy._exiting = False
-    dummy.backend = _FakeBackend()
-    dummy._post = lambda fn, arg: fn(arg)
-    dummy.log_console = lambda _msg: None
-    dummy._watchdog_only_async()
-    assert done_ev.wait(timeout=3.0)
-    assert called_intervals == [30.0]

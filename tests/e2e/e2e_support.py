@@ -25,7 +25,6 @@ BYPASS_PROCESS_NAMES = {
     "winws.exe",
     "winws2.exe",
     "sing-box.exe",
-    "ciadpi.exe",
     "xray.exe",
 }
 

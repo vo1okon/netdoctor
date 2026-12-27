@@ -92,7 +92,7 @@ def test_t2_f1_01_verify_binaries_reports_missing_artifacts(e2e_workspace: E2EWo
     assert isinstance(result, dict)
     serialized = json.dumps(result).lower()
     assert result.get("ok") is False or "missing" in serialized or "false" in serialized
-    for expected_missing in ("winws2.exe", "windivert64.sys", "ciadpi.exe"):
+    for expected_missing in ("winws2.exe", "windivert64.sys", "sing-box.exe"):
         assert expected_missing in serialized, f"Expected '{expected_missing}' in missing report: {result}"
 
 
@@ -137,25 +137,6 @@ def test_t2_f1_04_fetch_bins_invalid_bin_dir_file_preserves_repo(
     assert res.returncode != 0, "fetch-bins must fail when --bin-dir is an existing regular file"
     if before_sha is not None:
         assert sha256_file(singbox) == before_sha
-
-
-def test_t2_f1_05_ciadpi_rejects_windows_unsupported_flags(bin_dir: Path) -> None:
-    ciadpi = bin_dir / "ciadpi.exe"
-    assert ciadpi.is_file(), f"Missing {ciadpi} (M1)"
-
-    for bad_args in (["--transparent"], ["-p", "99999"]):
-        res = subprocess.run(
-            [str(ciadpi), *bad_args],
-            cwd=str(bin_dir),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3.0,
-        )
-        assert res.returncode != 0, f"ciadpi {bad_args} unexpectedly succeeded"
-        assert (res.stdout or "") + (res.stderr or "")
 
 
 def test_t2_f1_06_tg_ws_proxy_rejects_invalid_secret(
