@@ -92,27 +92,33 @@ def test_reload_running_services_skips_restart_when_hashes_unchanged(
         }
 
     monkeypatch.setattr(eng.orchestrator.dns, "select_live_doh_server", _fake_doh)
-    applied = eng.trigger_apply_configs()
-    eng._last_winws2_hash = eng._winws2_split_hash(applied)
-    sb_path = Path(applied["singbox_config"]).resolve()
-    import hashlib
+    monkeypatch.setattr(eng.geo_region, "schedule_detect_direct_country", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eng.geo_region, "schedule_ensure_geoip_srs", lambda *_a, **_kw: None)
+    try:
+        applied = eng.trigger_apply_configs()
+        eng._last_winws2_hash = eng._winws2_split_hash(applied)
+        sb_path = Path(applied["singbox_config"]).resolve()
+        import hashlib
 
-    eng._last_singbox_hash = hashlib.sha256(sb_path.read_bytes()).hexdigest()
-    eng._last_xray_hash = ""
+        eng._last_singbox_hash = hashlib.sha256(sb_path.read_bytes()).hexdigest()
+        eng._last_xray_hash = ""
 
-    reloaded_calls: list[str] = []
-    monkeypatch.setattr(engine_mod, "_is_admin", lambda: True)
-    monkeypatch.setattr(
-        eng,
-        "_collect_processes_state",
-        lambda: {"winws2-tcp": {"running": True}, "winws2-udp": {"running": True}, "sing-box": {"running": True}},
-    )
-    monkeypatch.setattr(eng, "reload_winws2", lambda *a, **kw: reloaded_calls.append("winws2") or {"ok": True})
-    monkeypatch.setattr(eng, "reload_singbox", lambda *a, **kw: reloaded_calls.append("singbox") or {"ok": True})
+        reloaded_calls: list[str] = []
+        monkeypatch.setattr(engine_mod, "_is_admin", lambda: True)
+        monkeypatch.setattr(
+            eng,
+            "_collect_processes_state",
+            lambda: {"winws2-tcp": {"running": True}, "winws2-udp": {"running": True}, "sing-box": {"running": True}},
+        )
+        monkeypatch.setattr(eng, "reload_winws2", lambda *a, **kw: reloaded_calls.append("winws2") or {"ok": True})
+        monkeypatch.setattr(eng, "reload_singbox", lambda *a, **kw: reloaded_calls.append("singbox") or {"ok": True})
 
-    res = eng._reload_running_services(winws2=True, singbox=True)
-    assert res["ok"] is True
-    assert reloaded_calls == []
+        res = eng._reload_running_services(winws2=True, singbox=True)
+        assert res["ok"] is True
+        assert reloaded_calls == []
+    finally:
+        eng._shutting_down = True
+        eng.close_storage()
 
 
 def test_quic_never_escalates_to_vpn_and_excluded_from_rs_vpn(tmp_path: Path) -> None:

@@ -881,7 +881,7 @@ def test_t1_f5_05_reverse_order_shutdown_and_stop(
 
 
 def test_t1_f5_06_detect_bypass_active_lifecycle(
-    bin_dir: Path, free_tcp_port: int, spawn_supervised_process
+    bin_dir: Path, free_tcp_port: int, spawn_supervised_process, tmp_path: Path
 ) -> None:
     host_bypasses = e2e_support.detect_host_bypasses()
     if host_bypasses["active"]:
@@ -892,9 +892,21 @@ def test_t1_f5_06_detect_bypass_active_lifecycle(
         return
 
     assert detect_bypass_active() is False
-    ciadpi = bin_dir / "ciadpi.exe"
-    assert ciadpi.is_file(), f"Missing {ciadpi}"
-    proc = spawn_supervised_process([str(ciadpi), "-i", "127.0.0.1", "-p", str(free_tcp_port)], cwd=bin_dir)
+    sb_exe = bin_dir / "sing-box.exe"
+    assert sb_exe.is_file(), f"Missing {sb_exe}"
+    sb_cfg = tmp_path / "dummy_bypass_sb.json"
+    sb_cfg.write_text(
+        json.dumps(
+            {
+                "inbounds": [
+                    {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": free_tcp_port}
+                ],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = spawn_supervised_process([str(sb_exe), "run", "-c", str(sb_cfg)], cwd=bin_dir)
     assert e2e_support.wait_for_tcp_port("127.0.0.1", free_tcp_port, timeout=4.0)
     assert detect_bypass_active() is True
     proc.terminate()

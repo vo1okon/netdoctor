@@ -95,9 +95,15 @@ def test_trigger_apply_configs_isolates_single_bad_xray_node(
         return True, "Configuration OK."
 
     monkeypatch.setattr(engine_mod, "validate_xray_config", _fake_validate)
+    monkeypatch.setattr(eng.geo_region, "schedule_detect_direct_country", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eng.geo_region, "schedule_ensure_geoip_srs", lambda *_a, **_kw: None)
 
-    with caplog.at_level("WARNING"):
-        applied = eng.trigger_apply_configs()
+    try:
+        with caplog.at_level("WARNING"):
+            applied = eng.trigger_apply_configs()
+    finally:
+        eng._shutting_down = True
+        eng.close_storage()
 
     assert applied.get("xray_bridge_count") == 2
     xray_file = eng.configs_dir / "xray.json"
@@ -262,11 +268,28 @@ def test_manual_probe_all_recovers_reset_quarantine_but_keeps_x509(
     async def _fake_tls(server: str, port: int, *, sni: str, timeout: float) -> tuple[bool, float | None, str]:
         return False, None, "tls_x509: certificate verify failed"
 
+    class _DummyWriter:
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _fake_open_connection(_host: str, _port: int) -> tuple[object, _DummyWriter]:
+        return object(), _DummyWriter()
+
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_connection)
+    monkeypatch.setattr(eng.geo_region, "schedule_detect_direct_country", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eng.geo_region, "schedule_ensure_geoip_srs", lambda *_a, **_kw: None)
     monkeypatch.setattr(eng, "_collect_processes_state", lambda: {"sing-box": {"running": False}})
     monkeypatch.setattr(orch_mod, "probe_tcp", _fake_tcp)
     monkeypatch.setattr(orch_mod, "_probe_node_tls_handshake", _fake_tls)
 
-    probed = eng.probe_all_vpn_nodes()
+    try:
+        probed = eng.probe_all_vpn_nodes()
+    finally:
+        eng._shutting_down = True
+        eng.close_storage()
     by_tag = {p["tag"]: p for p in probed}
     assert by_tag["ai-reset"]["alive"] is True
     assert by_tag["ai-reset"]["cb_state"] == "closed"

@@ -489,9 +489,23 @@ def test_a4_ip_unicast_if_socket_binding_and_no_false_ip_block(monkeypatch: pyte
 # ---------------------------------------------------------------------------
 
 
-def test_a5_vpn_quorum_over_50pct_transient_no_quarantine(tmp_path: Path) -> None:
+def test_a5_vpn_quorum_over_50pct_transient_no_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import asyncio
     from netdoctor.orchestrators import VpnLayerOrchestrator
+
+    class _DummyWriter:
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _fake_open_connection(_host: str, _port: int) -> tuple[object, _DummyWriter]:
+        return object(), _DummyWriter()
+
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_connection)
 
     st = Storage(tmp_path / "a5_quorum.db")
     try:
@@ -539,9 +553,23 @@ def test_a5_vpn_quorum_over_50pct_transient_no_quarantine(tmp_path: Path) -> Non
         st.close()
 
 
-def test_a5_vpn_3_strike_protocol_block_and_fast_failover_1_retry(tmp_path: Path) -> None:
+def test_a5_vpn_3_strike_protocol_block_and_fast_failover_1_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import asyncio
     from netdoctor.orchestrators import VpnLayerOrchestrator
+
+    class _DummyWriter:
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _fake_open_connection(_host: str, _port: int) -> tuple[object, _DummyWriter]:
+        return object(), _DummyWriter()
+
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_connection)
 
     st = Storage(tmp_path / "a5_3strike.db")
     try:

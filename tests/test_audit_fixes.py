@@ -804,6 +804,20 @@ def test_outage_fixes_winws2_mtime_ipv4_tun_bundles_clash_error_and_conn_proxy(
     assert "Modrinth App.exe" in mc_bundle["processes"]
 
     # 4. Clash controller unavailability & fake <3ms local TUN SYN-ACK never quarantine nodes as protocol_block
+    import asyncio
+
+    class _DummyWriter:
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _fake_open_connection(_host: str, _port: int) -> tuple[object, _DummyWriter]:
+        return object(), _DummyWriter()
+
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_connection)
+
     vpn_orch = VpnLayerOrchestrator()
     st_vpn = Storage(tmp_path / "vpn_guard.db")
     try:
