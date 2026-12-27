@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import time
 import tomllib
+import urllib.parse
 import zipfile
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -59,6 +61,8 @@ _ALLOWED_PORTABLE_ROOT_FILES: frozenset[str] = frozenset(
         "run.bat",
         "README.md",
         "LICENSES.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
         ".gitattributes",
         ".gitignore",
     }
@@ -122,14 +126,76 @@ def detect_install_mode(repo_root: Path | None = None) -> str:
     return "portable"
 
 
-def _is_trusted_release_url(url: str) -> bool:
+_TRUSTED_RELEASE_MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+
+
+def _is_trusted_release_url(url: str, *, allow_github_cdn: bool = False) -> bool:
     clean = str(url or "").strip()
-    return clean.startswith(
-        (
-            f"https://github.com/{GITHUB_REPO}/",
-            f"https://api.github.com/repos/{GITHUB_REPO}/",
+    if not clean or any(ch.isspace() or ord(ch) < 32 for ch in clean):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        if parsed.scheme.lower() != "https":
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.port not in (None, 443):
+            return False
+    except ValueError:
+        return False
+
+    raw_path = parsed.path or ""
+    if not raw_path or "\\" in raw_path or "\x00" in raw_path:
+        return False
+    low_raw_path = raw_path.lower()
+    if any(tok in low_raw_path for tok in ("%2e", "%2f", "%5c")):
+        return False
+    unquoted_path = urllib.parse.unquote(raw_path)
+    if "\\" in unquoted_path or "\x00" in unquoted_path:
+        return False
+    if any(seg in (".", "..") for seg in unquoted_path.split("/")):
+        return False
+
+    host = (parsed.hostname or "").strip().lower()
+    if host == "github.com":
+        return raw_path.startswith(
+            (
+                f"/{GITHUB_REPO}/releases/",
+                f"/{GITHUB_REPO}/archive/",
+            )
         )
+    if host == "api.github.com":
+        return raw_path.startswith(f"/repos/{GITHUB_REPO}/")
+    if allow_github_cdn:
+        if host == "codeload.github.com":
+            return raw_path.startswith(f"/{GITHUB_REPO}/")
+        if host.endswith(".githubusercontent.com") and len(host) > len(".githubusercontent.com"):
+            return True
+    return False
+
+
+async def _guard_release_request(request: httpx.Request) -> None:
+    if not _is_trusted_release_url(str(request.url), allow_github_cdn=True):
+        raise ValueError(f"Blocked untrusted release redirect URL: {request.url}")
+
+
+def _derive_release_checksum_urls(download_url: str, target_version: str | None = None) -> list[str]:
+    clean = str(download_url or "").strip()
+    m_dl = re.match(
+        rf"^https://github\.com/{re.escape(GITHUB_REPO)}/releases/download/([^/?#]+)/[^/?#]+$",
+        clean,
     )
+    if m_dl:
+        tag = m_dl.group(1)
+        return [f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"]
+    m_arch = re.match(
+        rf"^https://github\.com/{re.escape(GITHUB_REPO)}/archive/refs/tags/([^/?#]+)\.zip$",
+        clean,
+    )
+    if m_arch:
+        tag = m_arch.group(1)
+        return [f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"]
+    return []
 
 
 def _is_allowed_portable_relpath(rel: PurePosixPath) -> bool:
@@ -158,6 +224,7 @@ def _pick_release_zip_url(release: dict[str, Any], tag_name: str) -> str:
 def _pick_release_checksum_url(release: dict[str, Any], download_url: str) -> str:
     assets = release.get("assets") or []
     zip_name = PurePosixPath(download_url.split("?", 1)[0]).name.lower() if download_url else ""
+    sha256sums_url = ""
     fallback_sum = ""
     for asset in assets:
         if not isinstance(asset, dict):
@@ -168,9 +235,12 @@ def _pick_release_checksum_url(release: dict[str, Any], download_url: str) -> st
             continue
         if zip_name and name in (f"{zip_name}.sha256", f"{zip_name}.sha256sum"):
             return dl
+        if name == "sha256sums.txt":
+            sha256sums_url = dl
+            continue
         if name.endswith((".sha256", ".sha256sum")) or "checksum" in name or "sha256" in name:
             fallback_sum = fallback_sum or dl
-    return fallback_sum
+    return sha256sums_url or fallback_sum
 
 
 def _parse_expected_sha256(checksum_text: str, filename_hint: str = "") -> str:
@@ -182,7 +252,10 @@ def _parse_expected_sha256(checksum_text: str, filename_hint: str = "") -> str:
         if not m:
             continue
         digest = m.group(1).lower()
-        fname = PurePosixPath((m.group(2) or "").strip().replace("\\", "/")).name.lower()
+        raw_fname = (m.group(2) or "").strip().replace("\\", "/")
+        if raw_fname.startswith("./"):
+            raw_fname = raw_fname[2:]
+        fname = PurePosixPath(raw_fname).name.lower() if raw_fname else ""
         if hint and fname == hint:
             return digest
         if not fname and len(lines) == 1:
@@ -358,7 +431,12 @@ async def check_for_updates(
     try:
         if client is not None:
             return await _fetch(client)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, trust_env=False) as own_client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            trust_env=False,
+            event_hooks={"request": [_guard_release_request]},
+        ) as own_client:
             return await _fetch(own_client)
     except Exception as exc:  # noqa: BLE001
         return {**base_result, "error": str(exc)}
@@ -482,7 +560,7 @@ def find_missing_python_deps(root: Path | None = None) -> list[str]:
 
     missing: list[str] = []
     for dep in deps:
-        pkg_name = re.split(r"[<>=!~;\[\s]", dep, 1)[0].strip()
+        pkg_name = re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].strip()
         if not pkg_name:
             continue
         pkgs_to_check = [pkg_name]
@@ -1068,18 +1146,70 @@ async def apply_app_update(
             except OSError:
                 pass
 
+    sha256_verified = False
     try:
-        archive_bytes = await _download_bytes(url, timeout=timeout, client=client, max_bytes=100 * 1024 * 1024)
-        clean_sha = str(expected_sha256 or "").strip().lower()
-        if clean_sha:
+        own_client: httpx.AsyncClient | None = None
+        active_client = client
+        if active_client is None:
+            own_client = httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=True,
+                trust_env=False,
+                event_hooks={"request": [_guard_release_request]},
+            )
+            active_client = own_client
+        try:
+            archive_bytes = await _download_bytes(
+                url,
+                timeout=timeout,
+                client=active_client,
+                max_bytes=100 * 1024 * 1024,
+            )
             actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
-            if not hmac.compare_digest(actual_sha, clean_sha):
-                return {
-                    "ok": False,
-                    "mode": "portable",
-                    "error": f"Не совпала контрольная сумма SHA-256 архива обновления ({actual_sha[:12]} != {clean_sha[:12]}).",
-                }
+            clean_sha = str(expected_sha256 or "").strip().lower()
+            if clean_sha:
+                if not re.fullmatch(r"[0-9a-f]{64}", clean_sha):
+                    return {
+                        "ok": False,
+                        "mode": "portable",
+                        "error": "Некорректный формат контрольной суммы SHA-256 архива обновления.",
+                    }
+                if not hmac.compare_digest(actual_sha, clean_sha):
+                    return {
+                        "ok": False,
+                        "mode": "portable",
+                        "error": f"Не совпала контрольная сумма SHA-256 архива обновления ({actual_sha[:12]} != {clean_sha[:12]}).",
+                    }
+                sha256_verified = True
+            else:
+                for cs_url in _derive_release_checksum_urls(url, target_version):
+                    try:
+                        cs_resp = await active_client.get(
+                            cs_url,
+                            headers={"User-Agent": f"netdoctor/{__version__}"},
+                        )
+                    except ValueError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if cs_resp.status_code == 404:
+                        continue
+                    if cs_resp.is_success and len(cs_resp.content) <= 262_144:
+                        fetched_sha = _parse_expected_sha256(cs_resp.text, url)
+                        if fetched_sha:
+                            if not hmac.compare_digest(actual_sha, fetched_sha):
+                                return {
+                                    "ok": False,
+                                    "mode": "portable",
+                                    "error": f"Не совпала контрольная сумма SHA-256 из SHA256SUMS.txt ({actual_sha[:12]} != {fetched_sha[:12]}).",
+                                }
+                            sha256_verified = True
+                            break
+        finally:
+            if own_client is not None:
+                await own_client.aclose()
         staged: list[tuple[PurePosixPath, bytes]] = []
+        total_uncompressed = 0
         with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
             file_infos = [info for info in zf.infolist() if not info.is_dir()]
             # Auto-detect whether archive wraps project files in a single non-project root folder
@@ -1094,8 +1224,13 @@ async def apply_app_update(
             strip_root = all_in_subdir and len(top_dirs) == 1 and next(iter(top_dirs)) not in _PROJECT_TOP_DIRS
 
             for info in file_infos:
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    continue
                 if info.file_size > 50 * 1024 * 1024:
                     raise ValueError(f"Archive entry exceeds 50 MB limit: {info.filename}")
+                total_uncompressed += info.file_size
+                if total_uncompressed > _TRUSTED_RELEASE_MAX_UNCOMPRESSED_BYTES:
+                    raise ValueError("Archive uncompressed size exceeds 200 MB limit")
                 rel = _safe_rel_path(info.filename, strip_root=strip_root)
                 if rel is None or not _is_allowed_portable_relpath(rel):
                     continue
@@ -1118,7 +1253,9 @@ async def apply_app_update(
         updated_files = 0
         for rel, data in staged:
             target = (root_resolved / rel.as_posix()).resolve()
-            if target.is_relative_to(root_resolved) and target not in backups:
+            if not target.is_relative_to(root_resolved):
+                raise ValueError(f"Blocked ZipSlip path outside destination: {rel}")
+            if target not in backups:
                 if target.is_file():
                     bak_path = backup_dir / rel.as_posix()
                     bak_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1182,5 +1319,6 @@ async def apply_app_update(
         "updated_bins": bool(bin_dir),
         "installed_python_deps": py_installed,
         "restart_required": True,
+        "sha256_verified": sha256_verified,
         "detail": f"Обновлено {updated_files} файлов из архива релиза",
     }

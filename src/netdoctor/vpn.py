@@ -1154,6 +1154,10 @@ def _extract_xray_last_config_outbounds(
     return nodes
 
 
+_MAX_AMNEZIA_UNCOMPRESSED_BYTES = 5 * 1024 * 1024
+_MAX_SUBSCRIPTION_RESPONSE_BYTES = 10 * 1024 * 1024
+
+
 def decode_amnezia_vpn_uri(uri: str) -> list[VpnNode]:
     """Decode an Amnezia `vpn://...` URI (Qt qCompress / zlib-compressed JSON) into sing-box VpnNodes."""
     raw_b64 = uri[len("vpn://") :].strip()
@@ -1162,12 +1166,20 @@ def decode_amnezia_vpn_uri(uri: str) -> list[VpnNode]:
     json_bytes: bytes | None = None
     for offset in (4, 0):
         try:
-            json_bytes = zlib.decompress(raw_bytes[offset:])
+            decomp = zlib.decompressobj()
+            chunk = decomp.decompress(raw_bytes[offset:], _MAX_AMNEZIA_UNCOMPRESSED_BYTES)
+            if decomp.unconsumed_tail:
+                raise ValueError("Amnezia VPN payload exceeds 5 MiB limit")
+            json_bytes = chunk + decomp.flush()
+            if len(json_bytes) > _MAX_AMNEZIA_UNCOMPRESSED_BYTES:
+                raise ValueError("Amnezia VPN payload exceeds 5 MiB limit")
             break
         except zlib.error:
             continue
     if json_bytes is None:
         # Maybe plain base64 JSON without zlib
+        if len(raw_bytes) > _MAX_AMNEZIA_UNCOMPRESSED_BYTES:
+            raise ValueError("Amnezia VPN payload exceeds 5 MiB limit")
         json_bytes = raw_bytes
 
     cfg = json.loads(json_bytes.decode("utf-8", errors="replace"))
@@ -2489,14 +2501,96 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
     return nodes
 
 
+_FORBIDDEN_SUBSCRIPTION_SCHEMES: frozenset[str] = frozenset(
+    {
+        "file",
+        "javascript",
+        "vbscript",
+        "data",
+        "blob",
+        "about",
+        "ftp",
+        "ftps",
+        "gopher",
+        "ldap",
+        "ldaps",
+        "dict",
+        "mailto",
+        "ms-msdt",
+        "search-ms",
+    }
+)
+_SCHEME_PREFIX_RE = re.compile(r"^([a-z][a-z0-9+.-]*):", re.IGNORECASE)
+_DEEPLINK_PREFIXES: tuple[str, ...] = (
+    "happ://add/",
+    "v2raytun://import/",
+    "hiddify://import/",
+    "streisand://import/",
+    "sing-box://import-remote-profile",
+)
+
+
+def validate_subscription_input(raw_input: str) -> str:
+    """Reject null bytes, forbidden URI schemes, and CRLF injection in subscription URLs/deeplinks."""
+    raw = str(raw_input or "")
+    if "\x00" in raw:
+        raise ValueError("Недопустимый управляющий символ в ссылке подписки")
+    val = raw.strip()
+    if not val:
+        return val
+
+    def _check_scheme(line: str) -> None:
+        m = _SCHEME_PREFIX_RE.match(line.strip())
+        if m and m.group(1).lower() in _FORBIDDEN_SUBSCRIPTION_SCHEMES:
+            raise ValueError(f"Запрещённая схема URL подписки: {m.group(1).lower()}://")
+
+    _check_scheme(val)
+    low = val.lower()
+    for prefix in ("happ://add/", "v2raytun://import/", "hiddify://import/", "streisand://import/"):
+        if low.startswith(prefix):
+            inner = val[len(prefix) :].strip()
+            if inner.lower().startswith(("http%3a", "https%3a", "file%3a", "javascript%3a", "data%3a", "ftp%3a")):
+                inner = urllib.parse.unquote(inner)
+            if "\r" in inner or "\n" in inner or "\x00" in inner:
+                raise ValueError("Недопустимый перевод строки в URL подписки")
+            _check_scheme(inner)
+    if low.startswith("sing-box://import-remote-profile"):
+        if "\r" in val or "\n" in val:
+            raise ValueError("Недопустимый перевод строки в URL подписки")
+        parsed_dl = urllib.parse.urlsplit(val)
+        qs_dl = urllib.parse.parse_qs(parsed_dl.query)
+        target_dl = qs_dl.get("url", [""])[0].strip()
+        if target_dl:
+            if "\r" in target_dl or "\n" in target_dl or "\x00" in target_dl:
+                raise ValueError("Недопустимый управляющий символ в ссылке подписки")
+            _check_scheme(target_dl)
+    if "\r" in val or "\n" in val:
+        non_empty = [ln.strip() for ln in val.splitlines() if ln.strip()]
+        for ln in non_empty:
+            _check_scheme(ln)
+        if non_empty:
+            first = non_empty[0]
+            first_low = first.lower()
+            if first_low.startswith(_DEEPLINK_PREFIXES):
+                raise ValueError("Недопустимый перевод строки в URL подписки")
+            if first_low.startswith(("http://", "https://")):
+                parsed_first = urllib.parse.urlsplit(first)
+                if "@" not in parsed_first.netloc:
+                    raise ValueError("Недопустимый перевод строки в URL подписки")
+    return val
+
+
 def _unwrap_subscription_deeplink(raw_input: str) -> str:
-    val = raw_input.strip()
+    val = validate_subscription_input(raw_input)
     low = val.lower()
     for prefix in ("happ://add/", "v2raytun://import/", "hiddify://import/", "streisand://import/"):
         if low.startswith(prefix):
             inner = val[len(prefix) :].strip()
             if inner.lower().startswith(("http%3a", "https%3a")):
                 inner = urllib.parse.unquote(inner)
+            if "\r" in inner or "\n" in inner or "\x00" in inner:
+                raise ValueError("Недопустимый управляющий символ в ссылке подписки")
+            inner = validate_subscription_input(inner)
             if inner.lower().startswith("happ://"):
                 raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
             return inner
@@ -2507,6 +2601,9 @@ def _unwrap_subscription_deeplink(raw_input: str) -> str:
         qs = urllib.parse.parse_qs(parsed.query)
         target_url = qs.get("url", [""])[0].strip()
         if target_url:
+            if "\r" in target_url or "\n" in target_url or "\x00" in target_url:
+                raise ValueError("Недопустимый управляющий символ в ссылке подписки")
+            target_url = validate_subscription_input(target_url)
             if target_url.lower().startswith("happ://"):
                 raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
             return target_url
@@ -2543,7 +2640,9 @@ def _is_non_public_ip(ip_str: str) -> bool:
 
 
 def _validate_remote_subscription_url(url: str, *, resolve_dns: bool = True) -> None:
-    """Reject SSRF targets (private, loopback, link-local, localhost, unresolved DNS) fail-closed."""
+    """Reject SSRF targets (private, loopback, link-local, localhost, unresolved DNS) and control chars fail-closed."""
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ValueError("Invalid control character or whitespace in subscription URL")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported subscription scheme: {parsed.scheme}")
@@ -2757,6 +2856,8 @@ async def _fetch_via_client(
                 headers=_subscription_request_headers(user_agent),
             )
             last_resp = resp
+            if len(resp.content) > _MAX_SUBSCRIPTION_RESPONSE_BYTES:
+                raise ValueError("Subscription response exceeds 10 MiB limit")
             if resp.is_success:
                 body = resp.text or ""
                 if not body.strip():

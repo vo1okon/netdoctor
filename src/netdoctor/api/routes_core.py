@@ -38,7 +38,11 @@ from netdoctor.api.schemas import (
     VpnNodeBrief,
 )
 from netdoctor.core.policy_engine import PolicyEngine
-from netdoctor.diagnostics_bundle import build_diagnostics_bundle, open_path_in_explorer
+from netdoctor.diagnostics_bundle import (
+    build_diagnostics_bundle,
+    open_path_in_explorer,
+    validate_explorer_path,
+)
 from netdoctor.storage import Storage
 from netdoctor.vpn import is_egress_ru_tainted
 
@@ -47,16 +51,23 @@ TRACKED_PROCESSES: tuple[str, ...] = ("sing-box", "xray", "winws2-tcp", "winws2-
 
 def _clean_domain_input(raw: str) -> str:
     s = str(raw or "").strip()
-    if not s:
+    if not s or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
         return ""
     if "://" in s:
         parsed = urllib.parse.urlsplit(s)
+        if parsed.username is not None or parsed.password is not None:
+            return ""
         s = parsed.hostname or ""
     else:
+        if "@" in s:
+            return ""
         s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
         if ":" in s and not s.startswith("["):
             s = s.rsplit(":", 1)[0]
-    return s.strip().lower().strip(".")
+    cleaned = s.strip().lower().strip(".")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or "@" in ch for ch in cleaned):
+        return ""
+    return cleaned
 
 
 def _extract_vpn_brief(
@@ -396,6 +407,7 @@ def create_core_router() -> APIRouter:
             configs_dir=eng.configs_dir,
             logs_dir=eng.logs_dir,
             engine_state={"stack_mode": snap.get("stack_mode"), "running": snap.get("running")},
+            extra_secrets=(ctx.api_token,),
         )
         p = Path(zip_path).resolve()
         await ctx.broadcast_toast("info", f"Баг-репорт сохранён: {p.name}")
@@ -408,11 +420,11 @@ def create_core_router() -> APIRouter:
         base_dir = Path(eng.db_path).resolve().parent
         logs_dir = Path(eng.logs_dir).resolve()
         configs_dir = Path(eng.configs_dir).resolve()
-        raw = (body.path or "").strip()
-        target = Path(raw).expanduser().resolve() if raw else (base_dir / "reports").resolve()
         allowed_roots = (base_dir, logs_dir, configs_dir)
-        if not any(target == r or target.is_relative_to(r) for r in allowed_roots):
-            raise HTTPException(status_code=400, detail="Путь вне разрешённой папки Tako")
+        try:
+            target = validate_explorer_path(body.path, allowed_roots, default_dir=base_dir / "reports")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         res = await asyncio.to_thread(open_path_in_explorer, target)
         ok = bool(res.get("ok"))
         msg = "Папка открыта" if ok else str(res.get("error") or "Не удалось открыть папку")

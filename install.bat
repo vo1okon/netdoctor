@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
-cd /d "%~dp0"
 chcp 65001 >nul 2>&1
+cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
@@ -44,7 +44,7 @@ if not defined PY_EXE (
     goto :fail
 )
 
-echo Python: %PY_EXE%
+echo Python: "%PY_EXE%"
 echo.
 
 set "VENV_OK=0"
@@ -63,7 +63,7 @@ if "%VENV_OK%"=="0" (
     "%PY_EXE%" -m venv .venv
     if errorlevel 1 (
         echo [ОШИБКА] Не удалось создать .venv. Проверьте свободное место и права на папку:
-        echo   %~dp0
+        echo   "%~dp0"
         goto :fail
     )
 ) else (
@@ -72,7 +72,7 @@ if "%VENV_OK%"=="0" (
 
 set "DEPS_OK=0"
 if exist ".venv\Scripts\netdoctor.exe" if exist ".venv\Scripts\netdoctor-gui.exe" (
-    ".venv\Scripts\python.exe" -c "import importlib.metadata as m, netdoctor, pathlib, re, sys, tomllib; d=tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']; pkgs=[re.split(r'[<>=!~;\[\s]',x,1)[0] for x in d['dependencies']]+['h2','socksio']; in_cd=netdoctor.__file__ is not None and pathlib.Path(netdoctor.__file__).resolve().is_relative_to(pathlib.Path.cwd().resolve()); sys.exit(0 if in_cd and m.version('netdoctor')==d['version'] and all(m.version(p) for p in pkgs) else 1)" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import importlib.metadata as m, netdoctor, pathlib, re, sys, tomllib; d=tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']; pkgs=[re.split(r'[<>=!~;\[\s]',x,maxsplit=1)[0] for x in d['dependencies']]+['h2','socksio']; in_cd=netdoctor.__file__ is not None and pathlib.Path(netdoctor.__file__).resolve().is_relative_to(pathlib.Path.cwd().resolve()); sys.exit(0 if in_cd and m.version('netdoctor')==d['version'] and all(m.version(p) for p in pkgs) else 1)" >nul 2>&1
     if not errorlevel 1 set "DEPS_OK=1"
 )
 

@@ -52,6 +52,8 @@ from netdoctor.self_exclusion import (
 )
 from datetime import datetime, timezone
 from netdoctor.models import Decision, Protocol, Strategy, VpnNode, parse_iso_utc
+
+logger = logging.getLogger(__name__)
 from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, infer_node_region, is_placeholder_node
 
 _log = logging.getLogger(__name__)
@@ -817,8 +819,8 @@ def write_netdoctor_router_lua(
     bin_path = Path(bin_dir)
     safe_tsv = to_cygwin_safe_path(routes_tsv, base_dir=bin_path)
     safe_ver = to_cygwin_safe_path(routes_ver, base_dir=bin_path)
-    tsv_escaped = safe_tsv.replace("\\", "\\\\").replace('"', '\\"')
-    ver_escaped = safe_ver.replace("\\", "\\\\").replace('"', '\\"')
+    tsv_escaped = safe_tsv.replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
+    ver_escaped = safe_ver.replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
     script = f"""-- Auto-generated zero-restart domain -> strategy router
 local _ROUTES_TSV = "{tsv_escaped}"
 local _ROUTES_VER = "{ver_escaped}"
@@ -947,6 +949,23 @@ end
     return lua_path
 
 
+_DPI_ROUTE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?$")
+
+
+def _sanitize_dpi_route_domain(raw: Any) -> str | None:
+    """Strictly validate a domain key before writing to dpi_routes.tsv (blocks tabs, CR/LF, spaces, NUL)."""
+    if not isinstance(raw, str):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    clean = raw.lower()
+    if not clean or ".." in clean or clean.startswith(".") or clean.endswith("."):
+        return None
+    if not _DPI_ROUTE_DOMAIN_RE.fullmatch(clean):
+        return None
+    return clean
+
+
 def update_dpi_routes_atomic(
     configs_dir: str | Path,
     routes: dict[str, int],
@@ -959,11 +978,18 @@ def update_dpi_routes_atomic(
     tsv_tmp = cfg_dir / f".dpi_routes.{os.getpid()}.tsv.tmp"
     ver_tmp = cfg_dir / f".dpi_routes.{os.getpid()}.ver.tmp"
 
-    lines = [
-        f"{dom.strip().lower()}\t{int(idx)}"
-        for dom, idx in sorted(routes.items())
-        if dom and dom.strip()
-    ]
+    sanitized: list[tuple[str, int]] = []
+    for dom, idx in sorted(routes.items(), key=lambda kv: str(kv[0])):
+        safe_dom = _sanitize_dpi_route_domain(dom)
+        if safe_dom is None:
+            logger.warning("Skipping invalid dpi_routes.tsv domain entry: %r", dom)
+            continue
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+            logger.warning("Skipping invalid dpi_routes.tsv slot for %r: %r", safe_dom, idx)
+            continue
+        sanitized.append((safe_dom, idx))
+
+    lines = [f"{dom}\t{idx}" for dom, idx in sanitized]
     tsv_body = ("\n".join(lines) + "\n") if lines else ""
     # Write raw LF bytes so Cygwin Lua io.open never sees trailing CR on Windows.
     tsv_bytes = tsv_body.encode("ascii", errors="ignore")

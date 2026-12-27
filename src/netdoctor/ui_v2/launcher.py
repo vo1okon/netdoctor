@@ -19,7 +19,7 @@ from typing import Any
 
 from netdoctor.api.server import ApiServerThread, DEFAULT_DIST_DIR
 from netdoctor.core.engine import NetdoctorEngine
-from netdoctor.diagnostics_bundle import open_path_in_explorer
+from netdoctor.diagnostics_bundle import open_path_in_explorer, validate_explorer_path
 from netdoctor.storage import Storage
 from netdoctor.tray import (
     NetdoctorTrayIcon,
@@ -201,7 +201,7 @@ def _resolve_win32_hwnd(window: Any, title: str) -> int:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value == 0 or pid.value == os.getpid():
             return hwnd
-        return hwnd
+        return 0
     except Exception:  # noqa: BLE001
         return 0
 
@@ -321,8 +321,9 @@ def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int])
 class DesktopJsApi:
     """Minimal native Windows bridge exposed as `window.pywebview.api`."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allowed_roots: tuple[Path, ...] = ()) -> None:
         self._window: Any = None
+        self._allowed_roots: tuple[Path, ...] = tuple(Path(r).resolve() for r in allowed_roots)
 
     def attach_window(self, window: Any) -> None:
         self._window = window
@@ -352,7 +353,10 @@ class DesktopJsApi:
     def reveal_path(self, path: str) -> bool:
         """Reveal a file or open a folder in Windows Explorer."""
         try:
-            res = open_path_in_explorer(path)
+            if not self._allowed_roots:
+                return False
+            target = validate_explorer_path(path, self._allowed_roots)
+            res = open_path_in_explorer(target)
             return bool(res.get("ok"))
         except Exception as exc:  # noqa: BLE001
             logger.warning("reveal_path failed for %s: %s", path, exc)
@@ -431,15 +435,15 @@ def launch_ui_v2(
         try:
             fb_server = ApiServerThread(engine, dist_dir=effective_dist)
             fb_server.start()
-            url = f"{fb_server.base_url}/?token={urllib.parse.quote(fb_server.ctx.api_token)}"
+            url = f"{fb_server.url}/"
             opened = False
             try:
                 opened = bool(webbrowser.open(url))
             except Exception as b_exc:  # noqa: BLE001
                 logger.warning("Failed to open UI v2 in system browser: %s", b_exc)
             if opened:
-                logger.info("Opened UI v2 in system browser at %s", fb_server.base_url)
-                return {"fallback": "browser", "url": fb_server.base_url}
+                logger.info("Opened UI v2 in system browser at %s", fb_server.url)
+                return {"fallback": "browser", "url": fb_server.url}
             fb_server.stop()
         except Exception as s_exc:  # noqa: BLE001
             logger.warning("Failed to start browser fallback server: %s", s_exc)
@@ -508,7 +512,13 @@ def launch_ui_v2(
     storage_dir = Path(engine.db_path).resolve().parent / "webview2_profile"
     storage_dir.mkdir(parents=True, exist_ok=True)
 
-    js_api = DesktopJsApi()
+    js_api = DesktopJsApi(
+        allowed_roots=(
+            Path(engine.db_path).resolve().parent,
+            Path(engine.logs_dir).resolve(),
+            Path(engine.configs_dir).resolve(),
+        )
+    )
     exiting = {"flag": False}
     window_ref: dict[str, Any] = {"win": None}
     tray_ref: dict[str, NetdoctorTrayIcon | None] = {"tray": None}

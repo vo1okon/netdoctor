@@ -35,9 +35,21 @@ _SECRET_KEYS = (
     "short_id",
     "publicKey",
     "shortId",
+    "shortIds",
     "privateKey",
+    "secretKey",
+    "preSharedKey",
+    "presharedkey",
     "secret",
     "clash_api_secret",
+    "tg_ws_secret",
+    "x-netdoctor-token",
+    "x_netdoctor_token",
+    "api_token",
+    "nd-token",
+    "authorization",
+    "cookie",
+    "set-cookie",
     "token",
     "pbk",
     "sid",
@@ -46,6 +58,7 @@ _SECRET_KEYS = (
     "pre_shared_key",
     "peer_public_key",
     "auth_str",
+    "auth",
     "obfs",
     "auth_key",
     "control_url",
@@ -60,11 +73,17 @@ _SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(%s)\s*([=:])\s*([^\s&,;\"'\]}]+)" % "|".join(re.escape(k) for k in _SECRET_KEYS)
+    r"(?i)(?<![A-Za-z0-9_-])(%s)\s*([=:])\s*([^\s&,;\"'\]}]+)" % "|".join(re.escape(k) for k in _SECRET_KEYS)
 )
+_CLI_SECRET_ARG_RE = re.compile(
+    r"(?i)(--(?:secret|token|password|api-key|clash-secret))(\s+)([^\s\"']+)"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
+_AUTH_URL_RE = re.compile(r"(?i)(https?://)([^/\s:@]+:[^/\s@]+)(@)")
 _URI_RE = re.compile(
     r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ|vpn|wg|awg|wireguard|hy|hysteria|anytls|shadowtls|naive\+https|socks|socks5|socks5h|ssh|v2raytun|hiddify)://[^\s\"'<>\]]+"
 )
+_CYGWIN_USERS_RE = re.compile(r"(?i)(/cygdrive/[a-z]/Users/)([^/\"'\s<>]+)")
 _WIN_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\"'\s<>]+)")
 _NETWORK_KEY_MAC_RE = re.compile(
     r"\b(AS\d+:[^:\s\"']+:)([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}|(?!default\b)[^:\s\"']+(?::[^:\s\"']+)*)"
@@ -158,6 +177,11 @@ def _redact_json_obj(obj: Any, *, parent_key: str = "") -> Any:
         if kl in _SECRET_KEYS_LOWER:
             if kl == "obfs" and isinstance(v, dict):
                 out[ks] = _redact_json_obj(v, parent_key=kl)
+            elif isinstance(v, list):
+                out[ks] = [
+                    ("***REDACTED***" if isinstance(item, str) and item else _redact_json_obj(item, parent_key=kl))
+                    for item in v
+                ]
             else:
                 out[ks] = "***REDACTED***" if v not in ("", None) else v
         elif kl == "id" and isinstance(v, str) and is_xray_user_obj:
@@ -188,6 +212,9 @@ def scrub_secrets(
     for lit in sorted(literals, key=len, reverse=True):
         out = out.replace(lit, "***REDACTED***")
     out = _URI_RE.sub("***REDACTED***", out)
+    out = _AUTH_URL_RE.sub(r"\1***REDACTED***\3", out)
+    out = _CLI_SECRET_ARG_RE.sub(r"\1\2***REDACTED***", out)
+    out = _BEARER_RE.sub(r"\1 ***REDACTED***", out)
     out = _SENSITIVE_KEY_RE.sub(r'\1"***REDACTED***"', out)
     out = _SENSITIVE_KV_RE.sub(r"\1\2***REDACTED***", out)
     # Match known local usernames (raw and JSON \uXXXX-escaped, incl. spaces/Cyrillic) strictly BEFORE _WIN_USERS_RE.
@@ -201,6 +228,7 @@ def scrub_secrets(
                 r"\1<USER>",
                 out,
             )
+    out = _CYGWIN_USERS_RE.sub(r"\1<USER>", out)
     out = _WIN_USERS_RE.sub(r"\1<USER>", out)
     return out
 
@@ -254,8 +282,50 @@ def _is_sensitive_setting_key(key: str) -> bool:
     return any(tok in low for tok in ("secret", "token", "pass", "url", "uri", "key"))
 
 
+_DB_NODE_SECRET_KEYS = frozenset(
+    {
+        "uuid",
+        "password",
+        "private_key",
+        "public_key",
+        "short_id",
+        "pre_shared_key",
+        "auth_str",
+        "secret",
+        "secretkey",
+        "presharedkey",
+        "publickey",
+        "shortid",
+        "shortids",
+        "privatekey",
+    }
+)
+
+
+def _extract_json_secret_literals(obj: Any, out: set[str]) -> None:
+    if isinstance(obj, list):
+        for item in obj:
+            _extract_json_secret_literals(item, out)
+        return
+    if not isinstance(obj, dict):
+        return
+    for k, v in obj.items():
+        kl = str(k).lower()
+        if kl in _DB_NODE_SECRET_KEYS:
+            if isinstance(v, str):
+                s = v.strip()
+                if len(s) >= 8:
+                    out.add(s)
+            elif isinstance(v, list):
+                for elem in v:
+                    if isinstance(elem, str) and len(elem.strip()) >= 8:
+                        out.add(elem.strip())
+        else:
+            _extract_json_secret_literals(v, out)
+
+
 def _collect_db_secret_literals(db_path: Path) -> list[str]:
-    """Read subscription URLs and sensitive URL settings from DB for literal log redaction (never included in snapshot)."""
+    """Read subscription URLs, node credentials, and sensitive settings from DB for literal log redaction (never included in snapshot)."""
     if not db_path.is_file():
         return []
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
@@ -264,16 +334,43 @@ def _collect_db_secret_literals(db_path: Path) -> list[str]:
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "subscriptions" in tables:
-            for (val,) in conn.execute("SELECT url_or_uri FROM subscriptions").fetchall():
-                s = str(val or "").strip()
-                if len(s) >= 8:
-                    literals.add(s)
+            sub_cols = {c[1] for c in conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
+            unwrap_fn = None
+            try:
+                from netdoctor.vpn import _unwrap_subscription_deeplink
+
+                unwrap_fn = _unwrap_subscription_deeplink
+            except Exception:  # noqa: BLE001
+                unwrap_fn = None
+            if "url_or_uri" in sub_cols:
+                for (val,) in conn.execute("SELECT url_or_uri FROM subscriptions").fetchall():
+                    s = str(val or "").strip()
+                    if len(s) >= 8:
+                        literals.add(s)
+                    if unwrap_fn is not None and s:
+                        try:
+                            unwrapped = unwrap_fn(s).strip()
+                            if len(unwrapped) >= 8:
+                                literals.add(unwrapped)
+                        except Exception:  # noqa: BLE001
+                            pass
+            if "nodes_json" in sub_cols:
+                for (raw_nodes,) in conn.execute("SELECT nodes_json FROM subscriptions").fetchall():
+                    if not raw_nodes:
+                        continue
+                    try:
+                        parsed_nodes = json.loads(str(raw_nodes))
+                        _extract_json_secret_literals(parsed_nodes, literals)
+                    except (json.JSONDecodeError, ValueError):
+                        pass
         if "settings" in tables:
             for k, v in conn.execute("SELECT key, value FROM settings").fetchall():
                 ks = str(k or "")
                 vs = str(v or "").strip()
-                if _is_sensitive_setting_key(ks) and vs.lower().startswith(("http://", "https://")) and len(vs) >= 8:
+                if _is_sensitive_setting_key(ks) and len(vs) >= 8:
                     literals.add(vs)
+                    if ks.lower() == "tg_ws_secret":
+                        literals.add(f"dd{vs}")
         return sorted(literals, key=len, reverse=True)
     except sqlite3.Error:
         return []
@@ -564,6 +661,7 @@ def build_diagnostics_bundle(
     logs_dir: str | Path | None = None,
     reports_dir: str | Path | None = None,
     engine_state: dict[str, Any] | None = None,
+    extra_secrets: Iterable[str] = (),
 ) -> Path:
     """Create a sanitized diagnostics ZIP under `reports/tako_report_YYYYMMDD_HHMMSS.zip`."""
     root = Path(base_dir).resolve()
@@ -604,7 +702,12 @@ def build_diagnostics_bundle(
         routing_mode = "vpn_first" if has_catchall else "no_vpn"
 
     db_snapshot, db_stats = _read_db_snapshot(db_file)
-    secret_literals = _collect_db_secret_literals(db_file)
+    secret_literals_set = set(_collect_db_secret_literals(db_file))
+    for es in extra_secrets:
+        s = str(es or "").strip()
+        if len(s) >= 8:
+            secret_literals_set.add(s)
+    secret_literals = sorted(secret_literals_set, key=len, reverse=True)
     logging.getLogger("netdoctor.diagnostics").info("Exporting diagnostics bundle to %s", zip_path.name)
     for h in logging.getLogger("netdoctor").handlers:
         try:
@@ -752,11 +855,42 @@ def copy_file_to_clipboard_windows(file_path: str | Path, *, retries: int = 3) -
         user32.CloseClipboard()
 
 
+def validate_explorer_path(
+    raw_path: str | Path | None,
+    allowed_roots: Iterable[Path],
+    *,
+    default_dir: Path | None = None,
+) -> Path:
+    """Validate that an Explorer target path is free of control/UNC/switch prefixes and stays within allowed_roots."""
+    roots = tuple(Path(r).resolve() for r in allowed_roots)
+    if not roots:
+        raise ValueError("Путь вне разрешённой папки Tako")
+    raw = str(raw_path or "").strip()
+    if any(ch in raw for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Путь вне разрешённой папки Tako")
+    if raw:
+        if raw.startswith(("\\\\", "//", "/")):
+            raise ValueError("Путь вне разрешённой папки Tako")
+        candidate = Path(raw).expanduser()
+        target = candidate.resolve() if candidate.is_absolute() else (roots[0] / candidate).resolve()
+    else:
+        target = Path(default_dir).resolve() if default_dir is not None else roots[0]
+
+    if not any(target == r or target.is_relative_to(r) for r in roots):
+        raise ValueError("Путь вне разрешённой папки Tako")
+    eff = target if target.exists() else target.parent
+    if not any(eff == r or eff.is_relative_to(r) for r in roots):
+        raise ValueError("Путь вне разрешённой папки Tako")
+    return target
+
+
 def open_path_in_explorer(path: str | Path) -> dict[str, Any]:
     """Open a folder or select a file in Windows Explorer without suppressing its window."""
     raw = str(path or "").strip()
     if not raw:
         raise ValueError("Path is required")
+    if any(ch in raw for ch in ("\x00", "\r", "\n")) or raw.startswith(("\\\\", "//", "/", "-")):
+        raise ValueError("Invalid Explorer path")
     target = Path(raw).expanduser().resolve()
     if sys.platform != "win32":
         return {"ok": False, "path": str(target), "command": [], "error": "Windows only"}

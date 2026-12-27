@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
-cd /d "%~dp0"
 chcp 65001 >nul 2>&1
+cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONPATH=%~dp0src;%PYTHONPATH%"

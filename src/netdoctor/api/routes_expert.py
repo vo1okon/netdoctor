@@ -998,7 +998,7 @@ def _read_monitor_logs(engine: Any, source: str, tail: int, level: str) -> Monit
 
     logs_root = Path(engine.logs_dir).resolve()
     target = (logs_root / filename).resolve()
-    if not str(target).startswith(str(logs_root)) or not target.is_file():
+    if not target.is_relative_to(logs_root) or not target.is_file():
         return MonitorLogsResponse(source=clean_src, filename=filename, exists=False, lines=[])
 
     raw_lines: deque[str] = deque(maxlen=tail)

@@ -1363,7 +1363,7 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
 
     class _FakeServer:
         def __init__(self, engine, dist_dir=None):
-            self.base_url = "http://127.0.0.1:19999"
+            self.url = "http://127.0.0.1:19999"
             self.ctx = type("_C", (), {"api_token": "tok"})()
         def start(self):
             pass
@@ -1390,6 +1390,7 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
     )
     assert res == {"fallback": "browser", "url": "http://127.0.0.1:19999"}
     assert len(opened_urls) == 1
+    assert "token=" not in opened_urls[0]
 
 
 def test_launcher_has_no_blocking_sendmessage_or_sync_invoke() -> None:
@@ -1527,7 +1528,7 @@ def test_launcher_fallbacks_to_browser_when_webview2_missing(tmp_path: Path, mon
 
     class _FakeServer:
         def __init__(self, engine, dist_dir=None):
-            self.base_url = "http://127.0.0.1:19998"
+            self.url = "http://127.0.0.1:19998"
             self.ctx = type("_C", (), {"api_token": "tok"})()
         def start(self):
             pass
@@ -1552,6 +1553,7 @@ def test_launcher_fallbacks_to_browser_when_webview2_missing(tmp_path: Path, mon
 
     assert res == {"fallback": "browser", "url": "http://127.0.0.1:19998"}
     assert len(opened_urls) == 1
+    assert "token=" not in opened_urls[0]
     assert start_called["flag"] is False
 
 

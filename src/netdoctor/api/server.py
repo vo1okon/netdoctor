@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import html
 import logging
 import mimetypes
@@ -10,6 +11,7 @@ import secrets
 import socket
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -30,6 +32,99 @@ logger = logging.getLogger(__name__)
 DEFAULT_DIST_DIR = Path(__file__).resolve().parent.parent / "ui_v2" / "dist"
 WS_STATUS_INTERVAL_SEC = 1.5
 _DEV_CORS_ORIGINS = ["http://127.0.0.1:5173", "http://localhost:5173"]
+_ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
+    if not raw_host:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ch in "/\\@?#" for ch in raw_host):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw_host}")
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return host, port
+
+
+def _is_allowed_host(
+    raw_host: str,
+    *,
+    client_host: str | None,
+    bound_port: int | None,
+) -> tuple[bool, tuple[str, int | None] | None]:
+    parsed = _parse_host_header(raw_host)
+    if parsed is None:
+        return False, None
+    host, port = parsed
+    is_testclient = client_host == "testclient"
+    allowed_hosts = _ALLOWED_LOOPBACK_HOSTS | ({"testserver"} if is_testclient else set())
+    if host not in allowed_hosts:
+        return False, None
+    if not is_testclient and bound_port is not None and port is not None and port != bound_port:
+        return False, None
+    return True, (host, port)
+
+
+def _is_allowed_origin(
+    raw_origin: str,
+    *,
+    req_host_port: tuple[str, int | None],
+    client_host: str | None,
+    dev_cors: bool,
+) -> bool:
+    if not raw_origin:
+        return False
+    if raw_origin.strip().lower() == "null":
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw_origin):
+        return False
+    if dev_cors and raw_origin in _DEV_CORS_ORIGINS:
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(raw_origin)
+        if parsed.scheme.lower() != "http":
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return False
+        orig_host = (parsed.hostname or "").strip().lower()
+        orig_port = parsed.port
+    except ValueError:
+        return False
+    is_testclient = client_host == "testclient"
+    allowed_hosts = _ALLOWED_LOOPBACK_HOSTS | ({"testserver"} if is_testclient else set())
+    if orig_host not in allowed_hosts:
+        return False
+    return (orig_host, orig_port or 80) == (req_host_port[0], req_host_port[1] or 80)
+
+
+def _validate_request_origin_and_host(
+    headers: Mapping[str, str],
+    *,
+    client_host: str | None,
+    bound_port: int | None,
+    dev_cors: bool,
+) -> tuple[int, str] | None:
+    raw_host = headers.get("host", "")
+    host_ok, req_hp = _is_allowed_host(raw_host, client_host=client_host, bound_port=bound_port)
+    if not host_ok or req_hp is None:
+        return 403, "Forbidden host"
+    sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return 403, "Cross-site request blocked"
+    raw_origin = headers.get("origin")
+    if raw_origin is not None:
+        if not _is_allowed_origin(raw_origin, req_host_port=req_hp, client_host=client_host, dev_cors=dev_cors):
+            return 403, "Forbidden origin"
+    return None
 
 _FALLBACK_HTML = """<!doctype html>
 <html lang="ru">
@@ -52,6 +147,7 @@ class ApiContext:
     def __init__(self, engine: Any, *, api_token: str | None = None, dist_dir: Path | None = None) -> None:
         self.engine = engine
         self.api_token = api_token or secrets.token_urlsafe(32)
+        self.bound_port: int | None = None
         self.dist_dir = (dist_dir or DEFAULT_DIST_DIR).resolve()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ws_clients: set[WebSocket] = set()
@@ -505,16 +601,41 @@ def create_app(
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
+        client_host = request.client.host if request.client else None
+        guard_err = _validate_request_origin_and_host(
+            request.headers,
+            client_host=client_host,
+            bound_port=ctx.bound_port,
+            dev_cors=dev_cors,
+        )
+        if guard_err is not None:
+            status_code, detail = guard_err
+            resp = JSONResponse({"detail": detail}, status_code=status_code)
+            resp.headers.setdefault("X-Frame-Options", "DENY")
+            resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+            resp.headers.setdefault("Referrer-Policy", "no-referrer")
+            return resp
+
         path = request.url.path
+        origin = request.headers.get("origin", "")
+        is_dev_preflight = bool(dev_cors and request.method == "OPTIONS" and origin in _DEV_CORS_ORIGINS)
         if path == "/api/v1/health" and request.method == "GET":
-            return await call_next(request)
-        if path.startswith("/api/") and request.method != "OPTIONS":
+            response = await call_next(request)
+        elif path.startswith("/api/") and not is_dev_preflight:
             provided = request.headers.get("X-Netdoctor-Token", "")
             if not provided and path == "/api/v1/apps/icon" and request.method == "GET":
                 provided = request.query_params.get("token", "")
-            if not provided or not secrets.compare_digest(provided, ctx.api_token):
-                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-        return await call_next(request)
+            if not provided or not hmac.compare_digest(provided, ctx.api_token):
+                response = JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            else:
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
+
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
     @app.get("/api/v1/health")
     async def api_health() -> dict[str, bool]:
@@ -529,8 +650,15 @@ def create_app(
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:
         ctx.attach_loop(asyncio.get_running_loop())
+        client_host = websocket.client.host if websocket.client else None
+        guard_err = _validate_request_origin_and_host(
+            websocket.headers,
+            client_host=client_host,
+            bound_port=ctx.bound_port,
+            dev_cors=dev_cors,
+        )
         token = websocket.query_params.get("token", "")
-        if not token or not secrets.compare_digest(token, ctx.api_token):
+        if guard_err is not None or not token or not hmac.compare_digest(token, ctx.api_token):
             await websocket.close(code=1008)
             return
 
@@ -577,22 +705,26 @@ def create_app(
 
     @app.get("/assets/{file_path:path}")
     async def serve_asset(file_path: str):
+        if "\x00" in file_path or "\\" in file_path:
+            return JSONResponse({"detail": "Not found"}, status_code=404)
         assets_root = (ctx.dist_dir / "assets").resolve()
         target = (assets_root / file_path).resolve()
-        if not str(target).startswith(str(assets_root)) or not target.is_file():
+        if not target.is_relative_to(assets_root) or not target.is_file():
             return JSONResponse({"detail": "Not found"}, status_code=404)
         media_type, _ = mimetypes.guess_type(str(target))
         return FileResponse(target, media_type=media_type or "application/octet-stream")
 
     @app.get("/{full_path:path}", response_class=HTMLResponse)
     async def serve_spa(full_path: str):
+        if "\x00" in full_path or "\\" in full_path:
+            return JSONResponse({"detail": "Not found"}, status_code=404)
         if full_path.startswith("api/") or full_path.startswith("ws/"):
             return JSONResponse({"detail": "Not found"}, status_code=404)
         # Serve root-level static files (e.g. favicon.ico, *.svg) if present inside dist_dir.
         if full_path:
             dist_root = ctx.dist_dir.resolve()
             candidate = (dist_root / full_path).resolve()
-            if str(candidate).startswith(str(dist_root)) and candidate.is_file() and candidate.name != "index.html":
+            if candidate.is_relative_to(dist_root) and candidate.is_file() and candidate.name != "index.html":
                 media_type, _ = mimetypes.guess_type(str(candidate))
                 return FileResponse(candidate, media_type=media_type or "application/octet-stream")
 
@@ -627,6 +759,7 @@ class ApiServerThread:
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(128)
         self.port: int = int(self._sock.getsockname()[1])
+        self.ctx.bound_port = self.port
         self.token: str = self.ctx.api_token
         self.url: str = f"http://127.0.0.1:{self.port}"
         config = uvicorn.Config(self.app, log_level="warning", access_log=False)

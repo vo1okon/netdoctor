@@ -18,8 +18,16 @@ jobs:
           test -f src/netdoctor/ui_v2/dist/index.html
           ls -1 src/netdoctor/ui_v2/dist/assets/ | grep -q '\.js$'
           ls -1 src/netdoctor/ui_v2/dist/assets/ | grep -q '\.css$'
+      - name: Build release archive and SHA256SUMS.txt
+        run: |
+          TAG="${{ github.ref_name }}"
+          ARCHIVE="tako-${TAG}.zip"
+          git archive --format=zip --prefix="tako-${TAG}/" -o "${ARCHIVE}" HEAD
+          sha256sum "${ARCHIVE}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" --notes-from-tag --title "Netdoctor ${{ github.ref_name }}"
+          TAG="${{ github.ref_name }}"
+          gh release create "${TAG}" "tako-${TAG}.zip" SHA256SUMS.txt --notes-from-tag --title "Tako ${TAG}"

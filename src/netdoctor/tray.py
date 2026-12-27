@@ -485,6 +485,14 @@ def terminate_pid_gracefully(pid: int, timeout: float = 2.5) -> bool:
         if pname not in {"python.exe", "pythonw.exe", "py.exe", "netdoctor.exe", "netdoctor-gui.exe", "python3.exe"}:
             logger.warning("Refusing to terminate PID %d with unexpected process name %r", pid, pname)
             return False
+        if pname in {"python.exe", "pythonw.exe", "py.exe", "python3.exe"}:
+            try:
+                cmdline = proc.cmdline()
+            except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                cmdline = []
+            if cmdline and not any("netdoctor" in str(arg).lower() for arg in cmdline):
+                logger.warning("Refusing to terminate unrelated Python PID %d: %r", pid, cmdline[:4])
+                return False
         proc.terminate()
         terminate_sent = True
         proc.wait(timeout=max(0.0, float(timeout)))
@@ -570,6 +578,9 @@ def build_autostart_command(
     auto_start_protection: bool = True,
 ) -> str:
     """Build a safely quoted Task Scheduler command line launching the minimized GUI (kept <= 261 chars for schtasks /TR)."""
+    for raw_val in (working_dir, db_path, configs_dir, lists_dir, logs_dir, bin_dir):
+        if any(ch in str(raw_val) for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Path contains forbidden control characters")
     base_dir = Path(working_dir).expanduser().resolve()
     exe_path = Path(sys.executable)
     pythonw = exe_path.with_name("pythonw.exe")
@@ -1546,6 +1557,15 @@ def create_gui_shortcut(
             "target": str(target_path),
             "error": "Windows shortcuts are only supported on Windows.",
         }
+
+    for raw_val in (shortcut_path, target_path, working_dir, icon_path or "", arguments, description):
+        if any(ch in str(raw_val) for ch in ("\x00", "\r", "\n")):
+            return {
+                "ok": False,
+                "path": str(shortcut_path),
+                "target": str(target_path),
+                "error": "Shortcut field contains forbidden control characters.",
+            }
 
     lnk = Path(shortcut_path).expanduser().resolve()
     target = Path(target_path).expanduser().resolve()
