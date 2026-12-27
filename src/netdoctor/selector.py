@@ -1091,6 +1091,20 @@ SIMPLE_SAFE_FRAGMENTATION_TLS: tuple[str, ...] = (
     "tls_tcpseg_sni",
 )
 
+_THROTTLE_PRONE_DOMAINS: tuple[str, ...] = (
+    "googlevideo.com",
+    "youtube.com",
+    "youtu.be",
+    "ytimg.com",
+)
+
+
+def _is_throttle_prone_domain(domain: str | None) -> bool:
+    clean = str(domain or "").strip().lower().rstrip(".")
+    if not clean:
+        return False
+    return any(clean == base or clean.endswith("." + base) for base in _THROTTLE_PRONE_DOMAINS)
+
 
 def build_parallel_dpi_waves(
     candidates: list[Strategy] | None = None,
@@ -1102,12 +1116,13 @@ def build_parallel_dpi_waves(
     max_waves: int | None = None,
     deep_search: bool = False,
     verdicts: list[VerdictClass] | None = None,
+    domain: str | None = None,
 ) -> list[list[Strategy]]:
-    """Build 2 orthogonal waves (Wave 1: warm DB winners + simple safe fragmentations before heavy fakes)."""
+    """Build 2 orthogonal waves (Wave 1: warm DB winners + simple safe fragmentations; fake/fakedsplit/hostfakesplit/seqovl first for throttle/YouTube)."""
     pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
     if not pool:
         return []
-    is_throttle = bool(verdicts and VerdictClass.THROTTLE in verdicts)
+    is_throttle = bool(verdicts and VerdictClass.THROTTLE in verdicts) or _is_throttle_prone_domain(domain)
     slot_cap = max(2, min(int(wave_size), 8))
     by_id = {s.id: s for s in pool}
 
@@ -1122,6 +1137,7 @@ def build_parallel_dpi_waves(
             "tls_hostfakesplit_ozon",
             "tls_alt12_1104_sferum_seqovl",
             "tls_rostelecom_multidisorder",
+            "tls_fakedsplit_vk_kyber",
         ):
             strat = by_id.get(strong_id)
             if strat is not None and strat.id not in used_ids and len(wave1) < slot_cap:
@@ -1132,7 +1148,7 @@ def build_parallel_dpi_waves(
     # Slots 1-2: top-2 win-rate strategies for current network_key directly from netdoctor.db
     if storage is not None and network_key and hasattr(storage, "get_top_strategies_for_network"):
         for sid in storage.get_top_strategies_for_network(network_key, limit=2):
-            if is_throttle and sid == "tls_simple_fake_badseq":
+            if is_throttle and (sid == "tls_simple_fake_badseq" or sid in SIMPLE_SAFE_FRAGMENTATION_TLS):
                 continue
             strat = by_id.get(sid)
             if strat is not None and strat.id not in used_ids and len(wave1) < slot_cap:
@@ -1353,6 +1369,8 @@ async def evaluate_domain_parallel_waves(
     verdicts: list[VerdictClass] | None = None,
 ) -> Decision | None:
     """Test DPI strategies in parallel waves (SrcPort 62000-62999, Happy Eyeballs FIRST_COMPLETED, early stop)."""
+    eff_throttle = bool(verdicts and VerdictClass.THROTTLE in verdicts) or _is_throttle_prone_domain(domain)
+    eff_require_tp = bool(require_throughput or eff_throttle)
     waves = build_parallel_dpi_waves(
         candidates,
         network_key=network_key,
@@ -1362,6 +1380,7 @@ async def evaluate_domain_parallel_waves(
         max_waves=max_waves,
         deep_search=deep_search,
         verdicts=verdicts,
+        domain=domain,
     )
     if not waves:
         return None
@@ -1401,7 +1420,7 @@ async def evaluate_domain_parallel_waves(
         res = await probe_stall(
             ip,
             domain,
-            expected_min_bytes=16384,
+            expected_min_bytes=65536 if eff_require_tp else 16384,
             timeout=eff_timeout,
             iface_idx=effective_iface,
             local_port=src_port,
@@ -1504,7 +1523,7 @@ async def evaluate_domain_parallel_waves(
                         strat, ok, ttfb, kbps = task.result()
                     except Exception:
                         continue
-                    if ok and require_throughput and kbps <= 0.0:
+                    if ok and eff_require_tp and kbps <= 0.0:
                         ok = False
                     if ok:
                         winners.append((strat, ttfb, kbps))
@@ -1521,8 +1540,15 @@ async def evaluate_domain_parallel_waves(
                 await asyncio.gather(*pending, return_exceptions=True)
 
             if winners:
-                if require_throughput:
-                    winners.sort(key=lambda item: (-item[2], item[0].tier, item[1]))
+                if eff_require_tp:
+                    winners.sort(
+                        key=lambda item: (
+                            1 if (eff_throttle and item[0].id in SIMPLE_SAFE_FRAGMENTATION_TLS) else 0,
+                            -item[2],
+                            item[0].tier,
+                            item[1],
+                        )
+                    )
                 else:
                     winners.sort(key=lambda item: (item[0].tier, -item[2], item[1]))
                 win_strat, win_ttfb, win_kbps = winners[0]

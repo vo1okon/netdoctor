@@ -27,6 +27,7 @@ _SUBSCRIPTION_USER_AGENTS: tuple[str, ...] = (
     "v2rayN/7.0",
     "Happ/3.0",
     "ClashMeta",
+    "HiddifyNext/2.5.7",
     "v2rayNG/1.9.0",
     "sing-box/1.14.4",
 )
@@ -758,7 +759,7 @@ def _make_vpn_node(
 
 
 def _pad_b64(data: str) -> str:
-    data = re.sub(r"\s+", "", data).replace("-", "+").replace("_", "/")
+    data = re.sub(r"\s+", "", data).replace("-", "+").replace("_", "/").rstrip("=")
     missing = len(data) % 4
     if missing:
         data += "=" * (4 - missing)
@@ -2402,6 +2403,9 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
         return []
     if "\n" not in raw_text and "\r" not in raw_text:
         low_raw = raw_text.lower()
+        if low_raw.startswith(_DEEPLINK_PREFIXES):
+            raw_text = _unwrap_subscription_deeplink(raw_text)
+            low_raw = raw_text.lower()
         if low_raw.startswith("happ://") and not low_raw.startswith("happ://add/"):
             raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
 
@@ -2462,11 +2466,30 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
         try:
             decoded = base64.b64decode(_pad_b64(text)).decode("utf-8", errors="replace").lstrip("\ufeff")
             decoded_body = _strip_leading_comment_lines(decoded)
+            decoded_low = decoded_body.lower()
+            if "\n" not in decoded_body and "\r" not in decoded_body and decoded_low.startswith("happ://") and not decoded_low.startswith("happ://add/"):
+                raise ValueError(_HAPP_ENCRYPTED_LINK_ERROR)
             decoded_json_nodes = _parse_json_subscription(decoded_body, subscription_id)
             if decoded_json_nodes is not None:
                 return decoded_json_nodes
-            if any(p in decoded_body.lower() for p in known_prefixes):
+            if "[interface]" in decoded_low and "[peer]" in decoded_low:
+                wg_nodes = _parse_wireguard_conf(decoded_body, subscription_id=subscription_id)
+                if wg_nodes:
+                    return _filter_placeholder_nodes(wg_nodes)
+            if "proxies:" in decoded_low:
+                yaml_nodes = []
+                try:
+                    yaml_data = yaml.safe_load(decoded_body)
+                    if isinstance(yaml_data, dict) and isinstance(yaml_data.get("proxies"), list):
+                        yaml_nodes = _parse_clash_yaml_proxies(yaml_data, subscription_id=subscription_id)
+                except Exception:
+                    yaml_nodes = []
+                if yaml_nodes:
+                    return _filter_placeholder_nodes(yaml_nodes)
+            if any(p in decoded_low for p in known_prefixes):
                 text = decoded_body
+        except ValueError:
+            raise
         except Exception:
             pass
 
@@ -2844,6 +2867,7 @@ async def _fetch_via_client(
 
     last_resp: httpx.Response | None = None
     last_parse_error: ValueError | None = None
+    last_network_error: Exception | None = None
     saw_html_or_empty = False
     best_nodes: list[VpnNode] = []
     best_interval: float | None = None
@@ -2851,13 +2875,28 @@ async def _fetch_via_client(
     async with httpx.AsyncClient(**client_kw) as client:
         client_ref.append(client)
         for user_agent in _SUBSCRIPTION_USER_AGENTS:
-            resp = await client.get(
-                url_or_uri,
-                headers=_subscription_request_headers(user_agent),
-            )
+            resp: httpx.Response | None = None
+            for hdrs in (_subscription_request_headers(user_agent), {"User-Agent": user_agent}):
+                try:
+                    resp = await client.get(url_or_uri, headers=hdrs)
+                except ValueError as val_exc:
+                    if "Blocked" in str(val_exc):
+                        raise
+                    last_parse_error = val_exc
+                    resp = None
+                    break
+                except httpx.HTTPError as net_exc:
+                    last_network_error = net_exc
+                    resp = None
+                    break
+                if resp.status_code not in (400, 403, 406, 415, 422):
+                    break
+                # Retry once with minimal User-Agent only if panel/WAF rejected x-hwid headers
+            if resp is None:
+                continue
             last_resp = resp
             if len(resp.content) > _MAX_SUBSCRIPTION_RESPONSE_BYTES:
-                raise ValueError("Subscription response exceeds 10 MiB limit")
+                raise ValueError("Ответ подписки превышает лимит 10 МБ")
             if resp.is_success:
                 body = resp.text or ""
                 if not body.strip():
@@ -2915,10 +2954,15 @@ async def _fetch_via_client(
                     panel_msg = str(p_exc)
             if panel_msg:
                 raise ValueError(f"HTTP {last_resp.status_code}: {urllib.parse.unquote(panel_msg)}")
-        last_resp.raise_for_status()
+        raise ValueError(f"Сервер подписки вернул HTTP {last_resp.status_code}")
     if saw_html_or_empty:
-        raise ValueError("Subscription returned empty or HTML payload without valid nodes")
-    raise ValueError("Subscription payload contained no valid VPN nodes")
+        raise ValueError("Сервер вернул HTML-страницу или пустой ответ вместо списка серверов")
+    if last_network_error is not None:
+        if isinstance(last_network_error, httpx.TimeoutException):
+            raise ValueError("Таймаут загрузки подписки. Проверьте ссылку и доступность сервера.")
+        detail = str(last_network_error).strip() or type(last_network_error).__name__
+        raise ValueError(f"Не удалось подключиться к серверу подписки: {detail}")
+    raise ValueError("Не удалось распознать формат подписки: в ответе 0 валидных нод")
 
 
 async def fetch_subscription_with_meta(

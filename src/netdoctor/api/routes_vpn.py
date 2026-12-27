@@ -106,17 +106,12 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
         alive_raw = n.get("alive")
         ok_raw = n.get("ok")
 
+        https_verified = bool(n.get("https_verified"))
+        has_probe_evidence = (ping_ms is not None) or https_verified or tunnel_verified
         alive = bool(
             not quarantined
-            and (
-                alive_raw is True
-                or ok_raw is True
-                or (
-                    (is_active_main_role or is_active_ai_role)
-                    and alive_raw is not False
-                    and (ping_ms is not None or cb_state == "closed")
-                )
-            )
+            and (alive_raw is True or ok_raw is True)
+            and has_probe_evidence
         )
         status: Literal["alive", "unknown", "quarantined", "dead"]
         if quarantined:
@@ -136,7 +131,6 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
             or bool(is_ai_ru_tainted(n))
             or str(n.get("region") or "").strip().lower() == "ru"
         )
-        https_verified = bool(n.get("https_verified"))
         verified_country = str(n.get("verified_country") or "").strip().upper()
         raw_ttfb = n.get("http_ttfb_ms")
         http_ttfb_ms = (
@@ -224,13 +218,14 @@ def create_vpn_router() -> APIRouter:
                 name=body.name.strip(),
             )
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            detail = str(exc).strip() or f"Ошибка загрузки подписки ({type(exc).__name__})"
+            raise HTTPException(status_code=400, detail=detail) from exc
         if count <= 0:
             raise HTTPException(status_code=400, detail="Не найдено ни одной валидной VPN-ноды по этой ссылке")
         await ctx.push_status_now()
         msg = f"Добавлено нод: {count}"
         await ctx.broadcast_toast("info", msg)
-        return ActionResult(ok=True, message=msg, data={"nodes_added": count})
+        return ActionResult(ok=True, message=msg, data={"nodes_added": count, "nodes_count": count})
 
     @router.post("/subscriptions/{sub_id}/refresh", response_model=ActionResult)
     async def refresh_subscription(sub_id: str, request: Request) -> ActionResult:

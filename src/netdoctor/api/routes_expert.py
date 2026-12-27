@@ -638,12 +638,44 @@ def _list_monitor_sites(
     return MonitorSitesResponse(items=items, total=total, available_strategies=avail_strats)
 
 
-def _get_monitor_site(engine: Any, domain: str) -> MonitorSiteItem | None:
+def _get_monitor_site(engine: Any, domain: str, *, ctx: Any | None = None) -> MonitorSiteItem | None:
     clean = _clean_domain_input(domain)
     if not clean:
         return None
-    res = _list_monitor_sites(engine, q=clean, layer="all", limit=50)
-    return next((it for it in res.items if it.domain == clean), None)
+    hls = ctx.get_host_last_seen_map() if (ctx is not None and hasattr(ctx, "get_host_last_seen_map")) else None
+    hsb = ctx.get_host_session_bytes_map() if (ctx is not None and hasattr(ctx, "get_host_session_bytes_map")) else None
+    hll = ctx.get_host_last_layer_map() if (ctx is not None and hasattr(ctx, "get_host_last_layer_map")) else None
+    res = _list_monitor_sites(
+        engine,
+        q=clean,
+        layer="all",
+        limit=200,
+        host_last_seen=hls,
+        host_session_bytes=hsb,
+        include_catalog=True,
+        host_last_layer=hll,
+    )
+    exact = next((it for it in res.items if it.domain == clean), None)
+    if exact is not None:
+        return exact
+    # Fall back to longest matching parent domain in the catalog/sites list
+    parts = clean.split(".")
+    for i in range(1, len(parts) - 1):
+        parent = ".".join(parts[i:])
+        parent_res = _list_monitor_sites(
+            engine,
+            q=parent,
+            layer="all",
+            limit=100,
+            host_last_seen=hls,
+            host_session_bytes=hsb,
+            include_catalog=True,
+            host_last_layer=hll,
+        )
+        parent_match = next((it for it in parent_res.items if it.domain == parent), None)
+        if parent_match is not None:
+            return parent_match.model_copy(update={"domain": clean})
+    return None
 
 
 def _probe_monitor_site(engine: Any, domain: str) -> MonitorSiteProbeResponse:
@@ -714,19 +746,68 @@ _RULE_SOURCE_LABELS: dict[str, str] = {
 }
 
 
-def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsResponse:
+def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = None) -> MonitorSiteDetailsResponse:
     clean = _clean_domain_input(domain)
     if not clean:
         raise ValueError("Домен не может быть пустым")
 
-    site = _get_monitor_site(engine, clean)
+    site = _get_monitor_site(engine, clean, ctx=ctx)
+    fallback_catalog_rule = False
     if site is None:
+        fb_layer = "direct"
+        fb_strat: str | None = None
+        fb_source = "default"
+        fb_source_label = "По умолчанию"
+        fb_diag = "unknown"
+        fb_diag_label = "Нет данных"
+        fb_grp_key = ""
+        fb_grp_label = ""
+        try:
+            st_fb = Storage(engine.db_path)
+            try:
+                pe_fb = PolicyEngine(st_fb)
+                stack_mode_fb = st_fb.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+                has_vpn_fb = st_fb.has_usable_vpn()
+                is_hybrid_vpn = (stack_mode_fb != "dpi_only") and has_vpn_fb
+                catalog_fb = load_service_catalog()
+                fb_grp_key, fb_grp_label = get_domain_group(clean, catalog_fb)
+                matched_svc = pe_fb._match_service_for_domain(clean)
+                svc_spec = matched_svc[1] if matched_svc is not None else None
+                ai_set = set(get_ai_cluster_domains())
+                is_ai = any(clean == d or clean.endswith("." + d) for d in ai_set)
+                if is_hybrid_vpn and (
+                    is_ai
+                    or (svc_spec is not None and str(getattr(svc_spec, "default_layer_vpn_first", "") or "").lower() == "vpn")
+                ):
+                    fb_layer = "vpn"
+                    fb_strat = "vpn-select"
+                    fb_source = "catalog"
+                    fb_source_label = "Каталог"
+                    fb_diag = "ok"
+                    fb_diag_label = "OK"
+                    fallback_catalog_rule = True
+                elif svc_spec is not None and str(getattr(svc_spec, "default_layer_vpn_first", "") or "").lower() == "dpi":
+                    fb_layer = "dpi"
+                    fb_source = "catalog"
+                    fb_source_label = "Каталог"
+                    fb_diag = "ok"
+                    fb_diag_label = "OK"
+                    fallback_catalog_rule = True
+            finally:
+                st_fb.close()
+        except Exception:  # noqa: BLE001
+            pass
         site = MonitorSiteItem(
             domain=clean,
-            effective_layer="direct",
+            effective_layer=fb_layer,
+            strategy_id=fb_strat,
             status="active",
-            diagnosis="unknown",
-            diagnosis_label="Нет данных",
+            diagnosis=fb_diag,  # type: ignore[arg-type]
+            diagnosis_label=fb_diag_label,
+            source=fb_source,
+            source_label=fb_source_label,
+            group_key=fb_grp_key,
+            group_label=fb_grp_label,
         )
 
     rows = engine.get_domain_rows()
@@ -768,6 +849,8 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
                 rule_source = "offload"
             else:
                 rule_source = "autopick"
+        elif site.source == "catalog":
+            rule_source = "catalog"
         else:
             try:
                 svc = pe._match_service_for_domain(clean)
@@ -848,10 +931,14 @@ def _get_monitor_site_details(engine: Any, domain: str) -> MonitorSiteDetailsRes
     except Exception:  # noqa: BLE001
         pass
 
+    rule_source_label = _RULE_SOURCE_LABELS.get(rule_source, "По умолчанию")
+    if rule_source == "catalog" and site.group_label:
+        rule_source_label = f"Каталог · {site.group_label}"
+
     return MonitorSiteDetailsResponse(
         site=site,
         rule_source=rule_source,  # type: ignore[arg-type]
-        rule_source_label=_RULE_SOURCE_LABELS.get(rule_source, "По умолчанию"),
+        rule_source_label=rule_source_label,
         updated_at=updated_at,
         strategy_stats=strat_stats_item,
         active_sockets=active_sockets,
@@ -1286,7 +1373,7 @@ def create_expert_router() -> APIRouter:
     async def get_monitor_site_details(domain: str, request: Request) -> MonitorSiteDetailsResponse:
         ctx = request.app.state.ctx
         try:
-            return await asyncio.to_thread(_get_monitor_site_details, ctx.engine, domain)
+            return await asyncio.to_thread(_get_monitor_site_details, ctx.engine, domain, ctx=ctx)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1300,7 +1387,7 @@ def create_expert_router() -> APIRouter:
 
         def _do() -> MonitorSiteAutopickResponse:
             raw = ctx.engine.find_best_bypass_for_domain(clean, respect_pinned=False)
-            site = _get_monitor_site(ctx.engine, clean)
+            site = _get_monitor_site(ctx.engine, clean, ctx=ctx)
             winner = raw.get("winner") if isinstance(raw, dict) else None
             ok = bool(raw.get("ok")) if isinstance(raw, dict) else False
             eff_layer = (

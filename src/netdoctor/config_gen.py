@@ -2494,6 +2494,10 @@ def _collect_singbox_domain_buckets(
         q_clean = _norm_domain(str(qd or ""))
         if q_clean and not _is_bypassed(q_clean):
             quic_reject_set.add(q_clean)
+    if not is_vpn_first:
+        for yt_q in ("youtube.com", "googlevideo.com", "youtu.be", "ytimg.com"):
+            if not _is_bypassed(yt_q):
+                quic_reject_set.add(yt_q)
 
     dpi_domains_set: set[str] = set()
     for d in decisions:

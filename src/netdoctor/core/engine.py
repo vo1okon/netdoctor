@@ -8246,36 +8246,46 @@ class NetdoctorEngine:
         """Verify elevation and conflicts, regenerate configs, and start the supervised process stack."""
         epoch = self._stop_epoch
         if not _is_admin():
+            err_msg = (
+                "Administrator privileges required (UAC elevation / WinError 740) "
+                "to start winws2 and sing-box TUN."
+            )
+            logger.error("start_services failed: %s", err_msg)
             return {
                 "ok": False,
                 "started": False,
                 "requires_admin": True,
-                "error": (
-                    "Administrator privileges required (UAC elevation / WinError 740) "
-                    "to start winws2 and sing-box TUN."
-                ),
+                "error": err_msg,
                 "processes": self._collect_processes_state(),
             }
 
         if iface is not None and (iface <= 0 or iface > 65535):
+            err_msg = f"Invalid network interface index (iface={iface})"
+            logger.warning("start_services failed: %s", err_msg)
             return {
                 "ok": False,
                 "started": False,
                 "requires_admin": False,
-                "error": f"Invalid network interface index (iface={iface})",
+                "error": err_msg,
                 "processes": self._collect_processes_state(),
             }
 
         stack_mode = self.get_stack_mode()
+        procs_pre = self._collect_processes_state()
+        own_stack_running = any(bool(p.get("running")) for p in procs_pre.values()) or (
+            self._supervisor is not None or (self.logs_dir / "supervisor_state.json").is_file()
+        )
         clear_bypass_active_cache()
-        if not force and detect_bypass_active():
+        if not force and not own_stack_running and detect_bypass_active():
+            err_msg = "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True."
+            logger.warning("start_services blocked by conflict: %s", err_msg)
             return {
                 "ok": False,
                 "started": False,
                 "requires_admin": False,
                 "conflict": True,
-                "error": "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True.",
-                "processes": self._collect_processes_state(),
+                "error": err_msg,
+                "processes": procs_pre,
             }
 
         deps_report: dict[str, Any] | None = None
@@ -8321,17 +8331,20 @@ class NetdoctorEngine:
             state_file_exists = (self.logs_dir / "supervisor_state.json").is_file()
             if any_running_start or self._supervisor is not None or state_file_exists:
                 self.stop_services()
+                self._wait_own_winws2_release(timeout=2.0)
             self._stopping = False
             self._shutting_down = False
 
             clear_bypass_active_cache()
             if not force and detect_bypass_active():
+                err_msg = "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True."
+                logger.warning("start_services blocked by external conflict after stop: %s", err_msg)
                 return {
                     "ok": False,
                     "started": False,
                     "requires_admin": False,
                     "conflict": True,
-                    "error": "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True.",
+                    "error": err_msg,
                     "processes": self._collect_processes_state(),
                 }
 
@@ -8411,21 +8424,25 @@ class NetdoctorEngine:
                 _cleanup_failed_start()
                 fetch_err = deps_report.get("fetch_error") if isinstance(deps_report, dict) else None
                 detail = f": {fetch_err}" if fetch_err else ""
+                err_msg = f"Missing required binaries in {bin_path} (auto-download failed{detail})."
+                logger.error("start_services failed: %s", err_msg)
                 return {
                     "ok": False,
                     "started": False,
                     "requires_admin": False,
-                    "error": f"Missing required binaries in {bin_path} (auto-download failed{detail}).",
+                    "error": err_msg,
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
             if not applied.get("singbox_valid", True):
                 _cleanup_failed_start()
+                err_msg = f"Invalid sing-box.json: {applied.get('singbox_check_error')}"
+                logger.error("start_services failed: %s", err_msg)
                 return {
                     "ok": False,
                     "started": False,
                     "requires_admin": False,
-                    "error": f"Invalid sing-box.json: {applied.get('singbox_check_error')}",
+                    "error": err_msg,
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
@@ -8446,21 +8463,25 @@ class NetdoctorEngine:
                         raise
             except OSError as exc:
                 _cleanup_failed_start(sup)
+                err_msg = _format_process_launch_error(exc, bin_path)
+                logger.error("start_services OSError: %s", err_msg)
                 return {
                     "ok": False,
                     "started": False,
                     "requires_admin": getattr(exc, "winerror", None) == 740,
-                    "error": _format_process_launch_error(exc, bin_path),
+                    "error": err_msg,
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
             except Exception as exc:
                 _cleanup_failed_start(sup)
+                err_msg = str(exc).strip() or type(exc).__name__
+                logger.error("start_services failed: %s", err_msg, exc_info=True)
                 return {
                     "ok": False,
                     "started": False,
                     "requires_admin": False,
-                    "error": str(exc),
+                    "error": err_msg,
                     "applied": applied,
                     "processes": self._collect_processes_state(),
                 }
@@ -8471,11 +8492,13 @@ class NetdoctorEngine:
                     sb_proc, applied = self._retry_singbox_after_wintun_collision(sup, iface)
                 except OSError as exc:
                     _cleanup_failed_start(sup)
+                    err_msg = _format_process_launch_error(exc, bin_path)
+                    logger.error("start_services Wintun retry OSError: %s", err_msg)
                     return {
                         "ok": False,
                         "started": False,
                         "requires_admin": getattr(exc, "winerror", None) == 740,
-                        "error": _format_process_launch_error(exc, bin_path),
+                        "error": err_msg,
                         "applied": applied,
                         "processes": self._collect_processes_state(),
                     }
@@ -8485,6 +8508,7 @@ class NetdoctorEngine:
                 reason = f"sing-box exited prematurely on start with code {rc}"
                 if log_tail:
                     reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
+                logger.error("start_services failed: %s", reason)
                 _cleanup_failed_start(sup)
                 return {
                     "ok": False,
@@ -8811,14 +8835,27 @@ class NetdoctorEngine:
                         follow_redirects=False,
                         trust_env=False,
                     ) as client:
-                        resp = client.get(
+                        with client.stream(
+                            "GET",
                             f"https://{host}/",
                             headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"},
-                        )
-                        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                        sc = int(resp.status_code)
-                        ok = 200 <= sc < 500
-                        return {"ok": ok, "status_code": sc, "latency_ms": lat_ms, "error": "" if ok else f"HTTP {sc}"}
+                        ) as resp:
+                            sc = int(resp.status_code)
+                            body_bytes = 0
+                            if 200 <= sc < 500:
+                                for chunk in resp.iter_bytes():
+                                    body_bytes += len(chunk)
+                                    if body_bytes >= 65536:
+                                        break
+                            lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                            ok = 200 <= sc < 500 and (body_bytes > 0 or sc in (204, 301, 302, 303, 307, 308))
+                            return {
+                                "ok": ok,
+                                "status_code": sc,
+                                "latency_ms": lat_ms,
+                                "bytes": body_bytes,
+                                "error": "" if ok else (f"HTTP {sc}" if not (200 <= sc < 500) else "empty_body"),
+                            }
                 except Exception as exc:  # noqa: BLE001
                     return {
                         "ok": False,
@@ -8838,7 +8875,11 @@ class NetdoctorEngine:
             )
             if can_use_layer2:
                 try:
-                    from netdoctor.selector import evaluate_domain_parallel_waves
+                    from netdoctor.selector import (
+                        SIMPLE_SAFE_FRAGMENTATION_TLS,
+                        _is_throttle_prone_domain,
+                        evaluate_domain_parallel_waves,
+                    )
 
                     used_parallel_waves = True
                     wins_by_strat: dict[str, list[float]] = {}
@@ -8849,6 +8890,7 @@ class NetdoctorEngine:
                             break
                         target_ip = _resolve_target_ip(host)
                         wave_to = min(2.2, max(0.8, remaining / 2.0))
+                        is_yt_or_throttle = tid in ("youtube", "googlevideo") or _is_throttle_prone_domain(host)
                         dec = _run_coro_sync(
                             evaluate_domain_parallel_waves(
                                 host,
@@ -8861,6 +8903,8 @@ class NetdoctorEngine:
                                 wave_timeout=wave_to,
                                 wave_size=8,
                                 max_waves=2,
+                                require_throughput=is_yt_or_throttle,
+                                verdicts=[VerdictClass.THROTTLE] if is_yt_or_throttle else None,
                             )
                         )
                         if dec is not None and dec.layer == "dpi" and dec.strategy_id:
@@ -8913,6 +8957,7 @@ class NetdoctorEngine:
                         best_strat_id = max(
                             wins_by_strat.keys(),
                             key=lambda s_id: (
+                                0 if s_id in SIMPLE_SAFE_FRAGMENTATION_TLS else 1,
                                 len(wins_by_strat[s_id]),
                                 -(sum(wins_by_strat[s_id]) / len(wins_by_strat[s_id])) if wins_by_strat[s_id] else -9999.0,
                             ),
@@ -9233,6 +9278,8 @@ class NetdoctorEngine:
                     self._wait_wintun_gone(self._tun_interface_name)
                     if self._tun_interface_exists("netdoctor-tun"):
                         self._wait_wintun_gone("netdoctor-tun")
+                if any(name in stopped for name in ("winws2", "winws2-tcp", "winws2-udp")):
+                    self._wait_own_winws2_release(timeout=2.5)
                 return stopped
         finally:
             clear_network_fingerprint_cache()
@@ -10442,6 +10489,33 @@ class NetdoctorEngine:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _wait_own_winws2_release(self, timeout: float = 2.5) -> None:
+        """Wait until any winws2.exe process launched from our bin_dir exits and releases WinDivert."""
+        try:
+            own_bin = str((self.bin_dir.resolve() / "winws2.exe")).lower()
+        except OSError:
+            return
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        while time.monotonic() < deadline:
+            still_alive = False
+            try:
+                for proc in psutil.process_iter(["name", "exe"]):
+                    try:
+                        pname = (proc.info.get("name") or "").lower()
+                        if pname != "winws2.exe":
+                            continue
+                        pexe = (proc.info.get("exe") or "").lower()
+                        if pexe and os.path.normpath(pexe) == os.path.normpath(own_bin):
+                            still_alive = True
+                            break
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                        continue
+            except Exception:  # noqa: BLE001
+                return
+            if not still_alive:
+                return
+            time.sleep(0.1)
+
     def _sync_singbox_vpn_selector(
         self,
         *,
@@ -10462,9 +10536,10 @@ class NetdoctorEngine:
                 pass
 
             sticky_ip = bool(vpn_policy.get("sticky_ip", True))
+            pref = str(vpn_policy.get("priority_node") or "").strip()
+            has_manual_pin = (vpn_policy["mode"] == "priority") and bool(pref)
             desired_target = "vpn-auto"
-            if vpn_policy["mode"] == "priority":
-                pref = str(vpn_policy.get("priority_node") or "").strip()
+            if has_manual_pin:
                 eligible = self.orchestrator.vpn.rank_candidates(
                     nodes,
                     health_map,
@@ -10473,12 +10548,10 @@ class NetdoctorEngine:
                     allow_quarantined=False,
                 )
                 eligible_tags = {str(n.get("tag") or "").strip() for n in eligible}
-                if pref and pref in eligible_tags:
+                if pref in eligible_tags:
                     desired_target = pref
-                elif eligible:
-                    top_prio = int(eligible[0].get("priority") if eligible[0].get("priority") is not None else 100)
-                    if top_prio < 100 or sticky_ip:
-                        desired_target = str(eligible[0].get("tag") or "").strip() or "vpn-auto"
+                elif eligible and sticky_ip:
+                    desired_target = str(eligible[0].get("tag") or "").strip() or "vpn-auto"
             elif sticky_ip:
                 eligible = self.orchestrator.vpn.rank_candidates(
                     nodes,
@@ -10500,14 +10573,23 @@ class NetdoctorEngine:
             if sync_main:
                 sel_info = proxies.get("vpn-select") if isinstance(proxies, dict) else None
                 cur_now = str(sel_info.get("now") or "") if isinstance(sel_info, dict) else ""
+                sel_all = [str(x) for x in (sel_info.get("all") or [])] if isinstance(sel_info, dict) else []
                 if isinstance(sel_info, dict) and cur_now != desired_target:
-                    if sticky_ip and vpn_policy["mode"] == "auto" and cur_now and cur_now != "vpn-auto" and cur_now in proxies:
+                    if sticky_ip and not has_manual_pin and cur_now and cur_now not in ("vpn-auto", "direct") and cur_now in proxies:
                         # Keep current healthy non-RU sticky node without jumping
                         cur_h = health_map.get(cur_now) or {}
                         if str(cur_h.get("cb_state") or "closed") != "open" and not is_egress_ru_tainted(cur_h):
                             desired_target = cur_now
-                    if desired_target != cur_now and (desired_target in proxies or desired_target == "vpn-auto"):
-                        self.clash_api.select_outbound_sync("vpn-select", desired_target)
+                    if desired_target == "vpn-auto" and "vpn-auto" not in proxies and "vpn-auto" not in sel_all:
+                        fallback_non_direct = next((t for t in sel_all if t and t != "direct"), "")
+                        if fallback_non_direct:
+                            desired_target = fallback_non_direct
+                    if desired_target != cur_now and (desired_target in proxies or desired_target in sel_all):
+                        if self.clash_api.select_outbound_sync("vpn-select", desired_target):
+                            if desired_target == "vpn-auto":
+                                self.orchestrator.vpn._active_node_tag = None
+                            else:
+                                self.orchestrator.vpn._active_node_tag = desired_target
             self._evacuate_ru_tainted_selectors(nodes, health_map, vpn_policy, proxies)
         except Exception:  # noqa: BLE001
             pass
@@ -10520,7 +10602,21 @@ class NetdoctorEngine:
         applied = self.trigger_apply_configs(allow_live_xray_port_change=False)
         sb_running = bool((self._collect_processes_state().get("sing-box") or {}).get("running"))
         if sb_running:
-            self._sync_singbox_vpn_selector(retries=1, sync_main=True, sync_ai=False)
+            if not flag:
+                try:
+                    proxies = self.clash_api.get_proxies_sync()
+                except Exception:  # noqa: BLE001
+                    proxies = {}
+                if not isinstance(proxies, dict) or "vpn-auto" not in proxies:
+                    self.reload_singbox_if_changed(
+                        min_interval_sec=0.0,
+                        defer_if_active=False,
+                        reason="vpn_sticky_ip_toggle",
+                    )
+            self._sync_singbox_vpn_selector(retries=2, sync_main=True, sync_ai=False)
+            has_manual_pin = (policy.get("mode") == "priority") and bool(str(policy.get("priority_node") or "").strip())
+            if not flag and not has_manual_pin:
+                self.orchestrator.vpn._active_node_tag = None
         return {"ok": True, "sticky_ip": flag, "policy": policy, "applied": applied}
 
     def get_vpn_selection_policy(self) -> dict[str, Any]:
