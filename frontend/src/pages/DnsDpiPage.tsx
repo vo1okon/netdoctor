@@ -154,7 +154,7 @@ export function DnsDpiPage() {
         `Выбран ${res.selected_dns_name}${res.selected_ping_ms !== null ? ` (${res.selected_ping_ms} ms)` : ""}`
       );
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка автоподбора DNS");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось подобрать DNS");
     } finally {
       setAutoPicking(false);
     }
@@ -182,7 +182,7 @@ export function DnsDpiPage() {
       applyLocal: (val) => setDns((prev) => (prev ? { ...prev, mode: val } : prev)),
       commit: (val) => api.patchDnsConfig({ mode: val }),
       onSuccess: (next) => applyDnsResponse(next),
-      errorMessage: "Ошибка смены режима DNS",
+      errorMessage: "Не удалось сменить режим DNS",
     });
   };
 
@@ -223,7 +223,7 @@ export function DnsDpiPage() {
       applyDnsResponse(next);
       pushToast("info", "Свой DoH-сервер применён");
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения DoH URL");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось сохранить DoH URL");
     } finally {
       setSavingCustom(false);
     }
@@ -297,7 +297,7 @@ export function DnsDpiPage() {
       <div className="mx-auto w-full max-w-[1520px] space-y-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">DNS и DPI</h1>
-          <p className="text-sm text-muted">DoH-серверы, SmartDNS и стратегии</p>
+          <p className="text-sm text-muted">DoH-серверы, SmartDNS и рейтинг DPI-стратегий</p>
         </div>
 
         <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
@@ -553,7 +553,7 @@ export function DnsDpiPage() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
                           <span>SmartDNS</span>
-                          <InfoTip text="Подменяет DNS для сервисов с гео-блоком (AI). Нужен в режиме «Без VPN» или если выбран SmartDNS для нейросетей." />
+                          <InfoTip text="Возвращает адреса через SmartDNS для сервисов с геоблоком. Используется в режиме «Без VPN» или если в маршрутизации для нейросетей выбран SmartDNS." />
                         </span>
                         {dns.smartdns_active_in_routing ? (
                           <span className="rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-violet-300">
@@ -566,7 +566,7 @@ export function DnsDpiPage() {
                         )}
                       </div>
                       <div className="mt-1 text-[11px] text-muted">
-                        Нужен только если выбран SmartDNS для нейросетей или в режиме «Без VPN»
+                        Работает в режиме «Без VPN» или при выборе SmartDNS для нейросетей в маршрутизации
                       </div>
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -688,7 +688,7 @@ export function DnsDpiPage() {
               <EmptyState
                 icon={Activity}
                 title="Статистика пока не накоплена"
-                description="Стратегии появятся здесь после первых проверок обхода в текущей сети."
+                description="Рейтинг стратегий появится после первых проверок обхода в текущей сети."
               />
             ) : (
               <div className="overflow-x-auto rounded-xl border border-subtle bg-canvas">
@@ -700,7 +700,7 @@ export function DnsDpiPage() {
                       <th className="px-3 py-2.5 font-medium">
                         <span className="inline-flex items-center gap-1">
                           <span>EWMA Win-rate</span>
-                          <InfoTip text="Скользящая оценка успешности стратегии на твоём провайдере: свежие результаты весят больше старых." />
+                          <InfoTip text="Скользящая оценка стратегии на вашем провайдере: свежие проверки весят больше старых." />
                         </span>
                       </th>
                       <th className="px-3 py-2.5 text-right font-medium">W / F</th>

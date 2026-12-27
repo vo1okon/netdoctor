@@ -304,7 +304,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         await refreshVpnOverview({ silent: true });
         await refreshStatus();
       } catch (err) {
-        pushToast("error", err instanceof Error ? err.message : "Ошибка проверки серверов");
+        pushToast("error", err instanceof Error ? err.message : "Не удалось проверить серверы");
       } finally {
         setVpnTesting(false);
       }

@@ -541,7 +541,7 @@ export function MonitorPage() {
           setGroupStratOpen(false);
         }
       } catch (err) {
-        pushToast("error", err instanceof Error ? err.message : "Ошибка обновления группы");
+        pushToast("error", err instanceof Error ? err.message : "Не удалось обновить группу");
       } finally {
         setGroupInspectorBusy(false);
       }
@@ -716,7 +716,7 @@ export function MonitorPage() {
         void loadSiteDetails(dom);
       }
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка сохранения маршрута");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось сохранить маршрут");
     } finally {
       setInspectorBusy(false);
     }
@@ -731,7 +731,7 @@ export function MonitorPage() {
       setProbeResult(res);
       void loadSiteDetails(dom);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка проверки домена");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось проверить домен");
     } finally {
       setInspectorBusy(false);
     }
@@ -776,7 +776,7 @@ export function MonitorPage() {
         void loadSiteDetails(clean);
       }
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка автоподбора");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось подобрать маршрут");
     } finally {
       setInspectorBusy(false);
     }
@@ -811,7 +811,7 @@ export function MonitorPage() {
       pushToast("info", res.message);
       await loadSites(true);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка обслуживания кэша");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось очистить кэш");
     } finally {
       setMaintBusy(false);
     }
@@ -849,7 +849,7 @@ export function MonitorPage() {
   const createBugReport = async () => {
     setBundleBusy(true);
     try {
-      const res = await api.createDiagnosticsBundle("Из раздела Логи (Монитор сети)");
+      const res = await api.createDiagnosticsBundle("Собрано из вкладки «Логи»");
       pushToast("info", `Баг-репорт создан: ${res.path}`);
       if (res.path) {
         try {
@@ -874,7 +874,7 @@ export function MonitorPage() {
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">Монитор сети</h1>
-          <p className="text-sm text-muted">Сайты, живые подключения и логи</p>
+          <p className="text-sm text-muted">Домены, активные подключения и логи</p>
         </div>
         <SegmentedControl value={tab} options={TAB_OPTS} onChange={setTab} size="md" />
       </div>
@@ -945,7 +945,7 @@ export function MonitorPage() {
             <button
               type="button"
               onClick={() => setIncludeCatalog((v) => !v)}
-              title="Показать непосещённые записи из каталога и калибровки"
+              title="Показать все домены из встроенного каталога и калибровки, даже если вы их не открывали"
               className={`h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
                 includeCatalog
                   ? "border-blue-500/35 bg-blue-500/15 text-blue-300"
@@ -1006,8 +1006,8 @@ export function MonitorPage() {
               title="Домены не найдены"
               description={
                 siteQuery.trim() || siteLayer !== "all" || problemsOnly
-                  ? "По текущим фильтрам ничего не нашлось. Попробуйте сбросить поиск или фильтры."
-                  : "Посещённые домены появятся здесь по мере работы защиты."
+                  ? "С такими фильтрами доменов нет. Сбросьте поиск или выберите «Все»."
+                  : "Открытые сайты появятся здесь, когда защита начнёт работу."
               }
               action={
                 (siteQuery.trim() || siteLayer !== "all" || problemsOnly) && (
@@ -1289,7 +1289,7 @@ export function MonitorPage() {
               }`}
             >
               {connPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5 text-amber-400" />}
-              <span>{connPaused ? "Список заморожен · Возобновить" : "Заморозить список"}</span>
+              <span>{connPaused ? "Пауза · Возобновить" : "Заморозить список"}</span>
             </button>
             <button
               type="button"
@@ -1313,8 +1313,8 @@ export function MonitorPage() {
               }
               description={
                 connLayer !== "all" || connQuery.trim()
-                  ? `По фильтру${connLayer !== "all" ? ` (слой: ${connLayer.toUpperCase()})` : ""} ничего не найдено. Попробуйте сбросить фильтры.`
-                  : "Убедитесь, что защита запущена и приложения создают сетевые соединения."
+                  ? `По фильтру${connLayer !== "all" ? ` (${connLayer.toUpperCase()})` : ""} подключений нет. Сбросьте фильтры.`
+                  : "Включите защиту и откройте любой сайт или приложение."
               }
               action={
                 (connLayer !== "all" || connQuery.trim()) && (
@@ -1521,14 +1521,14 @@ export function MonitorPage() {
               <EmptyState
                 icon={FileText}
                 title="Файл лога ещё не создан"
-                description={`Журнал ${logData.filename} появится после первого запуска соответствующего компонента.`}
+                description={`Файл ${logData.filename} появится после запуска этого компонента.`}
                 className="border-none bg-transparent py-10"
               />
             ) : visibleLogs.length === 0 ? (
               <EmptyState
                 icon={FileText}
                 title="Записей не найдено"
-                description="Попробуйте изменить фильтр уровня или строку поиска."
+                description="Измените фильтр уровня или строку поиска."
                 className="border-none bg-transparent py-10"
               />
             ) : (
@@ -1758,7 +1758,7 @@ export function MonitorPage() {
                   <div className="space-y-1.5 rounded-xl border border-subtle bg-canvas p-3.5 text-xs">
                     <div className="flex items-center gap-1.5 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted">
                       <span>Статистика DPI-стратегии</span>
-                      <InfoTip text="Скользящая оценка успешности стратегии на твоём провайдере: свежие результаты весят больше старых." />
+                      <InfoTip text="Скользящая оценка стратегии на вашем провайдере: свежие проверки весят больше старых." />
                     </div>
                     {stat ? (
                       <>

@@ -111,7 +111,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
           setSettings((prev) => (prev ? { ...prev, [k]: next[k] } : next));
           void refreshStatus();
         },
-        errorMessage: "Ошибка сохранения настройки",
+        errorMessage: "Не удалось сохранить настройку",
       });
     }
   };
@@ -141,7 +141,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         download_url: typeof updateInfo?.download_url === "string" ? updateInfo.download_url : undefined,
         expected_sha256: typeof updateInfo?.sha256 === "string" ? updateInfo.sha256 : undefined,
       });
-      pushToast(res.ok ? "info" : "error", res.message || "Обновление завершено");
+      pushToast(res.ok ? "info" : "error", res.message || "Обновление установлено");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось установить обновление");
     } finally {
@@ -176,7 +176,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
     setClearingCache(true);
     try {
       const res = await api.maintainMonitorSites("clear_unpinned");
-      pushToast("info", res.message || "Неподтверждённый кэш доменов очищен");
+      pushToast("info", res.message || "Кэш автоподбора доменов очищен");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "Не удалось очистить кэш доменов");
     } finally {
@@ -188,7 +188,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
     e.preventDefault();
     const port = Number.parseInt(tgPortDraft.trim(), 10);
     if (!Number.isFinite(port) || port < 1024 || port > 65535) {
-      pushToast("error", "Укажите порт в диапазоне 1024–65535");
+      pushToast("error", "Введите порт от 1024 до 65535");
       return;
     }
     setSavingPort(true);
@@ -226,7 +226,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       const res = await api.createDiagnosticsBundle(bundleComment.trim());
       setBundleResult(res);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Не удалось создать баг-репорт");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось собрать баг-репорт");
     } finally {
       setBundleBusy(false);
     }
@@ -309,7 +309,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
             <section className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
               <div className="px-4 py-2.5">
                 <h2 className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                  Основные параметры
+                  Основные
                 </h2>
               </div>
 
@@ -329,8 +329,8 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
 
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-primary">Запускать в трей</div>
-                  <div className="text-xs text-muted">Скрывать окно при старте</div>
+                  <div className="text-sm font-medium text-primary">Запускать свёрнутым</div>
+                  <div className="text-xs text-muted">Открывает Tako в трее, не показывая окно</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.start_minimized)}
@@ -342,7 +342,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div className="text-sm font-medium text-primary">Сворачивать в трей при закрытии</div>
-                  <div className="text-xs text-muted">Крестик прячет окно, защита работает дальше</div>
+                  <div className="text-xs text-muted">Кнопка закрытия прячет окно в трей, защита продолжает работать</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.minimize_to_tray)}
@@ -354,7 +354,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
               <div className="flex items-center justify-between gap-4 p-4">
                 <div>
                   <div className="text-sm font-medium text-primary">Включать защиту при старте</div>
-                  <div className="text-xs text-muted">Автоматически поднимать стек после открытия окна</div>
+                  <div className="text-xs text-muted">Сразу включает обход после запуска Tako</div>
                 </div>
                 <Switch
                   checked={settings.auto_start_protection}
@@ -367,9 +367,9 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 <div>
                   <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                     <span>Блокировка рекламы (DNS)</span>
-                    <InfoTip text="Использует фильтрующий DNS (AdGuard / Control D) для отсечения рекламных доменов и трекеров." />
+                    <InfoTip text="Переключает DNS на фильтрующий сервер (AdGuard или Control D), который режет рекламу и трекеры." />
                   </div>
-                  <div className="text-xs text-muted">Отсекает рекламу и трекеры на уровне DNS</div>
+                  <div className="text-xs text-muted">Режет рекламу и трекеры через фильтрующий DNS</div>
                 </div>
                 <Switch
                   checked={Boolean(settings.adblock_dns_enabled)}
@@ -414,8 +414,8 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     {updateInfo
                       ? updateInfo.update_available
                         ? `Доступна версия ${String(updateInfo.latest_version ?? "")} (текущая v${status?.version ?? ""})`
-                        : `Актуальная версия (v${String(updateInfo.current_version ?? status?.version ?? "")})`
-                      : `Текущая версия: v${status?.version ?? "0.7.11"}`}
+                        : `Установлена последняя версия v${String(updateInfo.current_version ?? status?.version ?? "")}`
+                      : `Tako v${status?.version ?? "0.7.11"}`}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -449,9 +449,9 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
               {onOpenOnboarding && (
                 <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                   <div>
-                    <div className="text-sm font-medium text-primary">Мастер первого запуска</div>
+                    <div className="text-sm font-medium text-primary">Мастер настройки</div>
                     <div className="text-xs text-muted">
-                      Повторно выбрать режим работы и добавить подписку VPN
+                      Помогает сменить режим работы и добавить подписку VPN
                     </div>
                   </div>
                   <button
@@ -460,16 +460,16 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
                   >
                     <Wand2 className="h-3.5 w-3.5 text-secondary" />
-                    <span>Запустить мастер настройки</span>
+                    <span>Открыть мастер</span>
                   </button>
                 </div>
               )}
 
               <div className="space-y-2.5 p-4">
                 <div>
-                  <div className="text-sm font-medium text-primary">Диагностика и файлы</div>
+                  <div className="text-sm font-medium text-primary">Диагностика и баг-репорт</div>
                   <div className="text-xs text-muted">
-                    Создать очищенный от секретов ZIP-архив или открыть рабочие папки
+                    Собирает tako_report_*.zip с логами, конфигами и состоянием проверок. Ссылки подписок, ключи, токены и имя пользователя Windows вырезаются автоматически.
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -483,7 +483,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
                   >
                     <Bug className="h-3.5 w-3.5 text-secondary" />
-                    <span>Создать баг-репорт</span>
+                    <span>Собрать баг-репорт</span>
                   </button>
                   <button
                     type="button"
@@ -511,7 +511,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 <div>
                   <div className="text-sm font-medium text-primary">Режим эксперта</div>
                   <div className="text-xs text-muted">
-                    Открывает маршрутизацию, монитор, DNS/DPI и тонкие параметры
+                    Показывает вкладки «Маршрутизация», «Монитор сети», «DNS и DPI» и расширенные настройки справа
                   </div>
                 </div>
                 <Switch
@@ -529,7 +529,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
               <section className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
                 <div className="px-4 py-2.5">
                   <h2 className="text-[11px] font-medium uppercase tracking-wider text-violet-300">
-                    Экспертные настройки сети и стека
+                    Расширенные настройки
                   </h2>
                 </div>
 
@@ -539,7 +539,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                       Автообновление VPN-подписок
                     </div>
                     <div className="text-xs text-muted">
-                      Интервал фонового обновления списка серверов
+                      Как часто обновлять список серверов из подписок в фоне
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
@@ -593,7 +593,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   <div>
                     <div className="text-sm font-medium text-primary">Автовосстановление доменов</div>
                     <div className="text-xs text-muted">
-                      Переподбирает обход, если текущая стратегия перестала работать
+                      Подбирает новый обход, если сайт перестал открываться по текущей стратегии
                     </div>
                   </div>
                   <Switch
@@ -607,9 +607,9 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   <div>
                     <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                       <span>TUN-стек sing-box</span>
-                      <InfoTip text="Системный драйвер перехвата трафика. mixed — лучший баланс скорости и стабильности; gvisor — безопаснее при конфликтах; system — минимальная нагрузка." />
+                      <InfoTip text="Драйвер виртуального адаптера sing-box. По умолчанию используется mixed. Вариант gvisor помогает при конфликтах с сетью, а system снижает нагрузку на процессор." />
                     </div>
-                    <div className="text-xs text-muted">Режим виртуального адаптера (mixed — по умолчанию)</div>
+                    <div className="text-xs text-muted">Режим виртуального адаптера. По умолчанию выбран mixed</div>
                   </div>
                   <SegmentedControl
                     value={settings.tun_stack}
@@ -622,10 +622,10 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   <div>
                     <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                       <span>Game Filter (UDP DPI)</span>
-                      <InfoTip text="Расширяет перехват UDP-портов (1024–65535) для онлайн-игр и голосовых чатов Discord." />
+                      <InfoTip text="Подключает обход DPI на UDP-портах 1024–65535. Нужен для онлайн-игр и голосовых каналов Discord." />
                     </div>
                     <div className="text-xs text-muted">
-                      Расширенный диапазон UDP-портов для игр и Discord
+                      Обход DPI на портах 1024–65535 для игр и голосового Discord
                     </div>
                   </div>
                   <Switch
@@ -641,7 +641,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                       Подробный лог winws2
                     </div>
                     <div className="text-xs text-muted">
-                      Пишет отладку в winws2-tcp.log и winws2-udp.log
+                      Записывает подробную отладку в winws2-tcp.log и winws2-udp.log
                     </div>
                   </div>
                   <Switch
@@ -684,10 +684,10 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     <div>
                       <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                         <span>Защита от перехвата (Unlocker Guard)</span>
-                        <InfoTip text="Не даёт сторонним обходам и правкам hosts (Antigravity, Cursor, ag_dns, xray/happ) конфликтовать с программой." />
+                        <InfoTip text="Изолирует маршруты Tako от сторонних обходов и правок файла hosts (Antigravity, Cursor, ag_dns, xray/happ), чтобы они не ломали соединение." />
                       </div>
                       <div className="text-xs text-muted">
-                        Обходит сторонние обходы и правки hosts
+                        Защищает маршруты от сторонних обходов и правок файла hosts
                       </div>
                     </div>
                     <Switch
@@ -701,7 +701,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                       type="text"
                       value={exclusionsDraft}
                       onChange={(e) => setExclusionsDraft(e.target.value)}
-                      placeholder="Доп. исключения (через запятую: app.exe, example.com, 1.2.3.4)"
+                      placeholder="Исключения через запятую: app.exe, example.com, 1.2.3.4"
                       className="h-8 min-w-0 flex-1 rounded-lg border border-subtle bg-canvas px-3 font-mono text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-violet-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30"
                     />
                     <button
@@ -719,11 +719,15 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 <h2 className="text-[11px] font-medium uppercase tracking-wider text-muted">
                   Обслуживание
                 </h2>
+                <p className="text-xs text-muted">
+                  Сбрасывают системный DNS-кэш, статистику DPI для повторной калибровки или автоматический кэш доменов. Подписки VPN, настройки и закреплённые вручную правила не трогают.
+                </p>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     disabled={flushingDns}
                     onClick={() => void handleFlushDns()}
+                    title="Очистит системный DNS-кэш Windows (ipconfig /flushdns)"
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5 text-muted" />
@@ -733,6 +737,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     type="button"
                     disabled={resettingDpi}
                     onClick={() => void handleResetDpiStats()}
+                    title="Сотрёт статистику стратегий в текущей сети для повторного подбора. Подписки и правила останутся"
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover disabled:opacity-50"
                   >
                     <RotateCcw className="h-3.5 w-3.5 text-muted" />
@@ -742,10 +747,11 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     type="button"
                     disabled={clearingCache}
                     onClick={() => void handleClearUnpinned()}
+                    title="Удалит автоматически подобранные маршруты доменов. Закреплённые вручную правила и подписки останутся"
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 text-xs font-medium text-rose-300 transition-colors duration-150 hover:bg-rose-500/20 disabled:opacity-50"
                   >
                     <Eraser className="h-3.5 w-3.5" />
-                    <span>Очистить неподтверждённый кэш доменов</span>
+                    <span>Очистить кэш доменов</span>
                   </button>
                 </div>
               </section>
@@ -757,11 +763,11 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       {bundleModalOpen && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
           <div className="w-full max-w-md space-y-4 rounded-xl border border-strong bg-surface p-5 shadow-2xl animate-fade-slide-in">
-            <h3 className="text-base font-medium text-primary">Создать баг-репорт</h3>
+            <h3 className="text-base font-medium text-primary">Собрать баг-репорт</h3>
             {bundleResult ? (
               <div className="space-y-3">
                 <div className="space-y-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-primary">
-                  <div className="font-medium text-emerald-300">Архив успешно создан</div>
+                  <div className="font-medium text-emerald-300">Архив готов</div>
                   <div className="break-all font-mono text-secondary">{bundleResult.path}</div>
                 </div>
                 <div className="flex justify-end gap-2">
@@ -784,11 +790,14 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
               </div>
             ) : (
               <form onSubmit={handleCreateBundle} className="space-y-3">
+                <p className="text-xs text-muted">
+                  В tako_report_*.zip попадут логи, конфиги и сводка проверок. Подписки, ключи, токены и имя пользователя Windows вырезаются автоматически.
+                </p>
                 <textarea
                   rows={3}
                   value={bundleComment}
                   onChange={(e) => setBundleComment(e.target.value)}
-                  placeholder="Опишите проблему (необязательно)..."
+                  placeholder="Что не работает и на каких сайтах (необязательно)"
                   className="w-full rounded-lg border border-subtle bg-canvas px-3 py-2 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
                 />
                 <div className="flex justify-end gap-2">

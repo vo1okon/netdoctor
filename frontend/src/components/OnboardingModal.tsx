@@ -164,7 +164,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
         if (status) {
           setStatus({ ...status, stack_mode: prevMode });
         }
-        pushToast("error", err instanceof Error ? err.message : "Ошибка смены режима");
+        pushToast("error", err instanceof Error ? err.message : "Не удалось сменить режим");
         return;
       } finally {
         setModeBusy(false);
@@ -207,7 +207,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
     } catch (err) {
       setSubResult({
         ok: false,
-        text: err instanceof Error ? err.message : "Ошибка добавления подписки",
+        text: err instanceof Error ? err.message : "Не удалось добавить подписку",
         count: 0,
       });
     } finally {
@@ -231,7 +231,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
       pushToast("info", res.message || "Tako запущен");
       finishAndClose();
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка запуска Tako");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось запустить Tako");
     } finally {
       setStartBusy(false);
     }
@@ -289,10 +289,10 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                     id="onboarding-title"
                     className="text-lg font-semibold tracking-tight text-primary"
                   >
-                    Добро пожаловать в Tako
+                    Настройка Tako
                   </h2>
                   <p className="text-xs text-secondary">
-                    Выберите, как обходить блокировки — режим можно сменить в любой момент.
+                    Выберите режим работы. Его можно сменить в любой момент на главной.
                   </p>
                 </div>
               </div>
@@ -325,8 +325,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                     </div>
                     <div className="text-sm font-medium text-primary">Гибрид (DPI + VPN)</div>
                     <p className="text-xs leading-relaxed text-secondary">
-                      РФ-сайты, игры и YouTube идут быстро напрямую или через DPI, а геоблоки и ИИ
-                      — через единый VPN с защитой Sticky IP.
+                      Локальные сайты и игры идут напрямую, YouTube и Discord через DPI, а сайты с блокировкой по IP и нейросети через единый VPN со Sticky IP.
                     </p>
                   </div>
                 </button>
@@ -352,10 +351,10 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                       )}
                     </div>
                     <div className="text-sm font-medium text-primary">
-                      Без VPN (только DPI + SmartDNS)
+                      Без VPN (DPI + SmartDNS)
                     </div>
                     <p className="text-xs leading-relaxed text-secondary">
-                      Обход блокировок без подписки и прокси.
+                      Обходит фильтрацию через winws2 и открывает часть геосервисов через SmartDNS. Подписка VPN не нужна.
                     </p>
                   </div>
                 </button>
@@ -364,7 +363,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
               {isRunning && selectedMode !== status?.stack_mode && (
                 <div className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-                  <span>Защита сейчас активна — остановите её, чтобы сменить режим.</span>
+                  <span>Защита сейчас работает. Остановите её, чтобы сменить режим.</span>
                 </div>
               )}
 
@@ -396,7 +395,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                   Подписка VPN
                 </h2>
                 <p className="text-xs text-secondary">
-                  Вставьте ссылку на подписку или отдельный ключ для геоблоков и нейросетей.
+                  Нужна для сайтов с блокировкой по IP и нейросетей. Подойдёт ссылка подписки (Happ, Amnezia, Sing-box) или отдельный ключ VLESS.
                 </p>
               </div>
 
@@ -472,7 +471,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                     onClick={() => setStep("ready")}
                     className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-subtle bg-elevated px-3.5 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-50"
                   >
-                    <span>Пропустить, добавлю позже</span>
+                    <span>Добавить позже</span>
                   </button>
                 )}
               </div>
@@ -493,7 +492,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                     Готово к запуску
                   </h2>
                   <p className="text-xs text-secondary">
-                    Проверьте выбранные параметры перед стартом Tako.
+                    После нажатия «Запустить Tako» включатся службы обхода и маршрутизации.
                   </p>
                 </div>
               </div>
@@ -524,7 +523,7 @@ export function OnboardingModal({ open, onClose }: OnboardingModalProps) {
                         Подключена ({existingSubsCount})
                       </span>
                     ) : (
-                      <span className="text-amber-300">Не добавлена (можно на вкладке VPN)</span>
+                      <span className="text-amber-300">Не добавлена, можно указать позже во вкладке VPN</span>
                     )}
                   </div>
                 ) : (

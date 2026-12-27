@@ -214,7 +214,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       pushToast(res.ok ? "info" : "warn", res.message || "Подбор обхода завершён");
       await refreshStatus();
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка подбора обхода");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось подобрать обход");
     } finally {
       setDpiCalibBusy(false);
     }
@@ -227,7 +227,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       const res = await api.checkDpiHealth();
       setDpiHealth(res);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка проверки сервисов");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось проверить сервисы");
     } finally {
       setDpiHealthBusy(false);
     }
@@ -284,7 +284,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       }
       await refreshStatus();
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка переключения защиты");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось переключить защиту");
     } finally {
       setToggleBusy(false);
     }
@@ -307,7 +307,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       if (status) {
         setStatus({ ...status, stack_mode: prevMode });
       }
-      pushToast("error", err instanceof Error ? err.message : "Ошибка смены режима");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось сменить режим");
     } finally {
       setModeBusy(false);
     }
@@ -324,7 +324,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
       setFixResult(res);
       await Promise.all([refreshStatus(), refreshUserDomainRules()]);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка диагностики домена");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось проверить домен");
     } finally {
       setFixBusy(false);
     }
@@ -527,7 +527,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
               </div>
             ) : stackMode === "hybrid" && !hasSubs ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-blue-500/25 bg-blue-500/10 px-3.5 py-2.5 text-xs text-primary">
-                <span className="text-secondary">Нет VPN-подписки — добавьте ссылку для гибридного режима.</span>
+                <span className="text-secondary">Нет VPN-подписки. Добавьте ссылку во вкладке VPN, чтобы работал гибридный режим.</span>
                 <button
                   type="button"
                   onClick={() => onNavigate("vpn")}
@@ -635,7 +635,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   label: "Напрямую",
                   bytes: layerBytes.direct,
                   sockets: layers.direct,
-                  tip: "Локальные сайты, банки, игры и CDN — родная скорость",
+                  tip: "Локальные сайты, банки, игры и CDN идут напрямую без прокси.",
                   dot: "bg-zinc-400/90",
                   bar: "bg-zinc-400/80",
                 },
@@ -644,7 +644,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   label: "DPI",
                   bytes: layerBytes.dpi,
                   sockets: layers.dpi,
-                  tip: "YouTube, Discord и др. — обход блокировок через winws2",
+                  tip: "YouTube, Discord и другие сайты с обходом блокировок через winws2.",
                   dot: "bg-emerald-400",
                   bar: "bg-emerald-500/85",
                 },
@@ -653,7 +653,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   label: "DNS (SmartDNS)",
                   bytes: layerBytes.dns ?? 0,
                   sockets: layers.dns ?? 0,
-                  tip: "Сервисы, открывающиеся через SmartDNS как запасной 3-й шаг",
+                  tip: "Сайты, которые открываются через SmartDNS, если DPI не помог.",
                   dot: "bg-cyan-400",
                   bar: "bg-cyan-500/85",
                 },
@@ -664,7 +664,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   label: "Напрямую",
                   bytes: layerBytes.direct,
                   sockets: layers.direct,
-                  tip: "Локальные сайты, банки, игры и CDN — родная скорость без VPN",
+                  tip: "Локальные сайты, банки, игры и CDN идут напрямую без VPN.",
                   dot: "bg-zinc-400/90",
                   bar: "bg-zinc-400/80",
                 },
@@ -673,7 +673,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   label: "DPI",
                   bytes: layerBytes.dpi,
                   sockets: layers.dpi,
-                  tip: "YouTube, Discord и др. — обход без VPN на полной скорости",
+                  tip: "YouTube, Discord и другие сайты с обходом через winws2 без VPN.",
                   dot: "bg-emerald-400",
                   bar: "bg-emerald-500/85",
                 },
@@ -682,7 +682,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   label: "VPN",
                   bytes: layerBytes.vpn + (layerBytes.ai ?? 0),
                   sockets: layers.vpn + (layers.ai ?? 0),
-                  tip: "Сайты с блокировкой по IP, гео-ограничениями и нейросети",
+                  tip: "Сайты с блокировкой по IP, геоограничениями и нейросети.",
                   dot: "bg-blue-400",
                   bar: "bg-blue-500/85",
                 },
@@ -863,7 +863,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                         <div className="text-xs leading-relaxed text-primary">
                           {fixResult.verdict_reason ||
                             fixResult.detail ||
-                            "DPI и текущий SmartDNS не пробили блокировку — вероятно, сайт заблокирован по IP или региону. Для надёжного доступа нужен VPN"}
+                            "DPI и SmartDNS не открыли сайт. Скорее всего, он заблокирован по IP или региону, поэтому нужен VPN."}
                         </div>
                       </div>
                     </div>
@@ -1086,7 +1086,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 <EmptyState
                   icon={Activity}
                   title="Проверка ещё не запускалась"
-                  description="Нажмите «Проверить связь», чтобы протестировать YouTube, Discord, Telegram, AI и соцсети."
+                  description="Нажмите «Проверить связь», чтобы проверить доступ к YouTube, Discord, Telegram, нейросетям и соцсетям."
                   className="py-7"
                 />
               )}

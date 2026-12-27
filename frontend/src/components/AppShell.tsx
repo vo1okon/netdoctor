@@ -60,7 +60,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
       }
       await refreshStatus();
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка перезапуска защиты");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось перезапустить защиту");
     } finally {
       setRestarting(false);
     }
@@ -175,7 +175,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
             <div className="flex min-w-0 items-center gap-2.5">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span className="leading-snug">
-                Настройки сохранены — перезапустите защиту, чтобы применить их.
+                Настройки сохранены. Перезапустите защиту, чтобы они заработали.
               </span>
             </div>
             <button

@@ -102,7 +102,7 @@ export function VpnPage() {
       setFilter("all");
       await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка добавления подписки");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось добавить подписку");
     } finally {
       setAdding(false);
     }
@@ -114,7 +114,7 @@ export function VpnPage() {
       await api.refreshVpnSubscription(subId);
       await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка обновления подписки");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось обновить подписку");
     } finally {
       setBusySubId(null);
     }
@@ -127,7 +127,7 @@ export function VpnPage() {
       await api.deleteVpnSubscription(subId);
       await Promise.all([refreshVpnOverview({ silent: true }), refreshStatus()]);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "Ошибка удаления подписки");
+      pushToast("error", err instanceof Error ? err.message : "Не удалось удалить подписку");
     } finally {
       setBusySubId(null);
     }
@@ -253,7 +253,7 @@ export function VpnPage() {
       <div className="mx-auto w-full max-w-[1600px] space-y-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">VPN</h1>
-          <p className="text-sm text-muted">Единый защищённый туннель для геоблоков и нейросетей</p>
+          <p className="text-sm text-muted">Единый туннель для сайтов с геоблоком и нейросетей</p>
         </div>
 
         {/* Unified Active VPN Card + Sticky IP switch */}
@@ -276,13 +276,19 @@ export function VpnPage() {
                     {data.main_is_auto ? "Автовыбор" : "Выбран вручную"}
                   </span>
                   {mainNodeObj?.https_verified && !mainNodeObj.ru_egress && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] leading-none text-emerald-300">
+                    <span
+                      title="HTTPS-доступ подтверждён, выходной IP за пределами РФ"
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] leading-none text-emerald-300"
+                    >
                       <ShieldCheck className="h-3 w-3" />
                       Проверен
                     </span>
                   )}
                   {mainNodeObj?.ru_egress && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] leading-none text-amber-300">
+                    <span
+                      title="Выходной IP находится в РФ, зарубежные сервисы и ИИ могут не открыться"
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] leading-none text-amber-300"
+                    >
                       <AlertTriangle className="h-3 w-3" />
                       Выход: RU
                     </span>
@@ -350,8 +356,7 @@ export function VpnPage() {
                   Фиксированный сервер (Sticky IP)
                 </div>
                 <p className="text-[11px] leading-relaxed text-muted">
-                  Держит один сервер и не прыгает между странами — защищает от проверок и банов в
-                  Claude, ChatGPT и банках. Переключится только при обрыве.
+                  Удерживает один сервер и не меняет страну на лету. Снижает риск проверок и блокировок в Claude, ChatGPT и банках; переключается только при сбое узла.
                 </p>
               </div>
               <Switch
@@ -404,7 +409,7 @@ export function VpnPage() {
                   type="text"
                   value={subName}
                   onChange={(e) => setSubName(e.target.value)}
-                  placeholder="Имя (опц.)"
+                  placeholder="Название (необязательно)"
                   className="h-8 w-36 rounded-lg border border-subtle bg-canvas px-3 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
                 />
                 <button
@@ -512,12 +517,12 @@ export function VpnPage() {
               <EmptyState
                 icon={Globe}
                 title={
-                  visibleNodes.length === 0 ? "Нет доступных серверов" : "Серверы не найдены"
+                  visibleNodes.length === 0 ? "Серверов пока нет" : "Ничего не найдено"
                 }
                 description={
                   visibleNodes.length === 0
-                    ? "Добавьте ссылку на подписку выше, чтобы загрузить список нод."
-                    : "Попробуйте изменить строку поиска или переключить фильтр на «Все»."
+                    ? "Вставьте ссылку на подписку или ключ выше, чтобы загрузить список серверов."
+                    : "Измените запрос или переключите фильтр на «Все»."
                 }
               />
             ) : (
@@ -612,13 +617,19 @@ export function VpnPage() {
                           </span>
                         )}
                         {isVerifiedOk && (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-emerald-300">
+                          <span
+                            title="HTTPS-доступ подтверждён, выходной IP за пределами РФ"
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-emerald-300"
+                          >
                             <Check className="h-3 w-3" />
                             Проверен
                           </span>
                         )}
                         {node.ru_egress && (
-                          <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-amber-300">
+                          <span
+                            title="Выходной IP находится в РФ, зарубежные сервисы и ИИ могут не открыться"
+                            className="rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-amber-300"
+                          >
                             Выход: RU
                           </span>
                         )}

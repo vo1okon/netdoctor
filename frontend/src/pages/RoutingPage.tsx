@@ -188,7 +188,7 @@ export function RoutingPage() {
         void loadPolicies(true);
         void refreshStatus();
       },
-      errorMessage: "Ошибка применения политики маршрутизации",
+      errorMessage: "Не удалось сохранить настройку маршрутизации",
     });
   };
 
@@ -288,9 +288,9 @@ export function RoutingPage() {
 
                     <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                       <div>
-                        <div className="text-sm font-medium text-primary">Автохил при сбое</div>
+                        <div className="text-sm font-medium text-primary">Автоподбор при сбое</div>
                         <div className="text-xs text-muted">
-                          Куда автоматически эскалировать заблокированный домен
+                          Куда переключать сайт, если текущий маршрут не сработал
                         </div>
                       </div>
                       <SegmentedControl
@@ -303,11 +303,11 @@ export function RoutingPage() {
                     <div className="flex items-center justify-between gap-4 p-4">
                       <div>
                         <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
-                          <span>Умная разгрузка VPN</span>
-                          <InfoTip text="Частые и тяжёлые сайты (от 5 МБ или 3 визитов) тихо проверяются в фоне по точному хосту и переводятся с VPN на Напрямую или DPI. При сбое мгновенно возвращаются в VPN" />
+                          <span>Разгрузка VPN</span>
+                          <InfoTip text="Частые и тяжёлые сайты (от 5 МБ или 3 визитов) проверяются в фоне и переводятся с VPN на прямой канал или DPI. При сбое сайт сразу возвращается в VPN." />
                         </div>
                         <div className="text-xs text-muted">
-                          Автоматически переносит частые сайты с VPN на Напрямую или DPI
+                          Переводит частые сайты с VPN на прямой канал или DPI
                         </div>
                       </div>
                       <Switch
@@ -374,7 +374,7 @@ export function RoutingPage() {
                       <div>
                         <div className="text-sm font-medium text-primary">Игры и тяжёлые CDN</div>
                         <div className="text-xs text-muted">
-                          Steam, Epic Games, Windows Update — всегда напрямую без нагрузки на VPN
+                          Steam, Epic Games и Windows Update идут напрямую в обход VPN
                         </div>
                       </div>
                       <Switch
@@ -387,7 +387,7 @@ export function RoutingPage() {
 
                     <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                       <div>
-                        <div className="text-sm font-medium text-primary">Гео-сервисы</div>
+                        <div className="text-sm font-medium text-primary">Геосервисы</div>
                         <div className="text-xs text-muted">
                           Spotify, Netflix и сервисы с региональными ограничениями
                         </div>
@@ -426,10 +426,10 @@ export function RoutingPage() {
                       <div>
                         <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
                           <span>QUIC (UDP/443)</span>
-                          <InfoTip text="Лучше блокировать: браузеры перестают ждать таймаут UDP на ТСПУ и сразу открывают быстрый TCP." />
+                          <InfoTip text="Блокировка QUIC заставляет браузер сразу открывать TCP вместо ожидания таймаута UDP на ТСПУ." />
                         </div>
                         <div className="text-xs text-muted">
-                          Откат браузеров на быстрый TCP/TLS без зависаний
+                          Переводит браузеры на TCP/TLS, чтобы сайты не подвисали на UDP
                         </div>
                       </div>
                       <SegmentedControl

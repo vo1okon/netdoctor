@@ -126,7 +126,7 @@ export function AppsPage() {
         );
       },
       commit: (nextMode) => api.setAppRoute(app.app_key, nextMode),
-      errorMessage: "Ошибка изменения маршрута",
+      errorMessage: "Не удалось изменить маршрут",
     });
   };
 
@@ -217,7 +217,7 @@ export function AppsPage() {
                 <span className="h-3.5 w-px bg-subtle" />
                 <span className="inline-flex items-center gap-1 text-[11px] text-secondary">
                   TCP→VPN
-                  <InfoTip text="Сайт и авторизация игры идут через VPN, а игровой UDP-трафик летит напрямую для низкого пинга." />
+                  <InfoTip text="Авторизация и TCP-запросы идут через VPN, а игровой UDP-трафик напрямую, чтобы не рос пинг." />
                 </span>
               </>
             )}
@@ -230,7 +230,7 @@ export function AppsPage() {
           <EmptyState
             icon={AppWindow}
             title="Приложения не найдены"
-            description="Измените фильтр поиска или нажмите «Добавить программу», чтобы выбрать .exe."
+            description="Измените запрос или добавьте .exe вручную."
             action={
               <button
                 type="button"
