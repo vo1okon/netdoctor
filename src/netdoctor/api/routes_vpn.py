@@ -195,9 +195,13 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
     top5_cands.sort(
         key=lambda n: (
             float(
-                n.http_ttfb_ms
-                if n.http_ttfb_ms is not None
-                else (n.ewma_rtt_ms if n.ewma_rtt_ms is not None else (n.ping_ms if n.ping_ms is not None else 99999.0))
+                n.ewma_rtt_ms
+                if n.ewma_rtt_ms is not None
+                else (
+                    n.ping_ms
+                    if n.ping_ms is not None
+                    else (n.http_ttfb_ms if n.http_ttfb_ms is not None else 99999.0)
+                )
             ),
             n.tag,
         )

@@ -501,7 +501,9 @@ def test_vpn_overview_populates_top5_pool_and_rank() -> None:
             "cb_state": "closed",
             "https_verified": True,
             "ru_egress": False,
-            "http_ttfb_ms": 100 + i * 10,
+            # Inverted http_ttfb_ms vs ewma_rtt_ms/ping_ms: Top-5 must rank by ascending ewma_rtt_ms/ping_ms!
+            "http_ttfb_ms": 900 - i * 100,
+            "ewma_rtt_ms": 50 + i * 5,
             "ping_ms": 50 + i * 5,
         }
         for i in range(1, 7)

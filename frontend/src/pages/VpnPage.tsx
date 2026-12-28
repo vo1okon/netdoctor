@@ -495,12 +495,13 @@ export function VpnPage() {
                 <h2 className="text-sm font-medium text-primary tabular-nums">
                   Серверы · {aliveCount} живых из {visibleNodes.length}
                 </h2>
-                {expertMode && (
+                {expertMode && top5Count > 0 && (
                   <span
-                    title="Проверенные серверы в автопуле быстрого переключения"
-                    className="rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] leading-none text-indigo-300 tabular-nums"
+                    title="Проверенные серверы в пуле автопереключения"
+                    className="inline-flex items-center gap-1.5 text-[11px] text-muted"
                   >
-                    Top-5 пул: {top5Count}/5
+                    <span className="h-2 w-2 rounded-full bg-teal-400/80 ring-1 ring-teal-400/35" />
+                    <span>Пул автопереключения (5 лучших по задержке)</span>
                   </span>
                 )}
               </div>
@@ -557,6 +558,7 @@ export function VpnPage() {
                   const isMainActive = node.active_main || isMainPinned;
                   const isBad = node.quarantined || node.status === "dead";
                   const isVerifiedOk = Boolean(node.https_verified && !node.ru_egress);
+                  const isInTop5 = expertMode && node.top5_rank != null;
 
                   return (
                     <div
@@ -566,7 +568,9 @@ export function VpnPage() {
                           ? "border-blue-500/35 bg-blue-500/10"
                           : isBad
                             ? "border-subtle bg-canvas/50 opacity-75 hover:border-strong"
-                            : "border-transparent bg-canvas/70 hover:border-subtle hover:bg-hover/70"
+                            : isInTop5
+                              ? "border-teal-500/35 border-l-2 border-l-teal-400/80 bg-canvas/70 hover:border-teal-400/50 hover:bg-hover/70"
+                              : "border-transparent bg-canvas/70 hover:border-subtle hover:bg-hover/70"
                       }`}
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -632,14 +636,6 @@ export function VpnPage() {
                         </div>
 
                         {/* Always-visible quiet status badges */}
-                        {expertMode && node.top5_rank != null && (
-                          <span
-                            title={`Входит в активный пул Top-5 (позиция ${node.top5_rank})`}
-                            className="rounded-md border border-indigo-500/25 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-indigo-300 tabular-nums"
-                          >
-                            Top-5 #{node.top5_rank}
-                          </span>
-                        )}
                         {isMainActive && (
                           <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-blue-300">
                             <Check className="h-3 w-3" />

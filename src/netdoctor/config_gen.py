@@ -4312,8 +4312,6 @@ def generate_singbox_config(
                     tg_ws_dom_rule["inbound"] = ["tun-in"]
                     tg_dc_fallback["inbound"] = ["tun-in"]
                 route_rules.extend([tg_ws_dom_rule, tg_dc_fallback])
-            if exact_demoted_hosts:
-                route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if reject_quic:
                 route_rules.append({"protocol": "quic", "action": "reject"})

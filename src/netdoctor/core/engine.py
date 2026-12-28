@@ -8859,7 +8859,7 @@ class NetdoctorEngine:
             try:
                 self.reload_singbox_if_changed(
                     min_interval_sec=15.0,
-                    defer_if_active=False,
+                    defer_if_active=True,
                     reason="auto_demotion",
                 )
             except Exception:  # noqa: BLE001
@@ -9732,6 +9732,41 @@ class NetdoctorEngine:
             )
         return found
 
+    def _running_game_processes(self) -> list[str]:
+        """Return sorted lowercase names of currently running game executables (excluding background launchers/anti-cheat)."""
+        from netdoctor.config_gen import _GAME_PROCESS_EXACT_LOW, _get_bundle_game_processes_low
+
+        non_game_bg = {
+            "javaw.exe",
+            "java.exe",
+            "steam.exe",
+            "steamwebhelper.exe",
+            "steamservice.exe",
+            "epicgameslauncher.exe",
+            "epicwebhelper.exe",
+            "vgc.exe",
+            "beservice.exe",
+            "beservice_x64.exe",
+            "easyanticheat.exe",
+            "easyanticheat_eos.exe",
+            "eaanticheat.gameservice.exe",
+            "eaanticheat.gameservicelauncher.exe",
+            "minecraftlauncher.exe",
+        }
+        game_set = (_GAME_PROCESS_EXACT_LOW | _get_bundle_game_processes_low()) - non_game_bg
+        found: set[str] = set()
+        try:
+            for p in psutil.process_iter(["name"]):
+                try:
+                    name = str((p.info or {}).get("name") or "").strip().lower()
+                    if name and name in game_set:
+                        found.add(name)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except Exception:  # noqa: BLE001
+            return []
+        return sorted(found)
+
     def _active_working_connections(self, *, service: str) -> list[dict[str, Any]]:
         """Return currently active working connections (stateful non-web/game sessions or actively flowing transfers)."""
         procs = self._collect_processes_state()
@@ -9740,6 +9775,22 @@ class NetdoctorEngine:
         vpn_procs = self.get_vpn_processes()
         protected: list[dict[str, Any]] = []
         now = time.monotonic()
+
+        if sb_running or (service == "winws2" and winws_running):
+            running_games = self._running_game_processes()
+            if running_games:
+                with self._lock:
+                    self._last_stateful_session_ts = now
+                for g in running_games:
+                    protected.append(
+                        {
+                            "process": g,
+                            "remote": "process",
+                            "port": 0,
+                            "stateful": True,
+                            "flowing": True,
+                        }
+                    )
 
         def _grace_entry() -> list[dict[str, Any]]:
             with self._lock:
@@ -9767,7 +9818,9 @@ class NetdoctorEngine:
                 if fallback:
                     with self._lock:
                         self._last_stateful_session_ts = now
-                    return fallback
+                    return protected + fallback
+                if protected:
+                    return protected
                 return _grace_entry()
 
             seen_ids: set[str] = set()
@@ -9848,7 +9901,9 @@ class NetdoctorEngine:
             if found:
                 with self._lock:
                     self._last_stateful_session_ts = now
-                return found
+                return protected + found
+            if protected:
+                return protected
             return _grace_entry()
 
         return []

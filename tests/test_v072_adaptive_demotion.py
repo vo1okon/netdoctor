@@ -556,12 +556,21 @@ def test_demoted_hosts_priority_above_tls_http_in_singbox_and_check(tmp_path: Pa
         offload_enabled=True,
     )
     route_rules = sb_cfg["route"]["rules"]
-    demoted_idx = next(
+    inline_demoted_idx = next(
         (
             i
             for i, r in enumerate(route_rules)
             if r.get("outbound") == "direct"
-            and set(r.get("domain") or []) >= {"v.redd.it", "media.example.com"}
+            and set(r.get("domain") or []) & {"v.redd.it", "media.example.com"}
+        ),
+        -1,
+    )
+    assert inline_demoted_idx == -1, f"Demoted hosts must not be duplicated inline in sing-box.json: {route_rules}"
+    direct_rs_idx = next(
+        (
+            i
+            for i, r in enumerate(route_rules)
+            if r.get("outbound") == "direct" and "rs-direct" in (r.get("rule_set") or [])
         ),
         -1,
     )
@@ -573,14 +582,41 @@ def test_demoted_hosts_priority_above_tls_http_in_singbox_and_check(tmp_path: Pa
         ),
         -1,
     )
-    assert demoted_idx >= 0, f"Missing exact demoted domain rule in {route_rules}"
+    assert direct_rs_idx >= 0, f"Missing rs-direct => direct rule in {route_rules}"
     assert tls_http_idx >= 0, "Missing protocol=[tls, http] => vpn-select rule"
-    assert demoted_idx < tls_http_idx
+    assert direct_rs_idx < tls_http_idx
 
     rs_direct = json.loads((rules_dir / "rs-direct.json").read_text(encoding="utf-8"))
     rs_direct_doms = set(rs_direct["rules"][0]["domain_suffix"])
     assert "v.redd.it" in rs_direct_doms
     assert "media.example.com" in rs_direct_doms
+
+    # Adding another demoted host (e.g. lrclib.net) must update rs-direct.json without changing sing-box.json bytes
+    cfg_bytes_before = cfg_path.read_bytes()
+    decisions_with_lrclib = [
+        *decisions,
+        Decision(
+            network_key="AS1:home",
+            domain="lrclib.net",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id=DEMOTION_SOURCE,
+            status="active",
+            pinned=False,
+        ),
+    ]
+    generate_singbox_config(
+        decisions=decisions_with_lrclib,
+        vpn_nodes=[vpn_node],
+        output_path=cfg_path,
+        ruleset_dir=rules_dir,
+        write_rulesets=True,
+        routing_mode="vpn_first",
+        offload_enabled=True,
+    )
+    assert cfg_path.read_bytes() == cfg_bytes_before, "sing-box.json hash changed when adding demoted domain"
+    rs_direct_after = json.loads((rules_dir / "rs-direct.json").read_text(encoding="utf-8"))
+    assert "lrclib.net" in set(rs_direct_after["rules"][0]["domain_suffix"])
 
     sb_exe = BIN_DIR / "sing-box.exe"
     if sb_exe.is_file():
@@ -982,4 +1018,88 @@ def test_v076_bundle_affinity_priority_and_quic_reject(tmp_path: Path) -> None:
     d_ai = next(i for i, r in enumerate(dns_rules) if r.get("rule_set") == ["rs-ai"])
     d_vpn = next(i for i, r in enumerate(dns_rules) if "rs-vpn" in (r.get("rule_set") or []))
     assert d_doh < d_dir < d_ai < d_vpn
+
+
+def test_adaptive_demotion_never_restarts_singbox_during_active_game_or_connections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AdaptiveDemotion defers sing-box restart when a game (e.g. PathOfExileSteam.exe) is running."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    db_path = tmp_path / "demotion_game_guard.db"
+    cfg_dir = tmp_path / "configs"
+    logs_dir = tmp_path / "logs"
+    lists_dir = tmp_path / "lists"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    rules_dir = cfg_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    sb_cfg = cfg_dir / "sing-box.json"
+    sb_cfg.write_text('{"route":{"rules":[]}}', encoding="utf-8")
+
+    st = Storage(str(db_path))
+    st.set_setting("stack_mode", "hybrid")
+    st.set_setting("vpn_to_dpi_offload", "1")
+    st.close()
+
+    engine = NetdoctorEngine(
+        db_path=str(db_path),
+        configs_dir=cfg_dir,
+        logs_dir=logs_dir,
+        lists_dir=lists_dir,
+        bin_dir=BIN_DIR,
+    )
+    engine._last_singbox_hash = "old-hash-forcing-reload"
+    engine._last_singbox_reload_ts = 0.0
+
+    monkeypatch.setattr(
+        engine,
+        "_collect_processes_state",
+        lambda: {"sing-box": {"running": True, "pid": 4242}},
+    )
+    monkeypatch.setattr(engine.clash_api, "get_connections_sync", lambda: {"connections": []})
+
+    reloaded_calls: list[str] = []
+
+    def _fake_reload_singbox(iface=None, *, pre_applied=None):
+        reloaded_calls.append("reloaded")
+        return {"ok": True, "reloaded": True}
+
+    def _fake_apply(iface=None, allow_live_xray_port_change=True):
+        # Simulate rs-direct.json being updated while sing-box.json hash differs from _last_singbox_hash
+        (rules_dir / "rs-direct.json").write_text(
+            json.dumps({"version": 3, "rules": [{"domain_suffix": ["lrclib.net"]}]}),
+            encoding="utf-8",
+        )
+        return {
+            "singbox_config": str(sb_cfg),
+            "singbox_valid": True,
+            "xray_config": "",
+            "xray_bridge_count": 0,
+        }
+
+    monkeypatch.setattr(engine, "reload_singbox", _fake_reload_singbox)
+    monkeypatch.setattr(engine, "trigger_apply_configs", _fake_apply)
+
+    fake_proc = SimpleNamespace(info={"name": "PathOfExileSteam.exe"})
+    captured_cb: dict[str, object] = {}
+
+    def _capture_schedule(**kwargs):
+        captured_cb["apply_configs_cb"] = kwargs["apply_configs_cb"]
+        return True
+
+    monkeypatch.setattr(engine.demotion, "schedule_tick_if_due", _capture_schedule)
+
+    with patch("netdoctor.core.engine.psutil.process_iter", return_value=[fake_proc]):
+        assert engine.schedule_demotion_tick_if_due() is True
+        apply_cb = captured_cb["apply_configs_cb"]
+        assert callable(apply_cb)
+        apply_cb()
+
+    assert reloaded_calls == [], "AdaptiveDemotion must NEVER restart sing-box while PoE is running"
+    assert engine._pending_singbox_reload is True
+    rs_direct = json.loads((rules_dir / "rs-direct.json").read_text(encoding="utf-8"))
+    assert "lrclib.net" in rs_direct["rules"][0]["domain_suffix"]
+
 

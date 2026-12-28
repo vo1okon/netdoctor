@@ -237,6 +237,7 @@ def test_defer_reloads_while_active_connections_live_and_flush_on_idle(
         },
     )
     monkeypatch.setattr(backend, "_detect_local_gateway_ip", lambda: "")
+    monkeypatch.setattr(backend, "_running_game_processes", lambda: [])
 
     sb_reloads = 0
     winws_reloads = 0
@@ -718,6 +719,7 @@ def test_active_working_connections_failsafe_and_grace_period(
         bin_dir=tmp_path / "bin",
     )
     monkeypatch.setattr(backend, "_collect_processes_state", lambda: {"sing-box": {"running": True}, "winws2": {"running": True}})
+    monkeypatch.setattr(backend, "_running_game_processes", lambda: [])
     monkeypatch.setattr(backend.clash_api, "get_connections_sync", lambda: {})
     monkeypatch.setattr(
         backend.orchestrator.monitor,
@@ -1604,6 +1606,7 @@ def test_auto_heal_skips_games_udp_refused_and_honors_unconnected_udp_guard(
 
     # 1-way UDP upload for game process in Clash API must count as active working connection
     monkeypatch.setattr(backend, "_collect_processes_state", lambda: {"sing-box": {"running": True}, "winws2": {"running": True}})
+    monkeypatch.setattr(backend, "_running_game_processes", lambda: [])
     monkeypatch.setattr(
         backend.clash_api,
         "get_connections_sync",
@@ -2045,6 +2048,53 @@ def test_reconcile_active_node_preserves_growing_rx_game_session(
         assert clash.closed_nodes == ["NodeA"]
     finally:
         st.close()
+
+
+def test_active_working_connections_detects_running_game_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Running game executable (e.g. PathOfExileSteam.exe) guards reloads even with zero Clash connections."""
+    db_path = tmp_path / "poe_guard.db"
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    sb_cfg = configs_dir / "sing-box.json"
+    sb_cfg.write_text('{"route":{"rules":[]}}', encoding="utf-8")
+
+    backend = GuiBackend(
+        db_path=db_path,
+        configs_dir=configs_dir,
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    backend._last_singbox_hash = "old-sb-hash"
+    backend._last_singbox_reload_ts = 0.0
+    monkeypatch.setattr(backend, "_collect_processes_state", lambda: {"sing-box": {"running": True, "pid": 999}})
+    monkeypatch.setattr(backend.clash_api, "get_connections_sync", lambda: {"connections": []})
+
+    fake_procs = [
+        SimpleNamespace(info={"name": "steam.exe"}),
+        SimpleNamespace(info={"name": "PathOfExileSteam.exe"}),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: fake_procs)
+
+    active = backend._active_working_connections(service="sing-box")
+    assert [c["process"] for c in active] == ["pathofexilesteam.exe"]
+
+    reloaded = 0
+    monkeypatch.setattr(backend, "reload_singbox", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not reload")))
+    monkeypatch.setattr(
+        backend,
+        "trigger_apply_configs",
+        lambda **_kw: {"singbox_config": str(sb_cfg), "singbox_valid": True, "xray_config": "", "xray_bridge_count": 0},
+    )
+    res = backend.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=True, reason="auto_demotion")
+    assert res["deferred"] is True
+    assert res["reloaded"] is False
+    assert backend._pending_singbox_reload is True
+    assert reloaded == 0
+
 
 
 
