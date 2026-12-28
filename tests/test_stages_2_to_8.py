@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -355,7 +356,12 @@ def test_gui_controller_cli_daemon_and_licenses(tmp_path: Path) -> None:
             str(tmp_path / "logs"),
             "--headless-check",
         ],
-        cwd=str(REPO_ROOT),
+        cwd=str(tmp_path),
+        env={
+            **os.environ,
+            "NETDOCTOR_WORKSPACE_ROOT": str(tmp_path),
+            "NETDOCTOR_TEST_ISOLATION": "1",
+        },
         capture_output=True,
         text=True,
         timeout=15.0,

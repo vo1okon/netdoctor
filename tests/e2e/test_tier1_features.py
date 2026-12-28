@@ -271,7 +271,7 @@ def test_t1_f2_02_pyproject_runtime_and_dev_imports(venv_python: Path) -> None:
 
 
 def test_t1_f2_03_netdoctor_cli_entrypoints_and_commands(
-    run_netdoctor, venv_python: Path, repo_root: Path
+    run_netdoctor, venv_python: Path, tmp_path: Path
 ) -> None:
     r1 = run_netdoctor(["--help"])
     assert r1.returncode == 0
@@ -280,11 +280,16 @@ def test_t1_f2_03_netdoctor_cli_entrypoints_and_commands(
 
     r2 = subprocess.run(
         [str(venv_python), "-m", "netdoctor.cli", "--help"],
-        cwd=str(repo_root),
+        cwd=str(tmp_path),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=10.0,
+        env={
+            **os.environ,
+            "NETDOCTOR_WORKSPACE_ROOT": str(tmp_path),
+            "NETDOCTOR_TEST_ISOLATION": "1",
+        },
     )
     assert r2.returncode == 0
     assert "netdoctor" in r2.stdout

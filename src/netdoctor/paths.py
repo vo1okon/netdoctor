@@ -46,6 +46,10 @@ def _looks_like_app_root(p: Path) -> bool:
 
 def resolve_workspace_root(db_path: str | Path | None = None, *, cwd: Path | None = None) -> Path:
     """Locate the Netdoctor application root even when launched from System32, Explorer, or site-packages."""
+    env_root = os.environ.get("NETDOCTOR_WORKSPACE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+
     if db_path is not None:
         db_cand = Path(db_path).expanduser()
         if db_cand.is_absolute():

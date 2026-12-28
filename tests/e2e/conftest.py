@@ -160,6 +160,7 @@ def run_netdoctor(
     netdoctor_exe: Path,
     venv_python: Path,
     repo_root: Path,
+    tmp_path: Path,
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
     def _run(
         args: list[str],
@@ -174,11 +175,21 @@ def run_netdoctor(
         )
         run_env = os.environ.copy()
         run_env.setdefault("PYTHONIOENCODING", "utf-8")
+        if cwd is None:
+            iso_root = tmp_path / "_netdoctor_cli_iso"
+            for sub in ("configs", "lists", "logs", "bin"):
+                (iso_root / sub).mkdir(parents=True, exist_ok=True)
+            effective_cwd = iso_root
+        else:
+            effective_cwd = cwd
+        if effective_cwd.resolve() != repo_root.resolve():
+            run_env.setdefault("NETDOCTOR_WORKSPACE_ROOT", str(effective_cwd.resolve()))
+            run_env.setdefault("NETDOCTOR_TEST_ISOLATION", "1")
         if env:
             run_env.update(env)
         return subprocess.run(
             [*base_cmd, *args],
-            cwd=str(cwd or repo_root),
+            cwd=str(effective_cwd),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -192,7 +203,7 @@ def run_netdoctor(
 
 
 @pytest.fixture
-def spawn_supervised_process() -> Iterator[Callable[..., subprocess.Popen[bytes]]]:
+def spawn_supervised_process(repo_root: Path) -> Iterator[Callable[..., subprocess.Popen[bytes]]]:
     spawned: list[subprocess.Popen[bytes]] = []
 
     def _spawn(
@@ -204,6 +215,15 @@ def spawn_supervised_process() -> Iterator[Callable[..., subprocess.Popen[bytes]
     ) -> subprocess.Popen[bytes]:
         run_env = os.environ.copy()
         run_env.setdefault("PYTHONIOENCODING", "utf-8")
+        if (
+            cwd is not None
+            and cwd.resolve() != repo_root.resolve()
+            and not os.path.normcase(str(cwd.resolve())).startswith(
+                os.path.normcase(str((repo_root / "bin").resolve()))
+            )
+        ):
+            run_env.setdefault("NETDOCTOR_WORKSPACE_ROOT", str(cwd.resolve()))
+            run_env.setdefault("NETDOCTOR_TEST_ISOLATION", "1")
         if env:
             run_env.update(env)
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

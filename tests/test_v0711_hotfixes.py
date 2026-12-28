@@ -683,10 +683,12 @@ def test_singbox_config_has_no_legacy_dns_rule_strategy_warn(tmp_path: Path, rou
             if ib.get("listen_port"):
                 ib["listen_port"] = 0
         run_cfg.get("experimental", {}).get("clash_api", {})["external_controller"] = "127.0.0.1:0"
+        run_cfg.get("experimental", {}).pop("cache_file", None)
         run_file = tmp_path / f"sing-box-run-{routing_mode}.json"
         run_file.write_text(json.dumps(run_cfg), encoding="utf-8")
         proc = subprocess.Popen(
             [str(sb_exe), "run", "-c", str(run_file)],
+            cwd=str(tmp_path),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

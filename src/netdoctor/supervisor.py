@@ -1337,6 +1337,26 @@ def read_supervisor_meta(
     return dict(meta) if isinstance(meta, dict) else {}
 
 
+def _isolated_workspace_root() -> Path | None:
+    if os.environ.get("NETDOCTOR_TEST_ISOLATION") != "1":
+        return None
+    env_root = os.environ.get("NETDOCTOR_WORKSPACE_ROOT", "").strip()
+    if not env_root:
+        return None
+    return Path(env_root).expanduser().resolve()
+
+
+def _is_path_inside(candidate: str | Path | None, base: Path) -> bool:
+    if candidate is None:
+        return False
+    try:
+        cand_norm = Path(os.path.normcase(str(Path(candidate).resolve())))
+        base_norm = Path(os.path.normcase(str(base.resolve())))
+        return cand_norm == base_norm or cand_norm.is_relative_to(base_norm)
+    except (OSError, ValueError):
+        return False
+
+
 def stop_persisted_supervisor(
     state_path: str | Path | None = None,
     logs_dir: str | Path = Path("logs"),
@@ -1344,6 +1364,9 @@ def stop_persisted_supervisor(
 ) -> list[str]:
     """Stop any live processes (and child process trees) recorded in supervisor_state.json in reverse order."""
     resolved_state = Path(state_path) if state_path is not None else (Path(logs_dir) / "supervisor_state.json")
+    iso_root = _isolated_workspace_root()
+    if iso_root is not None and not _is_path_inside(resolved_state, iso_root):
+        return []
     with _STATE_LOCK:
         procs: dict[str, Any] = {}
         existing_meta: dict[str, Any] = {}
@@ -1366,6 +1389,17 @@ def stop_persisted_supervisor(
             pid = info.get("pid") if isinstance(info, dict) else None
             expected_ct = info.get("create_time") if isinstance(info, dict) else None
             if _is_pid_running(pid, expected_create_time=expected_ct):
+                if iso_root is not None:
+                    try:
+                        proc = psutil.Process(int(pid))
+                        proc_exe = proc.exe() or ""
+                        if (
+                            Path(proc_exe).name.lower() in {"sing-box.exe", "winws2.exe", "xray.exe", "tako.exe"}
+                            and not _is_path_inside(proc_exe, iso_root)
+                        ):
+                            continue
+                    except (psutil.Error, OSError, ValueError):
+                        pass
                 try:
                     if terminate_process_tree(int(pid)):
                         stopped.append(str(name))
@@ -1615,6 +1649,9 @@ def cleanup_orphaned_service_processes(
     exclude_pids: set[int] | None = None,
 ) -> list[str]:
     """Terminate leftover netdoctor service processes (or venv child interpreters) scoped strictly to bin_dir."""
+    iso_root = _isolated_workspace_root()
+    if iso_root is not None and not _is_path_inside(bin_dir, iso_root):
+        return []
     bin_path = Path(bin_dir).resolve()
     target_names = set(names) if names is not None else {"tg-ws-proxy", "sing-box", "winws2", "winws2-tcp", "winws2-udp", "xray"}
 
@@ -1732,6 +1769,8 @@ def _path_is_inside_dir(target: Path, parent: Path) -> bool:
 
 def cleanup_foreign_windivert_service(expected_bin_dir: str | Path) -> list[str]:
     """Stop & delete stale WinDivert/WinDivert14 SCM services ONLY when their driver path is outside expected_bin_dir."""
+    if os.environ.get("NETDOCTOR_TEST_ISOLATION") == "1":
+        return []
     if os.name != "nt" or not _is_admin():
         return []
     expected_root = Path(expected_bin_dir).resolve()
