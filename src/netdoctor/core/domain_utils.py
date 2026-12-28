@@ -90,6 +90,27 @@ def extract_etld1(host: str) -> str:
     return tail2
 
 
+def lookup_domain_suffix_value(
+    host: str,
+    mapping: Mapping[str, Any] | None,
+) -> tuple[str, Any] | None:
+    """Match `host` against `mapping` walking exact host -> parent suffixes (mirrors Lua `_lookup_route()`)."""
+    if not isinstance(mapping, Mapping) or not mapping:
+        return None
+    cur = normalize_host(host)
+    if not cur:
+        return None
+    while cur:
+        val = mapping.get(cur)
+        if val is not None:
+            return cur, val
+        dot = cur.find(".")
+        if dot < 0:
+            break
+        cur = cur[dot + 1 :]
+    return None
+
+
 def lookup_dpi_slot_match(
     host: str,
     dpi_routes_map: Mapping[str, int] | None,
@@ -100,23 +121,14 @@ def lookup_dpi_slot_match(
     in `dpi_routes_map`, returns `(matched_key, int(slot))` immediately —
     even when `slot == 0` (explicit DIRECT/PASS must NOT fall through to a parent).
     """
-    if not isinstance(dpi_routes_map, Mapping) or not dpi_routes_map:
+    matched = lookup_domain_suffix_value(host, dpi_routes_map)
+    if matched is None:
         return None
-    cur = normalize_host(host)
-    if not cur:
+    key, raw_slot = matched
+    try:
+        return key, int(raw_slot)
+    except (TypeError, ValueError):
         return None
-    while cur:
-        slot = dpi_routes_map.get(cur)
-        if slot is not None:
-            try:
-                return cur, int(slot)
-            except (TypeError, ValueError):
-                return None
-        dot = cur.find(".")
-        if dot < 0:
-            break
-        cur = cur[dot + 1 :]
-    return None
 
 
 def lookup_dpi_slot(

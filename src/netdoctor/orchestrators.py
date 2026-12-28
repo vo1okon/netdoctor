@@ -847,22 +847,17 @@ def _tail_text(path: Path, max_bytes: int = 32768) -> str:
 
 
 def _match_decision_domain(host: str | None, decisions_map: dict[tuple[str, str], Decision]) -> tuple[str | None, Decision | None]:
-    """Match an observed domain/hostname against exact or parent-suffix decisions (never cross-domain alias masking)."""
+    """Match an observed domain/hostname against exact or parent-suffix decisions via shared matcher."""
+    from netdoctor.core.domain_utils import lookup_domain_suffix_value
+
     if not host:
         return None, None
     low = host.lower().strip(".")
     for proto in ("tls", "quic", "http"):
-        if (low, proto) in decisions_map:
-            return low, decisions_map[(low, proto)]
-
-    # Check subdomain suffixes (e.g. media.discordapp.net -> discordapp.net)
-    parts = low.split(".")
-    for idx in range(1, len(parts) - 1):
-        suffix = ".".join(parts[idx:])
-        for proto in ("tls", "quic", "http"):
-            if (suffix, proto) in decisions_map:
-                return suffix, decisions_map[(suffix, proto)]
-
+        proto_map = {d: dec for (d, p), dec in decisions_map.items() if p == proto}
+        matched = lookup_domain_suffix_value(low, proto_map)
+        if matched is not None:
+            return matched[0], matched[1]
     return low, None
 
 

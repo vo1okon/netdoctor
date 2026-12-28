@@ -21,7 +21,8 @@ from netdoctor.api.schemas import (
 )
 from netdoctor.core.geo_region import normalize_country_code
 from netdoctor.core.policy_engine import PolicyEngine
-from netdoctor.models import Protocol
+from netdoctor.core.services import get_strategy_family, load_service_catalog
+from netdoctor.models import Decision, Protocol
 from netdoctor.orchestrators import is_filtered_dns_server
 from netdoctor.storage import Storage
 
@@ -295,6 +296,81 @@ def create_settings_router() -> APIRouter:
         ctx = request.app.state.ctx
         return await asyncio.to_thread(_list_policies, ctx.engine, scope, source, enabled_only)
 
+    def _sync_policy_to_runtime(
+        st: Storage,
+        engine,
+        scope: str,
+        target: str,
+        action: str,
+        *,
+        enabled: bool = True,
+        deleted: bool = False,
+    ) -> None:
+        """Materialize `routing_policies` mutations into `decisions`/`apps` so sing-box & winws2 stay in sync."""
+        sc = (scope or "").strip().lower()
+        tgt = (target or "").strip().lower()
+        act = (action or "").strip().lower()
+        if not tgt or sc not in ("domain", "service", "app"):
+            return
+        net_key = engine._resolve_network_info(st)[0]
+        if sc == "app":
+            if deleted or not enabled:
+                mode = "auto"
+            elif act in ("direct", "vpn"):
+                mode = act
+            else:
+                mode = "auto"
+            if hasattr(st, "set_app_route_mode"):
+                st.set_app_route_mode(tgt, mode)
+            elif hasattr(engine, "app_graph") and hasattr(engine.app_graph, "set_route_mode"):
+                engine.app_graph.set_route_mode(st, tgt, mode, include_group=True)
+            return
+
+        doms: list[str] = [tgt]
+        if sc == "service":
+            doms = []
+            for cl in load_service_catalog().get("clusters") or ():
+                if str(cl.get("id") or "").strip().lower() == tgt:
+                    doms = [
+                        str(d).strip().lower()
+                        for d in (*cl.get("domains", ()), *cl.get("companion_domains", ()))
+                        if str(d).strip()
+                    ]
+                    break
+        if not doms:
+            return
+        if deleted or not enabled:
+            st.delete_decisions(net_key, [(d, Protocol.TLS.value) for d in doms])
+            return
+        layer_map = {"direct": ("direct", "direct"), "vpn": ("vpn", "vpn-select"), "dns": ("dns", "smartdns")}
+        for d in doms:
+            if act == "dpi":
+                fam = get_strategy_family(d)
+                sid = st.get_best_tls_for_family(net_key, fam) if hasattr(st, "get_best_tls_for_family") else ""
+                if not sid:
+                    tls_strats = [s.id for s in st.get_strategies(protocol=Protocol.TLS)]
+                    sid = tls_strats[0] if tls_strats else "dpi"
+                layer, strategy_id = "dpi", sid
+            elif act in layer_map:
+                layer, strategy_id = layer_map[act]
+            else:
+                continue
+            st.save_decision(
+                Decision(
+                    network_key=net_key,
+                    domain=d,
+                    protocol=Protocol.TLS,
+                    layer=layer,
+                    strategy_id=strategy_id,
+                    status="active",
+                    consecutive_fails=0,
+                    pinned=True,
+                    source="user",
+                ),
+                preserve_subdomain=True,
+                source="user",
+            )
+
     @router.put("/policies", response_model=PolicyItem)
     async def upsert_policy(body: PolicyUpsertRequest, request: Request) -> PolicyItem:
         ctx = request.app.state.ctx
@@ -311,6 +387,14 @@ def create_settings_router() -> APIRouter:
                     meta=body.meta,
                     priority=body.priority,
                     enabled=body.enabled,
+                )
+                _sync_policy_to_runtime(
+                    st,
+                    ctx.engine,
+                    p.scope,
+                    p.target,
+                    p.action,
+                    enabled=p.enabled,
                 )
             finally:
                 st.close()
@@ -343,6 +427,15 @@ def create_settings_router() -> APIRouter:
             try:
                 pe = PolicyEngine(st)
                 deleted = pe.delete_policy(body.scope, body.target, source=body.source)
+                if deleted:
+                    _sync_policy_to_runtime(
+                        st,
+                        ctx.engine,
+                        body.scope,
+                        body.target,
+                        "",
+                        deleted=True,
+                    )
             finally:
                 st.close()
             if deleted:

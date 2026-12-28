@@ -42,6 +42,12 @@ from netdoctor.api.schemas import (
 from netdoctor.clash_api import classify_clash_connection
 from netdoctor.core.domain_utils import LAYER_RU_MAP, is_ip_address, lookup_dpi_slot
 from netdoctor.core.geo_region import normalize_country_code
+from netdoctor.core.domain_utils import (
+    is_ip_address,
+    lookup_domain_suffix_value,
+    lookup_dpi_slot_match,
+    normalize_host,
+)
 from netdoctor.core.policy_engine import PolicyEngine
 from netdoctor.core.services import (
     get_ai_cluster_domains,
@@ -317,6 +323,97 @@ def _parse_ts_safe(raw: str | None) -> float | None:
         return None
 
 
+def _load_dpi_maps(engine: Any, *, is_dpi_only: bool = False) -> tuple[dict[str, int], dict[int, str]]:
+    dpi_map = getattr(engine, "_dpi_routes_cache", None)
+    if not dpi_map and hasattr(engine, "_read_current_dpi_routes_map"):
+        try:
+            dpi_map = engine._read_current_dpi_routes_map()[0]
+        except Exception:  # noqa: BLE001
+            dpi_map = {}
+    dpi_map = dict(dpi_map or {})
+    pal = getattr(engine, "_dpi_palette_index", None) or {}
+    if not pal:
+        try:
+            from netdoctor.config_gen import build_dpi_palette
+
+            st_p = Storage(engine.db_path)
+            try:
+                nk = engine._resolve_network_info(st_p)[0]
+                prof = st_p.get_network_profile(nk) or {}
+                strats = {s.id: s for s in st_p.get_strategies()}
+                _, pal = build_dpi_palette(
+                    strats,
+                    isp_best_tls=str(prof.get("best_tls_strategy") or "").strip() or None,
+                    start_index=1 if is_dpi_only else 2,
+                )
+            finally:
+                st_p.close()
+        except Exception:  # noqa: BLE001
+            pal = {}
+    slot_to_sid = {int(slot): str(sid) for sid, slot in pal.items() if isinstance(slot, int) and int(slot) > 0}
+    return dpi_map, slot_to_sid
+
+
+def _resolve_dpi_strategy_for_host(
+    host: str,
+    dpi_map: dict[str, int],
+    slot_to_sid: dict[int, str],
+    by_domain: dict[str, MonitorSiteItem],
+) -> str | None:
+    matched = lookup_dpi_slot_match(host, dpi_map)
+    if matched is not None:
+        _, slot = matched
+        if slot == 0:
+            return None
+        sid = slot_to_sid.get(slot)
+        if sid:
+            return sid
+    parent_match = lookup_domain_suffix_value(host, by_domain)
+    if parent_match is not None:
+        parent_item = parent_match[1]
+        if parent_item.effective_layer == "dpi" and parent_item.strategy_id:
+            return parent_item.strategy_id
+    return None
+
+
+def _detect_stalled_hosts(
+    raw_conns: list[dict[str, Any]],
+    *,
+    min_upload_bytes: int = 512,
+    min_age_sec: float = 3.0,
+) -> set[str]:
+    now_ts = time.time()
+    stalled: set[str] = set()
+    healthy: set[str] = set()
+    for c in raw_conns:
+        if not isinstance(c, dict):
+            continue
+        host = normalize_host(c.get("domain") or c.get("host") or c.get("matched_domain") or "")
+        if not host or host == "—":
+            continue
+        try:
+            up_b = int(c.get("upload_bytes") if c.get("upload_bytes") is not None else (c.get("upload") or 0))
+            dn_b = int(c.get("download_bytes") if c.get("download_bytes") is not None else (c.get("download") or 0))
+        except (TypeError, ValueError):
+            continue
+        if dn_b > 0:
+            healthy.add(host)
+            continue
+        if up_b <= min_upload_bytes:
+            continue
+        age_sec: float | None = None
+        if isinstance(c.get("age_sec"), (int, float)):
+            age_sec = float(c["age_sec"])
+        elif c.get("start"):
+            dt = parse_iso_utc(str(c.get("start")))
+            if dt is not None:
+                age_sec = max(0.0, now_ts - dt.timestamp())
+        is_closed = bool(c.get("closed"))
+        if is_closed or (age_sec is not None and age_sec >= min_age_sec) or (age_sec is None and up_b >= 1536):
+            stalled.add(host)
+    return stalled - healthy
+
+
 def _list_monitor_sites(
     engine: Any,
     q: str,
@@ -341,6 +438,13 @@ def _list_monitor_sites(
         st.close()
 
     is_dpi_only = stack_mode == "dpi_only"
+    dpi_map, slot_to_sid = _load_dpi_maps(engine, is_dpi_only=is_dpi_only)
+    stalled_hosts: set[str] = set()
+    try:
+        snap_s = engine.get_connections_snapshot(include_live=True)
+        stalled_hosts = _detect_stalled_hosts(snap_s.get("active_connections") or [])
+    except Exception:  # noqa: BLE001
+        stalled_hosts = set()
     catalog = load_service_catalog()
     ai_domains = set(get_ai_cluster_domains())
     ai_roots: set[str] = set()
@@ -564,7 +668,7 @@ def _list_monitor_sites(
             eff_layer = str(last_layer_map[dom] or "direct").strip().lower() or "direct"
             item_source = "vpn_verified" if u_status == "vpn_verified" else None
             item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
-            strat_id = None
+            strat_id = _resolve_dpi_strategy_for_host(dom, dpi_map, slot_to_sid, by_domain) if eff_layer == "dpi" else None
         elif u_row:
             eff_layer = "vpn"
             strat_id = "vpn-select"
@@ -575,6 +679,9 @@ def _list_monitor_sites(
             item_source = None
             item_source_label = None
             strat_id = None
+        is_stalled = dom in stalled_hosts
+        diag = "stalled" if is_stalled else "ok"
+        diag_label = "Зависает · ↓ 0 B" if is_stalled else "OK"
         last_seen_val = _compute_last_seen(dom, "", u_row, decision_source="runtime")
         grp_key, grp_label = get_domain_group(dom, catalog)
         by_domain[dom] = MonitorSiteItem(
@@ -586,9 +693,9 @@ def _list_monitor_sites(
             ttfb_ms=None,
             consecutive_fails=0,
             updated_at="",
-            diagnosis="ok",
-            diagnosis_label="OK",
-            has_problem=False,
+            diagnosis=diag,  # type: ignore[arg-type]
+            diagnosis_label=diag_label,
+            has_problem=is_stalled,
             source=item_source,
             source_label=item_source_label,
             vpn_bytes_total=(eff_traffic if eff_traffic > 0 else (vpn_b if u_row else None)),
@@ -658,23 +765,20 @@ def _get_monitor_site(engine: Any, domain: str, *, ctx: Any | None = None) -> Mo
     exact = next((it for it in res.items if it.domain == clean), None)
     if exact is not None:
         return exact
-    # Fall back to longest matching parent domain in the catalog/sites list
-    parts = clean.split(".")
-    for i in range(1, len(parts) - 1):
-        parent = ".".join(parts[i:])
-        parent_res = _list_monitor_sites(
-            engine,
-            q=parent,
-            layer="all",
-            limit=100,
-            host_last_seen=hls,
-            host_session_bytes=hsb,
-            include_catalog=True,
-            host_last_layer=hll,
-        )
-        parent_match = next((it for it in parent_res.items if it.domain == parent), None)
-        if parent_match is not None:
-            return parent_match.model_copy(update={"domain": clean})
+    all_res = _list_monitor_sites(
+        engine,
+        q="",
+        layer="all",
+        limit=500,
+        host_last_seen=hls,
+        host_session_bytes=hsb,
+        include_catalog=True,
+        host_last_layer=hll,
+    )
+    by_dom_map = {it.domain: it for it in all_res.items}
+    matched_parent = lookup_domain_suffix_value(clean, by_dom_map)
+    if matched_parent is not None:
+        return matched_parent[1].model_copy(update={"domain": clean})
     return None
 
 
@@ -931,6 +1035,21 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
     except Exception:  # noqa: BLE001
         pass
 
+    tot_up = sum(int(c.upload_bytes or 0) for c in active_sockets)
+    tot_dn = sum(int(c.download_bytes or 0) for c in active_sockets)
+    if not site.strategy_id and site.effective_layer.lower() in ("dpi", "direct"):
+        try:
+            dpi_m, s2s = _load_dpi_maps(engine)
+            resolved_sid = _resolve_dpi_strategy_for_host(clean, dpi_m, s2s, {})
+            if resolved_sid:
+                site = site.model_copy(update={"effective_layer": "dpi", "strategy_id": resolved_sid})
+        except Exception:  # noqa: BLE001
+            pass
+    if active_sockets and tot_up > 512 and tot_dn == 0 and site.diagnosis in ("ok", "unknown"):
+        site = site.model_copy(
+            update={"diagnosis": "stalled", "diagnosis_label": "Зависает · ↓ 0 B", "has_problem": True}
+        )
+
     rule_source_label = _RULE_SOURCE_LABELS.get(rule_source, "По умолчанию")
     if rule_source == "catalog" and site.group_label:
         rule_source_label = f"Каталог · {site.group_label}"
@@ -943,8 +1062,8 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
         strategy_stats=strat_stats_item,
         active_sockets=active_sockets,
         active_sockets_count=len(active_sockets),
-        active_up_bytes=sum(int(c.upload_bytes or 0) for c in active_sockets),
-        active_down_bytes=sum(int(c.download_bytes or 0) for c in active_sockets),
+        active_up_bytes=tot_up,
+        active_down_bytes=tot_dn,
         vpn_bytes_total=vpn_bytes_total,
         last_check=last_check,
     )
@@ -1036,6 +1155,8 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
         else:
             rule = raw_rule
 
+        if eff_layer == "dpi" and rule.strip().lower() in ("", "final"):
+            rule = f"DPI · {strat}" if (strat and strat.lower() != "dpi") else "DPI"
         if eff_layer == "ai":
             eff_layer = "vpn"
         if strat.lower() == "vpn-ai":

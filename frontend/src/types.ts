@@ -345,6 +345,7 @@ export interface PolicyUpsertRequest {
 
 export type SiteDiagnosis =
   | "ok"
+  | "stalled"
   | "dpi_rst"
   | "timeout"
   | "geo_403"

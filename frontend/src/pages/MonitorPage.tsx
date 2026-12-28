@@ -101,6 +101,7 @@ const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
 
 const DIAGNOSIS_BADGE: Record<SiteDiagnosis, string> = {
   ok: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
+  stalled: "border-amber-500/30 bg-amber-500/15 text-amber-300",
   offloaded: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
   dpi_rst: "border-rose-500/25 bg-rose-500/10 text-rose-300",
   timeout: "border-amber-500/25 bg-amber-500/10 text-amber-300",

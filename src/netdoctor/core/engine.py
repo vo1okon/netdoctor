@@ -70,7 +70,7 @@ from netdoctor.core.bundles import (
     match_process_to_bundle,
 )
 from netdoctor.core.calibration import calibrate_network
-from netdoctor.core.domain_utils import is_ip_address
+from netdoctor.core.domain_utils import is_ip_address, lookup_dpi_slot_match
 from netdoctor.core.services import (
     get_ai_cluster_domains,
     get_atomic_cluster_domains,
@@ -129,7 +129,6 @@ from netdoctor.orchestrators import (
 from netdoctor.presets import (
     DEFAULT_EXTERNAL_ZAPRET_DIRS,
     DEFAULT_ZAPRET2_PRESETS_DIR,
-    DEFAULT_ZDY_PRESETS_DIR,
     compile_zapret_preset,
     import_preset_from_file,
     import_presets_from_directory,
@@ -834,7 +833,7 @@ class NetdoctorEngine:
         self.bin_dir = Path(bin_dir)
         self.hosts_path = Path(hosts_path) if hosts_path is not None else None
         self.presets_dir = Path(presets_dir) if presets_dir is not None else DEFAULT_ZAPRET2_PRESETS_DIR
-        self.zdy_presets_dir = Path(zdy_presets_dir) if zdy_presets_dir is not None else DEFAULT_ZDY_PRESETS_DIR
+        self.zdy_presets_dir = Path(zdy_presets_dir) if zdy_presets_dir is not None else Path("presets") / "zapret-discord-youtube"
         self.bundles_path = Path(bundles_path) if bundles_path is not None else (self.configs_dir / "bundles.yaml")
         setup_netdoctor_logging(self.logs_dir)
         self._supervisor: ProcessSupervisor | None = None
@@ -1043,7 +1042,6 @@ class NetdoctorEngine:
         all_presets = list_all_zapret_presets(
             storage,
             presets_dir=self.presets_dir,
-            zdy_dir=self.zdy_presets_dir,
         )
         match = next((p for p in all_presets if p["id"] == pid), None)
         if match is None:
@@ -1495,7 +1493,6 @@ class NetdoctorEngine:
             all_zapret_presets = list_all_zapret_presets(
                 storage,
                 presets_dir=self.presets_dir,
-                zdy_dir=self.zdy_presets_dir,
             )
             raw_preset_id = storage.get_setting("active_zapret_preset_id", "auto").strip()
             preset_match = next((p for p in all_zapret_presets if p["id"] == raw_preset_id), None) if raw_preset_id and raw_preset_id != "auto" else None
@@ -4446,7 +4443,6 @@ class NetdoctorEngine:
             presets = list_all_zapret_presets(
                 storage,
                 presets_dir=self.presets_dir,
-                zdy_dir=self.zdy_presets_dir,
             )
         finally:
             pass
@@ -4472,7 +4468,6 @@ class NetdoctorEngine:
                 all_presets = list_all_zapret_presets(
                     storage,
                     presets_dir=self.presets_dir,
-                    zdy_dir=self.zdy_presets_dir,
                 )
                 match = next((p for p in all_presets if p["id"] == clean_id), None)
                 if match is None:
@@ -6074,6 +6069,7 @@ class NetdoctorEngine:
 
         tsv_path = self.configs_dir / "dpi_routes.tsv"
         ver_path = self.configs_dir / "dpi_routes.ver"
+        matched_slot = (lookup_dpi_slot_match(dom_clean, routes) or ("", 0))[1]
         if routes == prev_routes and tsv_path.is_file() and ver_path.is_file():
             return {
                 "ok": True,
@@ -6082,7 +6078,7 @@ class NetdoctorEngine:
                 "domain": dom_clean,
                 "layer": layer,
                 "strategy_id": strategy_id,
-                "strategy_slot": routes.get(dom_clean, 0),
+                "strategy_slot": matched_slot,
                 "tsv_path": str(tsv_path),
                 "ver_path": str(ver_path),
                 "version": "",
@@ -6097,7 +6093,7 @@ class NetdoctorEngine:
             "domain": dom_clean,
             "layer": layer,
             "strategy_id": strategy_id,
-            "strategy_slot": routes.get(dom_clean, 0),
+            "strategy_slot": matched_slot,
             "tsv_path": str(tsv_path),
             "ver_path": str(ver_path),
             "version": ver_token,
@@ -10536,7 +10532,6 @@ class NetdoctorEngine:
                     all_presets = list_all_zapret_presets(
                         st_fb,
                         presets_dir=self.presets_dir,
-                        zdy_dir=self.zdy_presets_dir,
                     )
                     safe_cand = next(
                         (

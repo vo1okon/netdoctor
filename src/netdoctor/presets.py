@@ -24,11 +24,6 @@ DEFAULT_ZAPRET2_PRESETS_DIR = (
     if (_REPO_ROOT / "presets" / "zapret2").is_dir()
     else (Path("presets") / "zapret2")
 )
-DEFAULT_ZDY_PRESETS_DIR = (
-    (_REPO_ROOT / "presets" / "zapret-discord-youtube")
-    if (_REPO_ROOT / "presets" / "zapret-discord-youtube").is_dir()
-    else (Path("presets") / "zapret-discord-youtube")
-)
 DEFAULT_EXTERNAL_ZAPRET_DIRS: tuple[Path, ...] = ()
 
 # Recommended priority order for well-known proven presets imported from Zapret2
@@ -933,7 +928,6 @@ def compile_zapret_preset(
 
 def discover_builtin_zapret_presets(
     presets_dir: str | Path = DEFAULT_ZAPRET2_PRESETS_DIR,
-    zdy_dir: str | Path = DEFAULT_ZDY_PRESETS_DIR,  # noqa: ARG001 - kept for signature compatibility
 ) -> list[dict[str, Any]]:
     """Return built-in Zapret2 presets from presets/zapret2/*.txt."""
     z2_path = Path(presets_dir)
@@ -999,11 +993,10 @@ def discover_builtin_zapret_presets(
 def list_all_zapret_presets(
     storage: Storage,
     presets_dir: str | Path = DEFAULT_ZAPRET2_PRESETS_DIR,
-    zdy_dir: str | Path = DEFAULT_ZDY_PRESETS_DIR,
 ) -> list[dict[str, Any]]:
     """Combine user-saved working presets (first) with built-in Zapret2 presets and merge cached test rates."""
     user_presets = storage.get_zapret_presets()
-    builtin_presets = discover_builtin_zapret_presets(presets_dir=presets_dir, zdy_dir=zdy_dir)
+    builtin_presets = discover_builtin_zapret_presets(presets_dir=presets_dir)
 
     # Load cached test stats for builtin presets stored in settings JSON
     raw_stats = storage.get_setting("builtin_preset_stats", "{}")

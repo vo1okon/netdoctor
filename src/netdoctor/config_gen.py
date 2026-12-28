@@ -90,7 +90,6 @@ KNOWN_BLOBS: dict[str, str] = {
     "quic_vk": "@files/quic_initial_vk_com.bin",
     "quic_4pda": "@files/quic_initial_4pda_to.bin",
     "zero256": "@files/zero_256.bin",
-    "fake_unknown_256": "@files/zero_256.bin",
     "zero64": "0x" + ("00" * 64),
     "fake_zero64": "0x" + ("00" * 64),
     "fake_default_udp": "0x" + ("00" * 16),
@@ -2430,7 +2429,6 @@ def _collect_singbox_domain_buckets(
     vpn_select_set: set[str] = set()
     # ByeDPI (ciadpi.exe) removed; enable_byedpi/byedpi_port kept as no-op parameters for backward compatibility.
     enable_byedpi = False
-    byedpi_set: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
         if d.layer == "vpn" and d.protocol != Protocol.QUIC and norm_dom and not _is_bypassed(norm_dom):
@@ -2535,10 +2533,8 @@ def _collect_singbox_domain_buckets(
                     direct_domains_set.add(tg_dom)
     direct_domains_set -= pinned_vpn_only
     vpn_select_set -= pinned_direct_domains
-    byedpi_set -= pinned_direct_domains
     vpn_select_set -= direct_domains_set
-    byedpi_set -= direct_domains_set
-    all_vpn_route_domains = vpn_select_set | byedpi_set
+    all_vpn_route_domains = vpn_select_set
     if per_dns_domains and all_vpn_route_domains:
         per_dns_domains = {
             dns_id: [d for d in doms if d not in all_vpn_route_domains]
@@ -2692,8 +2688,7 @@ def _collect_singbox_domain_buckets(
     if is_vpn_first:
         direct_priority = set(direct_domains_set) | set(dpi_domains_set)
         vpn_select_set -= direct_priority
-        byedpi_set -= direct_priority
-        all_vpn_route_domains = vpn_select_set | byedpi_set
+        all_vpn_route_domains = vpn_select_set
 
     return {
         "per_dns_domains": per_dns_domains,
@@ -2702,7 +2697,6 @@ def _collect_singbox_domain_buckets(
         "effective_smartdns_hosts": effective_smartdns_hosts,
         "smartdns_provider_domains": clean_provider_domains,
         "vpn_select_set": vpn_select_set,
-        "byedpi_set": byedpi_set,
         "all_vpn_route_domains": all_vpn_route_domains,
         "direct_domains_set": direct_domains_set,
         "dpi_domains_set": dpi_domains_set,
@@ -2723,7 +2717,6 @@ DEFAULT_RULESET_TAGS: tuple[str, ...] = (
     "rs-direct",
     "rs-apps-direct",
     "rs-apps-vpn",
-    "rs-byedpi",
     "rs-quic-reject",
     "rs-bundles-tcp-vpn",
 )
@@ -2877,7 +2870,6 @@ def build_singbox_rulesets_payload(
         ai_route=ai_route,
     )
     vpn_select_set: set[str] = buckets["vpn_select_set"]
-    byedpi_set: set[str] = buckets["byedpi_set"]
     direct_domains_set: set[str] = buckets["direct_domains_set"]
     dpi_domains_set: set[str] = buckets["dpi_domains_set"]
     doh_domains: list[str] = buckets["doh_domains"]
@@ -3061,7 +3053,6 @@ def build_singbox_rulesets_payload(
         "rs-direct": rs_direct_rules,
         "rs-apps-direct": apps_direct_rules,
         "rs-apps-vpn": apps_vpn_rules,
-        "rs-byedpi": [{"domain_suffix": sorted(byedpi_set)}] if byedpi_set else [],
         "rs-quic-reject": ([{"domain_suffix": sorted(quic_reject_set)}] if (reject_quic and quic_reject_set) else []),
         "rs-bundles-tcp-vpn": bundles_tcp_vpn_rules,
     }
@@ -3254,11 +3245,9 @@ def generate_singbox_config(
     effective_smartdns_hosts: list[str] = [] if is_vpn_first else buckets["effective_smartdns_hosts"]
     smartdns_provider_domains: dict[str, list[str]] = {} if is_vpn_first else buckets["smartdns_provider_domains"]
     vpn_select_set: set[str] = buckets["vpn_select_set"]
-    byedpi_set: set[str] = buckets["byedpi_set"]
     direct_domains_set: set[str] = buckets["direct_domains_set"]
     dpi_domains_set: set[str] = buckets["dpi_domains_set"]
     vpn_select_domains = sorted(vpn_select_set)
-    byedpi_domains = sorted(byedpi_set)
     all_vpn_route_domains = buckets["all_vpn_route_domains"]
     doh_domains: list[str] = buckets["doh_domains"]
     quic_reject_domains = sorted(buckets["quic_reject_set"])
