@@ -256,6 +256,8 @@ export function VpnPage() {
   }, [visibleNodes, filter, query]);
 
   const stickyIpEnabled = data?.sticky_ip ?? true;
+  const expertMode = Boolean(status?.expert_mode);
+  const top5Count = data?.top5_pool?.length ?? 0;
   const busyAny = autoPickBusy;
 
   return (
@@ -489,9 +491,19 @@ export function VpnPage() {
           <ProgressBar active={vpnTesting} color="blue" />
           <div className="space-y-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <h2 className="text-sm font-medium text-primary tabular-nums">
-                Серверы · {aliveCount} живых из {visibleNodes.length}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-medium text-primary tabular-nums">
+                  Серверы · {aliveCount} живых из {visibleNodes.length}
+                </h2>
+                {expertMode && (
+                  <span
+                    title="Проверенные серверы в автопуле быстрого переключения"
+                    className="rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] leading-none text-indigo-300 tabular-nums"
+                  >
+                    Top-5 пул: {top5Count}/5
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 disabled={vpnTesting || visibleNodes.length === 0}
@@ -620,6 +632,14 @@ export function VpnPage() {
                         </div>
 
                         {/* Always-visible quiet status badges */}
+                        {expertMode && node.top5_rank != null && (
+                          <span
+                            title={`Входит в активный пул Top-5 (позиция ${node.top5_rank})`}
+                            className="rounded-md border border-indigo-500/25 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-indigo-300 tabular-nums"
+                          >
+                            Top-5 #{node.top5_rank}
+                          </span>
+                        )}
                         {isMainActive && (
                           <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-blue-300">
                             <Check className="h-3 w-3" />

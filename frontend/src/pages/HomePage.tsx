@@ -53,6 +53,7 @@ const GROUP_LABELS: Record<string, string> = {
   twitch: "Twitch",
   instagram: "Instagram",
   x: "X (Twitter)",
+  steam: "Steam",
   google: "Google",
 };
 

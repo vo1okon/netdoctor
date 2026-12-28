@@ -230,11 +230,13 @@ export interface VpnNodeItem {
   priority: number;
   is_placeholder: boolean;
   ru_tainted: boolean;
+  top5_rank?: number | null;
 }
 
 export interface VpnOverviewResponse {
   subscriptions: VpnSubscriptionItem[];
   nodes: VpnNodeItem[];
+  top5_pool?: string[];
   mode: string;
   priority_node: string;
   ai_node: string;

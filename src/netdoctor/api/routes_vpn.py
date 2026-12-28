@@ -182,9 +182,35 @@ def _build_vpn_overview(engine) -> VpnOverviewResponse:
 
     nodes.sort(key=_node_sort_key)
 
+    top5_cands = [
+        n
+        for n in nodes
+        if n.alive
+        and not n.quarantined
+        and not n.is_placeholder
+        and n.https_verified
+        and not n.ru_egress
+        and not n.ru_tainted
+    ]
+    top5_cands.sort(
+        key=lambda n: (
+            float(
+                n.http_ttfb_ms
+                if n.http_ttfb_ms is not None
+                else (n.ewma_rtt_ms if n.ewma_rtt_ms is not None else (n.ping_ms if n.ping_ms is not None else 99999.0))
+            ),
+            n.tag,
+        )
+    )
+    top5_pool: list[str] = []
+    for rank, cand in enumerate(top5_cands[:5], start=1):
+        cand.top5_rank = rank
+        top5_pool.append(cand.tag)
+
     return VpnOverviewResponse(
         subscriptions=subs,
         nodes=nodes,
+        top5_pool=top5_pool,
         mode=mode,
         priority_node=priority_node,
         ai_node=ai_policy_node,

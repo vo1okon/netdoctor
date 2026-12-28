@@ -273,11 +273,13 @@ class VpnNodeItem(BaseModel):
     priority: int = 100
     is_placeholder: bool = False
     ru_tainted: bool = False
+    top5_rank: int | None = None
 
 
 class VpnOverviewResponse(BaseModel):
     subscriptions: list[VpnSubscriptionItem] = Field(default_factory=list)
     nodes: list[VpnNodeItem] = Field(default_factory=list)
+    top5_pool: list[str] = Field(default_factory=list)
     mode: str = "auto"
     priority_node: str = ""
     ai_node: str = ""
