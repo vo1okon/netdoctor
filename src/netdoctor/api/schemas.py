@@ -66,6 +66,13 @@ class TrafficTelemetry(BaseModel):
     layer_bytes: TrafficLayers = Field(default_factory=TrafficLayers)
 
 
+class PreflightIssue(BaseModel):
+    id: str
+    severity: str = "warning"
+    title: str
+    detail: str = ""
+
+
 class StatusResponse(BaseModel):
     version: str
     admin: bool
@@ -87,6 +94,7 @@ class StatusResponse(BaseModel):
     vpn_degraded_reason: str = ""
     vpn_refresh_phase: str = "idle"
     dns_alert: str | None = None
+    preflight_issues: list[PreflightIssue] = Field(default_factory=list)
     pending_changes_count: int = 0
     restart_required: bool = False
     restart_reason: str | None = None

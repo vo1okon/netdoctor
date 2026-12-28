@@ -658,3 +658,166 @@ def test_antigravity_processes_unbypassed_and_hosts_in_rs_ai(tmp_path: Path) -> 
     assert rs_ai_route["outbound"] == "vpn-select"
     assert rs_ai_dns["server"] == "dns-vpn"
 
+
+def test_google_auth_hosts_excluded_from_ai_fail_closed(tmp_path: Path) -> None:
+    auth_hosts = {"google.com", "accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com"}
+    ai_hosts = {"gemini.google.com", "antigravity.google", "cloudcode-pa.googleapis.com", "chatgpt.com"}
+
+    # Alive VPN: Google auth hosts stay in rs-ai (vpn-select + dns-vpn).
+    alive_payload = build_singbox_rulesets_payload(
+        [],
+        has_usable_vpn=True,
+        routing_mode="vpn_first",
+        stack_mode="hybrid",
+        ai_route="vpn_ai",
+        vpn_all_dead=False,
+    )
+    alive_ai = set(alive_payload["rs-ai"][0]["domain_suffix"])
+    assert auth_hosts <= alive_ai
+    assert ai_hosts <= alive_ai
+
+    # Dead VPN (ruleset payload): auth hosts are excluded, AI hosts remain in rs-ai.
+    dead_payload = build_singbox_rulesets_payload(
+        [],
+        has_usable_vpn=True,
+        routing_mode="vpn_first",
+        stack_mode="hybrid",
+        ai_route="vpn_ai",
+        vpn_all_dead=True,
+    )
+    dead_ai = set(dead_payload["rs-ai"][0]["domain_suffix"])
+    assert auth_hosts.isdisjoint(dead_ai)
+    assert ai_hosts <= dead_ai
+
+    # Dead VPN (generate_singbox_config with all nodes quarantined): inline & ruleset reject rules exclude auth hosts.
+    node = _vless_node("NL-Dead")
+    for rules_dir in (tmp_path / "rules", None):
+        cfg = generate_singbox_config(
+            decisions=[],
+            vpn_nodes=[node],
+            output_path=tmp_path / ("sb_rs.json" if rules_dir else "sb_inline.json"),
+            ruleset_dir=rules_dir,
+            write_rulesets=bool(rules_dir),
+            routing_mode="vpn_first",
+            stack_mode="hybrid",
+            ai_route="vpn_ai",
+            quarantined_tags={"NL-Dead"},
+        )
+        reject_doms: set[str] = set()
+        for r in cfg["route"]["rules"]:
+            if r.get("action") == "reject" and not (r.get("network") == "udp" and r.get("port") == 443):
+                reject_doms.update(r.get("domain_suffix") or ())
+                if r.get("rule_set") == ["rs-ai"] and rules_dir:
+                    rs_ai = __import__("json").loads((rules_dir / "rs-ai.json").read_text(encoding="utf-8"))
+                    for rr in rs_ai.get("rules", []):
+                        reject_doms.update(rr.get("domain_suffix") or ())
+        assert auth_hosts.isdisjoint(reject_doms), f"Auth hosts leaked into reject: {auth_hosts & reject_doms}"
+        assert ai_hosts <= reject_doms
+
+
+def test_tg_ws_proxy_script_routes_via_vpn_in_hybrid_not_dpi_only(tmp_path: Path) -> None:
+    from netdoctor.config_gen import TELEGRAM_CIDRS
+
+    node = _vless_node("NL-Live")
+    stale_decs = [
+        Decision(
+            network_key="k",
+            domain="kws2.web.telegram.org",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id="auto_demotion",
+            status="active",
+            pinned=False,
+        ),
+        Decision(
+            network_key="k",
+            domain="kws4.web.telegram.org",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id="auto_demotion",
+            status="active",
+            pinned=False,
+        ),
+    ]
+    rules_dir = tmp_path / "rules"
+    cfg_hybrid = generate_singbox_config(
+        decisions=stale_decs,
+        vpn_nodes=[node],
+        output_path=tmp_path / "sb_hybrid.json",
+        ruleset_dir=rules_dir,
+        write_rulesets=True,
+        enable_tun=True,
+        routing_mode="vpn_first",
+        stack_mode="hybrid",
+        telegram_mode="mtproto",
+    )
+    rs_direct = __import__("json").loads((rules_dir / "rs-direct.json").read_text(encoding="utf-8"))
+    direct_doms = {d for r in rs_direct.get("rules", []) for d in r.get("domain_suffix", [])}
+    assert "kws2.web.telegram.org" not in direct_doms
+    assert "kws4.web.telegram.org" not in direct_doms
+
+    rules = cfg_hybrid["route"]["rules"]
+    all_rule_procs = {p.lower() for r in rules for p in (r.get("process_name") or ())}
+    assert "python.exe" not in all_rule_procs
+    assert "pythonw.exe" not in all_rule_procs
+
+    tg_dom_idx = next(
+        i for i, r in enumerate(rules)
+        if r.get("outbound") == "vpn-select" and r.get("domain_suffix") == ["web.telegram.org"]
+    )
+    tg_cidr_idx = next(
+        i for i, r in enumerate(rules)
+        if r.get("outbound") == "vpn-select" and r.get("ip_cidr") == list(TELEGRAM_CIDRS)
+    )
+    rs_direct_idx = next(
+        i for i, r in enumerate(rules)
+        if r.get("outbound") == "direct" and "rs-direct" in (r.get("rule_set") or ())
+    )
+    assert tg_dom_idx < rs_direct_idx
+    assert tg_cidr_idx < rs_direct_idx
+    for r in rules:
+        if r.get("outbound") == "direct" and r.get("domain"):
+            assert "kws2.web.telegram.org" not in r["domain"]
+            assert "kws4.web.telegram.org" not in r["domain"]
+
+    # dpi_only: Telegram WS & CIDRs are NOT forced to vpn-select.
+    cfg_dpi = generate_singbox_config(
+        decisions=stale_decs,
+        vpn_nodes=[],
+        output_path=tmp_path / "sb_dpi.json",
+        enable_tun=True,
+        routing_mode="no_vpn",
+        stack_mode="dpi_only",
+        telegram_mode="mtproto",
+    )
+    assert not any(
+        r.get("outbound") == "vpn-select"
+        and (r.get("domain_suffix") == ["web.telegram.org"] or r.get("ip_cidr") == list(TELEGRAM_CIDRS))
+        for r in cfg_dpi["route"]["rules"]
+    )
+
+
+def test_nrpt_conflict_reported_in_preflight_not_dns_alert(tmp_path: Path, monkeypatch) -> None:
+    from netdoctor.api.routes_core import build_status_response
+
+    fake_conflicts = [
+        {
+            "rule_id": "{AG-1}",
+            "namespaces": [".gemini.google.com"],
+            "servers": ["127.0.0.53"],
+            "matched_ai_domains": ["gemini.google.com"],
+            "is_ag_dns": True,
+        }
+    ]
+    monkeypatch.setattr("netdoctor.core.engine.detect_conflicting_nrpt_rules", lambda: fake_conflicts)
+    monkeypatch.setattr("netdoctor.core.engine.detect_external_bypass_active", lambda _d: False)
+
+    eng = _make_engine(tmp_path)
+    snap = eng.get_status_snapshot()
+    assert snap["dns_alert"] is None
+    assert any(it["id"] == "nrpt_conflict" for it in snap["preflight"]["issues"])
+
+    resp = build_status_response(eng)
+    assert resp.dns_alert is None
+    assert any(it.id == "nrpt_conflict" and "NRPT" in it.detail for it in resp.preflight_issues)
+

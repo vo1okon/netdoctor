@@ -28,6 +28,7 @@ from netdoctor.core.bundles import GAME_DOWNLOAD_CDN_DOMAINS
 from netdoctor.core.domain_utils import is_ip_address, normalize_host
 from netdoctor.core.geo_region import is_valid_geoip_srs, normalize_country_code
 from netdoctor.core.services import (
+    AI_FAIL_CLOSED_EXCLUDED_DOMAINS,
     get_ai_cluster_domains,
     get_cdn_domain_expansions,
     get_cluster_raw_tcp_rules,
@@ -125,6 +126,12 @@ TG_WS_CLOUDFLARE_CIDRS: tuple[str, ...] = (
     "104.24.0.0/14",
 )
 TG_WS_UPSTREAM_CIDRS: tuple[str, ...] = tuple(dict.fromkeys([*TELEGRAM_CIDRS, *TG_WS_CLOUDFLARE_CIDRS]))
+
+
+def _is_tg_ws_fronting_host(domain: str) -> bool:
+    """Return True for web.telegram.org and its kws*.web.telegram.org WS fronting subdomains."""
+    low = _norm_domain(domain)
+    return low == "web.telegram.org" or low.endswith(".web.telegram.org")
 
 CDN_DOMAIN_EXPANSIONS: dict[str, tuple[str, ...]] = get_cdn_domain_expansions()
 
@@ -2846,7 +2853,7 @@ def build_singbox_rulesets_payload(
         if d
         and not any(d == b or d.endswith("." + b) for b in bypass_list)
         and d not in pinned_override_ai
-        and (not ai_fail_closed or d != "google.com")
+        and (not ai_fail_closed or d not in AI_FAIL_CLOSED_EXCLUDED_DOMAINS)
     ]
     ai_root_doms: list[str] = []
     if ai_root_affinity_active:
@@ -2898,7 +2905,8 @@ def build_singbox_rulesets_payload(
         rs_direct_doms |= (dpi_domains_set - vpn_select_set)
     rs_direct_doms = {
         d for d in rs_direct_doms
-        if (d in direct_preserve_set) or not _conflicts_with_ai_domains(d, ai_doms_set)
+        if ((d in direct_preserve_set) or not _conflicts_with_ai_domains(d, ai_doms_set))
+        and not (is_vpn_first and has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(d))
     }
 
     eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or []))
@@ -3438,7 +3446,7 @@ def generate_singbox_config(
         if d
         and not _is_bypassed(d)
         and d not in pinned_override_ai_inline
-        and (not ai_fail_closed or d != "google.com")
+        and (not ai_fail_closed or d not in AI_FAIL_CLOSED_EXCLUDED_DOMAINS)
     ]
     ai_root_doms_inline: list[str] = []
     if ai_root_affinity_inline:
@@ -3471,8 +3479,9 @@ def generate_singbox_config(
             )
             - pinned_vpn_inline
         )
-        if (h in direct_preserve_inline)
-        or not any(h == a or h.endswith("." + a) for a in ai_doms_inline_set_all)
+        if ((h in direct_preserve_inline)
+        or not any(h == a or h.endswith("." + a) for a in ai_doms_inline_set_all))
+        and not (is_vpn_first and has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(h))
     )
     def _select_smartdns_entry(cat_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
         def _is_smart_cand_ok(cand: Any) -> bool:
@@ -4295,6 +4304,14 @@ def generate_singbox_config(
                 route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
             if ai_fail_closed:
                 route_rules.append({"rule_set": ["rs-ai"], "action": "reject"})
+            if has_usable_vpn and eff_tg_route != "direct":
+                # Keep tg_ws_proxy.py (python.exe) Telegram DC & kws*.web.telegram.org above exact_demoted_hosts/rs-direct.
+                tg_ws_dom_rule: dict[str, Any] = {"domain_suffix": ["web.telegram.org"], "outbound": "vpn-select"}
+                tg_dc_fallback: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
+                if enable_tun:
+                    tg_ws_dom_rule["inbound"] = ["tun-in"]
+                    tg_dc_fallback["inbound"] = ["tun-in"]
+                route_rules.extend([tg_ws_dom_rule, tg_dc_fallback])
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
@@ -4308,11 +4325,6 @@ def generate_singbox_config(
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
             if not vpn_first_degraded and eff_default_policy not in ("direct", "dpi"):
                 route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
-            if has_usable_vpn and eff_tg_route != "direct":
-                tg_dc_fallback: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
-                if enable_tun:
-                    tg_dc_fallback["inbound"] = ["tun-in"]
-                route_rules.append(tg_dc_fallback)
         else:
             if ai_fail_closed:
                 route_rules.append({"rule_set": ["rs-ai"], "action": "reject"})
@@ -4390,7 +4402,8 @@ def generate_singbox_config(
                     *ru_direct_list,
                     *(
                         d for d in (*br_direct_doms, *dpi_direct_inline)
-                        if (d in direct_preserve_inline) or not _conflicts_with_ai_domains(d, ai_doms_inline_set)
+                        if ((d in direct_preserve_inline) or not _conflicts_with_ai_domains(d, ai_doms_inline_set))
+                        and not (has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(d))
                     ),
                 }
             )
@@ -4398,6 +4411,13 @@ def generate_singbox_config(
                 route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
             if ai_fail_closed and ai_doms_inline:
                 route_rules.append({"domain_suffix": ai_doms_inline, "action": "reject"})
+            if has_usable_vpn and eff_tg_route != "direct":
+                tg_ws_dom_inline: dict[str, Any] = {"domain_suffix": ["web.telegram.org"], "outbound": "vpn-select"}
+                tg_dc_fallback_inline: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
+                if enable_tun:
+                    tg_ws_dom_inline["inbound"] = ["tun-in"]
+                    tg_dc_fallback_inline["inbound"] = ["tun-in"]
+                route_rules.extend([tg_ws_dom_inline, tg_dc_fallback_inline])
             if exact_demoted_hosts:
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:
@@ -4415,11 +4435,6 @@ def generate_singbox_config(
                 route_rules.append({"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"})
             if not vpn_first_degraded and eff_default_policy not in ("direct", "dpi"):
                 route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
-            if has_usable_vpn and eff_tg_route != "direct":
-                tg_dc_fallback_inline: dict[str, Any] = {"ip_cidr": list(TELEGRAM_CIDRS), "outbound": "vpn-select"}
-                if enable_tun:
-                    tg_dc_fallback_inline["inbound"] = ["tun-in"]
-                route_rules.append(tg_dc_fallback_inline)
         else:
             ru_direct_inline = sorted({*ru_direct_list, *br_direct_doms})
             if ai_fail_closed and ai_doms_inline:

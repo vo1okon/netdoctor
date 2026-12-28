@@ -48,6 +48,13 @@ export interface TelegramProxyInfo {
   https_link: string;
 }
 
+export interface PreflightIssue {
+  id: string;
+  severity: string;
+  title: string;
+  detail: string;
+}
+
 export interface StatusResponse {
   version: string;
   admin: boolean;
@@ -78,6 +85,7 @@ export interface StatusResponse {
   vpn_degraded_reason: string;
   vpn_refresh_phase: string;
   dns_alert: string | null;
+  preflight_issues?: PreflightIssue[];
   pending_changes_count: number;
   restart_required: boolean;
   restart_reason: string | null;

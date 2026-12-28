@@ -1008,18 +1008,19 @@ export function MonitorPage() {
               }
             />
           ) : (
-            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-subtle bg-surface">
-              <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
-                  <tr>
-                    <th className="px-3.5 py-2.5 font-medium">Домен / группа</th>
-                    <th className="px-3 py-2.5 font-medium">Слой</th>
-                    <th className="px-3 py-2.5 font-medium">Источник / статус</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Трафик</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Недавно</th>
-                    <th className="w-10 px-2 py-2.5" aria-hidden="true" />
-                  </tr>
-                </thead>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-subtle bg-surface">
+              <div className="min-h-0 flex-1 overflow-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-medium">Домен / группа</th>
+                      <th className="px-3 py-2.5 font-medium">Слой</th>
+                      <th className="px-3 py-2.5 font-medium">Источник / статус</th>
+                      <th className="px-3 py-2.5 text-right font-medium">Трафик</th>
+                      <th className="px-3 py-2.5 text-right font-medium">Активность</th>
+                      <th className="w-10 py-2.5 pl-2 pr-3" aria-hidden="true" />
+                    </tr>
+                  </thead>
                 <tbody className="divide-y divide-subtle">
                   {siteView === "grouped"
                     ? siteGroups.flatMap((group) => {
@@ -1069,7 +1070,7 @@ export function MonitorPage() {
                               <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                 {formatRelativeTime(site.last_seen_at)}
                               </td>
-                              <td className="w-10 px-2 py-2 text-right">
+                              <td className="w-10 py-2 pl-2 pr-3 text-right">
                                 <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                               </td>
                             </tr>,
@@ -1120,7 +1121,7 @@ export function MonitorPage() {
                             <td className="px-3 py-2.5 text-right font-mono text-[11px] text-primary tabular-nums whitespace-nowrap">
                               {formatRelativeTime(group.maxLastSeen || null)}
                             </td>
-                            <td className="w-10 px-2 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                            <td className="w-10 py-2.5 pl-2 pr-3 text-right" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
                                 onClick={() => openGroupInspector(group)}
@@ -1179,7 +1180,7 @@ export function MonitorPage() {
                                 <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                   {formatRelativeTime(site.last_seen_at)}
                                 </td>
-                                <td className="w-10 px-2 py-2 text-right">
+                                <td className="w-10 py-2 pl-2 pr-3 text-right">
                                   <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                                 </td>
                               </tr>
@@ -1233,7 +1234,7 @@ export function MonitorPage() {
                             <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                               {formatRelativeTime(site.last_seen_at)}
                             </td>
-                            <td className="w-10 px-2 py-2 text-right">
+                            <td className="w-10 py-2 pl-2 pr-3 text-right">
                               <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                             </td>
                           </tr>
@@ -1241,6 +1242,7 @@ export function MonitorPage() {
                       })}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
         </section>
@@ -1314,18 +1316,19 @@ export function MonitorPage() {
               }
             />
           ) : (
-            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-subtle bg-surface">
-              <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
-                  <tr>
-                    <th className="px-3.5 py-2.5 font-medium">Процесс / хост</th>
-                    <th className="px-3 py-2.5 font-medium">Слой</th>
-                    <th className="px-3 py-2.5 font-medium">Правило</th>
-                    <th className="px-3 py-2.5 font-medium">Стратегия / Нода</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Трафик</th>
-                    <th className="w-8 px-2 py-2.5" aria-hidden="true" />
-                  </tr>
-                </thead>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-subtle bg-surface">
+              <div className="min-h-0 flex-1 overflow-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-medium">Процесс / хост</th>
+                      <th className="px-3 py-2.5 font-medium">Слой</th>
+                      <th className="px-3 py-2.5 font-medium">Правило</th>
+                      <th className="px-3 py-2.5 font-medium">Стратегия / Нода</th>
+                      <th className="px-3 py-2.5 text-right font-medium">Трафик</th>
+                      <th className="w-9 py-2.5 pl-2 pr-3" aria-hidden="true" />
+                    </tr>
+                  </thead>
                 <tbody className="divide-y divide-subtle">
                   {connectionGroups.flatMap((group) => {
                     const isExpanded = Boolean(expandedProcesses[group.process]);
@@ -1362,7 +1365,7 @@ export function MonitorPage() {
                         <td className="px-3 py-2.5 text-right font-mono text-[11px] text-primary tabular-nums whitespace-nowrap">
                           ↓ {formatBytes(group.totalDownload)} / ↑ {formatBytes(group.totalUpload)}
                         </td>
-                        <td className="w-8 px-2 py-2.5" aria-hidden="true" />
+                        <td className="w-9 py-2.5 pl-2 pr-3" aria-hidden="true" />
                       </tr>,
                     ];
 
@@ -1412,7 +1415,7 @@ export function MonitorPage() {
                             <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                               ↑ {formatBytes(c.upload_bytes)} / ↓ {formatBytes(c.download_bytes)}
                             </td>
-                            <td className="w-8 px-2 py-2 text-right">
+                            <td className="w-9 py-2 pl-2 pr-3 text-right">
                               {canInspect && (
                                 <ChevronRight className="ml-auto h-4 w-4 text-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
                               )}
@@ -1425,6 +1428,7 @@ export function MonitorPage() {
                   })}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
         </section>

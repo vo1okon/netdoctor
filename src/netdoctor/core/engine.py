@@ -1342,10 +1342,6 @@ class NetdoctorEngine:
                 "Выбранный Zapret DNS (188.114.97.1) использует сертификат без IP SAN и ломает DoH в sing-box. "
                 "Переключитесь на Comss DNS или Cloudflare."
             )
-        if dns_alert is None:
-            nrpt_conflicts = detect_conflicting_nrpt_rules()
-            if nrpt_conflicts:
-                dns_alert = format_nrpt_conflict_warning(nrpt_conflicts)
 
         vpn_refresh_phase = (
             "checking"
@@ -1402,7 +1398,17 @@ class NetdoctorEngine:
             ),
             "vpn_refresh_phase": vpn_refresh_phase,
             "active_dpi_strategy": active_dpi_strategy,
+            "preflight": self._get_cached_preflight_checks(stack_mode=stack_mode),
         }
+
+    def _get_cached_preflight_checks(self, *, stack_mode: str, ttl_sec: float = 10.0) -> dict[str, Any]:
+        now = time.monotonic()
+        cached = getattr(self, "_preflight_cache", None)
+        if cached is not None and cached[0] == stack_mode and (now - cached[1]) < ttl_sec:
+            return cached[2]
+        res = self.run_preflight_checks(stack_mode=stack_mode)
+        self._preflight_cache = (stack_mode, now, res)
+        return res
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return full system, network, decisions, domain rows, VPN nodes, and process status snapshot."""
@@ -1539,10 +1545,6 @@ class NetdoctorEngine:
                 "Выбранный Zapret DNS (188.114.97.1) использует сертификат без IP SAN и ломает DoH в sing-box. "
                 "Переключитесь на Comss DNS или Cloudflare."
             )
-        if dns_alert is None:
-            nrpt_conflicts = detect_conflicting_nrpt_rules()
-            if nrpt_conflicts:
-                dns_alert = format_nrpt_conflict_warning(nrpt_conflicts)
 
         with self._lock:
             watchdog_state = {
@@ -1721,8 +1723,8 @@ class NetdoctorEngine:
                     "severity": "error",
                     "title": "Отсутствуют компоненты защиты (bin/)",
                     "detail": (
-                        f"Не найдены: {', '.join(missing)}. Возможно, антивирус/Defender удалил файлы в карантин — "
-                        f"добавьте {bin_path} в исключения и запустите install.bat."
+                        f"Не найдены: {', '.join(missing)}. Возможно, антивирус/Defender удалил файлы в карантин. "
+                        f"Добавьте {bin_path} в исключения и запустите install.bat."
                     ),
                 }
             )

@@ -338,6 +338,7 @@ def test_xray_heal_closed_db_and_start_after_stop_fixes(tmp_path: Path, monkeypa
     assert applied.get("xray_bridge_count", 0) >= 1
 
     # Calling start_autopilot right after stop_services must never stick on "stopping"
+    monkeypatch.setattr(engine_mod, "stop_persisted_supervisor", lambda **_kw: [])
     eng.stop_services()
     assert eng._shutting_down is False
     monkeypatch.setattr(eng, "run_calibration_sync", lambda **_kw: {})

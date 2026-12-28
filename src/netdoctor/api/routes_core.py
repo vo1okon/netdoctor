@@ -26,6 +26,7 @@ from netdoctor.api.schemas import (
     DpiHealthCheckResponse,
     DpiHealthItem,
     OpenFolderRequest,
+    PreflightIssue,
     ProcessState,
     StackModeRequest,
     StatusCounts,
@@ -229,6 +230,27 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         except Exception:  # noqa: BLE001
             tg_proxy_info = None
 
+    raw_preflight = snap.get("preflight")
+    if isinstance(raw_preflight, dict):
+        raw_issues = raw_preflight.get("issues") or []
+    elif callable(getattr(engine, "run_preflight_checks", None)):
+        try:
+            raw_issues = (engine.run_preflight_checks(stack_mode=stack_mode) or {}).get("issues") or []
+        except Exception:  # noqa: BLE001
+            raw_issues = []
+    else:
+        raw_issues = []
+    preflight_issues = [
+        PreflightIssue(
+            id=str(it.get("id") or ""),
+            severity=str(it.get("severity") or "warning"),
+            title=str(it.get("title") or ""),
+            detail=str(it.get("detail") or ""),
+        )
+        for it in raw_issues
+        if isinstance(it, dict) and str(it.get("id") or "").strip()
+    ]
+
     return StatusResponse(
         version=__version__,
         admin=bool(snap.get("is_admin")),
@@ -284,6 +306,7 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         vpn_degraded_reason=str(snap.get("vpn_degraded_reason") or ""),
         vpn_refresh_phase=str(snap.get("vpn_refresh_phase") or "idle"),
         dns_alert=snap.get("dns_alert"),
+        preflight_issues=preflight_issues,
         pending_changes_count=int(pending.get("count") or 0),
         restart_required=restart_req,
         restart_reason=restart_reason,

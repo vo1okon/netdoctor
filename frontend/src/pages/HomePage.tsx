@@ -204,6 +204,26 @@ export function HomePage({ onNavigate }: HomePageProps) {
         (status?.counts.vpn_nodes ?? 0) === 0 ||
         aliveVpnNodesCount === 0)
   );
+  const preflightNotices = useMemo(() => {
+    const seen = new Set<string>();
+    const items: Array<{ id: string; severity: string; title: string; detail: string }> = [];
+    for (const issue of status?.preflight_issues ?? []) {
+      const id = (issue.id || "").trim();
+      if (!id || seen.has(id) || id === "not_admin" || id === "vpn_zero_alive_degraded") continue;
+      seen.add(id);
+      items.push(issue);
+    }
+    if (status?.dns_alert && !seen.has("dns_alert")) {
+      items.push({
+        id: "dns_alert",
+        severity: "error",
+        title: "Ошибка DNS",
+        detail: status.dns_alert,
+      });
+    }
+    return items;
+  }, [status?.preflight_issues, status?.dns_alert]);
+  const hasPreflightError = preflightNotices.some((item) => item.severity === "error");
 
   const availableFixModes = useMemo(
     () =>
@@ -404,7 +424,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
             <div className="flex min-w-0 items-center gap-2.5">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span className="leading-snug">
-                В гибриде нет рабочих VPN-серверов — ИИ-сервисы заблокированы (Fail-Closed), чтобы не светить ваш IP.
+                В гибриде нет рабочих VPN-серверов. ИИ-сервисы заблокированы (Fail-Closed), чтобы не раскрывать ваш IP.
               </span>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -424,6 +444,32 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 Перейти в «Без VPN»
               </button>
             </div>
+          </div>
+        )}
+
+        {preflightNotices.length > 0 && (
+          <div
+            className={`space-y-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+              hasPreflightError
+                ? "border-rose-500/25 bg-rose-500/[0.08] text-rose-100"
+                : "border-amber-500/25 bg-amber-500/[0.07] text-amber-100"
+            }`}
+          >
+            {preflightNotices.map((issue) => (
+              <div key={issue.id} className="flex items-start gap-2.5 leading-snug">
+                <AlertTriangle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    issue.severity === "error" ? "text-rose-400" : "text-amber-400"
+                  }`}
+                />
+                <div className="min-w-0">
+                  <span className="font-medium">{issue.title}</span>
+                  {issue.detail && (
+                    <span className="text-secondary"> {issue.detail}</span>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         )}
 
@@ -492,11 +538,12 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   Остановите защиту, чтобы сменить режим
                 </span>
               )}
-              {isRunning && tgProxy?.running && tgProxy.tg_link && (
+              {isRunning && isDpiOnly && tgProxy?.running && tgProxy.tg_link && (
                 <div className="ml-auto inline-flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => void handleOpenTelegramProxy()}
+                    title={`Подключает локальный WS-прокси 127.0.0.1:${tgProxy.port} для обхода без VPN`}
                     className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 text-xs font-medium text-blue-300 transition-colors duration-150 hover:bg-blue-500/20"
                   >
                     <Send className="h-3.5 w-3.5" />
@@ -648,13 +695,6 @@ export function HomePage({ onNavigate }: HomePageProps) {
                     {status?.counts.live_sockets ?? 0}
                   </div>
                 </div>
-              </div>
-            )}
-
-            {status?.dns_alert && (
-              <div className="flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                <span>{status.dns_alert}</span>
               </div>
             )}
           </div>

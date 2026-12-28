@@ -365,35 +365,6 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
 
               <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                 <div>
-                  <div className="text-sm font-medium text-primary">Telegram (WS-прокси)</div>
-                  <div className="font-mono text-xs text-muted tabular-nums">
-                    127.0.0.1:{status?.telegram_proxy?.port ?? settings.tg_ws_port ?? 10808}
-                    {status?.telegram_proxy?.running ? " · активен" : " · остановлен"}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenTelegramProxy()}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 text-xs font-medium text-blue-300 transition-colors duration-150 hover:bg-blue-500/20"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    <span>Подключить Telegram</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyTelegramProxy()}
-                    title="Скопировать ссылку"
-                    aria-label="Скопировать ссылку"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-4 p-4">
-                <div>
                   <div className="text-sm font-medium text-primary">Обновления</div>
                   <div className="font-mono text-xs text-muted tabular-nums">
                     {updateInfo
@@ -483,6 +454,38 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   >
                     <FolderOpen className="h-3.5 w-3.5 text-muted" />
                     <span>Открыть папку логов</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 p-4">
+                <div>
+                  <div className="text-sm font-medium text-primary">
+                    Прокси для Telegram (127.0.0.1:{status?.telegram_proxy?.port ?? settings.tg_ws_port ?? 10808})
+                  </div>
+                  <div className="text-xs text-muted">
+                    {status?.telegram_proxy?.running
+                      ? "Работает, для ручного подключения"
+                      : "Остановлен, для ручного подключения"}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenTelegramProxy()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 text-xs font-medium text-blue-300 transition-colors duration-150 hover:bg-blue-500/20"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>Подключить</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTelegramProxy()}
+                    title="Скопировать ссылку"
+                    aria-label="Скопировать ссылку"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-elevated text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>

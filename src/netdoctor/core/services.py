@@ -53,6 +53,15 @@ DEFAULT_RU_DIRECT_DOMAINS: tuple[str, ...] = (
     "avito.ru",
 )
 
+AI_FAIL_CLOSED_EXCLUDED_DOMAINS: frozenset[str] = frozenset(
+    {
+        "google.com",
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+    }
+)
+
 
 DEFAULT_SHARED_CDN_ROOTS: tuple[str, ...] = (
     "akamaized.net",

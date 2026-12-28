@@ -453,7 +453,7 @@ def format_nrpt_conflict_warning(conflicts: Sequence[dict[str, Any]]) -> str:
         sample = ", ".join(all_ai[:4])
         extra = f" и ещё {len(all_ai) - 4}" if len(all_ai) > 4 else ""
         msg += f" Затронуты AI-домены: {sample}{extra}."
-    msg += " Tako не меняет NRPT автоматически — отключите сторонний DNS-unlocker, если AI не открывается."
+    msg += " Tako не меняет NRPT автоматически. Отключите сторонний DNS-unlocker, если ИИ не открывается."
     return msg
 
 
