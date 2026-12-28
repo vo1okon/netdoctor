@@ -721,6 +721,63 @@ def is_dpi_primary_domain(domain: str, path: str | Path | None = None) -> bool:
     return any(low == d or low.endswith("." + d) for d in get_dpi_primary_domains(path))
 
 
+def get_strategy_family(domain: str | None, path: str | Path | None = None) -> str:
+    """Resolve `strategy_family` ('video', 'cloudflare', 'general') for `domain` from services.yaml."""
+    clean = _clean_dom(domain or "")
+    if not clean:
+        return "general"
+    fam = str(resolve_offload_target(clean, path=path).strategy_family or "general").strip().lower()
+    return fam or "general"
+
+
+def get_domains_for_strategy_family(strategy_family: str, path: str | Path | None = None) -> tuple[str, ...]:
+    """Return all primary and companion domains for DPI-primary clusters matching `strategy_family`."""
+    wanted = (strategy_family or "general").strip().lower() or "general"
+    out: list[str] = []
+    seen: set[str] = set()
+    for cl in load_service_catalog(path).get("clusters") or ():
+        if str(cl.get("archetype") or "").strip().lower() not in _DPI_PRIMARY_ARCHETYPES:
+            continue
+        cl_fam = str(cl.get("strategy_family") or "general").strip().lower() or "general"
+        if cl_fam != wanted:
+            continue
+        for dom in (*cl.get("domains", ()), *cl.get("companion_domains", ())):
+            clean = _clean_dom(dom)
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+    return tuple(out)
+
+
+def get_dpi_calibration_clusters(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return one representative calibration target per `strategy_family` from services.yaml."""
+    by_family: dict[str, dict[str, Any]] = {}
+    for cl in load_service_catalog(path).get("clusters") or ():
+        if str(cl.get("archetype") or "").strip().lower() not in _DPI_PRIMARY_ARCHETYPES:
+            continue
+        fam = str(cl.get("strategy_family") or "general").strip().lower() or "general"
+        if fam in by_family:
+            continue
+        doms = tuple(str(d).strip().lower() for d in (cl.get("domains") or ()) if str(d).strip())
+        if not doms:
+            continue
+        host = str(cl.get("payload_probe_host") or doms[0]).strip().lower()
+        cid = str(cl.get("id") or fam).strip().lower()
+        title = str(cl.get("title") or cid.title()).strip()
+        by_family[fam] = {
+            "id": cid,
+            "label": title,
+            "host": host,
+            "strategy_family": fam,
+            "domains": doms,
+            "stream_discovery_url": str(cl.get("stream_discovery_url") or ""),
+            "stream_shard_regex": str(cl.get("stream_shard_regex") or ""),
+        }
+    return [by_family[f] for f in ("video", "cloudflare", "general") if f in by_family] + [
+        v for k, v in by_family.items() if k not in ("video", "cloudflare", "general")
+    ]
+
+
 def get_ai_cluster_domains(
     path: str | Path | None = None,
     *,

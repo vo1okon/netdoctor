@@ -25,7 +25,7 @@ from netdoctor.config_gen import (
     to_cygwin_safe_path,
     write_probe_dispatcher_lua,
 )
-from netdoctor.core.services import get_companion_domains
+from netdoctor.core.services import get_companion_domains, get_strategy_family
 from netdoctor.models import Decision, Protocol, Strategy, VerdictClass
 from netdoctor.paths import hidden_subprocess_kwargs
 from netdoctor.probes import (
@@ -415,83 +415,18 @@ async def run_blockcheck2_for_domain(
         return []
 
 
-_PRIORITY_ORDER: dict[str, int] = {
-    "tls_alt1_199_fake_fakedsplit": 0,
-    "tls_alt12_1104_sferum_seqovl": 1,
-    "tls_alt13_1104_sochi_hostfakesplit": 2,
-    "tls_alt1_1103_fake_fakedsplit": 3,
-    "tls_exp_1104_hostfakesplit_google": 4,
-    "tls_fakedsplit_vk_kyber": 5,
-    "tls_fake_tls_auto_alt2_1103": 6,
-    "tls_general_1103_seqovl681": 7,
-    "tls_clone_multisplit_sni": 8,
-    "tls_hostfakesplit_ozon": 9,
-    "tls_hostfakesplit_google": 10,
-    "tls_fakedsplit_autottl": 11,
-    "tls_rostelecom_multidisorder": 12,
-    "tls_general_1103_seqovl568_4pda": 13,
-    "tls_simple_fake_alt2_max": 14,
-    "tls_hostfakesplit_2gis": 15,
-    "tls_multisplit_pos2": 16,
-    "tls_fakedsplit_pos2": 17,
-    "tls_multisplit_sni": 18,
-    "tls_tcpseg_sni": 19,
-    "tls_simple_fake_badseq": 20,
-    "tls_multisplit_complex": 21,
-    "tls_hostfakesplit_ozon_ts1000": 22,
-    "tls_alt9_youtube_video": 23,
-    "tls_alt9_discord": 24,
-    "tls_fake_tls_auto_11": 25,
-    "tls_telegram_alt1_combo": 26,
-    "tls_syndata_multidisorder_legacy": 27,
-    "tls_syndata_multisplit_seqovl": 28,
-    "tls_censorliber_google_seqovl": 29,
-    "tls_censorliber_max_seqovl": 30,
-    "tls_oob_multisplit_pos2": 31,
-    "quic_fake_google_repeats6": 0,
-    "quic_fake_google_autottl": 1,
-    "quic_fake_rutube_repeats8": 2,
-    "quic_fake_5ka_repeats8": 3,
-    "quic_fake_google_repeats11": 4,
-    "quic_fake_repeats6": 5,
-    "quic_fake_autottl_repeats12": 6,
-}
-
-
-ORTHOGONAL_CORE_TLS: tuple[str, ...] = (
-    "tls_alt1_199_fake_fakedsplit",
-    "tls_fakedsplit_vk_kyber",
-    "tls_hostfakesplit_ozon",
-    "tls_alt12_1104_sferum_seqovl",
-    "tls_simple_fake_badseq",
-    "tls_rostelecom_multidisorder",
-    "tls_syndata_multisplit_seqovl",
-    "tls_tcpseg_sni",
+ORTHOGONAL_CORE_TLS: tuple[str, ...] = tuple(
+    s.id for s in DEFAULT_STRATEGIES if s.protocol == Protocol.TLS
 )
 
-ORTHOGONAL_CORE_QUIC: tuple[str, ...] = (
-    "quic_fake_google_repeats6",
-    "quic_fake_google_autottl",
-    "quic_fake_zero64",
+ORTHOGONAL_CORE_QUIC: tuple[str, ...] = tuple(
+    s.id for s in DEFAULT_STRATEGIES if s.protocol == Protocol.QUIC
 )
-
-_CORE_TLS_RANK: dict[str, int] = {sid: idx for idx, sid in enumerate(ORTHOGONAL_CORE_TLS)}
-_CORE_QUIC_RANK: dict[str, int] = {sid: idx for idx, sid in enumerate(ORTHOGONAL_CORE_QUIC)}
 
 
 def _ordered_pool(candidates: list[Strategy] | None, protocol: Protocol) -> list[Strategy]:
-    """Order strategies into Wave 1 (orthogonal core techniques) followed by Wave 2 extended variants."""
-    pool = [s for s in (candidates or DEFAULT_STRATEGIES) if s.protocol == protocol]
-    core_rank = _CORE_QUIC_RANK if protocol == Protocol.QUIC else _CORE_TLS_RANK
-    pool.sort(
-        key=lambda s: (
-            0 if s.id in core_rank else 1,
-            core_rank[s.id] if s.id in core_rank else s.tier,
-            _PRIORITY_ORDER.get(s.id, 50),
-            s.id,
-        )
-    )
-    return pool
+    """Order strategies by catalog order (tier-independent so video strategies are never demoted)."""
+    return [s for s in (candidates or DEFAULT_STRATEGIES) if s.protocol == protocol]
 
 
 def _diverse_fallbacks(
@@ -668,7 +603,7 @@ async def _run_evaluator_loop(
     early_stop: bool,
 ) -> Decision | None:
     passing: list[CandidateEvaluation] = []
-    core_ids = _CORE_QUIC_RANK if protocol == Protocol.QUIC else _CORE_TLS_RANK
+    core_ids = ORTHOGONAL_CORE_QUIC if protocol == Protocol.QUIC else ORTHOGONAL_CORE_TLS
     for strat in pool:
         if passing and len(pool) > 12 and strat.id not in core_ids and any(e.strategy.tier <= 2 and e.success_rate >= 0.8 for e in passing):
             break
@@ -861,25 +796,12 @@ async def run_strategy_pipeline(
     async def _try_dpi() -> tuple[Decision | None, bool]:
         if "dpi" not in allowed or is_geo_or_ai:
             return None, False
-        is_throttle = bool(require_throughput or (eff_verdicts is not None and VerdictClass.THROTTLE in eff_verdicts))
+        is_throttle = bool(
+            require_throughput
+            or (eff_verdicts is not None and VerdictClass.THROTTLE in eff_verdicts)
+            or get_strategy_family(dom_clean) == "video"
+        )
         pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
-        if is_throttle:
-            _throttle_strong = (
-                "tls_syndata_multisplit_seqovl",
-                "tls_alt1_199_fake_fakedsplit",
-                "tls_hostfakesplit_ozon",
-                "tls_alt12_1104_sferum_seqovl",
-                "tls_rostelecom_multidisorder",
-            )
-            _weak_throttle = {"tls_simple_fake_badseq"}
-            pool.sort(
-                key=lambda s: (
-                    2 if s.id in _weak_throttle else (0 if s.id in _throttle_strong else 1),
-                    _throttle_strong.index(s.id) if s.id in _throttle_strong else 50,
-                    _PRIORITY_ORDER.get(s.id, 50),
-                    s.id,
-                )
-            )
         if not pool:
             return None, False
         if evaluator is not None:
@@ -891,7 +813,15 @@ async def run_strategy_pipeline(
                 tried.append({"layer": "dpi", "strategy_id": ev_dec.strategy_id if ev_dec else None, "ok": ev_dec is not None, "latency_ms": ev_dec.ttfb_ms if ev_dec else None, "error": "" if ev_dec else "evaluator_failed"})
             return ev_dec, False
         if dpi_probe_fn is not None:
-            for strat in build_parallel_dpi_waves(pool, wave_size=prof["wave_size"], max_waves=1, verdicts=eff_verdicts)[0]:
+            for strat in build_parallel_dpi_waves(
+                pool,
+                network_key=network_key,
+                storage=storage,
+                wave_size=max(int(prof["wave_size"]), 8),
+                max_waves=1,
+                verdicts=eff_verdicts,
+                domain=dom_clean,
+            )[0]:
                 p_res = dict(await _maybe_await(dpi_probe_fn(strat)))
                 raw_kbps = p_res.get("throughput_kbps")
                 kbps_val = float(raw_kbps) if raw_kbps is not None else None
@@ -1084,38 +1014,15 @@ async def select_best_strategy(
     return res["decision"] or _fallback_decision(network_key, domain, protocol, vpn_available)
 
 
-SIMPLE_SAFE_FRAGMENTATION_TLS: tuple[str, ...] = (
-    "tls_multisplit_pos2",
-    "tls_multisplit_sni",
-    "tls_oob_multisplit_pos2",
-    "tls_tcpseg_sni",
-)
-
-_THROTTLE_PRONE_DOMAINS: tuple[str, ...] = (
-    "googlevideo.com",
-    "youtube.com",
-    "youtu.be",
-    "ytimg.com",
-)
-
-_HEAVY_CDN_DOMAINS: tuple[str, ...] = (
-    "googlevideo.com",
-    "ytimg.com",
-)
-
-
 def _is_throttle_prone_domain(domain: str | None) -> bool:
-    clean = str(domain or "").strip().lower().rstrip(".")
-    if not clean:
-        return False
-    return any(clean == base or clean.endswith("." + base) for base in _THROTTLE_PRONE_DOMAINS)
+    return get_strategy_family(domain) == "video"
 
 
 def _is_heavy_cdn_domain(domain: str | None) -> bool:
     clean = str(domain or "").strip().lower().rstrip(".")
     if not clean:
         return False
-    return any(clean == base or clean.endswith("." + base) for base in _HEAVY_CDN_DOMAINS)
+    return get_strategy_family(clean) == "video" and not clean.endswith("youtube.com") and not clean.endswith("youtu.be")
 
 
 def build_parallel_dpi_waves(
@@ -1130,96 +1037,42 @@ def build_parallel_dpi_waves(
     verdicts: list[VerdictClass] | None = None,
     domain: str | None = None,
 ) -> list[list[Strategy]]:
-    """Build 2 orthogonal waves (Wave 1: warm DB winners + simple safe fragmentations; fake/fakedsplit/hostfakesplit/seqovl first for throttle/YouTube)."""
+    """Build orthogonal waves ranked per `strategy_family` via `StrategyRanker` (no hardcoded strategy IDs)."""
     pool = [s for s in _ordered_pool(candidates, protocol) if s.args_template]
     if not pool:
         return []
-    is_throttle = bool(verdicts and VerdictClass.THROTTLE in verdicts) or _is_throttle_prone_domain(domain)
+    family = get_strategy_family(domain) if domain else "general"
     slot_cap = max(2, min(int(wave_size), 8))
     by_id = {s.id: s for s in pool}
+
+    ordered_ids = [s.id for s in pool]
+    if storage is not None and network_key:
+        try:
+            from netdoctor.core.strategy_ranker import StrategyRanker
+
+            ordered_ids = StrategyRanker(storage).rank_candidates(network_key, family, ordered_ids)
+        except Exception:  # noqa: BLE001
+            ordered_ids = [s.id for s in pool]
+    ranked_pool = [by_id[sid] for sid in ordered_ids if sid in by_id]
 
     wave1: list[Strategy] = []
     used_ids: set[str] = set()
     used_families: set[str] = set()
-
-    if is_throttle:
-        for strong_id in (
-            "tls_syndata_multisplit_seqovl",
-            "tls_alt1_199_fake_fakedsplit",
-            "tls_hostfakesplit_ozon",
-            "tls_alt12_1104_sferum_seqovl",
-            "tls_rostelecom_multidisorder",
-            "tls_fakedsplit_vk_kyber",
-        ):
-            strat = by_id.get(strong_id)
-            if strat is not None and strat.id not in used_ids and len(wave1) < slot_cap:
-                wave1.append(strat)
-                used_ids.add(strat.id)
-                used_families.add(strat.family)
-
-    # Slots 1-2: top-2 win-rate strategies for current network_key directly from netdoctor.db
-    if storage is not None and network_key and hasattr(storage, "get_top_strategies_for_network"):
-        for sid in storage.get_top_strategies_for_network(network_key, limit=2):
-            if is_throttle and (sid == "tls_simple_fake_badseq" or sid in SIMPLE_SAFE_FRAGMENTATION_TLS):
-                continue
-            strat = by_id.get(sid)
-            if strat is not None and strat.id not in used_ids and len(wave1) < slot_cap:
-                wave1.append(strat)
-                used_ids.add(strat.id)
-                used_families.add(strat.family)
-                if not is_throttle and len(wave1) >= 2:
-                    break
-
-    # Simple -> complex priority: place the 4 safe fragmentations in Wave 1 before heavy fake/seqovl strategies
-    if not is_throttle:
-        for simple_id in SIMPLE_SAFE_FRAGMENTATION_TLS:
-            if len(wave1) >= slot_cap:
-                break
-            strat = by_id.get(simple_id)
-            if strat is not None and strat.id not in used_ids:
-                wave1.append(strat)
-                used_ids.add(strat.id)
-                used_families.add(strat.family)
-
-    # Remaining slots of Wave 1: one best representative per orthogonal family (guaranteeing Kyber, hostfakesplit, seqovl, badseq)
-    for core_id in ORTHOGONAL_CORE_TLS:
-        if len(wave1) >= slot_cap:
-            break
-        strat = by_id.get(core_id)
-        if strat is not None and strat.id not in used_ids:
-            if strat.family not in used_families or core_id in (
-                "tls_fakedsplit_vk_kyber",
-                "tls_hostfakesplit_ozon",
-                "tls_alt12_1104_sferum_seqovl",
-                "tls_simple_fake_badseq",
-            ):
-                wave1.append(strat)
-                used_ids.add(strat.id)
-                used_families.add(strat.family)
-
-    for strat in pool:
+    for strat in ranked_pool:
         if len(wave1) >= slot_cap:
             break
         if strat.id not in used_ids and strat.family not in used_families:
             wave1.append(strat)
             used_ids.add(strat.id)
             used_families.add(strat.family)
-
-    for strat in pool:
+    for strat in ranked_pool:
         if len(wave1) >= slot_cap:
             break
         if strat.id not in used_ids:
             wave1.append(strat)
             used_ids.add(strat.id)
 
-    remaining = [s for s in pool if s.id not in used_ids]
-
-    def _wave2_rank(s: Strategy) -> tuple[int, int, str]:
-        joined = " ".join(s.args_template).lower()
-        is_deep = any(kw in joined for kw in ("autottl", "seqovl", "badseq", "tcp_ack", "tcp_ts", "ip_id"))
-        return (0 if is_deep else 1, _PRIORITY_ORDER.get(s.id, 50), s.id)
-
-    remaining.sort(key=_wave2_rank)
+    remaining = [s for s in ranked_pool if s.id not in used_ids]
     waves: list[list[Strategy]] = [wave1]
     if remaining:
         waves.append(remaining[:slot_cap])
@@ -1541,10 +1394,24 @@ async def evaluate_domain_parallel_waves(
                         winners.append((strat, ttfb, kbps))
                         if grace_deadline is None and pending:
                             grace_deadline = min(deadline, time.monotonic() + 0.15)
-                        if storage is not None and hasattr(storage, "record_strategy_outcome"):
-                            storage.record_strategy_outcome(network_key, strat.id, True)
-                    elif storage is not None and hasattr(storage, "record_strategy_outcome"):
-                        storage.record_strategy_outcome(network_key, strat.id, False)
+                        if storage is not None:
+                            try:
+                                from netdoctor.core.strategy_ranker import StrategyRanker
+
+                                StrategyRanker(storage).record_outcome(
+                                    network_key, get_strategy_family(domain), strat.id, True, ttfb_ms=ttfb or None
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                    elif storage is not None:
+                        try:
+                            from netdoctor.core.strategy_ranker import StrategyRanker
+
+                            StrategyRanker(storage).record_outcome(
+                                network_key, get_strategy_family(domain), strat.id, False
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
 
             for rem_task in pending:
                 rem_task.cancel()
@@ -1553,16 +1420,9 @@ async def evaluate_domain_parallel_waves(
 
             if winners:
                 if eff_require_tp or eff_throttle:
-                    winners.sort(
-                        key=lambda item: (
-                            1 if (eff_throttle and item[0].id in SIMPLE_SAFE_FRAGMENTATION_TLS) else 0,
-                            -item[2],
-                            item[0].tier,
-                            item[1],
-                        )
-                    )
+                    winners.sort(key=lambda item: (-item[2], item[1]))
                 else:
-                    winners.sort(key=lambda item: (item[0].tier, -item[2], item[1]))
+                    winners.sort(key=lambda item: (-int(item[2] // 100), item[1]))
                 win_strat, win_ttfb, win_kbps = winners[0]
                 return Decision(
                     network_key=network_key,

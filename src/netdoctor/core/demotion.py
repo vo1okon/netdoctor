@@ -563,6 +563,8 @@ class AdaptiveDemotionManager:
         storage: Storage,
         network_key: str,
         *,
+        domain: str | None = None,
+        strategy_family: str | None = None,
         limit: int = 3,
     ) -> list[str]:
         try:
@@ -577,8 +579,11 @@ class AdaptiveDemotionManager:
         if not all_strats:
             return []
         try:
+            from netdoctor.core.services import get_strategy_family
+
+            eff_family = (strategy_family or get_strategy_family(domain)).strip().lower() or "general"
             ranker = StrategyRanker(storage)
-            ranked = ranker.rank_candidates(network_key, "general", all_strats)
+            ranked = ranker.rank_candidates(network_key, eff_family, all_strats)
             return list(ranked[:limit])
         except Exception:  # noqa: BLE001
             return all_strats[:limit]
@@ -766,7 +771,7 @@ class AdaptiveDemotionManager:
         # Step 2: Probe top-3 DPI TLS strategies from StrategyRanker
         last_dpi_res: dict[str, Any] | None = None
         if dpi_probe_fn is not None:
-            top_strats = self._get_top_dpi_strategies(storage, network_key, limit=3)
+            top_strats = self._get_top_dpi_strategies(storage, network_key, domain=clean, limit=3)
             for strat_id in top_strats:
                 if (time.monotonic() - probe_start) >= CANDIDATE_PROBE_BUDGET_SEC:
                     logger.info(

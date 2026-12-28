@@ -12,6 +12,7 @@ from netdoctor.core.services import (
     get_companion_domains,
     get_geo_seed_domains,
     get_geo_sensitive_domains,
+    get_strategy_family,
     load_service_catalog,
 )
 from netdoctor.models import (
@@ -135,6 +136,7 @@ async def calibrate_network(
     best_tls_id = tls_pool[0].id if tls_pool else "tls_alt1_199_fake_fakedsplit"
 
     eval_decs: dict[str, Decision] = {}
+    best_tls_by_family: dict[str, str] = {}
     if dpi_targets:
         has_vpn = storage.has_usable_vpn()
         if strategy_eval_fn is not None:
@@ -166,39 +168,41 @@ async def calibrate_network(
                 vpn_available=has_vpn,
                 budget="calibration",
             )
-        best_counts: dict[str, int] = {}
-        discord_win_id: str | None = None
+        best_tls_by_family_local: dict[str, str] = {}
+        fam_scores: dict[str, tuple[float, float]] = {}
         for dom, dec in eval_decs.items():
             if dec.layer == "dpi" and dec.strategy_id:
-                sid = str(dec.strategy_id)
-                best_counts[sid] = best_counts.get(sid, 0) + 1
-                if dom.strip().lower() == "discord.com":
-                    discord_win_id = sid
-        if best_counts:
-            best_tls_id = max(
-                best_counts.keys(),
-                key=lambda s_id: (
-                    best_counts[s_id],
-                    1 if (discord_win_id and s_id == discord_win_id) else 0,
-                    0 if s_id == "tls_fakedsplit_vk_kyber" else 1,
-                ),
-            )
+                fam = get_strategy_family(dom)
+                tp = float(dec.throughput_kbps or 0.0)
+                ttfb = float(dec.ttfb_ms) if isinstance(dec.ttfb_ms, (int, float)) else 9999.0
+                cand_score = (round(tp // 100.0, 0), -ttfb)
+                if fam not in fam_scores or cand_score > fam_scores[fam]:
+                    fam_scores[fam] = cand_score
+                    best_tls_by_family_local[fam] = str(dec.strategy_id)
+        if best_tls_by_family_local:
+            best_tls_by_family = best_tls_by_family_local
+            best_tls_id = best_tls_by_family.get("general") or next(iter(best_tls_by_family.values()))
 
     existing_pinned = {
         (d.domain.lower(), d.protocol)
         for d in storage.get_decisions(net_key, active_only=False)
         if getattr(d, "pinned", False)
     }
-    tls_fallbacks = _diverse_fallbacks(tls_pool, best_tls_id, next((s.family for s in tls_pool if s.id == best_tls_id), ""))
 
     geo_sensitive_set = set(get_geo_sensitive_domains())
     # Seed priors for beacon outcomes and cluster companions (no hardcoded service-specific lists)
     for dom, rep in reports.items():
         dom_win = eval_decs.get(dom)
+        dom_fam = get_strategy_family(dom)
         dom_tls_id = (
             dom_win.strategy_id
             if dom_win is not None and dom_win.layer == "dpi" and dom_win.strategy_id
-            else best_tls_id
+            else best_tls_by_family.get(dom_fam, best_tls_id)
+        )
+        dom_fallbacks = _diverse_fallbacks(
+            tls_pool,
+            dom_tls_id,
+            next((s.family for s in tls_pool if s.id == dom_tls_id), ""),
         )
         if (dom.lower(), Protocol.TLS) not in existing_pinned:
             if any(v in rep.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE)):
@@ -209,7 +213,7 @@ async def calibrate_network(
                         protocol=Protocol.TLS,
                         layer="dpi",
                         strategy_id=dom_tls_id,
-                        fallback_strategies=tls_fallbacks,
+                        fallback_strategies=dom_fallbacks,
                         source="calibration",
                     ),
                     preserve_subdomain=True,
@@ -264,7 +268,7 @@ async def calibrate_network(
                             protocol=Protocol.TLS,
                             layer="dpi",
                             strategy_id=dom_tls_id,
-                            fallback_strategies=tls_fallbacks,
+                            fallback_strategies=dom_fallbacks,
                             source="calibration",
                         ),
                         preserve_subdomain=True,
@@ -381,6 +385,7 @@ async def calibrate_network(
         net_key,
         base_dns_id=base_dns_id,
         best_tls_strategy=best_tls_id,
+        best_tls_by_family=best_tls_by_family,
         quic_blocked=quic_blocked,
         calibrated_at=now_iso,
         meta=meta,
@@ -392,6 +397,7 @@ async def calibrate_network(
         "base_dns_id": base_dns_id,
         "base_dns": selected_dns,
         "best_tls_strategy": best_tls_id,
+        "best_tls_by_family": best_tls_by_family,
         "quic_blocked": quic_blocked,
         "sni_dpi_detected": sni_dpi_detected,
         "throttle_detected": throttle_detected,

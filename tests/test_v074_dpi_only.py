@@ -320,7 +320,13 @@ def test_calibrate_dpi_only_prefers_discord_and_demotes_vk_kyber(tmp_path: Path)
             res = engine.calibrate_dpi_only(force=True, timeout_sec=10.0)
 
         assert res["ok"] is True
-        assert res["strategy_id"] == "tls_multisplit_sni"
+        # Independent per-family winners (no Discord tie-breaker and no vk_kyber demotion).
+        assert res["best_tls_by_family"] == {
+            "video": "tls_fakedsplit_vk_kyber",
+            "cloudflare": "tls_multisplit_sni",
+            "general": "tls_simple_fake_badseq",
+        }
+        assert res["strategy_id"] == "tls_simple_fake_badseq"
         decs = {
             d.domain: d.strategy_id
             for d in st.get_decisions(res["network_key"], active_only=True)

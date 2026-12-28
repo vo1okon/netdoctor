@@ -2064,12 +2064,20 @@ class Storage:
         *,
         base_dns_id: str = "",
         best_tls_strategy: str = "",
+        best_tls_by_family: dict[str, str] | None = None,
         quic_blocked: bool = False,
         calibrated_at: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ts = calibrated_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        merged_meta = dict(meta or {})
+        if best_tls_by_family is not None:
+            merged_meta["best_tls_by_family"] = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in best_tls_by_family.items()
+                if str(k).strip() and str(v).strip()
+            }
+        meta_json = json.dumps(merged_meta, ensure_ascii=False)
         with self._lock:
             with self.conn:
                 self.conn.execute(
@@ -2110,14 +2118,33 @@ class Storage:
                 meta = {}
         except (TypeError, ValueError):
             meta = {}
+        raw_by_fam = meta.get("best_tls_by_family")
+        by_fam = (
+            {str(k).strip().lower(): str(v).strip() for k, v in raw_by_fam.items() if str(k).strip() and str(v).strip()}
+            if isinstance(raw_by_fam, dict)
+            else {}
+        )
         return {
             "network_key": str(row["network_key"]),
             "base_dns_id": str(row["base_dns_id"] or ""),
             "best_tls_strategy": str(row["best_tls_strategy"] or ""),
+            "best_tls_by_family": by_fam,
             "quic_blocked": bool(row["quic_blocked"]),
             "calibrated_at": str(row["calibrated_at"] or ""),
             "meta": meta,
         }
+
+    def get_best_tls_for_family(self, network_key: str, strategy_family: str = "general") -> str:
+        """Return calibrated TLS strategy for `strategy_family`, falling back to `best_tls_strategy`."""
+        prof = self.get_network_profile(network_key) or {}
+        fam = (strategy_family or "general").strip().lower() or "general"
+        by_fam = prof.get("best_tls_by_family") or {}
+        picked = str(by_fam.get(fam) or "").strip()
+        if picked:
+            return picked
+        if fam == "general":
+            return str(prof.get("best_tls_strategy") or "").strip()
+        return str(by_fam.get("general") or prof.get("best_tls_strategy") or "").strip()
 
     def set_bundle_mode(
         self,
@@ -2663,76 +2690,16 @@ class Storage:
         strategy_family: str = "general",
         ttfb_ms: float | None = None,
     ) -> None:
-        """Record a win or failure for a DPI strategy under a given network_key using EWMA."""
-        nk = (network_key or "").strip()
-        sid = (strategy_id or "").strip()
-        fam = (strategy_family or "general").strip().lower() or "general"
-        if not nk or not sid:
-            return
-        now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        win_add = 1.0 if won else 0.0
-        fail_add = 0.0 if won else 1.0
-        decay = 0.85
-        with self._lock, self.conn:
-            row = self.conn.execute(
-                """
-                SELECT ewma_wins, ewma_fails, consecutive_fails, ewma_ttfb_ms
-                FROM strategy_stats
-                WHERE network_key = ? AND strategy_family = ? AND strategy_id = ?
-                """,
-                (nk, fam, sid),
-            ).fetchone()
-            if row is None:
-                new_wins = win_add
-                new_fails = fail_add
-                new_streak = 0 if won else 1
-                new_ttfb = float(ttfb_ms) if (won and ttfb_ms is not None and ttfb_ms >= 0) else None
-            else:
-                prev_wins = max(0.0, float(row["ewma_wins"] or 0.0))
-                prev_fails = max(0.0, float(row["ewma_fails"] or 0.0))
-                prev_total = prev_wins + prev_fails
-                if prev_total > 6.0:
-                    scale = 6.0 / prev_total
-                    prev_wins *= scale
-                    prev_fails *= scale
-                new_wins = prev_wins * decay + win_add
-                new_fails = prev_fails * decay + fail_add
-                new_total = new_wins + new_fails
-                if new_total > 6.0:
-                    scale = 6.0 / new_total
-                    new_wins *= scale
-                    new_fails *= scale
-                new_streak = 0 if won else int(row["consecutive_fails"] or 0) + 1
-                prev_ttfb = row["ewma_ttfb_ms"]
-                if won and ttfb_ms is not None and ttfb_ms >= 0:
-                    new_ttfb = (
-                        float(ttfb_ms)
-                        if prev_ttfb is None
-                        else float(prev_ttfb) * 0.7 + float(ttfb_ms) * 0.3
-                    )
-                else:
-                    new_ttfb = float(prev_ttfb) if prev_ttfb is not None else None
-            cooldown_until = (
-                (datetime.now(timezone.utc).timestamp() + 1800.0) if (not won and new_streak >= 2) else 0.0
-            )
-            self.conn.execute(
-                """
-                INSERT INTO strategy_stats (
-                    network_key, strategy_family, strategy_id,
-                    ewma_wins, ewma_fails, consecutive_fails,
-                    ewma_ttfb_ms, cooldown_until, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(network_key, strategy_family, strategy_id) DO UPDATE SET
-                    ewma_wins = excluded.ewma_wins,
-                    ewma_fails = excluded.ewma_fails,
-                    consecutive_fails = excluded.consecutive_fails,
-                    ewma_ttfb_ms = excluded.ewma_ttfb_ms,
-                    cooldown_until = excluded.cooldown_until,
-                    updated_at = excluded.updated_at
-                """,
-                (nk, fam, sid, new_wins, new_fails, new_streak, new_ttfb, cooldown_until, now),
-            )
+        """Delegate to unified `StrategyRanker` EWMA storage (single source of truth)."""
+        from netdoctor.core.strategy_ranker import StrategyRanker
+
+        StrategyRanker(self).record_outcome(
+            network_key,
+            strategy_family,
+            strategy_id,
+            won,
+            ttfb_ms=ttfb_ms,
+        )
 
     def get_top_strategies_for_network(
         self,

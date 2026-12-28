@@ -65,12 +65,12 @@ def test_b1_wave1_slots_from_db_and_orthogonal_families(tmp_path: Path) -> None:
     db_path = tmp_path / "waves.db"
     st, nk = _seed_db(db_path)
     try:
-        # Record top-2 win-rate strategies for network_key
+        # Record top-2 win-rate strategies for network_key using live Stage 1 catalog IDs
         for _ in range(4):
-            st.record_strategy_outcome(nk, "tls_fake_datanoack", True)
+            st.record_strategy_outcome(nk, "tls_hostfakesplit_ozon", True)
         for _ in range(3):
-            st.record_strategy_outcome(nk, "tls_censorliber_max_seqovl", True)
-        st.record_strategy_outcome(nk, "tls_censorliber_max_seqovl", False)
+            st.record_strategy_outcome(nk, "tls_alt12_1104_sferum_seqovl", True)
+        st.record_strategy_outcome(nk, "tls_alt12_1104_sferum_seqovl", False)
         st.record_strategy_outcome(nk, "tls_multisplit_pos2", False)
 
         waves = build_parallel_dpi_waves(DEFAULT_STRATEGIES, network_key=nk, storage=st, wave_size=8, deep_search=False)
@@ -78,7 +78,7 @@ def test_b1_wave1_slots_from_db_and_orthogonal_families(tmp_path: Path) -> None:
         assert len(waves[0]) <= 8 and len(waves[1]) <= 8
         wave1_ids = [s.id for s in waves[0]]
         all_ids = [s.id for w in waves for s in w]
-        assert wave1_ids[:2] == ["tls_fake_datanoack", "tls_censorliber_max_seqovl"]
+        assert wave1_ids[:2] == ["tls_hostfakesplit_ozon", "tls_alt12_1104_sferum_seqovl"]
         assert "tls_fakedsplit_vk_kyber" in all_ids
         assert any("hostfakesplit" in s.id for w in waves for s in w)
         assert any("seqovl" in s.id for s in waves[0])
@@ -348,7 +348,7 @@ def test_b2_find_best_bypass_for_app_full_ladder_and_vpn_fallback(tmp_path: Path
     assert r_dpi["winner"]["layer"] == "dpi"
     assert r_dpi["route_mode"] == "auto"
     assert r_dpi["exit_ip_changed"] is False
-    assert "app.example.org\t" in (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="ascii")
+    assert "example.org\t" in (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="ascii")
 
     # 4) Raw UDP socket failure in RAM buffer -> escalates entire dynamic group to route_mode='vpn'
     eng.app_graph.record_failed_socket(child, "198.51.100.99:27015", "udp_timeout")

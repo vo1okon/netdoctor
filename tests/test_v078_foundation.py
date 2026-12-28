@@ -491,26 +491,26 @@ def test_engine_storage_reuse_thread_safety_and_legacy_migration(tmp_path: Path)
 
 
 def test_v078_step2_simple_fragmentations_wave1_order() -> None:
-    from netdoctor.selector import SIMPLE_SAFE_FRAGMENTATION_TLS, build_parallel_dpi_waves
+    from netdoctor.selector import build_parallel_dpi_waves
 
-    # Build a synthetic pool with heavy fake strategies listed first + the 4 simple fragmentations
+    # Build a synthetic pool spanning distinct orthogonal families
     pool = [
-        Strategy(id="tls_alt1_199_fake_fakedsplit", family="fake_fakedsplit", protocol=Protocol.TLS, tier=1, args_template=["--fake"], description="heavy fake"),
-        Strategy(id="tls_syndata_multisplit_seqovl", family="seqovl", protocol=Protocol.TLS, tier=1, args_template=["--seqovl"], description="heavy seqovl"),
-        Strategy(id="tls_hostfakesplit_ozon", family="hostfakesplit", protocol=Protocol.TLS, tier=1, args_template=["--hfs"], description="heavy hfs"),
-        Strategy(id="tls_fakedsplit_vk_kyber", family="kyber", protocol=Protocol.TLS, tier=1, args_template=["--kyber"], description="heavy kyber"),
-        Strategy(id="tls_simple_fake_badseq", family="badseq", protocol=Protocol.TLS, tier=1, args_template=["--badseq"], description="heavy badseq"),
-        Strategy(id="tls_multisplit_pos2", family="multisplit", protocol=Protocol.TLS, tier=2, args_template=["--ms=2"], description="simple 1"),
-        Strategy(id="tls_multisplit_sni", family="multisplit", protocol=Protocol.TLS, tier=2, args_template=["--ms=sni"], description="simple 2"),
-        Strategy(id="tls_oob_multisplit_pos2", family="oob", protocol=Protocol.TLS, tier=2, args_template=["--oob"], description="simple 3"),
-        Strategy(id="tls_tcpseg_sni", family="tcpseg", protocol=Protocol.TLS, tier=2, args_template=["--tcpseg"], description="simple 4"),
+        Strategy(id="tls_alt1_199_fake_fakedsplit", family="fake_fakedsplit", protocol=Protocol.TLS, tier=2, args_template=["--fake"], description="fakedsplit"),
+        Strategy(id="tls_hostfakesplit_ozon", family="hostfakesplit", protocol=Protocol.TLS, tier=2, args_template=["--hfs"], description="hfs"),
+        Strategy(id="tls_fakedsplit_vk_kyber", family="fake_fakedsplit", protocol=Protocol.TLS, tier=2, args_template=["--kyber"], description="kyber"),
+        Strategy(id="tls_multisplit_pos2", family="multisplit", protocol=Protocol.TLS, tier=2, args_template=["--ms=2"], description="ms 2"),
+        Strategy(id="tls_multisplit_sni", family="multisplit", protocol=Protocol.TLS, tier=2, args_template=["--ms=sni"], description="ms sni"),
+        Strategy(id="tls_multidisorder_seqovl", family="multidisorder", protocol=Protocol.TLS, tier=3, args_template=["--md"], description="md"),
+        Strategy(id="tls_fake_tls_auto_alt2_1103", family="fake_multisplit", protocol=Protocol.TLS, tier=2, args_template=["--fms"], description="fms"),
+        Strategy(id="tls_alt13_1104_sochi_hostfakesplit", family="fake_hostfakesplit", protocol=Protocol.TLS, tier=2, args_template=["--fhfs"], description="fhfs"),
+        Strategy(id="tls_fakedsplit_autottl", family="fakedsplit", protocol=Protocol.TLS, tier=2, args_template=["--fsa"], description="fsa"),
     ]
     waves = build_parallel_dpi_waves(pool, wave_size=8, max_waves=2)
     assert len(waves) == 2
-    assert len(waves[0]) <= 8
-    w1_ids = [s.id for s in waves[0]]
-    # Cold start: all 4 simple fragmentations occupy the first 4 slots of Wave 1
-    assert w1_ids[:4] == list(SIMPLE_SAFE_FRAGMENTATION_TLS)
+    assert len(waves[0]) == 8
+    # Wave 1 prioritizes one representative per distinct orthogonal family first.
+    w1_families = [s.family for s in waves[0][:7]]
+    assert len(set(w1_families)) == 7
 
 
 def test_v078_step2_dpi_stats_no_cross_network_leak_and_pool_sizes(tmp_path: Path) -> None:
@@ -588,7 +588,12 @@ def test_v078_step2_calibrate_dpi_only_uses_layer2_waves_without_restart(tmp_pat
 
         st = eng._get_storage()
         rows = st.list_strategy_stats(res["network_key"])
-        assert any(r["strategy_id"] == "tls_multisplit_sni" and float(r["ewma_wins"]) > 1.5 for r in rows)
+        fams_won = {
+            r["strategy_family"]
+            for r in rows
+            if r["strategy_id"] == "tls_multisplit_sni" and float(r["ewma_wins"]) >= 1.0
+        }
+        assert fams_won == {"video", "cloudflare", "general"}
     finally:
         eng.close_storage()
 

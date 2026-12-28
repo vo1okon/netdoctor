@@ -5227,32 +5227,7 @@ class VpnToDpiOffloadManager:
             seen.add(sid)
             out.append(sid)
 
-        available_palette_sids = set(palette_idx.keys()) | set(canonical_palette.keys())
-        proven_video_sids = (
-            "tls_alt12_1104_sferum_seqovl",
-            "tls_fake_tls_auto_alt2_1103",
-            "tls_fakedsplit_vk_kyber",
-            "tls_multidisorder_seqovl",
-        )
-        proven_cloudflare_sids = (
-            "tls_hostfakesplit_ozon",
-            "tls_alt1_199_fake_fakedsplit",
-            "tls_alt12_1104_sferum_seqovl",
-            "tls_fakedsplit_vk_kyber",
-        )
         strategy_family = str(getattr(target, "strategy_family", None) or "general").strip().lower()
-        if strategy_family == "video":
-            present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
-            # 0) For video-archetype clusters, rank proven video strategies first (positions 0..3).
-            for sid in present_proven:
-                _add(sid, allow_unknown=(sid in palette_idx))
-        elif strategy_family == "cloudflare":
-            present_proven = [sid for sid in proven_cloudflare_sids if sid in available_palette_sids]
-            # 0) For cloudflare-archetype clusters, rank proven TLS strategies first.
-            for sid in present_proven:
-                _add(sid, allow_unknown=(sid in palette_idx))
-        else:
-            present_proven = [sid for sid in proven_video_sids if sid in available_palette_sids]
 
         # 1) Actively used DPI strategies right now in dpi_routes.tsv (cluster domains first, then global freq).
         cfg_dir_raw = getattr(backend, "configs_dir", None)
@@ -5273,7 +5248,7 @@ class VpnToDpiOffloadManager:
                             slot = int(parts[1].strip())
                         except ValueError:
                             continue
-                        if slot < 2:
+                        if slot < min_slot:
                             continue
                         if dom in target_doms_set or any(dom.endswith("." + td) for td in target_doms_set):
                             cluster_counts[slot] += 1
@@ -5303,20 +5278,19 @@ class VpnToDpiOffloadManager:
                 if dom in target_doms_set or any(dom.endswith("." + td) for td in target_doms_set):
                     _add(d.strategy_id)
 
-        # 3) Explicit requested strategy & network_profiles.best_tls_strategy.
+        # 3) Explicit requested strategy & per-family calibrated TLS strategy.
         if strategy_id:
             _add(strategy_id, allow_unknown=True)
         try:
-            prof = storage.get_network_profile(net_key)
-            _add(str((prof or {}).get("best_tls_strategy") or "").strip())
+            if hasattr(storage, "get_best_tls_for_family"):
+                _add(storage.get_best_tls_for_family(net_key, strategy_family))
+            else:
+                prof = storage.get_network_profile(net_key)
+                _add(str((prof or {}).get("best_tls_strategy") or "").strip())
         except Exception:  # noqa: BLE001
             pass
 
-        # Ensure proven video strategies present in the active palette survive truncation.
-        for sid in present_proven:
-            _add(sid, allow_unknown=(sid in palette_idx))
-
-        # 4) Top diverse strategies from active palette / preset.
+        # 4) Top ranked strategies for this strategy_family + active palette diversity.
         if hasattr(backend, "select_speculative_dpi_preset"):
             try:
                 _add(backend.select_speculative_dpi_preset(storage=storage, net_key=net_key))
@@ -5324,7 +5298,9 @@ class VpnToDpiOffloadManager:
                 pass
         if hasattr(storage, "get_top_strategies_for_network"):
             try:
-                for top_sid in storage.get_top_strategies_for_network(net_key, limit=8) or ():
+                for top_sid in storage.get_top_strategies_for_network(
+                    net_key, limit=8, strategy_family=strategy_family
+                ) or ():
                     _add(top_sid)
             except Exception:  # noqa: BLE001
                 pass
@@ -5332,20 +5308,11 @@ class VpnToDpiOffloadManager:
         ordered_palette_sids: list[str] = []
         for src in (palette_idx, canonical_palette):
             for sid, slot in sorted(src.items(), key=lambda kv: int(kv[1] or 0)):
-                if int(slot or 0) >= 2 and sid not in ordered_palette_sids:
+                if int(slot or 0) >= min_slot and sid not in ordered_palette_sids:
                     ordered_palette_sids.append(sid)
-
-        for family in ("hostfakesplit", "fakedsplit", "multidisorder", "seqovl"):
-            for sid in ordered_palette_sids:
-                if family in sid.lower():
-                    _add(sid, allow_unknown=(sid in palette_idx))
-                    break
 
         for sid in ordered_palette_sids:
             _add(sid, allow_unknown=(sid in palette_idx))
-
-        for default_sid in ("tls_syndata_multisplit_seqovl", "tls_fake_split_md5", "tls_multisplit_sni"):
-            _add(default_sid)
 
         from netdoctor.core.strategy_ranker import StrategyRanker
 

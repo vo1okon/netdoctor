@@ -700,7 +700,7 @@ def test_domain_picker_orthogonal_families_no_degraded_poison_and_pending_detail
             seen_strats.append("fail")
             return {"ok": False, "error": "reset"}
         seen_strats.append("win")
-        return {"ok": True, "latency_ms": 25.0}
+        return {"ok": True, "latency_ms": 25.0, "throughput_kbps": 1500.0}
 
     res_win = eng.find_best_bypass_for_domain("youtube.com", probe_fn=_probe_5th_dpi_wins)
     assert res_win["ok"] is True

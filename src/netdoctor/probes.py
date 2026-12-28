@@ -1047,51 +1047,6 @@ async def probe_tls(
     return TlsProbeResult(real_sni=real_res, neutral_sni=neutral_res, ttfb_ms=ttfb)
 
 
-_HEADLESS_CDN_PROBE_URLS: dict[str, str] = {
-    "ytimg.com": "https://i.ytimg.com/",
-    "googlevideo.com": "https://www.youtube.com/",
-    "ggpht.com": "https://www.youtube.com/",
-    "ttvnw.net": "https://www.twitch.tv/",
-    "jtvnw.net": "https://www.twitch.tv/",
-    "sndcdn.com": "https://soundcloud.com/",
-    "vimeocdn.com": "https://vimeo.com/",
-    "cdninstagram.com": "https://www.instagram.com/",
-    "fbcdn.net": "https://www.facebook.com/",
-    "twimg.com": "https://x.com/",
-    "discordcdn.com": "https://discord.com/",
-    "discordapp.net": "https://media.discordapp.net/attachments/0/0/test.png",
-    "discordapp.com": "https://cdn.discordapp.com/embed/avatars/0.png",
-}
-
-
-def resolve_connectivity_probe_url(domain: str) -> tuple[str, str]:
-    """Return `(probe_url, probe_host)` avoiding bare headless CDN roots without matching root TLS certs."""
-    clean = (domain or "").strip().lower().rstrip(".")
-    if not clean:
-        return "https:///", ""
-    mapped = _HEADLESS_CDN_PROBE_URLS.get(clean)
-    if mapped:
-        host = (urllib.parse.urlsplit(mapped).hostname or clean).lower()
-        return mapped, host
-    try:
-        from netdoctor.core.services import get_default_probe_host, load_service_catalog
-
-        default_host = get_default_probe_host(clean)
-        if default_host:
-            return f"https://{default_host}/", default_host.lower()
-        for cl in load_service_catalog().get("clusters") or ():
-            if not cl.get("atomic_cluster"):
-                continue
-            primary = cl.get("domains") or ()
-            companions = cl.get("companion_domains") or ()
-            if clean in companions and clean not in primary and primary:
-                p_host = str(primary[0]).strip().lower()
-                if p_host:
-                    return f"https://{p_host}/", p_host
-    except Exception:  # noqa: BLE001
-        pass
-    return f"https://{clean}/", clean
-
 
 _ISP_BLOCK_MARKERS: tuple[str, ...] = ("warning.rt.ru", "eais", "zapret-info", "доступ ограничен")
 _GEO_BLOCK_BODY_MARKERS: tuple[str, ...] = (
@@ -1836,7 +1791,6 @@ def infer_service_group(domain: str) -> str:
 
 _HEADLESS_CDN_PROBE_URLS: dict[str, str] = {
     "ytimg.com": "https://i.ytimg.com/",
-    "googlevideo.com": "https://www.youtube.com/",
     "ggpht.com": "https://www.youtube.com/",
     "ttvnw.net": "https://www.twitch.tv/",
     "jtvnw.net": "https://www.twitch.tv/",
@@ -1856,6 +1810,9 @@ def resolve_connectivity_probe_url(domain: str) -> tuple[str, str]:
     clean = (domain or "").strip().lower().rstrip(".")
     if not clean:
         return "https:///", ""
+    # Never rewrite googlevideo.com / GGC shards to www.youtube.com (hides real data-plane throttling).
+    if clean == "googlevideo.com" or clean.endswith(".googlevideo.com"):
+        return f"https://{clean}/", clean
     mapped = _HEADLESS_CDN_PROBE_URLS.get(clean)
     if mapped:
         host = (urllib.parse.urlsplit(mapped).hostname or clean).lower()
@@ -2149,14 +2106,151 @@ async def probe_domain_connectivity(
             await active_client.aclose()
 
 
-async def discover_stream_shard(
+def _tls_ext(ext_type: int, data: bytes) -> bytes:
+    return ext_type.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
+
+
+def build_padded_tls13_client_hello(host: str, *, min_len: int = 1650) -> bytes:
+    """Build a valid TLS 1.3 ClientHello with RFC 7685 padding >= `min_len` bytes (2 TCP segments over MTU 1380)."""
+    clean_host = (host or "").strip().lower().rstrip(".")
+    host_bytes = clean_host.encode("ascii", errors="ignore") or b"example.com"
+    sni_list = b"\x00" + len(host_bytes).to_bytes(2, "big") + host_bytes
+    sni_ext = _tls_ext(0x0000, len(sni_list).to_bytes(2, "big") + sni_list)
+    supported_versions = _tls_ext(0x002B, b"\x04\x03\x04\x03\x03")
+    supported_groups = _tls_ext(0x000A, b"\x00\x04\x00\x1D\x00\x17")
+    ec_point_formats = _tls_ext(0x000B, b"\x01\x00")
+    sig_algs_raw = b"\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x05\x01\x08\x06\x06\x01"
+    sig_algs = _tls_ext(0x000D, len(sig_algs_raw).to_bytes(2, "big") + sig_algs_raw)
+    psk_modes = _tls_ext(0x002D, b"\x01\x01")
+    x25519_pub = os.urandom(32)
+    ks_entry = b"\x00\x1D" + len(x25519_pub).to_bytes(2, "big") + x25519_pub
+    key_share = _tls_ext(0x0033, len(ks_entry).to_bytes(2, "big") + ks_entry)
+
+    base_exts = sni_ext + supported_versions + supported_groups + ec_point_formats + sig_algs + psk_modes + key_share
+    ciphers = b"\x13\x01\x13\x02\x13\x03\xC0\x2F\xC0\x2B"
+    prefix = (
+        b"\x03\x03"
+        + os.urandom(32)
+        + b"\x20"
+        + os.urandom(32)
+        + len(ciphers).to_bytes(2, "big")
+        + ciphers
+        + b"\x01\x00"
+    )
+    base_total = 5 + 4 + len(prefix) + 2 + len(base_exts)
+    exts = base_exts
+    if min_len > base_total:
+        pad_len = max(0, min_len - base_total - 4)
+        exts = base_exts + _tls_ext(0x0015, b"\x00" * pad_len)
+    body = prefix + len(exts).to_bytes(2, "big") + exts
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+
+
+def parse_tls_server_hello(data: bytes) -> tuple[bool, str]:
+    """Validate raw TLS record bytes start with a Handshake ServerHello (0x16 ... 0x02)."""
+    if not data:
+        return False, "empty_response"
+    rec_type = data[0]
+    if rec_type == 0x15:
+        code = data[6] if len(data) > 6 else 0
+        return False, f"tls_alert_{code}"
+    if rec_type == 0x16 and len(data) >= 6 and data[5] == 0x02:
+        return True, "tls_pq"
+    return False, "invalid_tls_response"
+
+
+async def probe_pq_tls_handshake(
+    host: str,
+    port: int = 443,
+    *,
+    ip: str | None = None,
+    timeout: float = 3.0,
+    min_hello_bytes: int = 1650,
+    local_port: int = 0,
+) -> dict[str, Any]:
+    """Send a multi-segment TLS 1.3 ClientHello (>= 1650B with RFC 7685 padding) and verify ServerHello."""
+    clean_host = (host or "").strip().lower().rstrip(".")
+    target_ip = (ip or "").strip()
+    if not target_ip:
+        ips = await _resolve_host_ips_for_stream(clean_host, timeout=min(timeout, 2.5))
+        if not ips:
+            return {
+                "ok": False,
+                "host": clean_host,
+                "ip": "",
+                "hello_bytes": 0,
+                "latency_ms": None,
+                "stage": "dns",
+                "error": "dns_failed",
+            }
+        target_ip = ips[0]
+    hello = build_padded_tls13_client_hello(clean_host, min_len=min_hello_bytes)
+    t0 = time.perf_counter()
+    writer = None
+    try:
+        reader, writer = await _open_physical_connection(
+            target_ip,
+            port,
+            timeout=timeout,
+            local_port=local_port,
+        )
+        writer.write(hello)
+        await writer.drain()
+        resp = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        ok, stage = parse_tls_server_hello(resp)
+        return {
+            "ok": ok,
+            "host": clean_host,
+            "ip": target_ip,
+            "hello_bytes": len(hello),
+            "latency_ms": elapsed_ms,
+            "stage": stage,
+            "error": "" if ok else stage,
+        }
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "host": clean_host,
+            "ip": target_ip,
+            "hello_bytes": len(hello),
+            "latency_ms": elapsed_ms,
+            "stage": "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "pq_tls_failed",
+            "error": f"{type(exc).__name__}: {exc}"[:120],
+        }
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _extract_stream_media_from_text(text: str, rx: re.Pattern[str]) -> tuple[str | None, str | None]:
+    unescaped = text.replace("\\/", "/").replace("\\u0026", "&")
+    pb_m = re.search(
+        r"https://([a-z0-9.\-]+\.googlevideo\.com)(/videoplayback\?[^\"'\s<>\\]+)",
+        unescaped,
+        re.IGNORECASE,
+    )
+    if pb_m:
+        return pb_m.group(1).strip().lower().strip("."), pb_m.group(2)
+    m = rx.search(unescaped)
+    if m:
+        return str(m.group(1)).strip().lower().strip("."), None
+    return None, None
+
+
+async def discover_stream_media_target(
     discovery_url: str,
     shard_regex: str,
     *,
     proxy_url: str | None = None,
     timeout: float = 4.0,
-) -> str | None:
-    """Discover a real CDN stream shard hostname from `discovery_url` using `shard_regex`."""
+) -> tuple[str | None, str | None]:
+    """Discover a real CDN stream shard hostname and optional signed `/videoplayback?...` path."""
     silence_proactor_connection_reset()
     rx = re.compile(shard_regex, re.IGNORECASE)
     headers = {
@@ -2166,6 +2260,7 @@ async def discover_stream_shard(
         ),
         "Accept-Language": "en-US,en;q=0.9",
     }
+    fallback_shard: str | None = None
     try:
         if proxy_url:
             async with httpx.AsyncClient(
@@ -2178,25 +2273,27 @@ async def discover_stream_shard(
                     buf = ""
                     async for chunk in resp.aiter_text():
                         buf += chunk
-                        m = rx.search(buf)
-                        if m:
-                            return str(m.group(1)).strip().lower().strip(".")
+                        sh, pb = _extract_stream_media_from_text(buf, rx)
+                        if sh and pb:
+                            return sh, pb
+                        if sh and not fallback_shard:
+                            fallback_shard = sh
                         if len(buf) >= 524288:
                             break
-                        if len(buf) > 1024:
-                            buf = buf[-1024:]
-            return None
+                        if len(buf) > 4096:
+                            buf = buf[-4096:]
+            return fallback_shard, None
 
         parsed = urllib.parse.urlsplit(discovery_url)
         host = (parsed.hostname or "").strip().lower()
         if not host:
-            return None
+            return None, None
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
         ips = await _resolve_host_ips_for_stream(host, timeout=min(timeout, 2.5))
         if not ips:
-            return None
+            return None, None
         ctx = ssl.create_default_context()
         reader, writer = await _open_physical_connection(
             ips[0], 443, timeout=timeout, ssl_ctx=ctx, server_hostname=host
@@ -2217,23 +2314,42 @@ async def discover_stream_shard(
                 if not chunk_b:
                     break
                 buf_bytes.extend(chunk_b)
-                m = rx.search(buf_bytes.decode("latin1", errors="ignore"))
-                if m:
-                    return str(m.group(1)).strip().lower().strip(".")
+                sh, pb = _extract_stream_media_from_text(buf_bytes.decode("latin1", errors="ignore"), rx)
+                if sh and pb:
+                    return sh, pb
+                if sh and not fallback_shard:
+                    fallback_shard = sh
         finally:
             try:
                 writer.close()
             except Exception:  # noqa: BLE001
                 pass
     except Exception:  # noqa: BLE001
-        return None
-    return None
+        return fallback_shard, None
+    return fallback_shard, None
+
+
+async def discover_stream_shard(
+    discovery_url: str,
+    shard_regex: str,
+    *,
+    proxy_url: str | None = None,
+    timeout: float = 4.0,
+) -> str | None:
+    """Discover a real CDN stream shard hostname from `discovery_url` using `shard_regex`."""
+    shard, _ = await discover_stream_media_target(
+        discovery_url,
+        shard_regex,
+        proxy_url=proxy_url,
+        timeout=timeout,
+    )
+    return shard
 
 
 async def _resolve_host_ips_for_stream(host: str, *, timeout: float = 2.5) -> list[str]:
     ips: list[str] = []
     try:
-        dns_res = await probe_dns_doh(host, timeout=timeout)
+        dns_res = await probe_dns(host, timeout=timeout)
         ips = [ip for ip in (dns_res.doh_ips or []) if ip]
     except Exception:  # noqa: BLE001
         ips = []
@@ -2253,6 +2369,10 @@ async def probe_stream_shard(
     probe_path: str = "/generate_204",
     proxy_url: str | None = None,
     timeout: float = 4.0,
+    min_bytes: int = 262144,
+    min_sustained_kbps: float = 300.0,
+    require_pq_handshake: bool = False,
+    require_sustained: bool = False,
 ) -> dict[str, Any]:
     """Probe a real CDN stream shard over proxy (VPN) or physical NIC (direct/DPI). Rejects bare root domains."""
     clean_shard = (shard_host or "").strip().lower().strip(".")
@@ -2289,39 +2409,106 @@ async def probe_stream_shard(
             "stage": "dns",
             "error": "stream_shard_dns_failed",
         }
+    pq_ok: bool | None = None
+    if require_pq_handshake:
+        pq_res = await probe_pq_tls_handshake(clean_shard, ip=ips[0], timeout=min(timeout, 3.0))
+        pq_ok = bool(pq_res.get("ok"))
+        if not pq_ok:
+            return {
+                "ok": False,
+                "host": clean_shard,
+                "ip": ips[0],
+                "status_code": None,
+                "latency_ms": pq_res.get("latency_ms"),
+                "pq_ok": False,
+                "stage": "pq_tls_failed",
+                "error": str(pq_res.get("error") or "pq_tls_failed"),
+            }
+    check_sustained = bool(require_sustained or clean_path.startswith("/videoplayback"))
     try:
         ctx = ssl.create_default_context()
         reader, writer = await _open_physical_connection(
             ips[0], 443, timeout=timeout, ssl_ctx=ctx, server_hostname=clean_shard
         )
         try:
+            range_hdr = f"Range: bytes=0-{max(min_bytes, 262144) - 1}\r\n" if check_sustained else ""
             req = (
                 f"GET {clean_path} HTTP/1.1\r\n"
                 f"Host: {clean_shard}\r\n"
                 "User-Agent: Mozilla/5.0\r\n"
+                f"{range_hdr}"
                 "Connection: close\r\n\r\n"
             ).encode("ascii", errors="ignore")
             writer.write(req)
             await writer.drain()
-            data = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+            raw_head = bytearray()
+            header_end = -1
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            while header_end < 0 and len(raw_head) < 16384:
+                rem = max(0.1, deadline - time.monotonic())
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=rem)
+                if not chunk:
+                    break
+                raw_head.extend(chunk)
+                header_end = raw_head.find(b"\r\n\r\n")
+            if header_end >= 0:
+                header_bytes = bytes(raw_head[:header_end])
+                body = bytearray(raw_head[header_end + 4 :])
+            else:
+                header_bytes = bytes(raw_head)
+                body = bytearray()
+            t_64k: float | None = time.perf_counter() if len(body) >= 65536 else None
+            t_body_start = time.perf_counter()
+            if check_sustained:
+                while len(body) < min_bytes:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.05:
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(reader.read(32768), timeout=rem)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        break
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                    if t_64k is None and len(body) >= 65536:
+                        t_64k = time.perf_counter()
         finally:
             try:
                 writer.close()
             except Exception:  # noqa: BLE001
                 pass
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        head = data.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        t_end = time.perf_counter()
+        elapsed_ms = round((t_end - t0) * 1000.0, 1)
+        head = header_bytes.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
         m_code = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", head)
         code = int(m_code.group(1)) if m_code else None
+        body_bytes = len(body)
+        if t_64k is not None and body_bytes > 65536:
+            dt_tail = max(0.001, t_end - t_64k)
+            sustained_kBps = round(((body_bytes - 65536) / dt_tail) / 1024.0, 1)
+        else:
+            dt_all = max(0.001, t_end - t_body_start)
+            sustained_kBps = round((body_bytes / dt_all) / 1024.0, 1) if body_bytes > 0 else 0.0
         ok = code is not None and 100 <= code < 400
+        stage = "https" if ok else f"http_{code or 'invalid'}"
+        err = "" if ok else (head or "empty_response")
+        if ok and check_sustained:
+            if body_bytes < min(min_bytes, 131072) or sustained_kBps < float(min_sustained_kbps):
+                ok = False
+                stage = "throttle_ggc"
+                err = f"GGC throttled ({body_bytes}B, {sustained_kBps:.0f} KB/s)"
         return {
             "ok": ok,
             "host": clean_shard,
             "ip": ips[0],
             "status_code": code,
             "latency_ms": elapsed_ms,
-            "stage": "https" if ok else f"http_{code or 'invalid'}",
-            "error": "" if ok else (head or "empty_response"),
+            "bytes_read": body_bytes,
+            "sustained_kbps": sustained_kBps,
+            "pq_ok": pq_ok,
+            "stage": stage,
+            "error": err,
         }
     except Exception as exc:  # noqa: BLE001
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)

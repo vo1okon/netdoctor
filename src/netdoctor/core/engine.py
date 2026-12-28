@@ -77,11 +77,14 @@ from netdoctor.core.services import (
     get_auto_tune_seed_domains,
     get_cdn_domain_expansions,
     get_companion_domains,
+    get_domains_for_strategy_family,
+    get_dpi_calibration_clusters,
     get_dpi_primary_domains,
     get_geo_seed_domains,
     get_geo_sensitive_domains,
     get_quic_reject_domains,
     get_service_presets,
+    get_strategy_family,
     get_stream_probe_spec,
     is_dpi_primary_domain,
     is_stream_domain,
@@ -142,10 +145,12 @@ from netdoctor.probes import (
     detect_conflicting_nrpt_rules,
     detect_external_bypass_active,
     detect_network_fingerprint,
+    discover_stream_media_target,
     discover_stream_shard,
     format_nrpt_conflict_warning,
     infer_service_group,
     probe_domain_connectivity,
+    probe_pq_tls_handshake,
     probe_stream_shard,
     resolve_connectivity_probe_url,
     run_domain_probes,
@@ -213,10 +218,9 @@ T = TypeVar("T")
 MAX_PREVIEW_BYTES = 128 * 1024
 DEFAULT_NETWORK_KEY = "AS12389:home:default"
 LOG_FILENAMES: tuple[str, ...] = ("winws2-tcp.log", "winws2-udp.log", "winws2.log", "sing-box.log", "tg-ws-proxy.log")
-DPI_CALIBRATION_TARGETS: tuple[tuple[str, str, str], ...] = (
-    ("youtube", "YouTube", "www.youtube.com"),
-    ("discord", "Discord", "discord.com"),
-    ("cloudflare", "Cloudflare", "cloudflare.com"),
+DPI_CALIBRATION_TARGETS: tuple[tuple[str, str, str], ...] = tuple(
+    (str(c["id"]), str(c["label"]), str(c["host"]))
+    for c in get_dpi_calibration_clusters()
 )
 DPI_ONLY_NEEDS_VPN_REASON: str = (
     "DPI и SmartDNS не открыли сайт. Скорее всего, он заблокирован по IP или региону, поэтому нужен VPN."
@@ -4851,6 +4855,59 @@ class NetdoctorEngine:
                     item["label"] = str(t["label"])
                     item["layer"] = dec.layer if dec is not None else ("preset" if active_preset_id != "auto" else "direct")
                     item["strategy_id"] = (dec.strategy_id or "") if dec is not None else ""
+                    # Two-phase YouTube check: Control PQ TLS + Data GGC shard sustained transfer (prevent False Green).
+                    if (
+                        probe_fn is None
+                        and bool(item.get("ok"))
+                        and str(item["service_group"]).lower() == "youtube"
+                        and dom == "youtube.com"
+                    ):
+                        pq_res = await probe_pq_tls_handshake(
+                            "www.youtube.com",
+                            timeout=min(timeout, 3.0),
+                        )
+                        if not pq_res.get("ok"):
+                            item["ok"] = False
+                            item["degraded"] = True
+                            item["stage"] = str(pq_res.get("stage") or "pq_tls_failed")
+                            item["error"] = f"PQ TLS handshake failed: {pq_res.get('error') or item['stage']}"
+                        else:
+                            yt_spec = get_stream_probe_spec("googlevideo.com") or {}
+                            disc_url = str(yt_spec.get("discovery_url") or "")
+                            shard_rx = str(yt_spec.get("shard_regex") or "")
+                            shard_host, pb_path = (
+                                await discover_stream_media_target(
+                                    disc_url,
+                                    shard_rx,
+                                    proxy_url=proxy_url,
+                                    timeout=min(max(timeout, 3.5), 4.0),
+                                )
+                                if disc_url and shard_rx
+                                else (None, None)
+                            )
+                            if not shard_host:
+                                item["ok"] = False
+                                item["degraded"] = True
+                                item["stage"] = "ggc_discovery_failed"
+                                item["error"] = "GGC shard discovery failed"
+                            else:
+                                shard_res = await probe_stream_shard(
+                                    shard_host,
+                                    stream_domain="googlevideo.com",
+                                    probe_path=(pb_path or "/generate_204"),
+                                    proxy_url=proxy_url,
+                                    timeout=min(max(timeout, 4.0), 4.5),
+                                    require_pq_handshake=True,
+                                    require_sustained=bool(pb_path),
+                                )
+                                item["stream_shard"] = shard_host
+                                if shard_res.get("sustained_kbps") is not None:
+                                    item["sustained_kbps"] = shard_res.get("sustained_kbps")
+                                if not shard_res.get("ok"):
+                                    item["ok"] = False
+                                    item["degraded"] = True
+                                    item["stage"] = str(shard_res.get("stage") or "throttle_ggc")
+                                    item["error"] = str(shard_res.get("error") or "GGC shard throttled/unreachable")
                     return item
 
             try:
@@ -9041,6 +9098,11 @@ class NetdoctorEngine:
 
         t_start = time.monotonic()
         deadline = t_start + min(max(2.0, float(timeout_sec)), 35.0)
+        calib_clusters = get_dpi_calibration_clusters()
+        calib_targets: list[tuple[str, str, str, str]] = [
+            (str(c["id"]), str(c["label"]), str(c["host"]), str(c["strategy_family"]))
+            for c in calib_clusters
+        ] or [(tid, lbl, h, get_strategy_family(h)) for tid, lbl, h in DPI_CALIBRATION_TARGETS]
 
         with self._lock:
             if self._dpi_calib_in_progress:
@@ -9049,8 +9111,9 @@ class NetdoctorEngine:
                     "network_key": "",
                     "strategy_id": "",
                     "strategy_name": "",
+                    "best_tls_by_family": {},
                     "passed": 0,
-                    "total": len(DPI_CALIBRATION_TARGETS),
+                    "total": len(calib_targets),
                     "elapsed_ms": 0.0,
                     "cached": False,
                     "targets": [],
@@ -9074,13 +9137,15 @@ class NetdoctorEngine:
                 ]
                 strat_names = {str(s.id): str(getattr(s, "name", "") or s.id) for s in all_tls}
                 if not force and saved_id:
+                    existing_prof_c = st.get_network_profile(net_key) or {}
                     return {
                         "ok": True,
                         "network_key": net_key,
                         "strategy_id": saved_id,
                         "strategy_name": strat_names.get(saved_id, saved_id),
-                        "passed": len(DPI_CALIBRATION_TARGETS),
-                        "total": len(DPI_CALIBRATION_TARGETS),
+                        "best_tls_by_family": dict(existing_prof_c.get("best_tls_by_family") or {}),
+                        "passed": len(calib_targets),
+                        "total": len(calib_targets),
                         "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
                         "cached": True,
                         "targets": [],
@@ -9088,27 +9153,67 @@ class NetdoctorEngine:
                     }
                 ranker = StrategyRanker(st)
                 ordered_ids = [str(s.id) for s in all_tls]
-                ranked_ids = ranker.rank_candidates(net_key, "general", ordered_ids) if ordered_ids else []
-                candidates = list(ranked_ids[:5]) if ranked_ids else ordered_ids[:5]
-                if not candidates:
-                    candidates = ["tls_alt1_199_fake_fakedsplit"]
-                strat_by_id = {str(s.id): s for s in all_tls}
+                if not ordered_ids:
+                    ordered_ids = [DEFAULT_STRATEGIES[0].id]
+                ranked_by_family: dict[str, list[str]] = {}
+                for _, _, _, fam in calib_targets:
+                    if fam not in ranked_by_family:
+                        ranked_by_family[fam] = ranker.rank_candidates(net_key, fam, ordered_ids)
+                candidates_general = list((ranked_by_family.get("general") or ordered_ids)[:5])
             finally:
                 pass
 
             def _resolve_target_ip(host: str) -> str:
                 try:
                     infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-                    for fam, _, _, _, sockaddr in infos:
-                        if fam == socket.AF_INET and sockaddr:
+                    for fam_s, _, _, _, sockaddr in infos:
+                        if fam_s == socket.AF_INET and sockaddr:
                             return str(sockaddr[0])
                 except OSError:
                     pass
                 return "1.1.1.1"
 
-            def _default_target_probe(host: str, _strat_id: str, req_timeout: float) -> dict[str, Any]:
+            def _default_target_probe(host: str, _strat_id: str, fam: str, req_timeout: float) -> dict[str, Any]:
                 t0 = time.perf_counter()
                 try:
+                    pq_res = _run_coro_sync(probe_pq_tls_handshake(host, timeout=min(req_timeout, 2.5)))
+                    if not pq_res.get("ok"):
+                        return {
+                            "ok": False,
+                            "pq_ok": False,
+                            "status_code": None,
+                            "latency_ms": pq_res.get("latency_ms"),
+                            "throughput_kbps": 0.0,
+                            "error": str(pq_res.get("error") or "pq_tls_failed"),
+                        }
+                    if fam == "video":
+                        spec = get_stream_probe_spec("googlevideo.com") or {}
+                        disc_url = str(spec.get("discovery_url") or "")
+                        shard_rx = str(spec.get("shard_regex") or "")
+                        if disc_url and shard_rx:
+                            shard_host, pb_path = _run_coro_sync(
+                                discover_stream_media_target(disc_url, shard_rx, timeout=min(req_timeout + 1.0, 3.5))
+                            )
+                            if shard_host:
+                                sh_res = _run_coro_sync(
+                                    probe_stream_shard(
+                                        shard_host,
+                                        stream_domain="googlevideo.com",
+                                        probe_path=(pb_path or "/generate_204"),
+                                        timeout=min(req_timeout + 1.5, 4.0),
+                                        require_pq_handshake=True,
+                                        require_sustained=bool(pb_path),
+                                    )
+                                )
+                                return {
+                                    "ok": bool(sh_res.get("ok")),
+                                    "pq_ok": bool(sh_res.get("pq_ok", True)),
+                                    "status_code": sh_res.get("status_code"),
+                                    "latency_ms": sh_res.get("latency_ms"),
+                                    "bytes": int(sh_res.get("bytes_read") or 0),
+                                    "throughput_kbps": float(sh_res.get("sustained_kbps") or 0.0),
+                                    "error": str(sh_res.get("error") or ""),
+                                }
                     with httpx.Client(
                         timeout=httpx.Timeout(req_timeout, read=req_timeout),
                         follow_redirects=False,
@@ -9126,25 +9231,30 @@ class NetdoctorEngine:
                                     body_bytes += len(chunk)
                                     if body_bytes >= 65536:
                                         break
-                            lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                            dt_s = max(0.001, time.perf_counter() - t0)
+                            lat_ms = round(dt_s * 1000.0, 1)
                             ok = 200 <= sc < 500 and (body_bytes > 0 or sc in (204, 301, 302, 303, 307, 308))
                             return {
                                 "ok": ok,
+                                "pq_ok": True,
                                 "status_code": sc,
                                 "latency_ms": lat_ms,
                                 "bytes": body_bytes,
+                                "throughput_kbps": round((body_bytes / dt_s) / 1024.0, 1) if body_bytes > 0 else 0.0,
                                 "error": "" if ok else (f"HTTP {sc}" if not (200 <= sc < 500) else "empty_body"),
                             }
                 except Exception as exc:  # noqa: BLE001
                     return {
                         "ok": False,
+                        "pq_ok": False,
                         "status_code": None,
                         "latency_ms": None,
+                        "throughput_kbps": 0.0,
                         "error": str(exc)[:100],
                     }
 
-            best_tuple: tuple[int, float] | None = None
-            best_strat_id = candidates[0]
+            best_tls_by_family: dict[str, str] = {}
+            best_strat_id = candidates_general[0]
             best_targets: list[dict[str, Any]] = []
             used_parallel_waves = False
             can_use_layer2 = (
@@ -9154,22 +9264,17 @@ class NetdoctorEngine:
             )
             if can_use_layer2:
                 try:
-                    from netdoctor.selector import (
-                        SIMPLE_SAFE_FRAGMENTATION_TLS,
-                        _is_throttle_prone_domain,
-                        evaluate_domain_parallel_waves,
-                    )
+                    from netdoctor.selector import evaluate_domain_parallel_waves
 
                     used_parallel_waves = True
-                    wins_by_strat: dict[str, list[float]] = {}
                     wave_results: list[dict[str, Any]] = []
-                    for tid, label, host in DPI_CALIBRATION_TARGETS:
+                    for tid, label, host, fam in calib_targets:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0.6:
                             break
                         target_ip = _resolve_target_ip(host)
                         wave_to = min(2.2, max(1.0, remaining / 2.0))
-                        is_yt_or_throttle = tid in ("youtube", "googlevideo") or _is_throttle_prone_domain(host)
+                        is_video = fam == "video"
                         dec = _run_coro_sync(
                             evaluate_domain_parallel_waves(
                                 host,
@@ -9182,28 +9287,21 @@ class NetdoctorEngine:
                                 wave_timeout=wave_to,
                                 wave_size=8,
                                 deep_search=True,
-                                require_throughput=(tid == "googlevideo"),
-                                verdicts=[VerdictClass.THROTTLE] if is_yt_or_throttle else None,
+                                require_throughput=is_video,
+                                verdicts=[VerdictClass.THROTTLE] if is_video else None,
                             )
                         )
                         if dec is not None and dec.layer == "dpi" and dec.strategy_id:
                             sid = str(dec.strategy_id)
                             lat_val = float(dec.ttfb_ms) if isinstance(dec.ttfb_ms, (int, float)) else None
-                            wins_by_strat.setdefault(sid, [])
-                            if lat_val is not None:
-                                wins_by_strat[sid].append(lat_val)
-                            ranker.record_outcome(
-                                net_key,
-                                "general",
-                                sid,
-                                True,
-                                ttfb_ms=lat_val,
-                            )
+                            best_tls_by_family[fam] = sid
+                            ranker.record_outcome(net_key, fam, sid, True, ttfb_ms=lat_val)
                             wave_results.append(
                                 {
                                     "id": tid,
                                     "label": label,
                                     "host": host,
+                                    "strategy_family": fam,
                                     "ok": True,
                                     "latency_ms": lat_val,
                                     "status_code": 200,
@@ -9212,10 +9310,10 @@ class NetdoctorEngine:
                                 }
                             )
                         else:
-                            for fb_sid in candidates[:2]:
+                            for fb_sid in (ranked_by_family.get(fam) or ordered_ids)[:2]:
                                 ranker.record_outcome(
                                     net_key,
-                                    "general",
+                                    fam,
                                     fb_sid,
                                     False,
                                     stage="tls",
@@ -9226,102 +9324,104 @@ class NetdoctorEngine:
                                     "id": tid,
                                     "label": label,
                                     "host": host,
+                                    "strategy_family": fam,
                                     "ok": False,
                                     "latency_ms": None,
                                     "status_code": None,
                                     "error": "wave_no_winner",
                                 }
                             )
-                    if wins_by_strat:
-                        discord_wave_win = next(
-                            (
-                                str(t.get("strategy_id") or "")
-                                for t in wave_results
-                                if t.get("id") == "discord" and t.get("ok") and t.get("strategy_id")
-                            ),
-                            "",
-                        )
-                        best_strat_id = max(
-                            wins_by_strat.keys(),
-                            key=lambda s_id: (
-                                len(wins_by_strat[s_id]),
-                                1 if (discord_wave_win and s_id == discord_wave_win) else 0,
-                                0 if s_id == "tls_fakedsplit_vk_kyber" else 1,
-                                -(sum(wins_by_strat[s_id]) / len(wins_by_strat[s_id])) if wins_by_strat[s_id] else -9999.0,
-                            ),
-                        )
+                    if best_tls_by_family:
+                        best_strat_id = best_tls_by_family.get("general") or next(iter(best_tls_by_family.values()))
                     best_targets = wave_results
                 except Exception:  # noqa: BLE001
                     logger.debug("Layer-2 wave calibration failed; falling back to direct probe loop", exc_info=True)
                     used_parallel_waves = False
 
             if not used_parallel_waves:
-                for strat_id in candidates:
+                # Score candidates independently per strategy_family without strategy-name hardcodes.
+                all_cands: list[str] = list(
+                    dict.fromkeys(
+                        sid
+                        for _, _, _, fam in calib_targets
+                        for sid in (ranked_by_family.get(fam) or candidates_general)[:5]
+                    )
+                )
+                fam_best_score: dict[str, tuple[int, float, int, float]] = {}
+                target_best_by_id: dict[str, dict[str, Any]] = {}
+                for strat_id in all_cands:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.4:
                         break
                     per_req_timeout = min(2.0, max(0.5, remaining - 0.1))
                     target_results: list[dict[str, Any]] = []
                     try:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(DPI_CALIBRATION_TARGETS)) as pool:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(calib_targets))) as pool:
                             futs = {
                                 pool.submit(
                                     (lambda h=host, sid=strat_id: probe_fn(h, sid))
                                     if probe_fn is not None
-                                    else (lambda h=host, sid=strat_id, rt=per_req_timeout: _default_target_probe(h, sid, rt))
-                                ): (tid, label, host)
-                                for tid, label, host in DPI_CALIBRATION_TARGETS
+                                    else (lambda h=host, sid=strat_id, fm=fam, rt=per_req_timeout: _default_target_probe(h, sid, fm, rt))
+                                ): (tid, label, host, fam)
+                                for tid, label, host, fam in calib_targets
                             }
                             for fut in concurrent.futures.as_completed(futs, timeout=max(0.6, per_req_timeout + 0.5)):
-                                tid, label, host = futs[fut]
+                                tid, label, host, fam = futs[fut]
                                 try:
                                     r = fut.result() or {}
                                 except Exception as exc:  # noqa: BLE001
                                     r = {"ok": False, "error": str(exc)[:100]}
                                 lat = r.get("latency_ms")
                                 lat_f = float(lat) if isinstance(lat, (int, float)) else None
-                                ok_r = bool(r.get("ok"))
-                                target_results.append(
-                                    {
-                                        "id": tid,
-                                        "label": label,
-                                        "host": host,
-                                        "ok": ok_r,
-                                        "latency_ms": lat_f,
-                                        "status_code": int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
-                                        "error": str(r.get("error") or ""),
-                                    }
+                                tp_f = float(r.get("throughput_kbps") or 0.0)
+                                pq_ok = bool(r.get("pq_ok", True)) if probe_fn is None else bool(r.get("pq_ok", r.get("ok")))
+                                ok_r = bool(r.get("ok")) and (pq_ok if probe_fn is None else True)
+                                item_r = {
+                                    "id": tid,
+                                    "label": label,
+                                    "host": host,
+                                    "strategy_family": fam,
+                                    "ok": ok_r,
+                                    "pq_ok": pq_ok,
+                                    "latency_ms": lat_f,
+                                    "throughput_kbps": tp_f,
+                                    "status_code": int(r["status_code"]) if isinstance(r.get("status_code"), int) else None,
+                                    "error": str(r.get("error") or ""),
+                                    "strategy_id": strat_id if ok_r else "",
+                                }
+                                target_results.append(item_r)
+                                ranker.record_outcome(
+                                    net_key,
+                                    fam,
+                                    strat_id,
+                                    ok_r,
+                                    ttfb_ms=(lat_f if ok_r else None),
+                                    stage=("tls" if not ok_r else None),
+                                    error=("calibration_failed" if not ok_r else None),
                                 )
+                                stats_map = st.get_strategy_stats_map(net_key, fam) if hasattr(st, "get_strategy_stats_map") else {}
+                                s_stat = stats_map.get(strat_id) or {}
+                                w = float(s_stat.get("ewma_wins") or 0.0)
+                                f = float(s_stat.get("ewma_fails") or 0.0)
+                                win_rate = w / (w + f) if (w + f) > 0 else (1.0 if ok_r else 0.0)
+                                score_f = (
+                                    1 if ok_r else 0,
+                                    round(win_rate, 3),
+                                    int(tp_f // 100.0),
+                                    -(lat_f if lat_f is not None else 9999.0),
+                                )
+                                if fam not in fam_best_score or score_f > fam_best_score[fam]:
+                                    fam_best_score[fam] = score_f
+                                    if ok_r or fam not in best_tls_by_family:
+                                        best_tls_by_family[fam] = strat_id
+                                    if ok_r or tid not in target_best_by_id:
+                                        target_best_by_id[tid] = item_r
                     except concurrent.futures.TimeoutError:
                         target_results = []
-
-                    order_idx = {tid: idx for idx, (tid, _, _) in enumerate(DPI_CALIBRATION_TARGETS)}
-                    target_results.sort(key=lambda x: order_idx.get(str(x.get("id")), 99))
-                    passed_items = [x for x in target_results if x.get("ok")]
-                    passed_count = len(passed_items)
-                    lats = [float(x["latency_ms"]) for x in passed_items if isinstance(x.get("latency_ms"), (int, float))]
-                    avg_lat = (sum(lats) / len(lats)) if lats else 9999.0
-                    # Record outcome in StrategyRanker so pool stats reflect calibration
-                    if target_results:
-                        strat_fam = "general"
-                        ranker.record_outcome(
-                            net_key,
-                            strat_fam,
-                            strat_id,
-                            passed_count > 0,
-                            ttfb_ms=(avg_lat if passed_count > 0 else None),
-                            stage=("tls" if passed_count == 0 else None),
-                            error=("calibration_failed" if passed_count == 0 else None),
-                        )
-                    discord_ok = any(x.get("id") == "discord" and x.get("ok") for x in target_results)
-                    youtube_ok = any(x.get("id") == "youtube" and x.get("ok") for x in target_results)
-                    score = (passed_count, 1 if discord_ok else 0, 1 if youtube_ok else 0, -avg_lat)
-                    if best_tuple is None or score > best_tuple:
-                        best_tuple = score
-                        best_strat_id = strat_id
-                        best_targets = target_results
-                    if passed_count == len(DPI_CALIBRATION_TARGETS) and avg_lat < 1200.0:
-                        break
+                order_idx = {tid: idx for idx, (tid, _, _, _) in enumerate(calib_targets)}
+                best_targets = sorted(target_best_by_id.values(), key=lambda x: order_idx.get(str(x.get("id")), 99))
+                if best_tls_by_family:
+                    best_strat_id = best_tls_by_family.get("general") or next(iter(best_tls_by_family.values()))
 
             passed_best = sum(1 for x in best_targets if x.get("ok"))
             now_iso = _now_iso()
@@ -9331,74 +9431,45 @@ class NetdoctorEngine:
                 meta = dict(existing_prof.get("meta") or {})
                 meta["dpi_only_calibrated_at"] = now_iso
                 meta["dpi_only_passed"] = passed_best
-                meta["dpi_only_total"] = len(DPI_CALIBRATION_TARGETS)
+                meta["dpi_only_total"] = len(calib_targets)
                 st_save.save_network_profile(
                     net_key,
                     base_dns_id=str(existing_prof.get("base_dns_id") or ""),
                     best_tls_strategy=best_strat_id,
+                    best_tls_by_family=best_tls_by_family,
                     quic_blocked=bool(existing_prof.get("quic_blocked", True)),
                     calibrated_at=str(existing_prof.get("calibrated_at") or now_iso),
                     meta=meta,
                 )
                 st_save.set_setting(calib_flag_key, best_strat_id)
-                yt_win_strat = next(
-                    (
-                        str(t.get("strategy_id") or "")
-                        for t in best_targets
-                        if t.get("id") == "youtube" and t.get("ok") and t.get("strategy_id")
-                    ),
-                    best_strat_id,
-                )
-                discord_win_strat = next(
-                    (
-                        str(t.get("strategy_id") or "")
-                        for t in best_targets
-                        if t.get("id") == "discord" and t.get("ok") and t.get("strategy_id")
-                    ),
-                    best_strat_id,
-                )
                 existing_tls_dec = {
                     (d.domain or "").strip().lower(): d
                     for d in st_save.get_decisions(net_key, active_only=False)
                     if d.protocol == Protocol.TLS and d.domain
                 }
-                for dom_to_save, sid_to_save in (
-                    ("youtube.com", yt_win_strat),
-                    ("www.youtube.com", yt_win_strat),
-                    ("googlevideo.com", yt_win_strat),
-                    ("ytimg.com", yt_win_strat),
-                    ("discord.com", discord_win_strat),
-                    ("discord.gg", discord_win_strat),
-                    ("discordapp.com", discord_win_strat),
-                    ("discordapp.net", discord_win_strat),
-                    ("discord.media", discord_win_strat),
-                    ("gateway.discord.gg", discord_win_strat),
-                    ("cdn.discordapp.com", discord_win_strat),
-                    ("media.discordapp.net", discord_win_strat),
-                    ("images-ext-1.discordapp.net", discord_win_strat),
-                    ("images-ext-2.discordapp.net", discord_win_strat),
-                    ("discord-attachments-uploads-prd.storage.googleapis.com", discord_win_strat),
-                ):
+                for fam in dict.fromkeys(f for _, _, _, f in calib_targets):
+                    sid_to_save = best_tls_by_family.get(fam, best_strat_id)
                     if not sid_to_save:
                         continue
-                    prev_dec = existing_tls_dec.get(dom_to_save)
-                    if prev_dec is not None and getattr(prev_dec, "pinned", False):
-                        continue
-                    st_save.save_decision(
-                        Decision(
-                            network_key=net_key,
-                            domain=dom_to_save,
-                            protocol=Protocol.TLS,
-                            layer="dpi",
-                            strategy_id=sid_to_save,
-                            status="active",
-                            consecutive_fails=0,
-                            pinned=False,
+                    for dom_to_save in get_domains_for_strategy_family(fam):
+                        prev_dec = existing_tls_dec.get(dom_to_save)
+                        if prev_dec is not None and getattr(prev_dec, "pinned", False):
+                            continue
+                        st_save.save_decision(
+                            Decision(
+                                network_key=net_key,
+                                domain=dom_to_save,
+                                protocol=Protocol.TLS,
+                                layer="dpi",
+                                strategy_id=sid_to_save,
+                                status="active",
+                                consecutive_fails=0,
+                                pinned=False,
+                                source="calibration",
+                            ),
+                            preserve_subdomain=True,
                             source="calibration",
-                        ),
-                        preserve_subdomain=True,
-                        source="calibration",
-                    )
+                        )
             finally:
                 pass
 
@@ -9411,18 +9482,19 @@ class NetdoctorEngine:
 
             elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 1)
             msg = (
-                f"Выбрана стратегия {best_strat_id} ({passed_best}/{len(DPI_CALIBRATION_TARGETS)} целей)"
+                f"Выбрана стратегия {best_strat_id} ({passed_best}/{len(calib_targets)} целей)"
                 if passed_best > 0
                 else f"Установлена стратегия по умолчанию: {best_strat_id}"
             )
-            logger.info("dpi_only calibration complete for %s: %s", net_key, msg)
+            logger.info("dpi_only calibration complete for %s: %s (by_family=%s)", net_key, msg, best_tls_by_family)
             return {
                 "ok": passed_best > 0 or bool(best_strat_id),
                 "network_key": net_key,
                 "strategy_id": best_strat_id,
                 "strategy_name": strat_names.get(best_strat_id, best_strat_id),
+                "best_tls_by_family": best_tls_by_family,
                 "passed": passed_best,
-                "total": len(DPI_CALIBRATION_TARGETS),
+                "total": len(calib_targets),
                 "elapsed_ms": elapsed_ms,
                 "cached": False,
                 "targets": best_targets,
