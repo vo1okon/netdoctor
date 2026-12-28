@@ -166,10 +166,23 @@ async def calibrate_network(
                 vpn_available=has_vpn,
                 budget="calibration",
             )
+        best_counts: dict[str, int] = {}
+        discord_win_id: str | None = None
         for dom, dec in eval_decs.items():
             if dec.layer == "dpi" and dec.strategy_id:
-                best_tls_id = dec.strategy_id
-                break
+                sid = str(dec.strategy_id)
+                best_counts[sid] = best_counts.get(sid, 0) + 1
+                if dom.strip().lower() == "discord.com":
+                    discord_win_id = sid
+        if best_counts:
+            best_tls_id = max(
+                best_counts.keys(),
+                key=lambda s_id: (
+                    best_counts[s_id],
+                    1 if (discord_win_id and s_id == discord_win_id) else 0,
+                    0 if s_id == "tls_fakedsplit_vk_kyber" else 1,
+                ),
+            )
 
     existing_pinned = {
         (d.domain.lower(), d.protocol)

@@ -269,3 +269,121 @@ def test_dpi_only_calibrate_and_health_check_mocked(tmp_path: Path) -> None:
         assert k in hc
         assert hc[k]["status"] in ("ok", "warn", "fail")
     assert hc["smartdns"]["status"] == "warn"
+
+
+def test_calibrate_dpi_only_prefers_discord_and_demotes_vk_kyber(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "b"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "winws2.exe").write_bytes(b"stub")
+    engine = _make_engine(tmp_path)
+    engine.bin_dir = bin_dir
+    try:
+        st = engine._get_storage()
+        st.set_setting("stack_mode", "dpi_only")
+        engine._seed_default_strategies(st)
+
+        async def _fake_waves(domain: str, ip: str, network_key: str, **kwargs):
+            from netdoctor.models import Decision, Protocol
+
+            if domain == "discord.com":
+                return Decision(
+                    network_key=network_key,
+                    domain=domain,
+                    protocol=Protocol.TLS,
+                    layer="dpi",
+                    strategy_id="tls_multisplit_sni",
+                    ttfb_ms=110.0,
+                )
+            if domain == "www.youtube.com":
+                return Decision(
+                    network_key=network_key,
+                    domain=domain,
+                    protocol=Protocol.TLS,
+                    layer="dpi",
+                    strategy_id="tls_fakedsplit_vk_kyber",
+                    ttfb_ms=60.0,
+                )
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_simple_fake_badseq",
+                ttfb_ms=70.0,
+            )
+
+        with (
+            patch("netdoctor.core.engine._is_admin", return_value=True),
+            patch("netdoctor.selector.evaluate_domain_parallel_waves", side_effect=_fake_waves),
+            patch.object(engine, "trigger_apply_configs", return_value={}),
+        ):
+            res = engine.calibrate_dpi_only(force=True, timeout_sec=10.0)
+
+        assert res["ok"] is True
+        assert res["strategy_id"] == "tls_multisplit_sni"
+        decs = {
+            d.domain: d.strategy_id
+            for d in st.get_decisions(res["network_key"], active_only=True)
+            if d.protocol.value == "tls"
+        }
+        for d_dom in (
+            "discord.com",
+            "discord.gg",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.media",
+            "gateway.discord.gg",
+            "cdn.discordapp.com",
+            "media.discordapp.net",
+            "images-ext-1.discordapp.net",
+            "images-ext-2.discordapp.net",
+            "discord-attachments-uploads-prd.storage.googleapis.com",
+        ):
+            assert decs.get(d_dom) == "tls_multisplit_sni"
+    finally:
+        engine.close_storage()
+
+
+def test_find_best_bypass_dpi_only_stream_shard_failure_guards_best_tls(tmp_path: Path) -> None:
+    from netdoctor.models import Decision, Protocol
+
+    engine = _make_engine(tmp_path)
+    try:
+        st = engine._get_storage()
+        st.set_setting("stack_mode", "dpi_only")
+        engine._seed_default_strategies(st)
+        net_key = engine._resolve_network_info(st)[0]
+        st.save_network_profile(net_key, base_dns_id="quad9", best_tls_strategy="tls_multisplit_sni")
+
+        winner = Decision(
+            network_key=net_key,
+            domain="googlevideo.com",
+            protocol=Protocol.TLS,
+            layer="dpi",
+            strategy_id="tls_fakedsplit_vk_kyber",
+            fallback_strategies=["tls_rostelecom_multidisorder"],
+            ttfb_ms=50.0,
+        )
+
+        async def _fake_discover(*_a, **_kw):
+            return "rr1---sn-test.googlevideo.com"
+
+        async def _fake_probe_shard(*_a, **_kw):
+            return {"ok": False, "latency_ms": 999.0, "error": "stall"}
+
+        with (
+            patch(
+                "netdoctor.core.engine.run_strategy_pipeline",
+                return_value={"ok": True, "winner": winner, "tried": []},
+            ),
+            patch("netdoctor.core.engine.discover_stream_shard", side_effect=_fake_discover),
+            patch("netdoctor.core.engine.probe_stream_shard", side_effect=_fake_probe_shard),
+            patch.object(engine, "apply_dpi_route_hot_reload", return_value={"hot_reloaded": True}),
+            patch.object(engine, "trigger_apply_configs", return_value={}),
+        ):
+            engine.find_best_bypass_for_domain("googlevideo.com")
+
+        prof = st.get_network_profile(net_key) or {}
+        assert prof.get("best_tls_strategy") == "tls_multisplit_sni"
+    finally:
+        engine.close_storage()

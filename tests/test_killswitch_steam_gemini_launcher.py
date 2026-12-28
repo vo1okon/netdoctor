@@ -573,6 +573,65 @@ def test_vpn_overview_populates_top5_pool_and_rank() -> None:
     assert by_tag["FR-Quarantined"].top5_rank is None
 
 
+def test_engine_trigger_apply_configs_verified_top5_matches_routes_vpn_sort(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from netdoctor.core.engine import NetdoctorEngine
+
+    eng = NetdoctorEngine(
+        db_path=tmp_path / "top5.db",
+        configs_dir=tmp_path / "configs",
+        lists_dir=tmp_path / "lists",
+        logs_dir=tmp_path / "logs",
+        bin_dir=tmp_path / "bin",
+    )
+    try:
+        st = eng._get_storage()
+        st.set_setting("stack_mode", "hybrid")
+        raw_nodes = []
+        for i in range(1, 7):
+            tag = f"NL-{i}"
+            raw_nodes.append(
+                {
+                    "tag": tag,
+                    "protocol": "vless",
+                    "server": f"198.51.100.{i}",
+                    "server_port": 443,
+                    "region": "eu",
+                    "enabled": True,
+                    "raw_outbound": {
+                        "type": "vless",
+                        "tag": tag,
+                        "server": f"198.51.100.{i}",
+                        "server_port": 443,
+                        "uuid": "00000000-0000-0000-0000-000000000001",
+                    },
+                }
+            )
+            st.upsert_vpn_node_health(
+                {
+                    "node_tag": tag,
+                    "cb_state": "closed",
+                    "https_verified": True,
+                    "ru_egress": False,
+                    "ewma_rtt_ms": 50 + i * 5,
+                    "http_ttfb_ms": 900 - i * 100,
+                }
+            )
+        st.save_subscription("sub1", "https://sub.example.invalid/s", raw_nodes)
+        captured: dict[str, object] = {}
+
+        def _capture_sb(*args, **kwargs):
+            captured["verified_top5_tags"] = kwargs.get("verified_top5_tags")
+            Path(kwargs["output_path"]).write_text("{}", encoding="utf-8")
+
+        with patch("netdoctor.core.engine.generate_singbox_config", side_effect=_capture_sb):
+            eng.trigger_apply_configs()
+
+        assert captured["verified_top5_tags"] == ["NL-1", "NL-2", "NL-3", "NL-4", "NL-5"]
+    finally:
+        eng.close_storage()
+
+
 def test_antigravity_processes_unbypassed_and_hosts_in_rs_ai(tmp_path: Path) -> None:
     from netdoctor.config_gen import build_singbox_rulesets_payload
     from netdoctor.self_exclusion import DEFAULT_BYPASS_PROCESSES, PROTECTED_UNLOCKER_PROCESSES

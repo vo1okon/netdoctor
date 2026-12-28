@@ -508,6 +508,20 @@ def test_soundcloud_cloud_in_catalog_and_demotion_blocks_403_match(tmp_path: Pat
     assert "sndcdn.com" in comps
     assert "soundcloud.cloud" in comps
     assert is_dpi_primary_domain("playback.media-streaming.soundcloud.cloud", cfg_path)
+    discord_comps = set(get_companion_domains("discord.com", cfg_path))
+    for d_dom in (
+        "discordapp.com",
+        "discordapp.net",
+        "discord.gg",
+        "discord.media",
+        "gateway.discord.gg",
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+        "images-ext-1.discordapp.net",
+        "images-ext-2.discordapp.net",
+        "discord-attachments-uploads-prd.storage.googleapis.com",
+    ):
+        assert d_dom in discord_comps, f"{d_dom} missing from discord companions"
 
     st = Storage(tmp_path / "demotion.db")
     try:
@@ -615,6 +629,53 @@ def test_expired_dpi_invalidation_keeps_youtube_on_dpi_slot(tmp_path: Path) -> N
             if len(parts) == 2:
                 gen_routes[parts[0]] = int(parts[1])
         assert gen_routes.get("youtube.com", 0) > 0
+    finally:
+        eng.close_storage()
+
+
+def test_dpi_only_seeds_soundcloud_and_harmonizes_discord_cluster(tmp_path: Path) -> None:
+    eng = _make_engine(tmp_path)
+    try:
+        st = eng._get_storage()
+        eng._seed_default_strategies(st)
+        st.set_setting("stack_mode", "dpi_only")
+        eng.trigger_apply_configs()
+
+        tsv_path = Path(eng.configs_dir) / "dpi_routes.tsv"
+        assert tsv_path.is_file()
+        routes = {}
+        for line in tsv_path.read_text(encoding="ascii").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                routes[parts[0]] = int(parts[1])
+        for sc_dom in ("soundcloud.com", "sndcdn.com", "soundcloud.cloud"):
+            assert routes.get(sc_dom, 0) > 0, f"{sc_dom} must have DPI slot > 0 in dpi_only"
+
+        strategies = {s.id: s for s in st.get_strategies()}
+        tls_ids = [
+            sid
+            for sid, s in strategies.items()
+            if s.protocol == Protocol.TLS and sid not in ("direct", "vpn-select", "vpn-ai", "quic_fallback_tcp")
+        ]
+        s_primary, s_stale = tls_ids[0], tls_ids[1]
+        out_cfg = tmp_path / "harm_cfg"
+        out_lists = tmp_path / "harm_lists"
+        _, palette_idx, harm_routes = generate_winws2_tcp_config(
+            decisions=[
+                Decision(network_key="AS1:home:aa", domain="discord.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_primary),
+                Decision(network_key="AS1:home:aa", domain="discordapp.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_stale),
+                Decision(network_key="AS1:home:aa", domain="gateway.discord.gg", protocol=Protocol.TLS, layer="dpi", strategy_id=s_stale),
+                Decision(network_key="AS1:home:aa", domain="images-ext-1.discordapp.net", protocol=Protocol.TLS, layer="dpi", strategy_id=s_stale),
+            ],
+            strategies=strategies,
+            lists_dir=out_lists,
+            configs_dir=out_cfg,
+            bin_dir=Path("bin").resolve(),
+            isp_best_tls=s_primary,
+        )
+        want_slot = palette_idx[s_primary]
+        for d_dom in ("discord.com", "discordapp.com", "gateway.discord.gg", "images-ext-1.discordapp.net"):
+            assert harm_routes.get(d_dom) == want_slot, f"{d_dom} expected slot {want_slot}, got {harm_routes.get(d_dom)}"
     finally:
         eng.close_storage()
 

@@ -1187,6 +1187,63 @@ def generate_winws2_tcp_config(
                     and comp_dom not in excl_low
                 ):
                     routes[comp_dom] = sid
+    # Harmonize atomic clusters so unpinned companions and subdomains share the canonical primary slot.
+    for _cl in load_service_catalog().get("clusters") or ():
+        if not _cl.get("atomic_cluster"):
+            continue
+        _primaries = [str(d).strip().lower() for d in (_cl.get("domains") or ()) if str(d).strip()]
+        _members = tuple(
+            dict.fromkeys(
+                str(d).strip().lower()
+                for d in (*(_cl.get("domains") or ()), *(_cl.get("companion_domains") or ()))
+                if str(d).strip()
+            )
+        )
+        if not _members:
+            continue
+        _lead_dom = next(
+            (
+                d
+                for d in _primaries
+                if d in pinned_dpi_doms and routes.get(d, 0) > 0 and d not in targeted_demotion_doms
+            ),
+            None,
+        ) or next(
+            (
+                d
+                for d in _primaries
+                if routes.get(d, 0) > 0 and d not in targeted_demotion_doms
+            ),
+            None,
+        )
+        if not _lead_dom:
+            continue
+        _lead_sid = routes[_lead_dom]
+        _member_set = set(_members)
+        for _m in _members:
+            if (
+                _m == _lead_dom
+                or _is_vpn_dom(_m)
+                or _m in explicit_pass_doms
+                or _m in excl_low
+                or _m in pinned_dpi_doms
+                or _m in targeted_demotion_doms
+            ):
+                continue
+            routes[_m] = _lead_sid
+        for _r_dom, _r_sid in list(routes.items()):
+            if (
+                _r_sid <= 0
+                or _r_dom in _member_set
+                or _r_dom in pinned_dpi_doms
+                or _r_dom in explicit_pass_doms
+                or _r_dom in excl_low
+                or _r_dom in targeted_demotion_doms
+                or _is_vpn_dom(_r_dom)
+            ):
+                continue
+            if any(_r_dom.endswith("." + _m) for _m in _members):
+                routes[_r_dom] = _lead_sid
 
     cf_ipset_path = next(
         (

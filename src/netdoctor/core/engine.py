@@ -76,6 +76,7 @@ from netdoctor.core.services import (
     get_auto_tune_seed_domains,
     get_cdn_domain_expansions,
     get_companion_domains,
+    get_dpi_primary_domains,
     get_geo_seed_domains,
     get_geo_sensitive_domains,
     get_quic_reject_domains,
@@ -4266,8 +4267,13 @@ class NetdoctorEngine:
         if sp:
             must_include.update(d.strip().lower() for d in sp.get("primary_domains") or ())
             must_include.update(d.strip().lower() for d in sp.get("domains") or ())
+        sub_targets = {
+            d
+            for d, dec in existing_tls.items()
+            if not getattr(dec, "pinned", False) and any(d.endswith("." + c) for c in cluster_set)
+        }
         targets = sorted(
-            d for d in (set(existing_tls) & cluster_set) | must_include
+            d for d in (set(existing_tls) & cluster_set) | must_include | sub_targets
             if d and d != dom_low
         )
         fb_list = list(fallback_strategies or []) if layer == "dpi" else []
@@ -5481,6 +5487,8 @@ class NetdoctorEngine:
 
         tried = list(pipe_res.get("tried") or [])
         stream_verified_shard: str | None = eff_probe_host if dom_is_stream else None
+        stream_verified = True
+        secondary_verified = True
         if winner is not None and winner.layer == "dpi" and stream_spec and probe_fn is None:
             stream_dom_list = tuple(stream_spec.get("domains") or ())
             dpi_strat_id = winner.strategy_id
@@ -5521,6 +5529,50 @@ class NetdoctorEngine:
                         "error": f"stream_shard_unverified:{s_check.get('error') or s_check.get('stage') or 'failed'}",
                     }
                 )
+                stream_verified = False
+                for fb_sid in winner.fallback_strategies or ():
+                    if not fb_sid or fb_sid == dpi_strat_id:
+                        continue
+                    for s_dom in (dom, *stream_dom_list):
+                        if s_dom:
+                            self.apply_dpi_route_hot_reload(s_dom, fb_sid, layer="dpi", save=False)
+                    fb_check = _run_coro_sync(
+                        probe_stream_shard(
+                            cand_shard or "",
+                            stream_domain=s_root,
+                            probe_path=str(stream_spec["probe_path"]),
+                            proxy_url=None,
+                            timeout=min(timeout, 4.5),
+                        )
+                    )
+                    if fb_check.get("ok"):
+                        stream_verified = True
+                        stream_verified_shard = str(fb_check.get("host") or cand_shard or "").strip().lower() or None
+                        winner = winner.model_copy(
+                            update={
+                                "strategy_id": fb_sid,
+                                "ttfb_ms": fb_check.get("latency_ms"),
+                            }
+                        )
+                        tried.append(
+                            {
+                                "layer": "dpi",
+                                "strategy_id": fb_sid,
+                                "ok": True,
+                                "latency_ms": fb_check.get("latency_ms"),
+                                "error": "",
+                            }
+                        )
+                        break
+                    tried.append(
+                        {
+                            "layer": "dpi",
+                            "strategy_id": fb_sid,
+                            "ok": False,
+                            "latency_ms": fb_check.get("latency_ms"),
+                            "error": f"stream_shard_unverified:{fb_check.get('error') or fb_check.get('stage') or 'failed'}",
+                        }
+                    )
             else:
                 tried.append(
                     {
@@ -5555,6 +5607,56 @@ class NetdoctorEngine:
                             layer="vpn",
                             strategy_id="vpn-select",
                             ttfb_ms=v_res.get("latency_ms"),
+                        )
+
+        if winner is not None and winner.layer == "dpi" and probe_fn is None:
+            sec_hosts = tuple(getattr(resolve_offload_target(dom), "secondary_probe_hosts", ()) or ())
+            if sec_hosts:
+                import httpx as _httpx
+
+                def _probe_secondary_all(hosts: tuple[str, ...]) -> bool:
+                    req_to = min(float(timeout), 3.0)
+                    try:
+                        with _httpx.Client(
+                            timeout=_httpx.Timeout(req_to, read=req_to),
+                            follow_redirects=False,
+                            trust_env=False,
+                        ) as client:
+                            for s_host in hosts:
+                                url = f"https://{s_host}/"
+                                resp = client.head(url, headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"})
+                                if resp.status_code == 405:
+                                    resp = client.get(url, headers={"User-Agent": "Mozilla/5.0 NetDoctor/0.7"})
+                                if not (200 <= int(resp.status_code) < 500):
+                                    return False
+                        return True
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                sec_doms = (dom, *get_companion_domains(dom))
+                for s_dom in sec_doms:
+                    if s_dom:
+                        self.apply_dpi_route_hot_reload(s_dom, winner.strategy_id, layer="dpi", save=False)
+                if not _probe_secondary_all(sec_hosts):
+                    secondary_verified = False
+                    for fb_sid in winner.fallback_strategies or ():
+                        if not fb_sid or fb_sid == winner.strategy_id:
+                            continue
+                        for s_dom in sec_doms:
+                            if s_dom:
+                                self.apply_dpi_route_hot_reload(s_dom, fb_sid, layer="dpi", save=False)
+                        if _probe_secondary_all(sec_hosts):
+                            secondary_verified = True
+                            winner = winner.model_copy(update={"strategy_id": fb_sid})
+                            break
+                    if not secondary_verified:
+                        tried.append(
+                            {
+                                "layer": "dpi",
+                                "strategy_id": winner.strategy_id,
+                                "ok": False,
+                                "error": "secondary_probe_unverified",
+                            }
                         )
 
         if pipe_res.get("skipped") == "unresolvable_dns":
@@ -5675,22 +5777,24 @@ class NetdoctorEngine:
                             )
                     finally:
                         pass
-                if in_dpi_only and winner.strategy_id:
+                if in_dpi_only and winner.strategy_id and stream_verified and secondary_verified:
                     st_badge = self._get_storage()
                     try:
                         now_iso = _now_iso()
                         existing_prof = st_badge.get_network_profile(net_key) or {}
-                        meta = dict(existing_prof.get("meta") or {})
-                        meta["dpi_only_calibrated_at"] = now_iso
-                        st_badge.save_network_profile(
-                            net_key,
-                            base_dns_id=str(existing_prof.get("base_dns_id") or ""),
-                            best_tls_strategy=winner.strategy_id,
-                            quic_blocked=bool(existing_prof.get("quic_blocked", True)),
-                            calibrated_at=str(existing_prof.get("calibrated_at") or now_iso),
-                            meta=meta,
-                        )
-                        st_badge.set_setting(f"dpi_only_calibrated:{net_key}", winner.strategy_id)
+                        has_best_tls = bool(str(existing_prof.get("best_tls_strategy") or "").strip())
+                        if not has_best_tls or dom in ("discord.com", "www.youtube.com", "youtube.com", "googlevideo.com"):
+                            meta = dict(existing_prof.get("meta") or {})
+                            meta["dpi_only_calibrated_at"] = now_iso
+                            st_badge.save_network_profile(
+                                net_key,
+                                base_dns_id=str(existing_prof.get("base_dns_id") or ""),
+                                best_tls_strategy=winner.strategy_id,
+                                quic_blocked=bool(existing_prof.get("quic_blocked", True)),
+                                calibrated_at=str(existing_prof.get("calibrated_at") or now_iso),
+                                meta=meta,
+                            )
+                            st_badge.set_setting(f"dpi_only_calibrated:{net_key}", winner.strategy_id)
                     finally:
                         pass
                 hr = self.apply_dpi_route_hot_reload(
@@ -5921,6 +6025,12 @@ class NetdoctorEngine:
                     b_clean = str(b_dom or "").strip().lower()
                     if b_clean and b_clean not in explicit_non_dpi and not _is_vpn_or_incompat(b_clean):
                         routes.setdefault(b_clean, default_dpi_idx)
+                hr_stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+                if hr_stack_mode == "dpi_only" or not st.has_usable_vpn():
+                    for p_dom in get_dpi_primary_domains():
+                        p_clean = str(p_dom or "").strip().lower()
+                        if p_clean and p_clean not in explicit_non_dpi and not _is_vpn_or_incompat(p_clean):
+                            routes.setdefault(p_clean, default_dpi_idx)
                 self._dpi_routes_cache = routes
         finally:
             if own_st:
@@ -7249,6 +7359,18 @@ class NetdoctorEngine:
                     _pre_def_pol_action == "dpi"
                     or (not has_real_vpn and _pre_def_pol_action != "direct")
                 )
+                eff_bundle_dpi_domains = list(bundle_dpi_domains)
+                if not has_real_vpn:
+                    _skip_dpi_seed = {
+                        *(d.strip().lower() for d in eff_bundle_dpi_domains if d and d.strip()),
+                        *(d.strip().lower() for d in bundle_pass_domains if d and d.strip()),
+                        *(d.strip().lower() for d in exclude_domains if d and d.strip()),
+                    }
+                    for p_dom in get_dpi_primary_domains():
+                        p_clean = (p_dom or "").strip().lower()
+                        if p_clean and p_clean not in _skip_dpi_seed:
+                            eff_bundle_dpi_domains.append(p_clean)
+                            _skip_dpi_seed.add(p_clean)
                 winws2_tcp_args, palette_idx, routes_map = generate_winws2_tcp_config(
                     decisions=winws_decisions,
                     strategies=strategies,
@@ -7260,7 +7382,7 @@ class NetdoctorEngine:
                     enable_telegram_ipset=enable_tg_ipset,
                     isp_best_tls=isp_best_tls,
                     bundle_pass_domains=bundle_pass_domains,
-                    bundle_dpi_domains=bundle_dpi_domains,
+                    bundle_dpi_domains=eff_bundle_dpi_domains,
                     bin_dir=self.bin_dir,
                     dns_infra_ips=dns_infra_ips,
                     dns_infra_domains=dns_infra_domains,
@@ -7462,6 +7584,12 @@ class NetdoctorEngine:
                     pass
             verified_top5_tags: list[str] = []
             if has_real_vpn:
+                with self._lock:
+                    cached_ping_by_tag: dict[str, float] = {
+                        str(cn.get("tag") or "").strip(): float(cn["ping_ms"])
+                        for cn in (getattr(self, "_cached_vpn_nodes", None) or ())
+                        if isinstance(cn, dict) and cn.get("tag") and cn.get("ping_ms") is not None
+                    }
                 v_cands = [
                     n
                     for n in raw_vpn_nodes
@@ -7474,16 +7602,25 @@ class NetdoctorEngine:
                     and not bool((health_map.get(str(n.get("tag") or "").strip()) or {}).get("ru_egress"))
                     and str((health_map.get(str(n.get("tag") or "").strip()) or {}).get("cb_state") or "closed") != "open"
                 ]
-                v_cands.sort(
-                    key=lambda n: (
-                        float(
-                            (health_map.get(str(n.get("tag") or "").strip()) or {}).get("http_ttfb_ms")
-                            or (health_map.get(str(n.get("tag") or "").strip()) or {}).get("ewma_rtt_ms")
-                            or 99999.0
-                        ),
-                        str(n.get("tag") or ""),
+
+                def _top5_metric(n: dict[str, Any]) -> tuple[float, str]:
+                    tag = str(n.get("tag") or "").strip()
+                    rec = health_map.get(tag) or {}
+                    ewma = rec.get("ewma_rtt_ms")
+                    ping = n.get("ping_ms")
+                    if ping is None:
+                        ping = cached_ping_by_tag.get(tag)
+                    if ping is None:
+                        ping = rec.get("ping_ms")
+                    ttfb = rec.get("http_ttfb_ms")
+                    val = (
+                        ewma
+                        if ewma is not None
+                        else (ping if ping is not None else (ttfb if ttfb is not None else 99999.0))
                     )
-                )
+                    return (float(val), tag)
+
+                v_cands.sort(key=_top5_metric)
                 verified_top5_tags = [str(n.get("tag") or "").strip() for n in v_cands[:5]]
             generate_singbox_config(
                 decisions=singbox_decisions,
@@ -9109,11 +9246,20 @@ class NetdoctorEngine:
                                 }
                             )
                     if wins_by_strat:
+                        discord_wave_win = next(
+                            (
+                                str(t.get("strategy_id") or "")
+                                for t in wave_results
+                                if t.get("id") == "discord" and t.get("ok") and t.get("strategy_id")
+                            ),
+                            "",
+                        )
                         best_strat_id = max(
                             wins_by_strat.keys(),
                             key=lambda s_id: (
-                                0 if s_id in SIMPLE_SAFE_FRAGMENTATION_TLS else 1,
                                 len(wins_by_strat[s_id]),
+                                1 if (discord_wave_win and s_id == discord_wave_win) else 0,
+                                0 if s_id == "tls_fakedsplit_vk_kyber" else 1,
                                 -(sum(wins_by_strat[s_id]) / len(wins_by_strat[s_id])) if wins_by_strat[s_id] else -9999.0,
                             ),
                         )
@@ -9180,7 +9326,9 @@ class NetdoctorEngine:
                             stage=("tls" if passed_count == 0 else None),
                             error=("calibration_failed" if passed_count == 0 else None),
                         )
-                    score = (passed_count, -avg_lat)
+                    discord_ok = any(x.get("id") == "discord" and x.get("ok") for x in target_results)
+                    youtube_ok = any(x.get("id") == "youtube" and x.get("ok") for x in target_results)
+                    score = (passed_count, 1 if discord_ok else 0, 1 if youtube_ok else 0, -avg_lat)
                     if best_tuple is None or score > best_tuple:
                         best_tuple = score
                         best_strat_id = strat_id
@@ -9233,6 +9381,16 @@ class NetdoctorEngine:
                     ("googlevideo.com", yt_win_strat),
                     ("ytimg.com", yt_win_strat),
                     ("discord.com", discord_win_strat),
+                    ("discord.gg", discord_win_strat),
+                    ("discordapp.com", discord_win_strat),
+                    ("discordapp.net", discord_win_strat),
+                    ("discord.media", discord_win_strat),
+                    ("gateway.discord.gg", discord_win_strat),
+                    ("cdn.discordapp.com", discord_win_strat),
+                    ("media.discordapp.net", discord_win_strat),
+                    ("images-ext-1.discordapp.net", discord_win_strat),
+                    ("images-ext-2.discordapp.net", discord_win_strat),
+                    ("discord-attachments-uploads-prd.storage.googleapis.com", discord_win_strat),
                 ):
                     if not sid_to_save:
                         continue

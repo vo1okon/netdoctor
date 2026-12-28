@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 8
+catalog_version: 9
 
 archetypes:
   direct_cdn:
@@ -290,6 +290,11 @@ clusters:
       - discord.co
       - dis.gd
       - discordsays.com
+      - gateway.discord.gg
+      - cdn.discordapp.com
+      - media.discordapp.net
+      - images-ext-1.discordapp.net
+      - images-ext-2.discordapp.net
       - discord-attachments-uploads-prd.storage.googleapis.com
     default_probe_hosts:
       discord.gg: gateway.discord.gg
@@ -381,7 +386,7 @@ clusters:
   - id: soundcloud
     title: "SoundCloud"
     archetype: dpi_media
-    preset_group: null
+    preset_group: music
     enable_game_filter: false
     recommended_dns: null
     payload_probe_host: "soundcloud.com"
