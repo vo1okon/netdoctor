@@ -39,6 +39,7 @@ from netdoctor.config_gen import (
     QUIC_HOSTLIST_DOMAINS,
     _resolve_winws2_live_args,
     build_dpi_palette,
+    build_dpi_routes_and_palette,
     build_singbox_rulesets_payload,
     build_winws2_launch_cmd,
     clear_vpn_dns_cache,
@@ -82,6 +83,7 @@ from netdoctor.core.services import (
     get_quic_reject_domains,
     get_service_presets,
     get_stream_probe_spec,
+    is_dpi_primary_domain,
     is_stream_domain,
     resolve_offload_target,
 )
@@ -1062,6 +1064,10 @@ class NetdoctorEngine:
         ]
         if to_upsert:
             storage.upsert_strategies(to_upsert)
+        if len(DEFAULT_STRATEGIES) > 1 and hasattr(storage, "prune_strategies_not_in"):
+            valid_ids = {s.id for s in DEFAULT_STRATEGIES}
+            if set(existing_args.keys()) - valid_ids:
+                storage.prune_strategies_not_in(valid_ids)
         if db_sig is not None:
             with self._lock:
                 self._strategies_seeded_sig = db_sig
@@ -5883,6 +5889,19 @@ class NetdoctorEngine:
             "rows": self.get_domain_rows(net_key=net_key),
         }
 
+    def _is_default_on_dpi(self, st: Storage) -> bool:
+        """Mirror `generate_and_apply_configs`'s `default_on_dpi` flag so hot-reload shares slot numbering."""
+        stack_mode = (st.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
+        has_real_vpn = stack_mode != "dpi_only" and st.has_usable_vpn()
+        def_pol_action: str | None = None
+        try:
+            from netdoctor.core.policy_engine import PolicyEngine as _HrPolicyEngine
+
+            def_pol_action = _HrPolicyEngine(st).get_default_policy().action
+        except Exception:  # noqa: BLE001
+            def_pol_action = None
+        return def_pol_action == "dpi" or (not has_real_vpn and def_pol_action != "direct")
+
     def apply_dpi_route_hot_reload(
         self,
         domain: str,
@@ -5927,110 +5946,70 @@ class NetdoctorEngine:
                 )
                 st.save_decision(dec, source=("user" if eff_pinned else "runtime"))
 
-            palette = dict(self._dpi_palette_index)
-            if not palette or (layer == "dpi" and strategy_id and strategy_id not in palette):
-                prof = st.get_network_profile(eff_nk)
-                isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
-                _, canonical_palette = build_dpi_palette(strategies, isp_best_tls=isp_best_tls)
-                if not palette:
-                    palette = canonical_palette
-                elif strategy_id and strategy_id in canonical_palette:
-                    # Keep existing running slot mappings intact if possible; otherwise adopt canonical slot
-                    palette.setdefault(strategy_id, canonical_palette[strategy_id])
-            self._dpi_palette_index = palette
+            hr_stack_mode = (st.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
+            has_real_vpn = hr_stack_mode != "dpi_only" and st.has_usable_vpn()
+            default_on_dpi = self._is_default_on_dpi(st)
+            prof = st.get_network_profile(eff_nk)
+            isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
 
-            active_decs = st.get_decisions(eff_nk, active_only=True)
-
-            def _is_stale_failed_dpi(d: Decision) -> bool:
-                return (
-                    d.layer == "dpi"
-                    and not getattr(d, "pinned", False)
-                    and int(getattr(d, "consecutive_fails", 0) or 0) > 0
-                    and is_decision_expired(d)
+            active_decs = list(st.get_decisions(eff_nk, active_only=True))
+            if not save:
+                active_decs = [
+                    d for d in active_decs
+                    if not ((d.domain or "").strip().lower() == dom_clean and d.protocol == Protocol.TLS)
+                ]
+                active_decs.append(
+                    Decision(
+                        network_key=eff_nk,
+                        domain=dom_clean,
+                        probe_host=probe_host,
+                        protocol=Protocol.TLS,
+                        layer=layer,
+                        strategy_id=strategy_id,
+                        fallback_strategies=list(fallback_strategies or []),
+                        status="active",
+                        consecutive_fails=0,
+                        pinned=bool(pinned),
+                    )
                 )
-
-            cdn_expansions = get_cdn_domain_expansions()
-            dpi_explicit_low = {
-                (d.domain or "").strip().lower()
-                for d in active_decs
-                if d.layer == "dpi" and d.protocol != Protocol.QUIC and d.domain and not _is_stale_failed_dpi(d)
-            }
-            if layer == "dpi":
-                dpi_explicit_low.add(dom_clean)
-                dpi_explicit_low.update(get_companion_domains(dom_clean))
-            vpn_cluster_doms: set[str] = set()
-            for d in active_decs:
-                d_dom = (d.domain or "").strip().lower()
-                if d.layer == "vpn" and d.protocol != Protocol.QUIC and d_dom:
-                    vpn_cluster_doms.add(d_dom)
-                    # Only expand forward from primary cluster domains; never backwards from companions (e.g. lh3.googleusercontent.com -> youtube.com).
-                    vpn_cluster_doms.update(cdn_expansions.get(d_dom, ()))
-            if layer == "vpn":
-                atomic_vpn = {dom_clean, *get_atomic_cluster_domains(dom_clean)}
-                vpn_cluster_doms.update(atomic_vpn)
-                vpn_cluster_doms.update(cdn_expansions.get(dom_clean, ()))
-                dpi_explicit_low -= atomic_vpn
-
-            def _is_vpn_or_incompat(dom_chk: str) -> bool:
-                return dom_chk in vpn_cluster_doms
+            if hr_stack_mode == "dpi_only" or not has_real_vpn:
+                active_decs = [
+                    d for d in active_decs
+                    if not (
+                        d.layer == "direct"
+                        and d.strategy_id == "auto_demotion"
+                        and not getattr(d, "pinned", False)
+                        and is_dpi_primary_domain(d.domain or "")
+                    )
+                ]
 
             compiled_dyn = self._compile_dynamic_routing_rules(st, eff_nk)
-            bundle_dpi_low = {
-                str(b_dom or "").strip().lower()
-                for b_dom in (compiled_dyn.get("dpi_auth_domains") or ())
-                if str(b_dom or "").strip()
-            }
-            vpn_cluster_doms -= (bundle_dpi_low | dpi_explicit_low)
+            bundle_pass_domains = list(compiled_dyn.get("pass_domains") or ())
+            bundle_dpi_domains = list(compiled_dyn.get("dpi_auth_domains") or ())
+            if not has_real_vpn:
+                _skip_seed = {
+                    *(d.strip().lower() for d in bundle_dpi_domains if d and d.strip()),
+                    *(d.strip().lower() for d in bundle_pass_domains if d and d.strip()),
+                }
+                for p_dom in get_dpi_primary_domains():
+                    p_clean = (p_dom or "").strip().lower()
+                    if p_clean and p_clean not in _skip_seed:
+                        bundle_dpi_domains.append(p_clean)
+                        _skip_seed.add(p_clean)
+
             with self._lock:
                 prev_routes = dict(self._dpi_routes_cache)
-                routes: dict[str, int] = {
-                    k: v
-                    for k, v in prev_routes.items()
-                    if not _is_vpn_or_incompat(k) and v == 0 and not (layer == "dpi" and k == dom_clean)
-                }
-                explicit_non_dpi = {
-                    (d.domain or "").strip().lower()
-                    for d in active_decs
-                    if d.layer in ("direct", "dns")
-                }
-                for d in active_decs:
-                    d_dom = (d.domain or "").strip().lower()
-                    if not d_dom or _is_vpn_or_incompat(d_dom):
-                        continue
-                    if d.layer == "dpi" and d.strategy_id and d.strategy_id in palette and not _is_stale_failed_dpi(d):
-                        slot_v = palette[d.strategy_id]
-                        routes[d_dom] = slot_v
-                        for comp in get_companion_domains(d_dom):
-                            if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
-                                routes.setdefault(comp, slot_v)
-                    elif d.layer in ("direct", "dns"):
-                        routes[d_dom] = 0
-                if layer == "dpi" and not _is_vpn_or_incompat(dom_clean):
-                    if strategy_id and strategy_id in palette:
-                        slot_v = palette[strategy_id]
-                    else:
-                        slot_v = next(iter(palette.values()), 1)
-                    routes[dom_clean] = slot_v
-                    for comp in get_companion_domains(dom_clean):
-                        if comp not in explicit_non_dpi and not _is_vpn_or_incompat(comp):
-                            routes[comp] = slot_v
-                elif layer in ("direct", "dns") and not _is_vpn_or_incompat(dom_clean):
-                    routes[dom_clean] = 0
-                    explicit_non_dpi.add(dom_clean)
-                elif layer == "vpn":
-                    for v_dom in (dom_clean, *get_companion_domains(dom_clean)):
-                        routes.pop(v_dom, None)
-                default_dpi_idx = next(iter(palette.values()), 1)
-                for b_dom in compiled_dyn.get("dpi_auth_domains") or ():
-                    b_clean = str(b_dom or "").strip().lower()
-                    if b_clean and b_clean not in explicit_non_dpi and not _is_vpn_or_incompat(b_clean):
-                        routes.setdefault(b_clean, default_dpi_idx)
-                hr_stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
-                if hr_stack_mode == "dpi_only" or not st.has_usable_vpn():
-                    for p_dom in get_dpi_primary_domains():
-                        p_clean = str(p_dom or "").strip().lower()
-                        if p_clean and p_clean not in explicit_non_dpi and not _is_vpn_or_incompat(p_clean):
-                            routes.setdefault(p_clean, default_dpi_idx)
+                running_palette = dict(self._dpi_palette_index)
+                _, palette, routes, _ = build_dpi_routes_and_palette(
+                    active_decs,
+                    strategies,
+                    isp_best_tls=isp_best_tls,
+                    default_on_dpi=default_on_dpi,
+                    bundle_pass_domains=bundle_pass_domains,
+                    bundle_dpi_domains=bundle_dpi_domains,
+                    existing_palette_index=running_palette or None,
+                )
+                self._dpi_palette_index = palette
                 self._dpi_routes_cache = routes
         finally:
             if own_st:
@@ -6113,8 +6092,11 @@ class NetdoctorEngine:
                 strategies = {s.id: s for s in st.get_strategies()}
                 prof = st.get_network_profile(eff_nk)
                 isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
-                _, canonical_palette = build_dpi_palette(strategies, isp_best_tls=isp_best_tls)
-                if not palette:
+                start_idx = 1 if self._is_default_on_dpi(st) else 2
+                _, canonical_palette = build_dpi_palette(
+                    strategies, isp_best_tls=isp_best_tls, start_index=start_idx
+                )
+                if not palette or min(palette.values(), default=0) != start_idx:
                     palette = canonical_palette
                 elif sid in canonical_palette:
                     palette.setdefault(sid, canonical_palette[sid])
@@ -6162,33 +6144,39 @@ class NetdoctorEngine:
         return True
 
     def select_speculative_dpi_preset(self, storage: Storage | None = None, net_key: str | None = None) -> str:
-        """Pick the best proven DPI preset for the current network (never preferring weak fake-only presets)."""
-        default_strong = "tls_syndata_multisplit_seqovl"
-        weak_presets = {"tls_simple_fake_badseq"}
+        """Pick the best proven live TLS DPI preset for the current network."""
         own_st = storage is None
         st = storage if storage is not None else self._get_storage()
         try:
             eff_nk = net_key
             if not eff_nk:
                 eff_nk, _, _, _ = self._resolve_network_info(st)
-            strategies = {s.id: s for s in st.get_strategies()}
+            strategies = {s.id: s for s in st.get_strategies() if s.protocol == Protocol.TLS}
             if hasattr(st, "get_top_strategies_for_network"):
                 for cand in st.get_top_strategies_for_network(eff_nk, limit=4):
-                    if cand and cand not in weak_presets and (not strategies or cand in strategies):
+                    if cand and (not strategies or cand in strategies):
                         return cand
             prof = st.get_network_profile(eff_nk)
             best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
-            if best_tls and best_tls not in weak_presets and (not strategies or best_tls in strategies):
+            if best_tls and (not strategies or best_tls in strategies):
                 return best_tls
             counts: dict[str, int] = {}
             for d in st.get_decisions(eff_nk, active_only=True):
-                if d.layer == "dpi" and d.strategy_id and d.strategy_id not in weak_presets and d.throughput_kbps is not None:
+                if (
+                    d.layer == "dpi"
+                    and d.strategy_id
+                    and (not strategies or d.strategy_id in strategies)
+                    and d.throughput_kbps is not None
+                ):
                     counts[d.strategy_id] = counts.get(d.strategy_id, 0) + 1
             if counts:
                 return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
-            if not strategies or default_strong in strategies:
-                return default_strong
-            return next(iter(strategies.keys()), default_strong)
+            if strategies:
+                palette_strats, _ = build_dpi_palette(strategies)
+                if palette_strats:
+                    return palette_strats[0].id
+                return next(iter(strategies.keys()))
+            return DEFAULT_STRATEGIES[0].id
         finally:
             if own_st:
                 pass
@@ -7247,9 +7235,21 @@ class NetdoctorEngine:
             winws_decisions = decisions
             if not has_real_vpn:
                 # Never route non-pinned rules into sing-box VPN when no usable VPN exists;
-                # persist vpn->dpi only when no usable VPN nodes exist at all so toggling dpi_only preserves DB rules.
+                # strip auto_demotion on DPI-primary catalog roots & subdomains (e.g. rr*---sn-*.googlevideo.com)
+                # from BOTH sing-box and winws2 so they never fall to rs-direct or slot 0.
+                def _is_protected_demotion(d: Decision) -> bool:
+                    return (
+                        d.layer == "direct"
+                        and d.strategy_id == "auto_demotion"
+                        and not getattr(d, "pinned", False)
+                        and is_dpi_primary_domain(d.domain or "")
+                    )
+
                 singbox_decisions = [
-                    d for d in decisions if not (d.layer == "vpn" and not getattr(d, "pinned", False))
+                    d
+                    for d in decisions
+                    if not (d.layer == "vpn" and not getattr(d, "pinned", False))
+                    and not (stack_mode == "dpi_only" and _is_protected_demotion(d))
                 ]
                 if active_preset_id == "auto":
                     tls_pool = _ordered_pool(list(strategies.values()), Protocol.TLS)
@@ -7260,21 +7260,8 @@ class NetdoctorEngine:
                     }
                     remapped: list[Decision] = []
                     to_persist: list[Decision] = []
-                    _dpi_only_protected = {
-                        "www.youtube.com",
-                        "youtube.com",
-                        "googlevideo.com",
-                        "ytimg.com",
-                        "discord.com",
-                    }
                     for d in decisions:
-                        if (
-                            stack_mode == "dpi_only"
-                            and d.layer == "direct"
-                            and d.strategy_id == "auto_demotion"
-                            and not getattr(d, "pinned", False)
-                            and (d.domain or "").strip().lower() in _dpi_only_protected
-                        ):
+                        if stack_mode == "dpi_only" and _is_protected_demotion(d):
                             continue
                         if d.layer == "vpn" and not getattr(d, "pinned", False):
                             proto_pool = pool_by_proto.get(d.protocol, [])

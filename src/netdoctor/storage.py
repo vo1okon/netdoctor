@@ -972,6 +972,17 @@ class Storage:
                     ),
                 )
 
+    def prune_strategies_not_in(self, valid_ids: set[str]) -> int:
+        if not valid_ids:
+            return 0
+        placeholders = ",".join("?" for _ in valid_ids)
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                f"DELETE FROM strategies WHERE id NOT IN ({placeholders})",
+                tuple(sorted(valid_ids)),
+            )
+            return int(cur.rowcount or 0)
+
     def get_strategies(self, protocol: Protocol | None = None) -> list[Strategy]:
         with self._lock:
             if protocol:

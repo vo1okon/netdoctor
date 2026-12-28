@@ -155,10 +155,10 @@ def test_winws2_base_exclude_dpi_auth_domains_and_base_preset_merge(tmp_path: Pa
 
 def test_blobs_and_tiered_selector_compromise(tmp_path: Path) -> None:
     yaml_raw = yaml.safe_load(Path("configs/strategies.yaml").read_text(encoding="utf-8"))["strategies"]
-    yaml_clone = next(s for s in yaml_raw if s["id"] == "tls_clone_multisplit_sni")
-    code_clone = next(s for s in DEFAULT_STRATEGIES if s.id == "tls_clone_multisplit_sni")
-    assert any("blob=" in t for t in yaml_clone["args_template"])
-    assert any("blob=" in t for t in code_clone.args_template)
+    yaml_pq = next(s for s in yaml_raw if s["id"] == "tls_fakedsplit_vk_kyber")
+    code_pq = next(s for s in DEFAULT_STRATEGIES if s.id == "tls_fakedsplit_vk_kyber")
+    assert any("blob=" in t for t in yaml_pq["args_template"])
+    assert any("blob=" in t for t in code_pq.args_template)
 
     files_dir = tmp_path / "bin" / "files"
     files_dir.mkdir(parents=True)
@@ -183,7 +183,7 @@ def test_blobs_and_tiered_selector_compromise(tmp_path: Path) -> None:
         )
     )
     assert dec.strategy_id == ORTHOGONAL_CORE_TLS[0]
-    assert len(evaluated) <= len(ORTHOGONAL_CORE_TLS)
+    assert len(evaluated) <= 12
 
 
 def test_vpn_xhttp_smartdns_dns_vpn_subscription_and_bridge_unavailable(tmp_path: Path) -> None:

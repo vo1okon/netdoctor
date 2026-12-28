@@ -5197,21 +5197,22 @@ class VpnToDpiOffloadManager:
 
         palette_idx_raw = getattr(backend, "_dpi_palette_index", None)
         palette_idx: dict[str, int] = dict(palette_idx_raw) if isinstance(palette_idx_raw, dict) else {}
+        min_slot = 1 if min((int(v or 0) for v in palette_idx.values() if int(v or 0) > 0), default=2) == 1 else 2
         canonical_palette: dict[str, int] = {}
         if strategies_map:
             try:
-                _, canonical_palette = build_dpi_palette(strategies_map)
+                _, canonical_palette = build_dpi_palette(strategies_map, start_index=min_slot)
             except Exception:  # noqa: BLE001
                 canonical_palette = {}
 
         slot_to_sid: dict[int, str] = {}
         for sid, slot in canonical_palette.items():
             s_int = int(slot or 0)
-            if s_int >= 2:
+            if s_int >= min_slot:
                 slot_to_sid[s_int] = str(sid)
         for sid, slot in palette_idx.items():
             s_int = int(slot or 0)
-            if s_int >= 2:
+            if s_int >= min_slot:
                 slot_to_sid[s_int] = str(sid)
 
         out: list[str] = []
@@ -5230,7 +5231,7 @@ class VpnToDpiOffloadManager:
         proven_video_sids = (
             "tls_alt12_1104_sferum_seqovl",
             "tls_fake_tls_auto_alt2_1103",
-            "tls_alt9_youtube_video",
+            "tls_fakedsplit_vk_kyber",
             "tls_multidisorder_seqovl",
         )
         proven_cloudflare_sids = (
@@ -5238,7 +5239,6 @@ class VpnToDpiOffloadManager:
             "tls_alt1_199_fake_fakedsplit",
             "tls_alt12_1104_sferum_seqovl",
             "tls_fakedsplit_vk_kyber",
-            "tls_simple_fake_badseq",
         )
         strategy_family = str(getattr(target, "strategy_family", None) or "general").strip().lower()
         if strategy_family == "video":

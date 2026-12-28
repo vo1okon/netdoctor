@@ -427,10 +427,11 @@ def compile_bundle_rules(
             for rx in all_regex:
                 if rx not in direct_regex:
                     direct_regex.append(rx)
-            for dom in b.auth_domains:
-                if dom not in seen_dd:
-                    seen_dd.add(dom)
-                    direct_domains.append(dom)
+            if mode != "direct_dpi":
+                for dom in b.auth_domains:
+                    if dom not in seen_dd:
+                        seen_dd.add(dom)
+                        direct_domains.append(dom)
             if mode == "direct_clean":
                 for dom in b.auth_domains:
                     if dom not in seen_pass:

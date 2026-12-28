@@ -34,6 +34,7 @@ from netdoctor.core.services import (
     get_cluster_raw_tcp_rules,
     get_companion_domains,
     get_direct_cdn_domains,
+    get_dpi_primary_domains,
     get_geo_vpn_domains,
     get_locked_session_roots,
     get_quic_reject_domains,
@@ -702,7 +703,8 @@ def build_main_tcp_windivert_filter(
         f"and (tcp.SrcPort < {int(exclude_port_start)} or tcp.SrcPort > {int(exclude_port_end)}))"
     )
     if include_in:
-        in_ports = " or ".join(f"tcp.SrcPort == {p}" for p in (80, 443))
+        in_port_tuple = tuple(int(p) for p in tcp_ports if int(p) != 25565) or (80, 443)
+        in_ports = " or ".join(f"tcp.SrcPort == {p}" for p in in_port_tuple)
         in_part = (
             f"(inbound and tcp and ({in_ports}) "
             f"and (tcp.DstPort < {int(exclude_port_start)} or tcp.DstPort > {int(exclude_port_end)}))"
@@ -1031,49 +1033,45 @@ def bump_dpi_routes_ver_atomic(configs_dir: str | Path) -> str | None:
     return version_token
 
 
-def generate_winws2_tcp_config(
+def build_dpi_routes_and_palette(
     decisions: list[Decision],
     strategies: dict[str, Strategy],
-    lists_dir: str | Path,
     *,
-    configs_dir: str | Path | None = None,
-    vpn_server_ips: list[str] | None = None,
-    iface: int | None = None,
-    exclude_domains: list[str] | None = None,
-    enable_telegram_ipset: bool = True,
     isp_best_tls: str | None = None,
+    default_on_dpi: bool = False,
+    exclude_domains: list[str] | None = None,
+    dns_infra_domains: list[str] | None = None,
     bundle_pass_domains: list[str] | None = None,
     bundle_dpi_domains: list[str] | None = None,
-    bin_dir: str | Path = "bin",
-    dns_infra_ips: list[str] | None = None,
-    dns_infra_domains: list[str] | None = None,
-    xray_config_path: str | Path | None = None,
-    default_on_dpi: bool = False,
-) -> tuple[list[str], dict[str, int], dict[str, int]]:
-    """Generate zero-restart winws2-tcp args (TCP 80/443, Lua hot-reload router, no SrcPort 62000-62999)."""
-    lists_path = Path(lists_dir)
-    lists_path.mkdir(parents=True, exist_ok=True)
-    cfg_dir = Path(configs_dir) if configs_dir is not None else (lists_path.parent / "configs")
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = Path(bin_dir)
-
-    eff_xray_path = Path(xray_config_path) if xray_config_path is not None else (cfg_dir / "xray.json")
-    xray_hosts, xray_ips = extract_xray_server_targets(eff_xray_path)
-    vpn_only_raw = [*(vpn_server_ips or []), *sorted(xray_hosts), *sorted(xray_ips)]
-
-    # In No-VPN mode, strategy=1 is the calibrated TLS strategy (default-ON DPI);
-    # in VPN-first mode, strategy=1 is pass so winws2 only touches explicitly assigned DPI domains.
+    vpn_server_hosts: list[str] | None = None,
+    existing_palette_index: dict[str, int] | None = None,
+) -> tuple[list[Strategy], dict[str, int], dict[str, int], int]:
+    """Single source of truth for winws2 TCP palette slots and `dpi_routes.tsv` map."""
+    start_index = 1 if default_on_dpi else 2
     palette_strats, palette_index = build_dpi_palette(
         strategies,
         isp_best_tls=isp_best_tls,
-        start_index=1 if default_on_dpi else 2,
+        start_index=start_index,
     )
+    if existing_palette_index and min(existing_palette_index.values(), default=0) == start_index:
+        valid_existing = {
+            sid: slot for sid, slot in existing_palette_index.items() if sid in palette_index and slot >= start_index
+        }
+        if valid_existing:
+            palette_index = dict(valid_existing)
+            # Keep already-running slots stable; only add new strategies without colliding.
+            used_slots = set(palette_index.values())
+            for sid, slot in build_dpi_palette(strategies, isp_best_tls=isp_best_tls, start_index=start_index)[1].items():
+                if sid not in palette_index and slot not in used_slots:
+                    palette_index[sid] = slot
+                    used_slots.add(slot)
 
     bundle_dpi_low = {
         (dom or "").strip().lower()
         for dom in (bundle_dpi_domains or ())
         if dom and dom.strip()
     }
+
     def _is_stale_failed_dpi(d: Decision) -> bool:
         if d.layer != "dpi" or getattr(d, "pinned", False) or int(getattr(d, "consecutive_fails", 0) or 0) <= 0:
             return False
@@ -1100,6 +1098,7 @@ def generate_winws2_tcp_config(
     def _is_vpn_dom(dom: str) -> bool:
         return dom in vpn_cluster_doms
 
+    default_dpi_idx = next(iter(palette_index.values()), start_index)
     routes: dict[str, int] = {}
     explicit_pass_doms: set[str] = set()
     pinned_dpi_doms: set[str] = set()
@@ -1109,8 +1108,11 @@ def generate_winws2_tcp_config(
         dom = (d.domain or "").strip().lower()
         if not dom or _is_vpn_dom(dom):
             continue
-        if d.layer == "dpi" and d.status in ("active", "offloaded") and d.strategy_id in palette_index and not _is_stale_failed_dpi(d):
-            routes[dom] = palette_index[d.strategy_id]
+        if d.layer == "dpi" and d.status in ("active", "offloaded") and not _is_stale_failed_dpi(d):
+            if d.protocol == Protocol.QUIC:
+                continue
+            # Degrade deleted/obsolete strategy_id from old SQLite DBs to default_dpi_idx instead of dropping the domain.
+            routes[dom] = palette_index[d.strategy_id] if d.strategy_id in palette_index else default_dpi_idx
             if bool(getattr(d, "pinned", False)):
                 pinned_dpi_doms.add(dom)
             if _is_targeted_auto_demotion(d):
@@ -1123,7 +1125,7 @@ def generate_winws2_tcp_config(
             routes[dom] = 0
             explicit_pass_doms.add(dom)
             targeted_demotion_doms.discard(dom)
-    for raw_srv in vpn_only_raw:
+    for raw_srv in vpn_server_hosts or ():
         srv_clean = (raw_srv or "").strip().lower()
         if srv_clean and "." in srv_clean and "/" not in srv_clean and not _is_ip_address(srv_clean):
             routes[srv_clean] = 0
@@ -1142,7 +1144,6 @@ def generate_winws2_tcp_config(
         if not b_dom or _is_vpn_dom(b_dom):
             continue
         if b_dom in game_cdn_pass_set:
-            # Pure game download CDNs must stay clean (slot 0); override stale unpinned subdomain DPI routes.
             has_pinned_sub = False
             for r_dom, r_sid in list(routes.items()):
                 if (r_dom == b_dom or r_dom.endswith("." + b_dom)) and r_sid > 0:
@@ -1155,11 +1156,9 @@ def generate_winws2_tcp_config(
                 routes[b_dom] = 0
             explicit_pass_doms.add(b_dom)
             continue
-        # Never shadow active subdomain DPI routes with parent pass=0.
         if any((r_dom == b_dom or r_dom.endswith("." + b_dom)) and r_sid > 0 for r_dom, r_sid in routes.items()):
             continue
         routes.setdefault(b_dom, 0)
-    default_dpi_idx = next(iter(palette_index.values()), 1)
     for dom in stale_dpi_primary_doms:
         if dom and not _is_vpn_dom(dom) and dom not in explicit_pass_doms:
             routes.setdefault(dom, default_dpi_idx)
@@ -1168,7 +1167,6 @@ def generate_winws2_tcp_config(
         if d_clean and not _is_vpn_dom(d_clean) and d_clean not in explicit_pass_doms:
             routes.setdefault(d_clean, default_dpi_idx)
     if default_on_dpi:
-        # Compact RU/bank/gov exclusions stay on VERDICT_PASS (0) when Default-ON DPI is active.
         for ru_dom in get_ru_direct_domains():
             r_clean = (ru_dom or "").strip().lower()
             if not r_clean or _is_vpn_dom(r_clean):
@@ -1176,7 +1174,6 @@ def generate_winws2_tcp_config(
             if any((r_dom == r_clean or r_dom.endswith("." + r_clean)) and r_sid > 0 for r_dom, r_sid in routes.items()):
                 continue
             routes.setdefault(r_clean, 0)
-    # Generically propagate active DPI slots to cluster companions (skip targeted auto_demotion subdomains)
     for dom, sid in list(routes.items()):
         if sid > 0 and dom not in targeted_demotion_doms:
             for comp_dom in get_companion_domains(dom):
@@ -1187,7 +1184,6 @@ def generate_winws2_tcp_config(
                     and comp_dom not in excl_low
                 ):
                     routes[comp_dom] = sid
-    # Harmonize atomic clusters so unpinned companions and subdomains share the canonical primary slot.
     for _cl in load_service_catalog().get("clusters") or ():
         if not _cl.get("atomic_cluster"):
             continue
@@ -1244,6 +1240,50 @@ def generate_winws2_tcp_config(
                 continue
             if any(_r_dom.endswith("." + _m) for _m in _members):
                 routes[_r_dom] = _lead_sid
+    return palette_strats, palette_index, routes, start_index
+
+
+def generate_winws2_tcp_config(
+    decisions: list[Decision],
+    strategies: dict[str, Strategy],
+    lists_dir: str | Path,
+    *,
+    configs_dir: str | Path | None = None,
+    vpn_server_ips: list[str] | None = None,
+    iface: int | None = None,
+    exclude_domains: list[str] | None = None,
+    enable_telegram_ipset: bool = True,
+    isp_best_tls: str | None = None,
+    bundle_pass_domains: list[str] | None = None,
+    bundle_dpi_domains: list[str] | None = None,
+    bin_dir: str | Path = "bin",
+    dns_infra_ips: list[str] | None = None,
+    dns_infra_domains: list[str] | None = None,
+    xray_config_path: str | Path | None = None,
+    default_on_dpi: bool = False,
+) -> tuple[list[str], dict[str, int], dict[str, int]]:
+    """Generate zero-restart winws2-tcp args (TCP 80/443, Lua hot-reload router, no SrcPort 62000-62999)."""
+    lists_path = Path(lists_dir)
+    lists_path.mkdir(parents=True, exist_ok=True)
+    cfg_dir = Path(configs_dir) if configs_dir is not None else (lists_path.parent / "configs")
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = Path(bin_dir)
+
+    eff_xray_path = Path(xray_config_path) if xray_config_path is not None else (cfg_dir / "xray.json")
+    xray_hosts, xray_ips = extract_xray_server_targets(eff_xray_path)
+    vpn_only_raw = [*(vpn_server_ips or []), *sorted(xray_hosts), *sorted(xray_ips)]
+
+    palette_strats, palette_index, routes, _ = build_dpi_routes_and_palette(
+        decisions,
+        strategies,
+        isp_best_tls=isp_best_tls,
+        default_on_dpi=default_on_dpi,
+        exclude_domains=exclude_domains,
+        dns_infra_domains=dns_infra_domains,
+        bundle_pass_domains=bundle_pass_domains,
+        bundle_dpi_domains=bundle_dpi_domains,
+        vpn_server_hosts=vpn_only_raw,
+    )
 
     cf_ipset_path = next(
         (
@@ -1300,14 +1340,14 @@ def generate_winws2_tcp_config(
         args.append(f"--ipset-exclude={to_cygwin_safe_path(exclude_ipset_path, base_dir=bin_path)}")
     if default_on_dpi and palette_strats:
         max_strategy = len(palette_strats)
-        args.append(f"--lua-desync=netdoctor_router:fails=2:time=300:retrans=3:nld=2:max_strategy={max_strategy}")
+        args.append(f"--lua-desync=netdoctor_router:fails=2:time=60:retrans=2:nld=2:max_strategy={max_strategy}")
         for idx, strat in enumerate(palette_strats, start=1):
             safe_toks = sanitize_second_layer_args(strat.args_template, protocol=Protocol.TLS, bin_dir=bin_path)
             for tok in safe_toks:
                 args.append(f"{tok}:strategy={idx}")
     else:
         max_strategy = 1 + len(palette_strats)
-        args.append(f"--lua-desync=netdoctor_router:fails=2:time=300:retrans=3:nld=2:max_strategy={max_strategy}")
+        args.append(f"--lua-desync=netdoctor_router:fails=2:time=60:retrans=2:nld=2:max_strategy={max_strategy}")
         args.append("--lua-desync=pass:strategy=1")
         for idx, strat in enumerate(palette_strats, start=2):
             safe_toks = sanitize_second_layer_args(strat.args_template, protocol=Protocol.TLS, bin_dir=bin_path)
@@ -1328,8 +1368,8 @@ def generate_winws2_tcp_config(
         tg_args.extend(
             [
                 "--payload=all",
-                "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6",
-                "--lua-desync=fakedsplit:pattern=0x00:tcp_ts=-600000:repeats=6",
+                "--lua-desync=fake:blob=fake_default_tls:tcp_ack=-66000:tcp_ts_up:repeats=6",
+                "--lua-desync=fakedsplit:pos=midsld:pattern=0x00:tcp_ack=-66000:tcp_ts_up:repeats=6",
             ]
         )
         args.extend(tg_args)
@@ -2558,6 +2598,23 @@ def _collect_singbox_domain_buckets(
     for dom in all_vpn_route_domains:
         if dom not in per_dns_override_hosts and dom not in smart_all_set and not _is_bypassed(dom):
             doh_set.add(dom)
+    extra_doh_seeds: list[str] = list((bundle_rules or {}).get("dpi_auth_domains") or ())
+    if not is_vpn_first:
+        extra_doh_seeds.extend(get_dpi_primary_domains())
+    for raw_ed in extra_doh_seeds:
+        norm_ed = _norm_domain(str(raw_ed or ""))
+        if not norm_ed or _is_bypassed(norm_ed):
+            continue
+        for cand in (norm_ed, *get_companion_domains(norm_ed)):
+            clean_c = _norm_domain(cand)
+            if (
+                clean_c
+                and not _is_bypassed(clean_c)
+                and clean_c not in per_dns_override_hosts
+                and clean_c not in smart_all_set
+                and clean_c not in direct_domains_set
+            ):
+                doh_set.add(clean_c)
 
     quic_reject_set: set[str] = set()
     for d in decisions:
@@ -2588,6 +2645,7 @@ def _collect_singbox_domain_buckets(
                     quic_reject_set.add(clean_c)
     for qd in [
         *get_quic_reject_domains(country_cc=country_cc),
+        *(get_quic_reject_domains() if not is_vpn_first else ()),
         *(quic_blocked_domains or []),
         *effective_smartdns_hosts,
         *provider_assigned_hosts,
@@ -4319,6 +4377,17 @@ def generate_singbox_config(
                 }
             )
 
+        # Keep QUIC reject strictly above rs-apps-direct so direct_dpi apps (e.g. Discord.exe) cannot leak UDP/443.
+        if reject_quic:
+            route_rules.append(
+                {
+                    "rule_set": ["rs-quic-reject"],
+                    "network": "udp",
+                    "port": 443,
+                    "action": "reject",
+                }
+            )
+
         rs_apps_direct_rule: dict[str, Any] = {"rule_set": ["rs-apps-direct"], "outbound": "direct"}
         if enable_tun:
             rs_apps_direct_rule["inbound"] = ["tun-in"]
@@ -4338,16 +4407,6 @@ def generate_singbox_config(
             route_rules.append(tg_vpn_proc)
 
         _append_cluster_raw_tcp_rules()
-
-        if reject_quic:
-            route_rules.append(
-                {
-                    "rule_set": ["rs-quic-reject"],
-                    "network": "udp",
-                    "port": 443,
-                    "action": "reject",
-                }
-            )
 
         direct_route_rs = ["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"]
         geoip_local_outbound = "vpn-select" if eff_local_action == "vpn" else "direct"
@@ -4387,6 +4446,16 @@ def generate_singbox_config(
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
     else:
+        if reject_quic and quic_reject_domains:
+            route_rules.append(
+                {
+                    "domain_suffix": quic_reject_domains,
+                    "network": "udp",
+                    "port": 443,
+                    "action": "reject",
+                }
+            )
+
         if br_direct_dns_procs:
             r_dp: dict[str, Any] = {"process_name": br_direct_dns_procs, "outbound": "direct"}
             if enable_tun:
@@ -4424,16 +4493,6 @@ def generate_singbox_config(
             if enable_tun:
                 tg_vpn_proc_i["inbound"] = ["tun-in"]
             route_rules.append(tg_vpn_proc_i)
-
-        if reject_quic and quic_reject_domains:
-            route_rules.append(
-                {
-                    "domain_suffix": quic_reject_domains,
-                    "network": "udp",
-                    "port": 443,
-                    "action": "reject",
-                }
-            )
 
         if is_vpn_first:
             filtered_tbp = [
