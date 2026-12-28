@@ -918,7 +918,11 @@ class NetdoctorEngine:
         self._clash_conn_traffic: dict[str, tuple[int, float]] = {}
         self._last_stateful_session_ts: float = 0.0
         self._desired_running: bool = False
+        self._starting: bool = False
         self._stopping: bool = False
+        self._mode_switching: bool = False
+        self._last_stack_transition_ts: float = 0.0
+        self._conflict_grace_sec: float = 4.0
         self._stop_epoch: int = 0
         self._watchdog_restarts: int = 0
         self._watchdog_timestamps: deque[float] = deque(maxlen=20)
@@ -1410,6 +1414,30 @@ class NetdoctorEngine:
             "preflight": self._get_cached_preflight_checks(stack_mode=stack_mode),
         }
 
+    def _invalidate_preflight_cache(self) -> None:
+        self._preflight_cache = None
+
+    def _is_external_bypass_check_suppressed(self) -> bool:
+        if self._starting or self._stopping or self._mode_switching or self._shutting_down:
+            return True
+        ts = self._last_stack_transition_ts
+        return ts > 0.0 and (time.monotonic() - ts) < self._conflict_grace_sec
+
+    def _is_external_bypass_active(self) -> bool:
+        if self._is_external_bypass_check_suppressed():
+            return False
+        try:
+            return bool(
+                detect_external_bypass_active(
+                    self.logs_dir,
+                    bin_dir=self.bin_dir,
+                    own_tun_names=(self._tun_interface_name, "tako-tun", "netdoctor-tun"),
+                )
+            )
+        except TypeError:
+            # Preserve compatibility with tests that monkeypatch a 1-arg lambda.
+            return bool(detect_external_bypass_active(self.logs_dir))
+
     def _get_cached_preflight_checks(self, *, stack_mode: str, ttl_sec: float = 10.0) -> dict[str, Any]:
         now = time.monotonic()
         cached = getattr(self, "_preflight_cache", None)
@@ -1605,7 +1633,7 @@ class NetdoctorEngine:
             "network_isp": net_isp,
             "is_admin": _is_admin(),
             "bypass_active": detect_bypass_active(),
-            "external_bypass_active": detect_external_bypass_active(self.logs_dir),
+            "external_bypass_active": self._is_external_bypass_active(),
             "decisions_count": len(decisions),
             "decisions": [d.model_dump(mode="json") for d in decisions],
             "domain_rows": domain_rows,
@@ -1747,7 +1775,7 @@ class NetdoctorEngine:
                 }
             )
 
-        if detect_external_bypass_active(self.logs_dir):
+        if self._is_external_bypass_active():
             issues.append(
                 {
                     "id": "external_bypass",
@@ -5952,7 +5980,7 @@ class NetdoctorEngine:
             def_pol_action = _HrPolicyEngine(st).get_default_policy().action
         except Exception:  # noqa: BLE001
             def_pol_action = None
-        return def_pol_action == "dpi" or (not has_real_vpn and def_pol_action != "direct")
+        return stack_mode == "dpi_only" or def_pol_action == "dpi" or (not has_real_vpn and def_pol_action != "direct")
 
     def apply_dpi_route_hot_reload(
         self,
@@ -6003,6 +6031,15 @@ class NetdoctorEngine:
             default_on_dpi = self._is_default_on_dpi(st)
             prof = st.get_network_profile(eff_nk)
             isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
+            prof_meta = (prof or {}).get("meta") if isinstance(prof, dict) else None
+            best_by_fam = prof_meta.get("best_tls_by_family") if isinstance(prof_meta, dict) else None
+            general_best_tls = (
+                str(best_by_fam.get("general") or "").strip()
+                if isinstance(best_by_fam, dict)
+                else ""
+            )
+            if general_best_tls and general_best_tls in strategies:
+                isp_best_tls = general_best_tls
 
             active_decs = list(st.get_decisions(eff_nk, active_only=True))
             if not save:
@@ -7246,6 +7283,14 @@ class NetdoctorEngine:
             profile_meta = (network_profile or {}).get("meta") if isinstance(network_profile, dict) else {}
             if not isinstance(profile_meta, dict):
                 profile_meta = {}
+            best_by_fam = profile_meta.get("best_tls_by_family")
+            general_best_tls = (
+                str(best_by_fam.get("general") or "").strip()
+                if isinstance(best_by_fam, dict)
+                else ""
+            )
+            if general_best_tls and general_best_tls in strategies:
+                isp_best_tls = general_best_tls
             # Do NOT force fake UDP game-filter packets onto games/anticheats just because web DPI is active.
             enable_game_udp_first_packet = bool(compiled_bundles["enable_game_udp_dpi"] or game_filter)
             self._last_pass_domains_sig = tuple(bundle_pass_domains)
@@ -7396,7 +7441,8 @@ class NetdoctorEngine:
                 except Exception:  # noqa: BLE001
                     _pre_def_pol_action = None
                 _eff_default_on_dpi = (
-                    _pre_def_pol_action == "dpi"
+                    stack_mode == "dpi_only"
+                    or _pre_def_pol_action == "dpi"
                     or (not has_real_vpn and _pre_def_pol_action != "direct")
                 )
                 eff_bundle_dpi_domains = list(bundle_dpi_domains)
@@ -7955,49 +8001,56 @@ class NetdoctorEngine:
         clean = alias_map.get(raw, raw)
         if clean not in ("hybrid", "dpi_only"):
             raise ValueError(f"Unsupported stack_mode: {mode!r}")
-        with self._lock:
-            storage = self._get_storage()
-            try:
-                storage.set_setting("stack_mode", clean)
+        self._mode_switching = True
+        self._invalidate_preflight_cache()
+        try:
+            with self._lock:
+                storage = self._get_storage()
                 try:
-                    from netdoctor.core.policy_engine import PolicyEngine
+                    storage.set_setting("stack_mode", clean)
+                    try:
+                        from netdoctor.core.policy_engine import PolicyEngine
 
-                    PolicyEngine(storage).set_default_policy(
-                        "direct" if clean == "dpi_only" else "vpn",
-                        auto_escalate=True,
-                    )
-                except Exception:  # noqa: BLE001
+                        PolicyEngine(storage).set_default_policy(
+                            "direct" if clean == "dpi_only" else "vpn",
+                            auto_escalate=True,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                finally:
                     pass
-            finally:
-                pass
-            applied = self.trigger_apply_configs()
-            procs = self._collect_processes_state()
-            winws_running = _is_winws_running(procs)
-            sb_running = bool((procs.get("sing-box") or {}).get("running"))
-            logger.info("Stack mode switched to %s", clean)
-            if clean == "dpi_only":
-                self._stop_demotion_loop()
-                if self._supervisor is None:
-                    self._supervisor = ProcessSupervisor(
-                        bin_dir=self.bin_dir.resolve(),
-                        logs_dir=self.logs_dir.resolve(),
-                    )
-                    self._supervisor.adopt_persisted_state()
-                self._supervisor.stop_process("xray")
-                self._running_xray_bridge_ports.clear()
-                self._last_xray_hash = ""
-                if _is_admin() and winws_running:
-                    self.reload_winws2(applied=applied)
-                if _is_admin() and (winws_running or sb_running or self._desired_running):
-                    self.reload_singbox(pre_applied=applied)
-            else:
-                # Reload winws2 with physical --wf-iface BEFORE starting/reloading sing-box TUN
-                if _is_admin() and winws_running:
-                    self.reload_winws2(applied=applied)
-                if _is_admin() and (winws_running or sb_running or self._desired_running):
-                    self.reload_singbox(pre_applied=applied)
-            self.flush_windows_dns_cache()
-            return {"stack_mode": clean, "applied": applied}
+                applied = self.trigger_apply_configs()
+                procs = self._collect_processes_state()
+                winws_running = _is_winws_running(procs)
+                sb_running = bool((procs.get("sing-box") or {}).get("running"))
+                logger.info("Stack mode switched to %s", clean)
+                if clean == "dpi_only":
+                    self._stop_demotion_loop()
+                    if self._supervisor is None:
+                        self._supervisor = ProcessSupervisor(
+                            bin_dir=self.bin_dir.resolve(),
+                            logs_dir=self.logs_dir.resolve(),
+                        )
+                        self._supervisor.adopt_persisted_state()
+                    self._supervisor.stop_process("xray")
+                    self._running_xray_bridge_ports.clear()
+                    self._last_xray_hash = ""
+                    if _is_admin() and winws_running:
+                        self.reload_winws2(applied=applied)
+                    if _is_admin() and (winws_running or sb_running or self._desired_running):
+                        self.reload_singbox(pre_applied=applied)
+                else:
+                    # Reload winws2 with physical --wf-iface BEFORE starting/reloading sing-box TUN
+                    if _is_admin() and winws_running:
+                        self.reload_winws2(applied=applied)
+                    if _is_admin() and (winws_running or sb_running or self._desired_running):
+                        self.reload_singbox(pre_applied=applied)
+                self.flush_windows_dns_cache()
+                return {"stack_mode": clean, "applied": applied}
+        finally:
+            self._mode_switching = False
+            self._last_stack_transition_ts = time.monotonic()
+            self._invalidate_preflight_cache()
 
     def set_tun_stack(self, stack: str) -> dict[str, Any]:
         clean = (stack or "").strip().lower()
@@ -8649,183 +8702,160 @@ class NetdoctorEngine:
                 "processes": self._collect_processes_state(),
             }
 
-        with self._lock:
-            if self._stopping or self._stop_epoch != epoch:
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": False,
-                    "error": "stopping",
-                    "processes": self._collect_processes_state(),
-                }
-            procs_now_start = self._collect_processes_state()
-            any_running_start = any(bool(p.get("running")) for p in procs_now_start.values())
-            state_file_exists = (self.logs_dir / "supervisor_state.json").is_file()
-            if any_running_start or self._supervisor is not None or state_file_exists:
-                self.stop_services()
-                self._wait_own_winws2_release(timeout=2.0)
-            self._stopping = False
-            self._shutting_down = False
+        self._starting = True
+        self._invalidate_preflight_cache()
+        did_start_attempt = False
+        try:
+            with self._lock:
+                if self._stopping or self._stop_epoch != epoch:
+                    return {
+                        "ok": False,
+                        "started": False,
+                        "requires_admin": False,
+                        "error": "stopping",
+                        "processes": self._collect_processes_state(),
+                    }
+                procs_now_start = self._collect_processes_state()
+                any_running_start = any(bool(p.get("running")) for p in procs_now_start.values())
+                state_file_exists = (self.logs_dir / "supervisor_state.json").is_file()
+                if any_running_start or self._supervisor is not None or state_file_exists:
+                    did_start_attempt = True
+                    self.stop_services()
+                    self._wait_own_winws2_release(timeout=2.0)
+                self._stopping = False
+                self._shutting_down = False
 
-            clear_bypass_active_cache()
-            if not force and detect_bypass_active():
-                err_msg = "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True."
-                logger.warning("start_services blocked by external conflict after stop: %s", err_msg)
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": False,
-                    "conflict": True,
-                    "error": err_msg,
-                    "processes": self._collect_processes_state(),
-                }
+                clear_bypass_active_cache()
+                if not force and detect_bypass_active():
+                    err_msg = "Conflicting host bypass or VPN adapter is already active. Stop it first or pass force=True."
+                    logger.warning("start_services blocked by external conflict after stop: %s", err_msg)
+                    return {
+                        "ok": False,
+                        "started": False,
+                        "requires_admin": False,
+                        "conflict": True,
+                        "error": err_msg,
+                        "processes": self._collect_processes_state(),
+                    }
 
-            def _cleanup_failed_start(sup_obj: Any | None = None) -> None:
-                if sup_obj is not None:
-                    try:
-                        sup_obj.stop_all()
-                    except Exception:  # noqa: BLE001
-                        pass
-                self._supervisor = None
+                did_start_attempt = True
+                def _cleanup_failed_start(sup_obj: Any | None = None) -> None:
+                    if sup_obj is not None:
+                        try:
+                            sup_obj.stop_all()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._supervisor = None
 
-            def _build_specs_from(app_res: dict[str, Any]) -> list[Any]:
-                x_cfg = str(app_res.get("xray_config") or "").strip()
-                return self._build_stack_specs(
-                    winws_args=list(app_res.get("winws2_args") or []),
-                    singbox_file=Path(app_res["singbox_config"]),
-                    xray_file=Path(x_cfg) if x_cfg else None,
-                    xray_bridge_count=int(app_res.get("xray_bridge_count") or 0),
-                    winws2_tcp_args=app_res.get("winws2_tcp_args"),
-                    winws2_udp_args=app_res.get("winws2_udp_args"),
-                )
+                def _build_specs_from(app_res: dict[str, Any]) -> list[Any]:
+                    x_cfg = str(app_res.get("xray_config") or "").strip()
+                    return self._build_stack_specs(
+                        winws_args=list(app_res.get("winws2_args") or []),
+                        singbox_file=Path(app_res["singbox_config"]),
+                        xray_file=Path(x_cfg) if x_cfg else None,
+                        xray_bridge_count=int(app_res.get("xray_bridge_count") or 0),
+                        winws2_tcp_args=app_res.get("winws2_tcp_args"),
+                        winws2_udp_args=app_res.get("winws2_udp_args"),
+                    )
 
-            cleanup_stale_wf_probe_files(self.configs_dir)
-            clear_vpn_dns_cache()
-            clear_network_fingerprint_cache()
-            # Auto-recover from total-quarantine protocol_block deadlocks on stack start (VPN modes only).
-            try:
-                st_heal = self._get_storage()
+                cleanup_stale_wf_probe_files(self.configs_dir)
+                clear_vpn_dns_cache()
+                clear_network_fingerprint_cache()
+                # Auto-recover from total-quarantine protocol_block deadlocks on stack start (VPN modes only).
                 try:
-                    if stack_mode != "dpi_only":
-                        real_tags = [
-                            str(n.get("tag") or "").strip()
-                            for n in st_heal.get_all_subscription_nodes()
-                            if n.get("enabled", True)
-                            and not is_placeholder_node(n)
-                            and str(n.get("tag") or "").strip()
-                        ]
-                        if real_tags:
-                            hmap = st_heal.get_vpn_node_health_map()
-                            active_states = [hmap.get(t) or {} for t in real_tags]
-                            if active_states and all(
-                                str(r.get("cb_state") or "") == "open"
-                                and str(r.get("last_error") or "") == "protocol_block"
-                                and not _is_tls_cert_error(str(r.get("last_error") or ""))
-                                for r in active_states
+                    st_heal = self._get_storage()
+                    try:
+                        if stack_mode != "dpi_only":
+                            real_tags = [
+                                str(n.get("tag") or "").strip()
+                                for n in st_heal.get_all_subscription_nodes()
+                                if n.get("enabled", True)
+                                and not is_placeholder_node(n)
+                                and str(n.get("tag") or "").strip()
+                            ]
+                            if real_tags:
+                                hmap = st_heal.get_vpn_node_health_map()
+                                active_states = [hmap.get(t) or {} for t in real_tags]
+                                if active_states and all(
+                                    str(r.get("cb_state") or "") == "open"
+                                    and str(r.get("last_error") or "") == "protocol_block"
+                                    and not _is_tls_cert_error(str(r.get("last_error") or ""))
+                                    for r in active_states
+                                ):
+                                    st_heal.reset_protocol_block_health_to_half_open(real_tags)
+                        try:
+                            nk_boot, _, _, _ = self._resolve_network_info(st_heal)
+                            if (
+                                self.geo_region.get_local_country_setting(st_heal) == "auto"
+                                and self.geo_region.get_effective_country(nk_boot, storage=st_heal) is None
                             ):
-                                st_heal.reset_protocol_block_health_to_half_open(real_tags)
-                    try:
-                        nk_boot, _, _, _ = self._resolve_network_info(st_heal)
-                        if (
-                            self.geo_region.get_local_country_setting(st_heal) == "auto"
-                            and self.geo_region.get_effective_country(nk_boot, storage=st_heal) is None
-                        ):
-                            _run_coro_sync(
-                                self.geo_region.detect_direct_country(nk_boot, storage=st_heal, timeout=2.0)
-                            )
-                    except Exception:  # noqa: BLE001
+                                _run_coro_sync(
+                                    self.geo_region.detect_direct_country(nk_boot, storage=st_heal, timeout=2.0)
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    finally:
                         pass
-                finally:
+                except Exception:  # noqa: BLE001
                     pass
-            except Exception:  # noqa: BLE001
-                pass
-            self._allocate_internal_ports(stack_mode=stack_mode)
-            if self._tun_interface_exists(self._tun_interface_name):
-                self._rotate_tun_interface_name()
-            try:
-                applied = self.trigger_apply_configs(iface=iface)
-            except Exception:
-                _cleanup_failed_start()
-                raise
-            bin_path = self.bin_dir.resolve()
-            winws2_exe = bin_path / "winws2.exe"
-            singbox_exe = bin_path / "sing-box.exe"
-            stack_mode = self.get_stack_mode()
-            missing_core = not winws2_exe.is_file() or not singbox_exe.is_file()
-            if missing_core:
-                _cleanup_failed_start()
-                fetch_err = deps_report.get("fetch_error") if isinstance(deps_report, dict) else None
-                detail = f": {fetch_err}" if fetch_err else ""
-                err_msg = f"Missing required binaries in {bin_path} (auto-download failed{detail})."
-                logger.error("start_services failed: %s", err_msg)
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": False,
-                    "error": err_msg,
-                    "applied": applied,
-                    "processes": self._collect_processes_state(),
-                }
-            if not applied.get("singbox_valid", True):
-                _cleanup_failed_start()
-                err_msg = f"Invalid sing-box.json: {applied.get('singbox_check_error')}"
-                logger.error("start_services failed: %s", err_msg)
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": False,
-                    "error": err_msg,
-                    "applied": applied,
-                    "processes": self._collect_processes_state(),
-                }
-
-            specs = _build_specs_from(applied)
-            sup = ProcessSupervisor(bin_dir=bin_path, logs_dir=self.logs_dir.resolve())
-            try:
+                self._allocate_internal_ports(stack_mode=stack_mode)
+                if self._tun_interface_exists(self._tun_interface_name):
+                    self._rotate_tun_interface_name()
                 try:
-                    sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
-                except RuntimeError:
-                    if self._is_wintun_exists_error():
-                        time.sleep(0.6)
-                        self._rotate_tun_interface_name()
-                        applied = self.trigger_apply_configs(iface=iface)
-                        specs = _build_specs_from(applied)
+                    applied = self.trigger_apply_configs(iface=iface)
+                except Exception:
+                    _cleanup_failed_start()
+                    raise
+                bin_path = self.bin_dir.resolve()
+                winws2_exe = bin_path / "winws2.exe"
+                singbox_exe = bin_path / "sing-box.exe"
+                stack_mode = self.get_stack_mode()
+                missing_core = not winws2_exe.is_file() or not singbox_exe.is_file()
+                if missing_core:
+                    _cleanup_failed_start()
+                    fetch_err = deps_report.get("fetch_error") if isinstance(deps_report, dict) else None
+                    detail = f": {fetch_err}" if fetch_err else ""
+                    err_msg = f"Missing required binaries in {bin_path} (auto-download failed{detail})."
+                    logger.error("start_services failed: %s", err_msg)
+                    return {
+                        "ok": False,
+                        "started": False,
+                        "requires_admin": False,
+                        "error": err_msg,
+                        "applied": applied,
+                        "processes": self._collect_processes_state(),
+                    }
+                if not applied.get("singbox_valid", True):
+                    _cleanup_failed_start()
+                    err_msg = f"Invalid sing-box.json: {applied.get('singbox_check_error')}"
+                    logger.error("start_services failed: %s", err_msg)
+                    return {
+                        "ok": False,
+                        "started": False,
+                        "requires_admin": False,
+                        "error": err_msg,
+                        "applied": applied,
+                        "processes": self._collect_processes_state(),
+                    }
+
+                specs = _build_specs_from(applied)
+                sup = ProcessSupervisor(bin_dir=bin_path, logs_dir=self.logs_dir.resolve())
+                try:
+                    try:
                         sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
-                    else:
-                        raise
-            except OSError as exc:
-                _cleanup_failed_start(sup)
-                err_msg = _format_process_launch_error(exc, bin_path)
-                logger.error("start_services OSError: %s", err_msg)
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": getattr(exc, "winerror", None) == 740,
-                    "error": err_msg,
-                    "applied": applied,
-                    "processes": self._collect_processes_state(),
-                }
-            except Exception as exc:
-                _cleanup_failed_start(sup)
-                err_msg = str(exc).strip() or type(exc).__name__
-                logger.error("start_services failed: %s", err_msg, exc_info=True)
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": False,
-                    "error": err_msg,
-                    "applied": applied,
-                    "processes": self._collect_processes_state(),
-                }
-
-            sb_proc = getattr(sup, "processes", {}).get("sing-box")
-            if sb_proc is not None and sb_proc.poll() is not None and self._is_wintun_exists_error():
-                try:
-                    sb_proc, applied = self._retry_singbox_after_wintun_collision(sup, iface)
+                    except RuntimeError:
+                        if self._is_wintun_exists_error():
+                            time.sleep(0.6)
+                            self._rotate_tun_interface_name()
+                            applied = self.trigger_apply_configs(iface=iface)
+                            specs = _build_specs_from(applied)
+                            sup.start_stack(specs, startup_wait=0.35, skip_stop=True)
+                        else:
+                            raise
                 except OSError as exc:
                     _cleanup_failed_start(sup)
                     err_msg = _format_process_launch_error(exc, bin_path)
-                    logger.error("start_services Wintun retry OSError: %s", err_msg)
+                    logger.error("start_services OSError: %s", err_msg)
                     return {
                         "ok": False,
                         "started": False,
@@ -8834,100 +8864,134 @@ class NetdoctorEngine:
                         "applied": applied,
                         "processes": self._collect_processes_state(),
                     }
-            if sb_proc is not None and sb_proc.poll() is not None:
-                rc = sb_proc.poll()
-                log_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=8).strip()
-                reason = f"sing-box exited prematurely on start with code {rc}"
-                if log_tail:
-                    reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
-                logger.error("start_services failed: %s", reason)
-                _cleanup_failed_start(sup)
-                return {
-                    "ok": False,
-                    "started": False,
-                    "requires_admin": False,
-                    "error": reason,
-                    "applied": applied,
-                    "processes": self._collect_processes_state(),
-                }
+                except Exception as exc:
+                    _cleanup_failed_start(sup)
+                    err_msg = str(exc).strip() or type(exc).__name__
+                    logger.error("start_services failed: %s", err_msg, exc_info=True)
+                    return {
+                        "ok": False,
+                        "started": False,
+                        "requires_admin": False,
+                        "error": err_msg,
+                        "applied": applied,
+                        "processes": self._collect_processes_state(),
+                    }
 
-            xray_cfg_str = str(applied.get("xray_config") or "").strip()
-            if hasattr(sup, "set_runtime_meta"):
-                sup.set_runtime_meta(self._runtime_meta_snapshot())
-            self._supervisor = sup
-            clear_bypass_active_cache()
-            self._desired_running = True
-            self._record_winws2_hashes(applied)
-            self._last_winws2_reload_ts = time.monotonic()
-            self._pending_winws2_reload = False
-            self._pending_singbox_reload = False
-            self._pending_reasons["winws2"].clear()
-            self._pending_reasons["singbox"].clear()
-            self._clash_conn_traffic.clear()
-            self._last_stateful_session_ts = 0.0
-            try:
-                sb_cfg_path = Path(applied["singbox_config"])
-                self._last_singbox_hash = (
-                    hashlib.sha256(sb_cfg_path.read_bytes()).hexdigest() if sb_cfg_path.is_file() else ""
-                )
-            except OSError:
-                self._last_singbox_hash = ""
-            try:
-                xray_cfg_path = Path(xray_cfg_str) if xray_cfg_str else None
-                self._last_xray_hash = (
-                    hashlib.sha256(xray_cfg_path.read_bytes()).hexdigest()
-                    if xray_cfg_path is not None and xray_cfg_path.is_file()
-                    else ""
-                )
-            except OSError:
-                self._last_xray_hash = ""
-            self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
-            self._last_singbox_reload_ts = time.monotonic()
-            self._last_gateway_ip = self._detect_local_gateway_ip()
-            self._gw_change_pending = ""
-            self._watchdog_timestamps.clear()
-            self._watchdog_next_retry_ts = 0.0
-            self._service_retry_ts.clear()
-            self._service_fail_counts.clear()
-            try:
-                st = self._get_storage()
+                sb_proc = getattr(sup, "processes", {}).get("sing-box")
+                if sb_proc is not None and sb_proc.poll() is not None and self._is_wintun_exists_error():
+                    try:
+                        sb_proc, applied = self._retry_singbox_after_wintun_collision(sup, iface)
+                    except OSError as exc:
+                        _cleanup_failed_start(sup)
+                        err_msg = _format_process_launch_error(exc, bin_path)
+                        logger.error("start_services Wintun retry OSError: %s", err_msg)
+                        return {
+                            "ok": False,
+                            "started": False,
+                            "requires_admin": getattr(exc, "winerror", None) == 740,
+                            "error": err_msg,
+                            "applied": applied,
+                            "processes": self._collect_processes_state(),
+                        }
+                if sb_proc is not None and sb_proc.poll() is not None:
+                    rc = sb_proc.poll()
+                    log_tail = _read_tail_lines(self.logs_dir / "sing-box.log", max_lines=8).strip()
+                    reason = f"sing-box exited prematurely on start with code {rc}"
+                    if log_tail:
+                        reason = f"{reason}: {log_tail.splitlines()[-1].strip()[:180]}"
+                    logger.error("start_services failed: %s", reason)
+                    _cleanup_failed_start(sup)
+                    return {
+                        "ok": False,
+                        "started": False,
+                        "requires_admin": False,
+                        "error": reason,
+                        "applied": applied,
+                        "processes": self._collect_processes_state(),
+                    }
+
+                xray_cfg_str = str(applied.get("xray_config") or "").strip()
+                if hasattr(sup, "set_runtime_meta"):
+                    sup.set_runtime_meta(self._runtime_meta_snapshot())
+                self._supervisor = sup
+                clear_bypass_active_cache()
+                self._desired_running = True
+                self._record_winws2_hashes(applied)
+                self._last_winws2_reload_ts = time.monotonic()
+                self._pending_winws2_reload = False
+                self._pending_singbox_reload = False
+                self._pending_reasons["winws2"].clear()
+                self._pending_reasons["singbox"].clear()
+                self._clash_conn_traffic.clear()
+                self._last_stateful_session_ts = 0.0
                 try:
-                    st.set_setting("stack_desired_running", "1")
-                finally:
+                    sb_cfg_path = Path(applied["singbox_config"])
+                    self._last_singbox_hash = (
+                        hashlib.sha256(sb_cfg_path.read_bytes()).hexdigest() if sb_cfg_path.is_file() else ""
+                    )
+                except OSError:
+                    self._last_singbox_hash = ""
+                try:
+                    xray_cfg_path = Path(xray_cfg_str) if xray_cfg_str else None
+                    self._last_xray_hash = (
+                        hashlib.sha256(xray_cfg_path.read_bytes()).hexdigest()
+                        if xray_cfg_path is not None and xray_cfg_path.is_file()
+                        else ""
+                    )
+                except OSError:
+                    self._last_xray_hash = ""
+                self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
+                self._last_singbox_reload_ts = time.monotonic()
+                self._last_gateway_ip = self._detect_local_gateway_ip()
+                self._gw_change_pending = ""
+                self._watchdog_timestamps.clear()
+                self._watchdog_next_retry_ts = 0.0
+                self._service_retry_ts.clear()
+                self._service_fail_counts.clear()
+                try:
+                    st = self._get_storage()
+                    try:
+                        st.set_setting("stack_desired_running", "1")
+                    finally:
+                        pass
+                except Exception:  # noqa: BLE001
                     pass
-            except Exception:  # noqa: BLE001
-                pass
-            if stack_mode != "dpi_only":
-                has_nodes = int(applied.get("vpn_nodes_count") or 0) > 0
+                if stack_mode != "dpi_only":
+                    has_nodes = int(applied.get("vpn_nodes_count") or 0) > 0
 
-                def _post_start_clash_sync() -> None:
-                    if has_nodes:
-                        self._sync_singbox_vpn_selector(retries=4)
+                    def _post_start_clash_sync() -> None:
+                        if has_nodes:
+                            self._sync_singbox_vpn_selector(retries=4)
 
-                threading.Thread(
-                    target=_post_start_clash_sync,
-                    name="netdoctor-vpn-sync",
-                    daemon=True,
-                ).start()
-                self._schedule_stale_subscription_refresh()
-                self._start_demotion_loop()
-            else:
-                self._stop_demotion_loop()
-                self._schedule_dpi_only_calibration_if_needed()
-            self._schedule_clock_drift_check()
-            logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
-            start_res: dict[str, Any] = {
-                "ok": True,
-                "started": True,
-                "requires_admin": False,
-                "services": [s[0] for s in specs],
-                "processes": self._collect_processes_state(),
-                "applied": applied,
-            }
-            if self._tg_port_warning:
-                start_res["warnings"] = [self._tg_port_warning]
-                start_res["tg_port_warning"] = self._tg_port_warning
-            return start_res
+                    threading.Thread(
+                        target=_post_start_clash_sync,
+                        name="netdoctor-vpn-sync",
+                        daemon=True,
+                    ).start()
+                    self._schedule_stale_subscription_refresh()
+                    self._start_demotion_loop()
+                else:
+                    self._stop_demotion_loop()
+                    self._schedule_dpi_only_calibration_if_needed()
+                self._schedule_clock_drift_check()
+                logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
+                start_res: dict[str, Any] = {
+                    "ok": True,
+                    "started": True,
+                    "requires_admin": False,
+                    "services": [s[0] for s in specs],
+                    "processes": self._collect_processes_state(),
+                    "applied": applied,
+                }
+                if self._tg_port_warning:
+                    start_res["warnings"] = [self._tg_port_warning]
+                    start_res["tg_port_warning"] = self._tg_port_warning
+                return start_res
+        finally:
+            self._starting = False
+            if did_start_attempt:
+                self._last_stack_transition_ts = time.monotonic()
+            self._invalidate_preflight_cache()
 
     def _start_demotion_loop(self) -> None:
         """Start background AdaptiveDemotion polling loop (works even when UI v2 is minimized to tray)."""
@@ -9649,6 +9713,7 @@ class NetdoctorEngine:
         self._stopping = True
         self._shutting_down = True
         self._desired_running = False
+        self._invalidate_preflight_cache()
         self._stop_demotion_loop()
         logger.info("Stopping services")
         try:
@@ -9708,6 +9773,8 @@ class NetdoctorEngine:
             clear_bypass_active_cache()
             self._stopping = False
             self._shutting_down = False
+            self._last_stack_transition_ts = time.monotonic()
+            self._invalidate_preflight_cache()
 
     def reload_winws2(
         self,
@@ -9870,6 +9937,8 @@ class NetdoctorEngine:
             self._record_winws2_hashes(applied)
             if restarted_services:
                 self._last_winws2_reload_ts = time.monotonic()
+                self._last_stack_transition_ts = time.monotonic()
+                self._invalidate_preflight_cache()
             self._pending_winws2_reload = False
             self._pending_reasons["winws2"].clear()
             last_pid = next(reversed(pid_map.values()), None)
@@ -10733,6 +10802,8 @@ class NetdoctorEngine:
                 self._last_singbox_hash = ""
             self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
             self._last_singbox_reload_ts = time.monotonic()
+            self._last_stack_transition_ts = time.monotonic()
+            self._invalidate_preflight_cache()
             self._pending_singbox_reload = False
             self._pending_reasons["singbox"].clear()
             if self._supervisor is not None and hasattr(self._supervisor, "set_runtime_meta"):

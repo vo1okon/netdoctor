@@ -3674,7 +3674,25 @@ def generate_singbox_config(
                 dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
         dns_final = "dns-local" if (vpn_first_degraded or eff_default_policy in ("direct", "dpi")) else vpn_dns_tag
     else:
-        # Mode «Без VPN»: dns.final == dns-local; optional SmartDNS + DoH for DPI/blocked domains.
+        # Mode «Без VPN»: dns.final == dns-doh to prevent ISP poisoning of unknown non-RU domains;
+        # geosite-ru, rs-direct, and local zones stay on dns-local.
+        _LOCAL_DNS_ZONE_SUFFIXES = (
+            ".local",
+            ".lan",
+            ".home",
+            ".home.arpa",
+            ".localdomain",
+            ".internal",
+            ".intranet",
+            ".corp",
+        )
+        dns_rules.append(
+            {
+                "domain": ["localhost"],
+                "domain_suffix": list(_LOCAL_DNS_ZONE_SUFFIXES),
+                "server": "dns-local",
+            }
+        )
         if use_local_rulesets:
             direct_dns_rs = (["geosite-ru", "rs-direct"] if use_geosite_ru else ["rs-direct"])
             dns_rules.append({"rule_set": direct_dns_rs, "server": "dns-local"})
@@ -3815,7 +3833,7 @@ def generate_singbox_config(
                 dns_rules.append({"domain_suffix": non_smart_doh, "server": "dns-doh"})
         if eff_country_cc and eff_local_action != "off":
             dns_rules.append({"domain_suffix": [f".{eff_country_cc}"], "server": "dns-local"})
-        dns_final = "dns-local"
+        dns_final = "dns-doh"
 
     dns_config: dict[str, Any] = {
         "servers": dns_servers,
@@ -4434,6 +4452,9 @@ def generate_singbox_config(
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})
+            if reject_quic:
+                route_rules.append({"protocol": "quic", "action": "reject"})
+                route_rules.append({"network": "udp", "port": 443, "action": "reject"})
     else:
         if reject_quic and quic_reject_domains:
             route_rules.append(
@@ -4546,6 +4567,9 @@ def generate_singbox_config(
                 route_rules.append({"domain": exact_demoted_hosts, "outbound": "direct"})
             if ru_direct_inline:
                 route_rules.append({"domain_suffix": ru_direct_inline, "outbound": "direct"})
+            if reject_quic:
+                route_rules.append({"protocol": "quic", "action": "reject"})
+                route_rules.append({"network": "udp", "port": 443, "action": "reject"})
 
     route_block: dict[str, Any] = {
         "auto_detect_interface": True,

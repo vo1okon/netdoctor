@@ -193,7 +193,8 @@ def test_geosite_ru_offline_fallback_and_singbox_check_both_modes(tmp_path: Path
         smartdns_available=True,
         routing_mode="no_vpn",
     )
-    assert novpn_obj["dns"]["final"] == "dns-local"
+    assert novpn_obj["dns"]["final"] == "dns-doh"
+    assert {"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"} in novpn_obj["dns"]["rules"]
     assert not any(r.get("protocol") == ["tls", "http", "quic"] for r in novpn_obj["route"]["rules"])
     r2 = subprocess.run([str(_SINGBOX_EXE), "check", "-c", str(cfg_novpn)], capture_output=True, text=True)
     assert r2.returncode == 0, f"no_vpn failed: {r2.stderr}\n{r2.stdout}"

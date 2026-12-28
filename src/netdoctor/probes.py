@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import zlib
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -256,30 +256,56 @@ def detect_bypass_active(*, use_cache: bool = True) -> bool:
     return detected
 
 
-def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
+def _is_path_under(path_str: str, base_norm: str) -> bool:
+    if not path_str or not base_norm:
+        return False
+    norm = os.path.normcase(os.path.abspath(path_str))
+    return norm == base_norm or norm.startswith(base_norm + os.sep)
+
+
+def detect_external_bypass_active(
+    logs_dir: str | Path = "logs",
+    *,
+    bin_dir: str | Path | None = None,
+    own_tun_names: Iterable[str] | None = None,
+) -> bool:
     """Return True only if bypass processes or VPN/TUN adapters are running outside netdoctor's own supervisor stack."""
     logs_path = Path(logs_dir)
-    state_file = logs_path if logs_path.suffix.lower() == ".json" else (logs_path / "supervisor_state.json")
+    is_state_json = logs_path.suffix.lower() == ".json"
+    state_file = logs_path if is_state_json else (logs_path / "supervisor_state.json")
+
+    if bin_dir is not None:
+        own_bin_norm = os.path.normcase(os.path.abspath(str(bin_dir)))
+    else:
+        base_root = logs_path.parent.parent if is_state_json else logs_path.parent
+        own_bin_norm = os.path.normcase(os.path.abspath(str(base_root / "bin")))
+
+    own_tun_low = tuple(
+        dict.fromkeys(
+            [
+                *(str(n).strip().lower() for n in (own_tun_names or ()) if str(n or "").strip()),
+                "tako-tun",
+                "netdoctor-tun",
+            ]
+        )
+    )
 
     owned_pids: set[int] = set()
-    owns_singbox = False
     if state_file.is_file():
         try:
             data = json.loads(state_file.read_text(encoding="utf-8"))
             procs = data.get("processes") if isinstance(data, dict) else None
             if isinstance(procs, dict):
-                for proc_key, info in procs.items():
+                for _proc_key, info in procs.items():
                     if not isinstance(info, dict):
                         continue
                     pid = info.get("pid")
                     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and psutil.pid_exists(pid):
                         owned_pids.add(pid)
-                        if str(proc_key) == "sing-box":
-                            owns_singbox = True
         except Exception:
             pass
 
-    for proc in psutil.process_iter(["pid", "name"]):
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
             info = proc.info if isinstance(proc.info, dict) else {}
             name = str(info.get("name") or "").lower()
@@ -287,8 +313,17 @@ def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
                 pid = info.get("pid")
                 if pid is None:
                     pid = getattr(proc, "pid", None)
-                if pid not in owned_pids:
-                    return True
+                if pid in owned_pids:
+                    continue
+                exe = str(info.get("exe") or "").strip()
+                if not exe:
+                    try:
+                        exe = str(proc.exe() or "").strip()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                        exe = ""
+                if exe and _is_path_under(exe, own_bin_norm):
+                    continue
+                return True
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
@@ -296,9 +331,9 @@ def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
         for iface_name, stats in psutil.net_if_stats().items():
             if stats.isup:
                 low_name = iface_name.lower()
+                if any(own in low_name for own in own_tun_low):
+                    continue
                 if any(kw in low_name for kw in _BYPASS_TUN_KEYWORDS):
-                    if owns_singbox and ("tako-tun" in low_name or "netdoctor-tun" in low_name):
-                        continue
                     return True
     except Exception:
         pass

@@ -401,7 +401,8 @@ def test_smartdns_fallback_rules_and_tun_interface_rotation(tmp_path: Path) -> N
         tun_interface_name="tako-tun2",
         routing_mode="no_vpn",
     )
-    assert sb_no_vpn["dns"]["final"] == "dns-local"
+    assert sb_no_vpn["dns"]["final"] == "dns-doh"
+    assert {"rule_set": ["geosite-ru", "rs-direct"], "server": "dns-local"} in sb_no_vpn["dns"]["rules"]
     assert any(s["tag"] == "dns-smartdns" for s in sb_no_vpn["dns"]["servers"])
     assert {"rule_set": ["rs-smartdns"], "server": "dns-smartdns"} in sb_no_vpn["dns"]["rules"]
 

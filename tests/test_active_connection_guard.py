@@ -1431,7 +1431,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
         for r in sb_cfg["dns"]["rules"]
     )
 
-    # SmartDNS split is active in no_vpn mode (dns.final == dns-local)
+    # SmartDNS split is active in no_vpn mode (dns.final == dns-doh; RU/local stay dns-local)
     sb_no_vpn = generate_singbox_config(
         decisions=[
             Decision(network_key="AS8402:home:m", domain="gemini.google.com", protocol=Protocol.TLS, layer="dns"),
@@ -1451,7 +1451,7 @@ def test_generate_singbox_vpn_processes_and_smartdns_split(tmp_path: Path) -> No
             "doh_url": "https://dns.quad9.net/dns-query",
         },
     )
-    assert sb_no_vpn["dns"]["final"] == "dns-local"
+    assert sb_no_vpn["dns"]["final"] == "dns-doh"
     assert any(s["tag"] == "dns-smartdns" for s in sb_no_vpn["dns"]["servers"])
     assert any(
         r.get("server") == "dns-smartdns" and "gemini.google.com" in (r.get("domain_suffix") or [])
