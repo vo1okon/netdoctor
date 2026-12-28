@@ -1822,7 +1822,16 @@ def ensure_gui_shortcuts(
         pass
 
     native_exe = app_root / "Tako.exe"
-    if not native_exe.is_file() and (app_root / ".venv" / "Scripts" / "pythonw.exe").is_file():
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    stub_sources = (assets_dir / "launcher_stub.cs", assets_dir / "launcher_stub.manifest")
+    native_stale = False
+    if native_exe.is_file():
+        try:
+            exe_mtime = native_exe.stat().st_mtime
+            native_stale = any(s.is_file() and s.stat().st_mtime > exe_mtime for s in stub_sources)
+        except OSError:
+            native_stale = False
+    if (not native_exe.is_file() or native_stale) and (app_root / ".venv" / "Scripts" / "pythonw.exe").is_file():
         try:
             built = build_native_launcher(app_root)
             if built is not None:

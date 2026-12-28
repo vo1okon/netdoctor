@@ -50,30 +50,82 @@ internal static class TakoLauncher
         return sb.ToString();
     }
 
-    [STAThread]
-    private static int Main(string[] args)
+    private static string FindPythonExe(string baseDir)
     {
-        string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string pythonw = Path.Combine(baseDir, ".venv", "Scripts", "pythonw.exe");
+        if (File.Exists(pythonw))
+            return pythonw;
         string python = Path.Combine(baseDir, ".venv", "Scripts", "python.exe");
-        string exe = File.Exists(pythonw) ? pythonw : (File.Exists(python) ? python : null);
+        if (File.Exists(python))
+            return python;
+        return null;
+    }
 
-        if (exe == null)
+    private static bool IsVenvHealthy(string baseDir)
+    {
+        if (FindPythonExe(baseDir) == null)
+            return false;
+        string cfgPath = Path.Combine(baseDir, ".venv", "pyvenv.cfg");
+        if (!File.Exists(cfgPath))
+            return false;
+        try
         {
-            MessageBox.Show(
-                "Окружение Python (.venv) не найдено. Запустите install.bat из папки Tako.",
-                "Tako",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error
-            );
-            return 1;
+            string[] lines = File.ReadAllLines(cfgPath);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                int eq = line.IndexOf('=');
+                if (eq <= 0)
+                    continue;
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                if (key == "home")
+                {
+                    string homeDir = line.Substring(eq + 1).Trim();
+                    return !string.IsNullOrEmpty(homeDir) && Directory.Exists(homeDir);
+                }
+            }
         }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
 
+    private static bool RunRepairInstall(string baseDir)
+    {
+        string installBat = Path.Combine(baseDir, "install.bat");
+        if (!File.Exists(installBat))
+            return false;
+        var psi = new ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = "/c \"\"" + installBat + "\" --no-pause\"",
+            WorkingDirectory = baseDir,
+            UseShellExecute = false,
+            CreateNoWindow = false,
+        };
+        try
+        {
+            Process proc = Process.Start(psi);
+            if (proc == null)
+                return false;
+            proc.WaitForExit();
+            return proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static Process StartApp(string baseDir, string exe, string[] args)
+    {
         var argBuilder = new StringBuilder("-m netdoctor.ui_v2.launcher");
-        foreach (string a in args)
+        for (int i = 0; i < args.Length; i++)
         {
             argBuilder.Append(' ');
-            argBuilder.Append(QuoteArg(a));
+            argBuilder.Append(QuoteArg(args[i]));
         }
 
         var psi = new ProcessStartInfo
@@ -84,20 +136,95 @@ internal static class TakoLauncher
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        try
+        string srcDir = Path.Combine(baseDir, "src");
+        string existingPyPath = Environment.GetEnvironmentVariable("PYTHONPATH");
+        psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+        psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+        psi.EnvironmentVariables["PYTHONPATH"] = string.IsNullOrEmpty(existingPyPath)
+            ? srcDir
+            : (srcDir + ";" + existingPyPath);
+
+        return Process.Start(psi);
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        bool repaired = false;
+
+        if (!IsVenvHealthy(baseDir))
         {
-            Process.Start(psi);
-            return 0;
+            repaired = RunRepairInstall(baseDir);
+            if (!IsVenvHealthy(baseDir))
+            {
+                MessageBox.Show(
+                    "Окружение Python (.venv) не найдено или повреждено после переноса. Запустите install.bat или run.bat из папки Tako.",
+                    "Tako",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return 1;
+            }
         }
-        catch (Exception ex)
+
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            MessageBox.Show(
-                "Не удалось запустить Tako: " + ex.Message,
-                "Tako",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error
-            );
-            return 1;
+            string exe = FindPythonExe(baseDir);
+            if (exe == null)
+            {
+                MessageBox.Show(
+                    "Окружение Python (.venv) не найдено. Запустите install.bat из папки Tako.",
+                    "Tako",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return 1;
+            }
+
+            try
+            {
+                Process proc = StartApp(baseDir, exe, args);
+                if (proc == null)
+                {
+                    MessageBox.Show(
+                        "Не удалось запустить процесс Tako.",
+                        "Tako",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return 1;
+                }
+                if (proc.WaitForExit(1500) && proc.ExitCode != 0)
+                {
+                    if (!repaired && attempt == 0 && File.Exists(Path.Combine(baseDir, "install.bat")))
+                    {
+                        repaired = true;
+                        RunRepairInstall(baseDir);
+                        if (IsVenvHealthy(baseDir))
+                            continue;
+                    }
+                    MessageBox.Show(
+                        "Tako завершился сразу после запуска (код " + proc.ExitCode + "). Попробуйте запустить run.bat или install.bat.",
+                        "Tako",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return proc.ExitCode;
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Не удалось запустить Tako: " + ex.Message,
+                    "Tako",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return 1;
+            }
         }
+        return 1;
     }
 }
