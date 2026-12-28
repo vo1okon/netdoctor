@@ -501,8 +501,8 @@ def test_soundcloud_cloud_in_catalog_and_demotion_blocks_403_match(tmp_path: Pat
     cfg_path = Path("configs/services.yaml")
     assert cfg_path.read_text(encoding="utf-8") == BUILTIN_SERVICES_PATH.read_text(encoding="utf-8")
     cat = load_service_catalog(cfg_path)
-    assert cat["catalog_version"] == 7
-    assert BUILTIN_CATALOG_VERSION == 7
+    assert cat["catalog_version"] == BUILTIN_CATALOG_VERSION
+    assert BUILTIN_CATALOG_VERSION >= 7
 
     comps = set(get_companion_domains("soundcloud.com", cfg_path))
     assert "sndcdn.com" in comps

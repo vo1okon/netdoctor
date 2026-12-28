@@ -42,8 +42,6 @@ TG_WS_PROXY_PROCESSES: tuple[str, ...] = (
 TG_WS_PROXY_PATH_REGEX = r"(?i).*tg[-_]?ws[-_]?proxy.*"
 
 PROTECTED_UNLOCKER_PROCESSES: tuple[str, ...] = (
-    "Antigravity.exe",
-    "language_server_windows_x64.exe",
     "Cursor.exe",
     "Windsurf.exe",
     "Code.exe",

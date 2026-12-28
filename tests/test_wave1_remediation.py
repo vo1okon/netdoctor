@@ -270,7 +270,9 @@ def test_unlocker_guard_process_scoped_dns_ipv4_only_and_no_controld_free(tmp_pa
         None,
     )
     assert proc_dns_rule is not None
-    assert "Antigravity.exe" in proc_dns_rule["process_name"]
+    assert "Cursor.exe" in proc_dns_rule["process_name"]
+    assert "Antigravity.exe" not in proc_dns_rule["process_name"]
+    assert "language_server_windows_x64.exe" not in proc_dns_rule["process_name"]
 
     assert cfg["dns"]["strategy"] == "ipv4_only"
     smart_dns_rules = [r for r in cfg["dns"]["rules"] if r.get("server") in ("dns-smartdns", "dns-quad9")]

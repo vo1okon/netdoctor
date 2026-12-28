@@ -592,7 +592,7 @@ def test_antigravity_unlocker_and_hosts_guard_protection(
     tcp_preset_txt = (tmp_path / "configs" / "winws2_tcp_preset.txt").read_text(encoding="utf-8")
     assert "netdoctor_router" in tcp_preset_txt
 
-    # sing-box resolves hosts domains via dns-local and sends Antigravity.exe + xray.exe direct
+    # sing-box resolves hosts domains via dns-local and sends Cursor.exe + xray.exe direct (not Antigravity.exe)
     sb_cfg = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     assert sb_cfg["dns"]["rules"][0]["server"] == "dns-local"
     assert "ai.google.dev" in sb_cfg["dns"]["rules"][0]["domain_suffix"]
@@ -600,11 +600,13 @@ def test_antigravity_unlocker_and_hosts_guard_protection(
 
     route_rules = sb_cfg["route"]["rules"]
     proc_rule = next(r for r in route_rules if "process_name" in r)
-    assert "Antigravity.exe" in proc_rule["process_name"]
+    assert "Cursor.exe" in proc_rule["process_name"]
+    assert "Antigravity.exe" not in proc_rule["process_name"]
+    assert "language_server_windows_x64.exe" not in proc_rule["process_name"]
     assert "xray.exe" in proc_rule["process_name"]
     assert proc_rule["outbound"] == "direct"
 
-    # Live radar classifies Antigravity.exe socket as protected by unlocker and never auto-heals it
+    # Live radar classifies Cursor.exe socket as protected by unlocker and never auto-heals it
     fake_conns = [
         SimpleNamespace(
             fd=10,
@@ -617,7 +619,7 @@ def test_antigravity_unlocker_and_hosts_guard_protection(
         ),
     ]
     monkeypatch.setattr(psutil, "net_connections", lambda kind="inet": fake_conns)
-    monkeypatch.setattr(backend.orchestrator.monitor, "_resolve_pid_name", lambda pid: "Antigravity.exe")
+    monkeypatch.setattr(backend.orchestrator.monitor, "_resolve_pid_name", lambda pid: "Cursor.exe")
 
     scan_res = backend.scan_live_connections()
     assert len(scan_res["connections"]) == 1

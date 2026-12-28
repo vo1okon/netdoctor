@@ -856,7 +856,10 @@ def test_v076_session_root_lock_and_cleanup_migration(tmp_path: Path) -> None:
                 [{"host": h, "bytes_delta": BYTES_THRESHOLD + 1000, "visits_delta": 5, "updated_at": t0}]
             )
 
-        for g_host in ("accounts.google.com", "www.google.com", "play.google.com"):
+        ok, reason = mgr.is_eligible_for_demotion("accounts.google.com", st, nk, now=t0)
+        assert ok is False, "accounts.google.com must be locked"
+        assert reason == "rs_ai"
+        for g_host in ("www.google.com", "play.google.com"):
             ok, reason = mgr.is_eligible_for_demotion(g_host, st, nk, now=t0)
             assert ok is False, f"{g_host} must be locked"
             assert reason == "session_root_lock:ai"

@@ -569,3 +569,92 @@ def test_vpn_overview_populates_top5_pool_and_rank() -> None:
     assert by_tag["RU-Tainted"].top5_rank is None
     assert by_tag["DE-Unverified"].top5_rank is None
     assert by_tag["FR-Quarantined"].top5_rank is None
+
+
+def test_antigravity_processes_unbypassed_and_hosts_in_rs_ai(tmp_path: Path) -> None:
+    from netdoctor.config_gen import build_singbox_rulesets_payload
+    from netdoctor.self_exclusion import DEFAULT_BYPASS_PROCESSES, PROTECTED_UNLOCKER_PROCESSES
+
+    excluded_procs = (
+        "Antigravity.exe",
+        "language_server_windows_x64.exe",
+        "language_server.exe",
+        "agy.exe",
+    )
+    for proc in excluded_procs:
+        assert proc not in PROTECTED_UNLOCKER_PROCESSES
+        assert proc not in DEFAULT_BYPASS_PROCESSES
+
+    antigravity_hosts = (
+        "antigravity.google",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com",
+        "aiplatform.googleapis.com",
+        "businessaicode.googleapis.com",
+        "cloudresourcemanager.googleapis.com",
+        "oauth2.googleapis.com",
+        "accounts.google.com",
+        "www.googleapis.com",
+        "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+        "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+    )
+
+    decisions = [
+        Decision(network_key="AS1:home", domain="oauth2.googleapis.com", protocol=Protocol.TLS, layer="direct", status="active", pinned=False),
+        Decision(network_key="AS1:home", domain="www.googleapis.com", protocol=Protocol.TLS, layer="dpi", strategy_id="tls_rostelecom_multidisorder", status="active", pinned=False),
+    ]
+    node = _vless_node("NL-Clean")
+    rules_dir = tmp_path / "rules"
+    cfg = generate_singbox_config(
+        decisions=decisions,
+        vpn_nodes=[node],
+        output_path=tmp_path / "sing-box.json",
+        ruleset_dir=rules_dir,
+        write_rulesets=True,
+        enable_tun=True,
+        routing_mode="vpn_first",
+        stack_mode="hybrid",
+        ai_route="vpn_ai",
+    )
+
+    route_rules = cfg["route"]["rules"]
+    proc_bypass = route_rules[0]["process_name"]
+    for proc in excluded_procs:
+        assert proc not in proc_bypass
+
+    proc_dns_rule = next(
+        (r for r in cfg["dns"]["rules"] if r.get("server") == "dns-local" and r.get("process_name")),
+        None,
+    )
+    assert proc_dns_rule is not None
+    for proc in excluded_procs:
+        assert proc not in proc_dns_rule["process_name"]
+
+    payload = build_singbox_rulesets_payload(
+        decisions,
+        has_usable_vpn=True,
+        routing_mode="vpn_first",
+        stack_mode="hybrid",
+        ai_route="vpn_ai",
+    )
+    rs_ai = set(payload["rs-ai"][0]["domain_suffix"])
+    rs_direct = {d for r in payload.get("rs-direct", []) for d in r.get("domain_suffix", [])}
+    rs_doh = {d for r in payload.get("rs-doh", []) for d in r.get("domain_suffix", [])}
+    rs_smartdns = {d for r in payload.get("rs-smartdns", []) for d in r.get("domain_suffix", [])}
+
+    for host in (*antigravity_hosts, "google.com"):
+        assert host in rs_ai, f"Missing {host} in rs-ai"
+        assert host not in rs_smartdns, f"Unexpected {host} in rs-smartdns"
+
+    for host in ("google.com", "accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com", "antigravity.google"):
+        assert host not in rs_direct, f"Unexpected {host} in rs-direct"
+        assert host not in rs_doh, f"Unexpected {host} in rs-doh"
+
+    assert "run.app" not in rs_ai
+
+    rs_ai_route = next(r for r in route_rules if r.get("rule_set") == ["rs-ai"])
+    rs_ai_dns = next(r for r in cfg["dns"]["rules"] if r.get("rule_set") == ["rs-ai"])
+    assert rs_ai_route["outbound"] == "vpn-select"
+    assert rs_ai_dns["server"] == "dns-vpn"
+

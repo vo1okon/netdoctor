@@ -4039,7 +4039,7 @@ def generate_singbox_config(
     tg_ws_procs_low = {p.lower() for p in TG_WS_PROXY_PROCESSES}
     bypass_procs = list(dict.fromkeys([*DEFAULT_BYPASS_PROCESSES, *(extra_bypass_processes or [])]))
     if mtproto_vpn_active:
-        # Keep non-tg-ws tools (winws2, xray, Antigravity) in Rule #0 -> direct;
+        # Keep non-tg-ws tools (winws2, xray) in Rule #0 -> direct;
         # tg-ws-proxy processes get their dedicated upstream VPN rule immediately after, then direct fallback.
         bypass_procs = [p for p in bypass_procs if p.lower() not in tg_ws_procs_low]
 

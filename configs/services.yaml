@@ -1,5 +1,5 @@
 # Declarative service clusters, archetypes, multi-tenant CDN suffixes, and RU direct list (Single Source of Truth)
-catalog_version: 7
+catalog_version: 8
 
 archetypes:
   direct_cdn:
@@ -81,6 +81,7 @@ multi_tenant_cdn_suffixes:
   - github.io
   - netlify.app
   - vercel.app
+  - run.app
 
 ru_direct_domains:
   - ru
@@ -535,6 +536,17 @@ clusters:
       - jules.google.com
       - opal.withgoogle.com
       - signaler-pa.googleapis.com
+      - cloudcode-pa.googleapis.com
+      - daily-cloudcode-pa.googleapis.com
+      - aicode.googleapis.com
+      - aiplatform.googleapis.com
+      - businessaicode.googleapis.com
+      - cloudresourcemanager.googleapis.com
+      - oauth2.googleapis.com
+      - accounts.google.com
+      - www.googleapis.com
+      - antigravity-hub-auto-updater-974169037036.us-central1.run.app
+      - antigravity-cli-auto-updater-974169037036.us-central1.run.app
 
   - id: ai_xai
     title: "🤖 ChatGPT / Claude / ИИ"

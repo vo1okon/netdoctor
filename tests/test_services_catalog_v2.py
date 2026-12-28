@@ -123,12 +123,14 @@ def test_catalog_v4_ai_geo_and_no_forced_logins() -> None:
         assert dom in rs_ai, f"{dom} must be in rs-ai"
         assert dom not in rs_vpn, f"{dom} must not be shadowed in rs-vpn"
 
-    # Verify generic Microsoft/Google login hosts are not forced into VPN or AI
+    # Verify generic Microsoft/Google login hosts (except Antigravity OAuth accounts.google.com in rs-ai) are not forced into VPN or AI
     geo_doms = set(get_geo_vpn_domains(ignore_country=True))
-    for forced_bad in ("login.live.com", "account.live.com", "clients6.google.com", "accounts.google.com"):
+    for forced_bad in ("login.live.com", "account.live.com", "clients6.google.com"):
         assert forced_bad not in ai_doms
         assert forced_bad not in geo_doms
         assert forced_bad not in rs_vpn
+    assert "accounts.google.com" in rs_ai
+    assert "accounts.google.com" not in rs_vpn
 
     # Verify Meta / X / Netflix / etc. are protected in geo_vpn
     for geo_ok in ("instagram.com", "facebook.com", "threads.net", "x.com", "twitter.com", "netflix.com", "linkedin.com", "figma.com", "notion.so"):
