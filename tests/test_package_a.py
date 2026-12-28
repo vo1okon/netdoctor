@@ -224,9 +224,12 @@ def test_a1_auto_mode_has_no_process_rules_and_no_winws2_black_hole(tmp_path: Pa
     rules = sb_cfg["route"]["rules"]
     rule_sets = sb_cfg["route"].get("rule_set") or []
 
-    # 1. No bundle direct process_name rules in auto mode (only local Discord process_path_regex if Discord is running on host)
+    # 1. In auto mode, Discord/generic games/Ubisoft are not forced into rs-apps-direct (storefront/anticheat direct rules in vpn_first are allowed)
     rs_dir_doc = json.loads((eng.configs_dir / "rules" / "rs-apps-direct.json").read_text(encoding="utf-8"))
-    assert not any(r.get("process_name") for r in rs_dir_doc["rules"])
+    rs_dir_procs = {p.lower() for r in rs_dir_doc["rules"] for p in (r.get("process_name") or ())}
+    assert "discord.exe" not in rs_dir_procs
+    assert "game.exe" not in rs_dir_procs
+    assert "upc.exe" not in rs_dir_procs
 
     # 2. In 'auto' mode, NO process rules exist for Discord/browsers/games in sing-box
     for r in rules:

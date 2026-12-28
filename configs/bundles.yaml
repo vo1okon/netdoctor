@@ -117,6 +117,7 @@ bundles:
     auth_domains:
       - steampowered.com
       - steamcommunity.com
+      - steamserver.net
     download_cdn_domains:
       - steamcontent.com
       - steamstatic.com

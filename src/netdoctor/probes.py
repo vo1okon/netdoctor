@@ -305,6 +305,158 @@ def detect_external_bypass_active(logs_dir: str | Path = "logs") -> bool:
     return False
 
 
+_NRPT_AI_WATCH_DOMAINS: tuple[str, ...] = (
+    "gemini.google.com",
+    "chatgpt.com",
+    "openai.com",
+    "claude.ai",
+    "anthropic.com",
+    "perplexity.ai",
+    "aistudio.google.com",
+    "generativelanguage.googleapis.com",
+    "copilot.microsoft.com",
+    "grok.com",
+    "x.ai",
+)
+_NRPT_CACHE_LOCK = threading.Lock()
+_NRPT_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+
+
+def _split_nrpt_servers(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    parts = raw if isinstance(raw, (list, tuple)) else [str(raw)]
+    out: list[str] = []
+    for item in parts:
+        for tok in re.split(r"[;,\s]+", str(item or "").strip()):
+            if tok and tok not in out:
+                out.append(tok)
+    return out
+
+
+def _inspect_nrpt_entries(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Inspect Windows NRPT DnsPolicyConfig entries for AI-domain / loopback / ag_dns conflicts."""
+    conflicts: list[dict[str, Any]] = []
+    for entry in entries:
+        rule_id = str(entry.get("rule_id") or "").strip()
+        comment = str(entry.get("comment") or "").strip()
+        raw_ns = entry.get("namespaces")
+        if isinstance(raw_ns, str):
+            ns_list = [s.strip() for s in raw_ns.splitlines() if s.strip()]
+        elif isinstance(raw_ns, (list, tuple)):
+            ns_list = [str(s).strip() for s in raw_ns if str(s).strip()]
+        else:
+            ns_list = []
+        servers = _split_nrpt_servers(entry.get("servers"))
+        has_loopback = any(s.startswith("127.") or s == "::1" for s in servers)
+        meta_low = f"{rule_id} {comment}".lower()
+        is_ag_dns = "ag_dns" in meta_low or "unlocker" in meta_low
+
+        matched_ai: list[str] = []
+        if servers:
+            for ns in ns_list:
+                ns_norm = ns.strip().lower().lstrip("*").lstrip(".")
+                if not ns_norm:
+                    continue
+                for dom in _NRPT_AI_WATCH_DOMAINS:
+                    if (dom == ns_norm or dom.endswith("." + ns_norm) or ns_norm.endswith("." + dom)) and dom not in matched_ai:
+                        matched_ai.append(dom)
+
+        if has_loopback or is_ag_dns or matched_ai:
+            conflicts.append(
+                {
+                    "rule_id": rule_id,
+                    "namespaces": ns_list,
+                    "servers": servers,
+                    "matched_ai_domains": matched_ai,
+                    "comment": comment,
+                    "is_ag_dns": is_ag_dns,
+                }
+            )
+    return conflicts
+
+
+def _read_windows_nrpt_entries() -> list[dict[str, Any]]:
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    reg_path = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig"
+    entries: list[dict[str, Any]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_READ) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(root, sub_name, 0, winreg.KEY_READ) as sk:
+                        def _q(val_name: str) -> Any:
+                            try:
+                                val, _ = winreg.QueryValueEx(sk, val_name)
+                                return val
+                            except OSError:
+                                return None
+
+                        entries.append(
+                            {
+                                "rule_id": sub_name,
+                                "namespaces": _q("Name"),
+                                "servers": _q("GenericDNSServers"),
+                                "comment": _q("Comment") or "",
+                            }
+                        )
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return entries
+
+
+def detect_conflicting_nrpt_rules(*, ttl_sec: float = 30.0) -> list[dict[str, Any]]:
+    """Read-only check for Windows NRPT rules hijacking AI DNS (e.g. ag_dns / 127.0.0.53)."""
+    global _NRPT_CACHE
+    if sys.platform != "win32":
+        return []
+    now_m = time.monotonic()
+    with _NRPT_CACHE_LOCK:
+        if _NRPT_CACHE is not None and (now_m - _NRPT_CACHE[0]) < max(0.0, float(ttl_sec)):
+            return [dict(item) for item in _NRPT_CACHE[1]]
+    conflicts = _inspect_nrpt_entries(_read_windows_nrpt_entries())
+    with _NRPT_CACHE_LOCK:
+        _NRPT_CACHE = (now_m, conflicts)
+    return [dict(item) for item in conflicts]
+
+
+def format_nrpt_conflict_warning(conflicts: Sequence[dict[str, Any]]) -> str:
+    """Format a concise Russian warning about conflicting Windows NRPT DNS rules."""
+    if not conflicts:
+        return ""
+    all_servers = sorted({s for c in conflicts for s in (c.get("servers") or []) if s})
+    all_ai = sorted({d for c in conflicts for d in (c.get("matched_ai_domains") or []) if d})
+    has_ag = any(bool(c.get("is_ag_dns")) for c in conflicts)
+    parts: list[str] = ["Обнаружены сторонние правила Windows NRPT"]
+    hints: list[str] = []
+    if has_ag:
+        hints.append("ag_dns / unlocker")
+    if "127.0.0.53" in all_servers:
+        hints.append("127.0.0.53")
+    elif all_servers:
+        hints.append(", ".join(all_servers[:3]))
+    if hints:
+        parts.append(f"({', '.join(hints)})")
+    msg = " ".join(parts) + ", перехватывающие DNS в обход tako-tun."
+    if all_ai:
+        sample = ", ".join(all_ai[:4])
+        extra = f" и ещё {len(all_ai) - 4}" if len(all_ai) > 4 else ""
+        msg += f" Затронуты AI-домены: {sample}{extra}."
+    msg += " Tako не меняет NRPT автоматически — отключите сторонний DNS-unlocker, если AI не открывается."
+    return msg
+
+
 _MAC_RE = re.compile(r"\b([0-9a-f]{2}(?:[:-][0-9a-f]{2}){5})\b", re.IGNORECASE)
 
 
@@ -1629,6 +1781,31 @@ DEFAULT_SERVICE_TEST_TARGETS: tuple[dict[str, Any], ...] = (
         "domain": "x.com",
         "url": "https://x.com/",
     },
+    {
+        "service_group": "steam",
+        "label": "Steam Store",
+        "domain": "store.steampowered.com",
+        "url": "https://store.steampowered.com/",
+    },
+    {
+        "service_group": "steam",
+        "label": "Steam API (CM)",
+        "domain": "api.steampowered.com",
+        "url": "https://api.steampowered.com/ISteamWebAPIUtil/GetServerInfo/v1/",
+    },
+    {
+        "service_group": "steam",
+        "label": "Steam Community",
+        "domain": "steamcommunity.com",
+        "url": "https://steamcommunity.com/",
+    },
+    {
+        "service_group": "steam",
+        "label": "Steam CDN",
+        "domain": "shared.steamstatic.com",
+        "url": "https://shared.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+        "min_bytes": 4096,
+    },
 )
 
 
@@ -1650,6 +1827,8 @@ def infer_service_group(domain: str) -> str:
         return "instagram"
     if any(k in low for k in ("x.com", "twitter", "twimg")):
         return "x"
+    if any(k in low for k in ("steampowered", "steamcommunity", "steamstatic", "steamcontent", "steamserver")):
+        return "steam"
     if "facebook" in low:
         return "social"
     return "other"

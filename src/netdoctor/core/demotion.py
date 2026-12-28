@@ -179,6 +179,13 @@ _PROTECTED_MEDIA_403_SUFFIXES: frozenset[str] = frozenset(
         "sndcdn.com",
     }
 )
+_PROTECTED_GOOGLE_COMPANION_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "gstatic.com",
+        "googleapis.com",
+        "googleusercontent.com",
+    }
+)
 
 
 def _is_protected_403_host(host: str) -> bool:
@@ -193,6 +200,8 @@ def _is_protected_403_host(host: str) -> bool:
     ):
         return True
     if _matches_suffix(clean, _PROTECTED_MEDIA_403_SUFFIXES):
+        return True
+    if _matches_suffix(clean, _PROTECTED_GOOGLE_COMPANION_SUFFIXES):
         return True
     if _matches_suffix(clean, set(get_geo_vpn_domains(ignore_country=True))):
         return True
@@ -500,6 +509,8 @@ class AdaptiveDemotionManager:
 
         ai_route_raw = storage.get_setting("routing_ai_route", "vpn_ai").strip().lower()
         ai_route_active = ai_route_raw in ("", "vpn_ai", "vpn_main")
+        if ai_route_active and _matches_suffix(clean, _PROTECTED_GOOGLE_COMPANION_SUFFIXES):
+            return False, "google_ai_companion"
         locked_roots = get_locked_session_roots(
             load_service_catalog(),
             ai_route_active=ai_route_active,

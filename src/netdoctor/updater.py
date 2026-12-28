@@ -940,7 +940,6 @@ _UPDATE_LOCKED_BIN_NAMES: tuple[str, ...] = (
     "xray.exe",
     "winws2.exe",
     "tg-ws-proxy.exe",
-    "ciadpi.exe",
 )
 
 

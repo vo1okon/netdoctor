@@ -589,6 +589,7 @@ def _build_summary_md(
     singbox_log_text: str,
     engine_state: dict[str, Any] | None = None,
     extra_literals: Iterable[str] = (),
+    nrpt_conflicts: list[dict[str, Any]] | None = None,
 ) -> str:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     settings_map = db_snapshot.get("settings") if isinstance(db_snapshot.get("settings"), dict) else {}
@@ -660,6 +661,34 @@ def _build_summary_md(
             "## VPN Node Health (DB)",
             f"- Total: {db_stats['total']} | Alive: {db_stats['alive']} | "
             f"transient_timeout: {db_stats['transient_timeout']} | RU-exit/tainted: {db_stats['ru_exit']}",
+            "",
+            "## Windows NRPT Conflicts",
+        ]
+    )
+    if nrpt_conflicts is None:
+        try:
+            from netdoctor.probes import detect_conflicting_nrpt_rules
+
+            nrpt_list = detect_conflicting_nrpt_rules()
+        except Exception:  # noqa: BLE001
+            nrpt_list = []
+    else:
+        nrpt_list = list(nrpt_conflicts)
+    if nrpt_list:
+        from netdoctor.probes import format_nrpt_conflict_warning
+
+        lines.append(f"- **WARNING:** {format_nrpt_conflict_warning(nrpt_list)}")
+        for c in nrpt_list[:20]:
+            rid = str(c.get("rule_id") or "")
+            srvs = ", ".join(str(s) for s in (c.get("servers") or [])) or "—"
+            nss = ", ".join(str(n) for n in (c.get("namespaces") or [])[:5]) or "—"
+            ai_hits = ", ".join(str(d) for d in (c.get("matched_ai_domains") or [])[:4])
+            extra = f" ai=[{ai_hits}]" if ai_hits else ""
+            lines.append(f"- `{rid}` servers=[{srvs}] namespaces=[{nss}]{extra}")
+    else:
+        lines.append("- (none)")
+    lines.extend(
+        [
             "",
             "## Recent WARNING/ERROR (netdoctor.log)",
         ]

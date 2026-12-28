@@ -24,6 +24,7 @@ from typing import Any, Iterable, NamedTuple
 import dns.resolver
 import psutil
 
+from netdoctor.core.bundles import GAME_DOWNLOAD_CDN_DOMAINS
 from netdoctor.core.domain_utils import is_ip_address, normalize_host
 from netdoctor.core.geo_region import is_valid_geoip_srs, normalize_country_code
 from netdoctor.core.services import (
@@ -1094,6 +1095,7 @@ def generate_winws2_tcp_config(
 
     routes: dict[str, int] = {}
     explicit_pass_doms: set[str] = set()
+    pinned_dpi_doms: set[str] = set()
     targeted_demotion_doms: set[str] = set()
     stale_dpi_primary_doms: set[str] = set()
     for d in decisions:
@@ -1102,6 +1104,8 @@ def generate_winws2_tcp_config(
             continue
         if d.layer == "dpi" and d.status in ("active", "offloaded") and d.strategy_id in palette_index and not _is_stale_failed_dpi(d):
             routes[dom] = palette_index[d.strategy_id]
+            if bool(getattr(d, "pinned", False)):
+                pinned_dpi_doms.add(dom)
             if _is_targeted_auto_demotion(d):
                 targeted_demotion_doms.add(dom)
             else:
@@ -1125,9 +1129,24 @@ def generate_winws2_tcp_config(
         d_clean = (dom or "").strip().lower()
         if d_clean and not _is_vpn_dom(d_clean):
             routes.setdefault(d_clean, 0)
+    game_cdn_pass_set = {d.strip().lower().lstrip(".") for d in GAME_DOWNLOAD_CDN_DOMAINS if d}
     for dom in bundle_pass_domains or ():
         b_dom = (dom or "").strip().lower()
         if not b_dom or _is_vpn_dom(b_dom):
+            continue
+        if b_dom in game_cdn_pass_set:
+            # Pure game download CDNs must stay clean (slot 0); override stale unpinned subdomain DPI routes.
+            has_pinned_sub = False
+            for r_dom, r_sid in list(routes.items()):
+                if (r_dom == b_dom or r_dom.endswith("." + b_dom)) and r_sid > 0:
+                    if r_dom in pinned_dpi_doms:
+                        has_pinned_sub = True
+                    else:
+                        routes[r_dom] = 0
+                        explicit_pass_doms.add(r_dom)
+            if not has_pinned_sub:
+                routes[b_dom] = 0
+            explicit_pass_doms.add(b_dom)
             continue
         # Never shadow active subdomain DPI routes with parent pass=0.
         if any((r_dom == b_dom or r_dom.endswith("." + b_dom)) and r_sid > 0 for r_dom, r_sid in routes.items()):
@@ -2187,6 +2206,7 @@ def _collect_singbox_domain_buckets(
     geo_services_mode: str = "auto_region",
     telegram_route: str | None = None,
     telegram_mode: str = "mtproto",
+    ai_route: str = "vpn_main",
 ) -> dict[str, Any]:
     """Compute consistent domain buckets for both ruleset payloads and sing-box config."""
     def _is_bypassed(dom: str) -> bool:
@@ -2327,6 +2347,14 @@ def _collect_singbox_domain_buckets(
             if not _is_bypassed(yt_dom):
                 vpn_select_set.add(yt_dom)
 
+    eff_ai_route_low = str(ai_route or "vpn_main").strip().lower()
+    protect_google_companions = is_vpn_first and eff_ai_route_low not in ("direct", "smartdns")
+    google_ai_companion_suffixes = ("gstatic.com", "googleapis.com", "googleusercontent.com")
+
+    def _is_google_ai_companion(dom: str) -> bool:
+        low = _norm_domain(dom)
+        return any(low == s or low.endswith("." + s) for s in google_ai_companion_suffixes)
+
     demoted_direct_domains = {
         _norm_domain(d.domain)
         for d in decisions
@@ -2336,6 +2364,11 @@ def _collect_singbox_domain_buckets(
         and _norm_domain(d.domain)
         and not _is_bypassed(d.domain)
         and (not is_vpn_first or offload_enabled)
+        and not (
+            protect_google_companions
+            and not bool(getattr(d, "pinned", False))
+            and _is_google_ai_companion(d.domain)
+        )
     }
     demoted_dpi_domains = {
         _norm_domain(d.domain)
@@ -2358,7 +2391,11 @@ def _collect_singbox_domain_buckets(
         and (
             not is_vpn_first
             or bool(getattr(d, "pinned", False))
-            or (offload_enabled and str(d.strategy_id or "").strip().lower() == "auto_demotion")
+            or (
+                offload_enabled
+                and str(d.strategy_id or "").strip().lower() == "auto_demotion"
+                and not (protect_google_companions and _is_google_ai_companion(d.domain))
+            )
         )
     }
     eff_geo_mode = str(geo_services_mode or "auto_region").strip().lower()
@@ -2715,6 +2752,7 @@ def build_singbox_rulesets_payload(
         geo_services_mode=geo_services_mode,
         telegram_route=eff_tg_route,
         telegram_mode=telegram_mode,
+        ai_route=ai_route,
     )
     vpn_select_set: set[str] = buckets["vpn_select_set"]
     byedpi_set: set[str] = buckets["byedpi_set"]
@@ -3035,6 +3073,12 @@ def generate_singbox_config(
         str(getattr(n, "tag", "") or "").strip() not in dead_tags
         for n in usable_vpn_nodes
     )
+    tainted_ru_tags = set(geo_ru_tainted_tags or ())
+    has_clean_ai_vpn = any(
+        (t := str(getattr(n, "tag", "") or "").strip()) not in dead_tags
+        and t not in tainted_ru_tags
+        for n in usable_vpn_nodes
+    )
     is_vpn_first = has_usable_vpn and (str(routing_mode or "").strip().lower() not in ("no_vpn", "dpi_only"))
     vpn_first_degraded = is_vpn_first and (not has_alive_vpn)
     if vpn_first_degraded:
@@ -3055,7 +3099,7 @@ def generate_singbox_config(
     ) and eff_stack_low != "dpi_only" and eff_mode_low != "dpi_only"
     ai_fail_closed = (
         eff_is_hybrid
-        and (not has_usable_vpn or not has_alive_vpn)
+        and (not has_usable_vpn or not has_alive_vpn or not has_clean_ai_vpn)
         and eff_ai_route not in ("direct", "smartdns")
     )
     eff_tg_route = _resolve_effective_telegram_route(telegram_route, telegram_mode)
@@ -3079,6 +3123,7 @@ def generate_singbox_config(
         geo_services_mode=geo_services_mode,
         telegram_route=eff_tg_route,
         telegram_mode=telegram_mode,
+        ai_route=ai_route,
     )
     per_dns_domains: dict[str, list[str]] = buckets["per_dns_domains"]
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]

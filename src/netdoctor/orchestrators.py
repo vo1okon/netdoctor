@@ -2569,7 +2569,7 @@ class VpnLayerOrchestrator:
         else:
             consecutive_fails = prev_fails + 1
             ewma_rtt = prev_ewma
-            if consecutive_fails >= 3 or (live_peers_exist and prev_state == "half_open"):
+            if consecutive_fails >= 3 or prev_state == "half_open":
                 cb_state = "open"
                 idx = min(max(consecutive_fails - 3, 0), len(self.QUARANTINE_BACKOFF_SEC) - 1)
                 backoff = self.QUARANTINE_BACKOFF_SEC[idx]

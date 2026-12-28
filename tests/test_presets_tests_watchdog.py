@@ -414,13 +414,14 @@ def test_connectivity_tests_success_rate_and_preset_scoring(tmp_path: Path) -> N
 
     report = backend.run_connectivity_tests(include_key_services=True, probe_fn=fake_probe)
     assert report["ok"] is True
-    assert report["total"] == 14
-    assert report["passed"] == 10
-    assert report["success_rate"] == pytest.approx(71.4, abs=0.2)
+    assert report["total"] == 18
+    assert report["passed"] == 14
+    assert report["success_rate"] == pytest.approx(77.8, abs=0.2)
 
     summary = report["summary"]
     assert summary["by_service"]["youtube"]["ok"] is True
     assert summary["by_service"]["telegram"]["ok"] is True
+    assert summary["by_service"]["steam"]["ok"] is True
     assert summary["by_service"]["discord"]["ok"] is False
 
     # Check enriched domain rows carry test metrics
@@ -436,7 +437,7 @@ def test_connectivity_tests_success_rate_and_preset_scoring(tmp_path: Path) -> N
     # Active preset received the scored success_rate
     presets_info = backend.get_zapret_presets()
     saved_p = next(p for p in presets_info["presets"] if p["id"] == pid)
-    assert saved_p["success_rate"] == pytest.approx(71.4, abs=0.2)
+    assert saved_p["success_rate"] == pytest.approx(77.8, abs=0.2)
 
 
 def test_winws2_watchdog_auto_restart_backoff_and_reload_dedup(

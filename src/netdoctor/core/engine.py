@@ -136,9 +136,11 @@ from netdoctor.probes import (
     clear_network_fingerprint_cache,
     check_system_clock_drift,
     detect_bypass_active,
+    detect_conflicting_nrpt_rules,
     detect_external_bypass_active,
     detect_network_fingerprint,
     discover_stream_shard,
+    format_nrpt_conflict_warning,
     infer_service_group,
     probe_domain_connectivity,
     probe_stream_shard,
@@ -1340,6 +1342,10 @@ class NetdoctorEngine:
                 "Выбранный Zapret DNS (188.114.97.1) использует сертификат без IP SAN и ломает DoH в sing-box. "
                 "Переключитесь на Comss DNS или Cloudflare."
             )
+        if dns_alert is None:
+            nrpt_conflicts = detect_conflicting_nrpt_rules()
+            if nrpt_conflicts:
+                dns_alert = format_nrpt_conflict_warning(nrpt_conflicts)
 
         vpn_refresh_phase = (
             "checking"
@@ -1414,7 +1420,7 @@ class NetdoctorEngine:
                 stack_mode = "hybrid"
             has_real_vpn_snap = stack_mode != "dpi_only" and has_usable_vpn_nodes(vpn_nodes)
             routing_mode_snap = "vpn_first" if has_real_vpn_snap else "no_vpn"
-            compiled_snap_bundles = self._compile_dynamic_routing_rules(storage, net_key)
+            compiled_snap_bundles = self._compile_dynamic_routing_rules(storage, net_key, vpn_first=has_real_vpn_snap)
             domain_rows = self._query_domain_rows(
                 storage,
                 net_key,
@@ -1533,6 +1539,10 @@ class NetdoctorEngine:
                 "Выбранный Zapret DNS (188.114.97.1) использует сертификат без IP SAN и ломает DoH в sing-box. "
                 "Переключитесь на Comss DNS или Cloudflare."
             )
+        if dns_alert is None:
+            nrpt_conflicts = detect_conflicting_nrpt_rules()
+            if nrpt_conflicts:
+                dns_alert = format_nrpt_conflict_warning(nrpt_conflicts)
 
         with self._lock:
             watchdog_state = {
@@ -1734,6 +1744,17 @@ class NetdoctorEngine:
                     "severity": "warning",
                     "title": "Активен сторонний VPN или обход DPI",
                     "detail": "Сторонний VPN/прокси или zapret/GoodbyeDPI может конфликтовать с защитой Tako.",
+                }
+            )
+
+        nrpt_conflicts = detect_conflicting_nrpt_rules()
+        if nrpt_conflicts:
+            issues.append(
+                {
+                    "id": "nrpt_conflict",
+                    "severity": "warning",
+                    "title": "Конфликт DNS-правил Windows NRPT",
+                    "detail": format_nrpt_conflict_warning(nrpt_conflicts),
                 }
             )
 
@@ -2829,7 +2850,13 @@ class NetdoctorEngine:
                 self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=True)
         return removed
 
-    def _compile_dynamic_routing_rules(self, st: Storage, net_key: str) -> dict[str, Any]:
+    def _compile_dynamic_routing_rules(
+        self,
+        st: Storage,
+        net_key: str,
+        *,
+        vpn_first: bool = False,
+    ) -> dict[str, Any]:
         """Compile explicit direct/VPN/TCP-VPN app/group rules and direct_dpi domain lists (with UDP fallback hysteresis)."""
         compiled = self.app_graph.compile_vpn_group_rules(st)
         compiled.setdefault("direct_processes", [])
@@ -2845,6 +2872,7 @@ class NetdoctorEngine:
         all_bundles = load_bundles(self.bundles_path, storage=st)
         selected_bundles = []
         pinned_direct_bundles: set[str] = set()
+        vpn_first_storefront_bundles: list[Any] = []
         for b in all_bundles:
             rec = mode_map.get(b.id) or {}
             eff_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
@@ -2853,19 +2881,22 @@ class NetdoctorEngine:
             elif eff_mode == "direct_clean" and bool(rec.get("pinned")):
                 pinned_direct_bundles.add(b.id)
                 selected_bundles.append(b)
+            elif eff_mode == "direct_clean" and vpn_first and getattr(b, "coupling", "") == "storefront":
+                vpn_first_storefront_bundles.append(b)
 
-        # Always keep game download CDNs in winws2 pass_domains (slot 0); only emit explicit
-        # sing-box direct_processes/direct_domains for anticheats/CDNs when a VPN/TCP-VPN bundle is active
-        # (auto mode uses final="direct" with 0 unsolicited process rules).
+        # Always keep game download CDNs in winws2 pass_domains (slot 0); emit explicit sing-box
+        # direct_processes/direct_domains when a VPN/TCP-VPN bundle is active OR in vpn_first/hybrid
+        # mode (where the TLS/HTTP catch-all would otherwise divert direct_clean storefronts like Steam into VPN).
         has_active_vpn_bundle = any(
             str((mode_map.get(b.id) or {}).get("mode") or b.default_mode or "direct_clean").strip().lower()
             in ("vpn", "tcp_vpn_udp_direct")
             for b in all_bundles
         )
+        emit_direct_rules = has_active_vpn_bundle or bool(vpn_first)
         pass_doms_merged = list(dict.fromkeys([*compiled["pass_domains"], *GAME_DOWNLOAD_CDN_DOMAINS]))
         direct_procs_merged = list(compiled["direct_processes"])
         direct_doms_merged = list(compiled["direct_domains"])
-        if has_active_vpn_bundle:
+        if emit_direct_rules:
             direct_procs_merged = list(dict.fromkeys([*direct_procs_merged, *KERNEL_ANTICHEAT_PROCESSES]))
             direct_doms_merged = list(dict.fromkeys([*direct_doms_merged, *GAME_DOWNLOAD_CDN_DOMAINS]))
         for b in all_bundles:
@@ -2873,7 +2904,7 @@ class NetdoctorEngine:
                 cdn_clean = str(cdn or "").strip().lower().lstrip(".")
                 if cdn_clean and cdn_clean not in pass_doms_merged:
                     pass_doms_merged.append(cdn_clean)
-                if has_active_vpn_bundle and cdn_clean and cdn_clean not in direct_doms_merged:
+                if emit_direct_rules and cdn_clean and cdn_clean not in direct_doms_merged:
                     direct_doms_merged.append(cdn_clean)
         compiled["direct_processes"] = direct_procs_merged
         compiled["direct_domains"] = direct_doms_merged
@@ -2903,6 +2934,15 @@ class NetdoctorEngine:
             compiled["enable_game_udp_dpi"] = bool(
                 compiled["enable_game_udp_dpi"] or compiled_b.get("enable_game_udp_dpi")
             )
+
+        if vpn_first_storefront_bundles:
+            compiled_sf = compile_bundle_rules(
+                vpn_first_storefront_bundles,
+                mode_map,
+                running_map=expand_running_bundle_processes(vpn_first_storefront_bundles),
+            )
+            for key in ("direct_processes", "direct_path_regexes", "direct_domains", "pass_domains"):
+                compiled[key] = list(dict.fromkeys([*compiled[key], *(compiled_sf.get(key) or ())]))
 
         # Build hard-exclusion sets for direct/pinned-direct processes & kernel anti-cheats.
         excluded_direct_procs_low: set[str] = {
@@ -3112,7 +3152,7 @@ class NetdoctorEngine:
                 purge_conflicts=False,
             )
             bypass_domains = sorted({*guard_exclude_domains, *vpn_hosts, *_extract_subscription_hosts(st)})
-            compiled = self._compile_dynamic_routing_rules(st, net_key)
+            compiled = self._compile_dynamic_routing_rules(st, net_key, vpn_first=has_real_vpn)
             profile = st.get_network_profile(net_key)
             quic_blocked_doms = sorted(
                 {
@@ -3135,6 +3175,9 @@ class NetdoctorEngine:
             effective_smartdns_avail = False if has_real_vpn else smartdns_state["available"]
             eff_country_cc = self.geo_region.get_effective_country(net_key, storage=st)
             routing_ai_route = st.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
+            stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+            if stack_mode not in ("hybrid", "dpi_only"):
+                stack_mode = "hybrid"
             payload = build_singbox_rulesets_payload(
                 sb_decs,
                 bypass_domains=bypass_domains,
@@ -3150,6 +3193,8 @@ class NetdoctorEngine:
                 routing_mode=routing_mode,
                 country_cc=eff_country_cc,
                 ai_route=routing_ai_route,
+                stack_mode=stack_mode,
+                vpn_all_dead=bool(self._vpn_degraded_no_alive),
             )
         finally:
             if own_st:
@@ -6889,7 +6934,8 @@ class NetdoctorEngine:
                 )
                 if strategy_filter is not None:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
-                compiled_bundles = self._compile_dynamic_routing_rules(storage, net_key)
+                has_real_vpn_pre = stack_mode != "dpi_only" and has_usable_vpn_nodes(vpn_nodes)
+                compiled_bundles = self._compile_dynamic_routing_rules(storage, net_key, vpn_first=has_real_vpn_pre)
                 smartdns_state = self._compute_smartdns_state(storage, decisions, all_dns_servers)
                 sub_hosts = _extract_subscription_hosts(storage)
                 if sub_hosts:
@@ -7341,6 +7387,21 @@ class NetdoctorEngine:
                 if (not has_real_vpn or routing_ai_route == "smartdns")
                 else False
             )
+            eligible_vpn_tags = {
+                str(n.tag or "").strip()
+                for n in vpn_nodes
+                if bool(getattr(n, "enabled", True)) and not is_placeholder_node(n) and str(n.tag or "").strip()
+            }
+            vpn_all_dead = bool(
+                has_real_vpn
+                and eligible_vpn_tags
+                and eligible_vpn_tags.issubset(quarantined_tags | hard_blocked_tags)
+            )
+            ai_no_clean_vpn = bool(
+                has_real_vpn
+                and eligible_vpn_tags
+                and eligible_vpn_tags.issubset(quarantined_tags | hard_blocked_tags | geo_ru_tainted_tags)
+            )
             rulesets_payload = build_singbox_rulesets_payload(
                 singbox_decisions,
                 bypass_domains=exclude_domains,
@@ -7362,7 +7423,7 @@ class NetdoctorEngine:
                 quic_policy=routing_quic_policy,
                 ai_route=routing_ai_route,
                 stack_mode=stack_mode,
-                vpn_all_dead=(has_real_vpn and len(quarantined_tags | hard_blocked_tags) >= len(vpn_nodes) and bool(vpn_nodes)),
+                vpn_all_dead=(vpn_all_dead or ai_no_clean_vpn),
             )
             rules_dir = (self.configs_dir / "rules").resolve()
             _, rs_hashes, _ = write_singbox_rulesets_atomic(
