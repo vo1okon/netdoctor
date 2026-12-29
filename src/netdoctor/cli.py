@@ -48,6 +48,11 @@ from netdoctor.updater import apply_app_update, check_for_updates
 from netdoctor.vpn import fetch_subscription, refresh_all_subscriptions
 
 app = typer.Typer(help="Tako: adaptive censorship circumvention orchestrator")
+
+
+def _dumps_json_for_stdout(payload: object, *, indent: int = 2) -> str:
+    enc = (getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "")
+    return json.dumps(payload, indent=indent, ensure_ascii=enc not in {"utf8", "utf8sig"})
 console = Console()
 
 
@@ -207,7 +212,7 @@ def cmd_diag(
 
         if as_json:
             output_obj = reports_json if all_targets else reports_json[0]
-            typer.echo(json.dumps(output_obj, indent=2, ensure_ascii=False))
+            typer.echo(_dumps_json_for_stdout(output_obj))
 
     asyncio.run(_run())
 
@@ -740,7 +745,7 @@ def cmd_gui(
             autostart=autostart,
             auto_start_stack=auto_start_stack,
         )
-        typer.echo(json.dumps(snap, indent=2, ensure_ascii=False))
+        typer.echo(_dumps_json_for_stdout(snap))
         return
 
     if sys.platform == "win32" and replace_pid is None and is_single_instance_running():

@@ -367,3 +367,34 @@ def test_gui_controller_cli_daemon_and_licenses(tmp_path: Path) -> None:
     assert res_gui.returncode == 0, res_gui.stderr
     gui_json = json.loads(res_gui.stdout)
     assert "network_key" in gui_json
+
+    res_cp1251 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "netdoctor.cli",
+            "gui",
+            "--db",
+            str(db_path),
+            "--configs-dir",
+            str(tmp_path / "configs"),
+            "--lists-dir",
+            str(tmp_path / "lists"),
+            "--logs-dir",
+            str(tmp_path / "logs"),
+            "--headless-check",
+        ],
+        cwd=str(tmp_path),
+        env={
+            **os.environ,
+            "NETDOCTOR_WORKSPACE_ROOT": str(tmp_path),
+            "NETDOCTOR_TEST_ISOLATION": "1",
+            "PYTHONIOENCODING": "cp1251",
+        },
+        capture_output=True,
+        text=True,
+        encoding="cp1251",
+        timeout=15.0,
+    )
+    assert res_cp1251.returncode == 0, res_cp1251.stderr
+    assert "network_key" in json.loads(res_cp1251.stdout)
