@@ -1231,6 +1231,8 @@ async def evaluate_domain_parallel_waves(
     launcher_fn: Callable[[list[str], Path], Any] | None = None,
     use_plan_b: bool = False,
     require_throughput: bool = False,
+    require_min_bytes: bool = False,
+    probe_path: str | None = None,
     verdicts: list[VerdictClass] | None = None,
 ) -> Decision | None:
     """Test DPI strategies in parallel waves (SrcPort 62000-62999, Happy Eyeballs FIRST_COMPLETED, early stop)."""
@@ -1287,8 +1289,10 @@ async def evaluate_domain_parallel_waves(
             domain,
             expected_min_bytes=65536 if eff_require_tp else 16384,
             timeout=eff_timeout,
+            url_path=probe_path,
             iface_idx=effective_iface,
             local_port=src_port,
+            require_min_bytes=require_min_bytes,
         )
         ttfb = round((time.perf_counter() - t0) * 1000.0, 2)
         ok = res.result == "ok" and not getattr(res, "isp_block_detected", False)

@@ -183,17 +183,49 @@ async def calibrate_network(
             best_tls_by_family = best_tls_by_family_local
             best_tls_id = best_tls_by_family.get("general") or next(iter(best_tls_by_family.values()))
 
+    existing_decisions_list = storage.get_decisions(net_key, active_only=False)
     existing_pinned = {
         (d.domain.lower(), d.protocol)
-        for d in storage.get_decisions(net_key, active_only=False)
+        for d in existing_decisions_list
         if getattr(d, "pinned", False)
     }
+    existing_working_tls = {
+        d.domain.lower(): d
+        for d in existing_decisions_list
+        if d.protocol == Protocol.TLS
+        and getattr(d, "status", "") == "active"
+        and getattr(d, "layer", "") == "dpi"
+        and bool(getattr(d, "strategy_id", ""))
+        and int(getattr(d, "consecutive_fails", 0) or 0) == 0
+    }
+    existing_prof_cal = storage.get_network_profile(net_key) or {}
+    existing_prof_by_fam = dict(existing_prof_cal.get("best_tls_by_family") or {})
+    video_tp_verified = any(
+        get_strategy_family(d_dom) == "video"
+        and d_dec.layer == "dpi"
+        and bool(d_dec.strategy_id)
+        and float(d_dec.throughput_kbps or 0.0) > 0.0
+        for d_dom, d_dec in eval_decs.items()
+    )
+    existing_video_sid = str(
+        (existing_working_tls.get("googlevideo.com").strategy_id if "googlevideo.com" in existing_working_tls else "")
+        or existing_prof_by_fam.get("video")
+        or ""
+    ).strip()
+    if not video_tp_verified and existing_video_sid:
+        best_tls_by_family["video"] = existing_video_sid
 
     geo_sensitive_set = set(get_geo_sensitive_domains())
     # Seed priors for beacon outcomes and cluster companions (no hardcoded service-specific lists)
     for dom, rep in reports.items():
         dom_win = eval_decs.get(dom)
         dom_fam = get_strategy_family(dom)
+        dom_win_verified = (
+            dom_win is not None
+            and dom_win.layer == "dpi"
+            and bool(dom_win.strategy_id)
+            and float(dom_win.throughput_kbps or 0.0) > 0.0
+        )
         dom_tls_id = (
             dom_win.strategy_id
             if dom_win is not None and dom_win.layer == "dpi" and dom_win.strategy_id
@@ -206,19 +238,25 @@ async def calibrate_network(
         )
         if (dom.lower(), Protocol.TLS) not in existing_pinned:
             if any(v in rep.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE)):
-                storage.save_decision(
-                    Decision(
-                        network_key=net_key,
-                        domain=dom,
-                        protocol=Protocol.TLS,
-                        layer="dpi",
-                        strategy_id=dom_tls_id,
-                        fallback_strategies=dom_fallbacks,
-                        source="calibration",
-                    ),
-                    preserve_subdomain=True,
-                    source="calibration",
+                skip_video_overwrite = (
+                    dom_fam == "video"
+                    and not dom_win_verified
+                    and dom.lower() in existing_working_tls
                 )
+                if not skip_video_overwrite:
+                    storage.save_decision(
+                        Decision(
+                            network_key=net_key,
+                            domain=dom,
+                            protocol=Protocol.TLS,
+                            layer="dpi",
+                            strategy_id=dom_tls_id,
+                            fallback_strategies=dom_fallbacks,
+                            source="calibration",
+                        ),
+                        preserve_subdomain=True,
+                        source="calibration",
+                    )
             elif VerdictClass.DNS_POISON in rep.verdicts:
                 storage.save_decision(
                     Decision(
@@ -261,19 +299,26 @@ async def calibrate_network(
         if any(v in rep.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE)):
             for comp_dom in get_companion_domains(dom):
                 if (comp_dom, Protocol.TLS) not in existing_pinned:
-                    storage.save_decision(
-                        Decision(
-                            network_key=net_key,
-                            domain=comp_dom,
-                            protocol=Protocol.TLS,
-                            layer="dpi",
-                            strategy_id=dom_tls_id,
-                            fallback_strategies=dom_fallbacks,
-                            source="calibration",
-                        ),
-                        preserve_subdomain=True,
-                        source="calibration",
+                    comp_fam = get_strategy_family(comp_dom)
+                    skip_comp_overwrite = (
+                        (dom_fam == "video" or comp_fam == "video")
+                        and not dom_win_verified
+                        and comp_dom.lower() in existing_working_tls
                     )
+                    if not skip_comp_overwrite:
+                        storage.save_decision(
+                            Decision(
+                                network_key=net_key,
+                                domain=comp_dom,
+                                protocol=Protocol.TLS,
+                                layer="dpi",
+                                strategy_id=dom_tls_id,
+                                fallback_strategies=dom_fallbacks,
+                                source="calibration",
+                            ),
+                            preserve_subdomain=True,
+                            source="calibration",
+                        )
                 if quic_blocked and (comp_dom, Protocol.QUIC) not in existing_pinned:
                     storage.save_decision(
                         Decision(

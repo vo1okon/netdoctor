@@ -752,29 +752,31 @@ export function MonitorPage() {
         void loadConnections(true);
       }
       if (selectedSite?.domain === clean) {
-        if (res.site) {
-          setSelectedSite(res.site);
-        } else {
-          setSelectedSite((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  effective_layer: res.effective_layer,
-                  strategy_id: res.strategy_id,
-                  diagnosis: res.diagnosis,
-                  diagnosis_label: res.diagnosis_label,
-                  ttfb_ms: res.latency_ms,
-                }
-              : prev
-          );
-        }
-        const eff = res.effective_layer.toLowerCase();
-        const normEff = eff === "ai" ? "vpn" : eff;
-        if (normEff === "dpi" || normEff === "dns" || normEff === "vpn" || normEff === "direct") {
-          setInspectorMode(normEff);
-        }
-        if (res.strategy_id) {
-          setInspectorStrategy(res.strategy_id);
+        if (res.ok) {
+          if (res.site) {
+            setSelectedSite(res.site);
+          } else {
+            setSelectedSite((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    effective_layer: res.effective_layer,
+                    strategy_id: res.strategy_id,
+                    diagnosis: res.diagnosis,
+                    diagnosis_label: res.diagnosis_label,
+                    ttfb_ms: res.latency_ms,
+                  }
+                : prev
+            );
+          }
+          const eff = res.effective_layer.toLowerCase();
+          const normEff = eff === "ai" ? "vpn" : eff;
+          if (normEff === "dpi" || normEff === "dns" || normEff === "vpn" || normEff === "direct") {
+            setInspectorMode(normEff);
+          }
+          if (res.strategy_id) {
+            setInspectorStrategy(res.strategy_id);
+          }
         }
         void loadSiteDetails(clean);
       }

@@ -187,3 +187,91 @@ def test_put_policies_syncs_to_decisions_and_rulesets(tmp_path: Path) -> None:
             assert "custom-dpi.example" not in decs_after
     finally:
         eng.close_storage()
+
+
+def test_monitor_details_consistent_dpi_layer_and_autopick_no_duplicate_toast(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    shard = "rr1---sn-8ph2xajvh-8v1s.googlevideo.com"
+    eng = _make_engine(tmp_path)
+    st = eng._get_storage()
+    st.set_setting("stack_mode", "dpi_only")
+    eng._seed_default_strategies(st)
+    nk = st.upsert_network(NetworkFingerprint(asn=1, kind="home", isp="ISP"))
+    st.save_network_profile(nk, best_tls_strategy="tls_alt12_1104_sferum_seqovl")
+    st.save_decision(
+        Decision(
+            network_key=nk,
+            domain="googlevideo.com",
+            protocol=Protocol.TLS,
+            layer="dpi",
+            strategy_id="tls_alt12_1104_sferum_seqovl",
+        )
+    )
+    strats = {s.id: s for s in st.get_strategies()}
+    _, pal = build_dpi_palette(strats, isp_best_tls="tls_alt12_1104_sferum_seqovl", start_index=1)
+    eng._dpi_palette_index = dict(pal)
+    eng._dpi_routes_cache = {"googlevideo.com": pal["tls_alt12_1104_sferum_seqovl"]}
+
+    fake_conns = {
+        "active_connections": [
+            {
+                "id": "c-ggc",
+                "host": shard,
+                "process": "msedge.exe",
+                "rule": "final",
+                "clash_rule": "final",
+                "clash_chains": ["direct"],
+                "upload_bytes": 1200,
+                "download_bytes": 0,
+                "age_sec": 6.0,
+            }
+        ]
+    }
+    fake_ctx = SimpleNamespace(
+        host_last_seen={shard: 100.0},
+        host_session_bytes={shard: 1200},
+        host_last_layer={shard: "direct"},
+    )
+    try:
+        with patch.object(eng, "get_connections_snapshot", return_value=fake_conns):
+            details = _get_monitor_site_details(eng, shard, ctx=fake_ctx)
+            assert details.site.strategy_id == "tls_alt12_1104_sferum_seqovl"
+            assert details.site.effective_layer == "dpi"
+            assert details.active_sockets_count == 1
+            assert details.active_sockets[0].rule == "DPI · tls_alt12_1104_sferum_seqovl"
+
+            app = create_app(engine=eng, api_token="tok")
+            broadcasts: list[tuple[str, str]] = []
+
+            async def _fake_broadcast(level: str, message: str) -> None:
+                broadcasts.append((level, message))
+
+            app.state.ctx.host_last_seen[shard] = 100.0
+            app.state.ctx.host_last_layer[shard] = "direct"
+            app.state.ctx.broadcast_toast = _fake_broadcast
+
+            with (
+                patch.object(
+                    eng,
+                    "find_best_bypass_for_domain",
+                    return_value={
+                        "ok": False,
+                        "winner": None,
+                        "needs_vpn": True,
+                        "failure_reason": "Для домена нужен VPN",
+                    },
+                ),
+                TestClient(app) as client,
+            ):
+                r = client.post(
+                    f"/api/v1/monitor/sites/{shard}/autopick",
+                    headers={"X-Netdoctor-Token": "tok"},
+                )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["ok"] is False
+            assert body["effective_layer"] == "dpi"
+            assert broadcasts == []
+    finally:
+        eng.close_storage()

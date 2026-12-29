@@ -7852,6 +7852,124 @@ class NetdoctorEngine:
                 sb_valid, sb_err = True, ""
             else:
                 sb_valid, sb_err = validate_singbox_config(self.bin_dir, singbox_file)
+                if not sb_valid and has_real_vpn and vpn_nodes:
+                    sb_gen_kwargs: dict[str, Any] = dict(
+                        decisions=singbox_decisions,
+                        doh_server=eff_doh_server,
+                        dns_type=dns_type,
+                        doh_path=doh_path,
+                        doh_port=doh_port,
+                        dns_catalog=dns_catalog_map,
+                        bypass_domains=exclude_domains,
+                        extra_bypass_processes=effective_bypass_procs,
+                        clash_api_addr=self.clash_api.controller_addr,
+                        clash_api_secret=self.clash_api.secret,
+                        quarantined_tags=quarantined_tags,
+                        enable_byedpi=byedpi_fallback,
+                        use_wireguard_endpoints=True,
+                        doh_tls_sni=doh_tls_sni,
+                        tun_stack=tun_stack,
+                        vpn_selection_mode=vpn_policy["mode"],
+                        preferred_vpn_node=vpn_policy["priority_node"] or None,
+                        preferred_ai_node=eff_preferred_ai_node,
+                        clean_egress_tags={
+                            tag
+                            for tag, rec in health_map.items()
+                            if str(rec.get("effective_geo") or rec.get("egress_country") or "").upper() not in ("", "RU")
+                            and str(rec.get("cb_state") or "") == "closed"
+                            and is_clean_egress_verified(rec)
+                        },
+                        dirty_egress_tags={
+                            tag
+                            for tag, rec in health_map.items()
+                            if is_ai_ru_tainted(rec)
+                        },
+                        xray_bridge_ports=xray_bridge_ports or None,
+                        vpn_processes=effective_vpn_procs,
+                        bypass_ips=exclude_ips,
+                        primary_is_smartdns=primary_is_smartdns,
+                        smartdns_domains=geo_sensitive_domains,
+                        base_dns=base_dns,
+                        bundle_rules=compiled_bundles,
+                        ruleset_dir=rules_dir,
+                        write_rulesets=False,
+                        quic_blocked_domains=quic_blocked_domains,
+                        telegram_mode=telegram_mode,
+                        tun_interface_name=self._tun_interface_name,
+                        mixed_port=self._mixed_port,
+                        vpn_probe_port=self._vpn_probe_port,
+                        byedpi_port=self._byedpi_port,
+                        enable_ipv6_tun=detect_host_ipv6_available(),
+                        routing_mode=routing_mode,
+                        smartdns_available=smartdns_available,
+                        preferred_smartdns_id=preferred_smartdns_id,
+                        hard_blocked_tags=hard_blocked_tags,
+                        resolved_vpn_ips=resolved_vpn_only_ips,
+                        xray_config_path=active_xray_path,
+                        geo_ru_tainted_tags=geo_ru_tainted_tags,
+                        country_cc=eff_country_cc,
+                        geoip_local_srs_path=eff_geoip_srs_path,
+                        local_country_action=eff_local_country_action,
+                        default_policy=eff_default_policy_action,
+                        offload_enabled=routing_offload_enabled,
+                        ai_route=routing_ai_route,
+                        cdn_games_direct=routing_cdn_games_direct,
+                        geo_services_mode=routing_geo_services_mode,
+                        telegram_route=routing_telegram_route,
+                        quic_policy=routing_quic_policy,
+                        stack_mode=stack_mode,
+                        vpn_sticky_ip=bool(vpn_policy.get("sticky_ip", True)),
+                        verified_top5_tags=verified_top5_tags or None,
+                    )
+                    sb_tmp = singbox_file.with_suffix(".isolate.tmp")
+                    try:
+                        def _test_sb_subset(sub_idxs: list[int]) -> tuple[bool, str]:
+                            generate_singbox_config(
+                                vpn_nodes=[vpn_nodes[i] for i in sub_idxs],
+                                output_path=sb_tmp,
+                                **sb_gen_kwargs,
+                            )
+                            return validate_singbox_config(self.bin_dir, sb_tmp)
+
+                        ok_empty, _ = _test_sb_subset([])
+                        if ok_empty:
+                            bad_sb_idxs: set[int] = set()
+
+                            def _isolate_sb_bad(idxs: list[int]) -> None:
+                                if not idxs:
+                                    return
+                                ok_sub, err_sub = _test_sb_subset(idxs)
+                                if ok_sub:
+                                    return
+                                if len(idxs) == 1:
+                                    bad_i = idxs[0]
+                                    bad_sb_idxs.add(bad_i)
+                                    bad_tag = str(vpn_nodes[bad_i].tag or vpn_nodes[bad_i].server or bad_i)
+                                    logger.warning("Excluding invalid sing-box VPN node %r: %s", bad_tag, err_sub)
+                                    return
+                                mid = len(idxs) // 2
+                                _isolate_sb_bad(idxs[:mid])
+                                _isolate_sb_bad(idxs[mid:])
+
+                            _isolate_sb_bad(list(range(len(vpn_nodes))))
+                            if bad_sb_idxs:
+                                good_sb_nodes = [n for i, n in enumerate(vpn_nodes) if i not in bad_sb_idxs]
+                                generate_singbox_config(
+                                    vpn_nodes=good_sb_nodes,
+                                    output_path=sb_tmp,
+                                    **sb_gen_kwargs,
+                                )
+                                ok_g, err_g = validate_singbox_config(self.bin_dir, sb_tmp)
+                                if ok_g:
+                                    os.replace(sb_tmp, singbox_file)
+                                    vpn_nodes = good_sb_nodes
+                                    sb_hash = hashlib.sha256(singbox_file.read_bytes()).hexdigest()
+                                    sb_sig = (sb_hash, sb_mtime)
+                                    sb_valid, sb_err = True, ""
+                                else:
+                                    sb_err = err_g or sb_err
+                    finally:
+                        sb_tmp.unlink(missing_ok=True)
                 self._last_singbox_check = sb_sig if sb_valid else None
             logger.info(
                 "Configs applied: mode=%s routing=%s singbox_valid=%s xray_bridges=%d",
@@ -9352,6 +9470,7 @@ class NetdoctorEngine:
                                     "latency_ms": sh_res.get("latency_ms"),
                                     "bytes": int(sh_res.get("bytes_read") or 0),
                                     "throughput_kbps": float(sh_res.get("sustained_kbps") or 0.0),
+                                    "ggc_verified": bool(pb_path) and int(sh_res.get("bytes_read") or 0) >= 16384,
                                     "error": str(sh_res.get("error") or ""),
                                 }
                     with httpx.Client(
@@ -9397,6 +9516,7 @@ class NetdoctorEngine:
             best_strat_id = candidates_general[0]
             best_targets: list[dict[str, Any]] = []
             used_parallel_waves = False
+            video_ggc_verified = False
             can_use_layer2 = (
                 probe_fn is None
                 and _is_admin()
@@ -9412,12 +9532,35 @@ class NetdoctorEngine:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0.6:
                             break
-                        target_ip = _resolve_target_ip(host)
-                        wave_to = min(2.2, max(1.0, remaining / 2.0))
                         is_video = fam == "video"
+                        probe_host_eff = host
+                        probe_path_eff: str | None = None
+                        probe_require_min = False
+                        wave_to = min(2.2, max(1.0, remaining / 2.0))
+                        if is_video:
+                            spec = get_stream_probe_spec("googlevideo.com") or {}
+                            disc_url = str(spec.get("discovery_url") or "")
+                            shard_rx = str(spec.get("shard_regex") or "")
+                            if disc_url and shard_rx:
+                                try:
+                                    shard_host, pb_path = _run_coro_sync(
+                                        discover_stream_media_target(
+                                            disc_url,
+                                            shard_rx,
+                                            timeout=min(3.5, max(1.2, remaining / 3.0)),
+                                        )
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    shard_host, pb_path = "", ""
+                                if shard_host and pb_path:
+                                    probe_host_eff = shard_host
+                                    probe_path_eff = pb_path
+                                    probe_require_min = True
+                                    wave_to = min(3.5, max(1.8, (deadline - time.monotonic()) / 2.0))
+                        target_ip = _resolve_target_ip(probe_host_eff)
                         dec = _run_coro_sync(
                             evaluate_domain_parallel_waves(
-                                host,
+                                probe_host_eff,
                                 target_ip,
                                 net_key,
                                 candidates=all_tls,
@@ -9428,6 +9571,8 @@ class NetdoctorEngine:
                                 wave_size=8,
                                 deep_search=True,
                                 require_throughput=is_video,
+                                require_min_bytes=probe_require_min,
+                                probe_path=probe_path_eff,
                                 verdicts=[VerdictClass.THROTTLE] if is_video else None,
                             )
                         )
@@ -9435,6 +9580,8 @@ class NetdoctorEngine:
                             sid = str(dec.strategy_id)
                             lat_val = float(dec.ttfb_ms) if isinstance(dec.ttfb_ms, (int, float)) else None
                             best_tls_by_family[fam] = sid
+                            if is_video and probe_require_min:
+                                video_ggc_verified = True
                             ranker.record_outcome(net_key, fam, sid, True, ttfb_ms=lat_val)
                             wave_results.append(
                                 {
@@ -9516,6 +9663,12 @@ class NetdoctorEngine:
                                 tp_f = float(r.get("throughput_kbps") or 0.0)
                                 pq_ok = bool(r.get("pq_ok", True)) if probe_fn is None else bool(r.get("pq_ok", r.get("ok")))
                                 ok_r = bool(r.get("ok")) and (pq_ok if probe_fn is None else True)
+                                if fam == "video" and ok_r and (
+                                    probe_fn is not None
+                                    or bool(r.get("ggc_verified"))
+                                    or int(r.get("bytes") or 0) >= 16384
+                                ):
+                                    video_ggc_verified = True
                                 item_r = {
                                     "id": tid,
                                     "label": label,
@@ -9568,6 +9721,28 @@ class NetdoctorEngine:
             st_save = self._get_storage()
             try:
                 existing_prof = st_save.get_network_profile(net_key) or {}
+                existing_tls_dec = {
+                    (d.domain or "").strip().lower(): d
+                    for d in st_save.get_decisions(net_key, active_only=False)
+                    if d.protocol == Protocol.TLS and d.domain
+                }
+                existing_gv_dec = existing_tls_dec.get("googlevideo.com")
+                existing_video_sid = ""
+                if (
+                    existing_gv_dec is not None
+                    and getattr(existing_gv_dec, "status", "") == "active"
+                    and getattr(existing_gv_dec, "layer", "") == "dpi"
+                    and getattr(existing_gv_dec, "strategy_id", "")
+                    and int(getattr(existing_gv_dec, "consecutive_fails", 0) or 0) == 0
+                ):
+                    existing_video_sid = str(existing_gv_dec.strategy_id).strip()
+                if not existing_video_sid:
+                    existing_video_sid = str(
+                        (existing_prof.get("best_tls_by_family") or {}).get("video") or ""
+                    ).strip()
+                preserve_existing_video = (not video_ggc_verified) and bool(existing_video_sid)
+                if preserve_existing_video:
+                    best_tls_by_family["video"] = existing_video_sid
                 meta = dict(existing_prof.get("meta") or {})
                 meta["dpi_only_calibrated_at"] = now_iso
                 meta["dpi_only_passed"] = passed_best
@@ -9582,11 +9757,6 @@ class NetdoctorEngine:
                     meta=meta,
                 )
                 st_save.set_setting(calib_flag_key, best_strat_id)
-                existing_tls_dec = {
-                    (d.domain or "").strip().lower(): d
-                    for d in st_save.get_decisions(net_key, active_only=False)
-                    if d.protocol == Protocol.TLS and d.domain
-                }
                 for fam in dict.fromkeys(f for _, _, _, f in calib_targets):
                     sid_to_save = best_tls_by_family.get(fam, best_strat_id)
                     if not sid_to_save:
@@ -9594,6 +9764,15 @@ class NetdoctorEngine:
                     for dom_to_save in get_domains_for_strategy_family(fam):
                         prev_dec = existing_tls_dec.get(dom_to_save)
                         if prev_dec is not None and getattr(prev_dec, "pinned", False):
+                            continue
+                        if (
+                            fam == "video"
+                            and preserve_existing_video
+                            and prev_dec is not None
+                            and getattr(prev_dec, "status", "") == "active"
+                            and getattr(prev_dec, "layer", "") == "dpi"
+                            and bool(getattr(prev_dec, "strategy_id", ""))
+                        ):
                             continue
                         st_save.save_decision(
                             Decision(

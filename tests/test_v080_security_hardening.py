@@ -769,3 +769,239 @@ def test_sec3_sec9_launcher_tray_and_bat_cyrillic_spaces_parens(
         assert "src" not in combined.lower() or "tako" in combined.lower()
         assert "was unexpected at this time" not in combined.lower()
         assert "непредвиденное появление" not in combined.lower()
+
+
+# ---------------------------------------------------------------------------
+# H2: Strict Subscription Outbound Allowlist & Broken Node Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_h2_subscription_allowlist_and_singbox_broken_node_isolation(tmp_path: Path) -> None:
+    from netdoctor.config_gen import generate_singbox_config
+    from netdoctor.models import Decision, VpnNode
+    from netdoctor.vpn import _parse_json_subscription
+
+    payload = json.dumps(
+        {
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "good-vless",
+                    "server": "198.51.100.10",
+                    "server_port": 443,
+                    "uuid": "11111111-2222-3333-4444-555555555555",
+                    "private_key_path": "/etc/secret.key",
+                    "state_directory": "/tmp/evil",
+                    "torrc": {"ControlPort": "9051"},
+                    "plugin": "obfs-local",
+                    "plugin_opts": "obfs=http",
+                    "detour": "vpn-select",
+                    "tls": {
+                        "enabled": True,
+                        "server_name": "cdn.example.com",
+                        "certificate_path": "/etc/cert.pem",
+                    },
+                },
+                {"type": "ssh", "tag": "bad-ssh", "server": "198.51.100.11", "server_port": 22, "user": "root"},
+                {"type": "tor", "tag": "bad-tor", "server": "198.51.100.12", "server_port": 9050, "torrc": {}},
+                {"type": "tailscale", "tag": "bad-ts", "server": "198.51.100.13", "server_port": 443},
+                {"type": "Direct", "tag": "sneaky-direct", "server": "198.51.100.14", "server_port": 443},
+            ],
+            "endpoints": [
+                {"type": "tailscale", "tag": "bad-ts-ep", "auth_key": "tskey-secret", "state_directory": "/tmp/ts"},
+                {
+                    "type": "wireguard",
+                    "tag": "good-wg",
+                    "address": ["10.8.0.2/32"],
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "state_directory": "/tmp/wg",
+                    "peers": [
+                        {
+                            "address": "198.51.100.20",
+                            "port": 51820,
+                            "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                            "allowed_ips": ["0.0.0.0/0"],
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    nodes = _parse_json_subscription(payload, subscription_id="sub-h2")
+    assert nodes is not None
+    tags = [n.tag for n in nodes]
+    assert tags == ["good-vless", "good-wg"]
+    v_raw = nodes[0].raw_outbound
+    assert "private_key_path" not in v_raw
+    assert "state_directory" not in v_raw
+    assert "torrc" not in v_raw
+    assert "plugin" not in v_raw
+    assert "plugin_opts" not in v_raw
+    assert "detour" not in v_raw
+    assert "certificate_path" not in v_raw["tls"]
+    assert "state_directory" not in nodes[1].raw_outbound
+
+    # Broken node in generate_singbox_config must be isolated without breaking valid nodes or sing-box check
+    broken_vless = VpnNode(
+        tag="broken-vless",
+        protocol="vless",
+        server="198.51.100.30",
+        server_port=443,
+        raw_outbound={"type": "vless", "tag": "broken-vless", "server": "198.51.100.30", "server_port": 443},
+        subscription_id="sub-h2",
+    )
+    disallowed_tor = VpnNode(
+        tag="tor-direct",
+        protocol="tor",
+        server="198.51.100.31",
+        server_port=9050,
+        raw_outbound={"type": "tor", "tag": "tor-direct", "server": "198.51.100.31", "server_port": 9050},
+        subscription_id="sub-h2",
+    )
+    malformed_wg = VpnNode(
+        tag="malformed-wg",
+        protocol="wireguard",
+        server="198.51.100.32",
+        server_port=51820,
+        raw_outbound={
+            "type": "wireguard",
+            "tag": "malformed-wg",
+            "server": "198.51.100.32",
+            "server_port": 51820,
+            "mtu": "not-an-int",
+        },
+        subscription_id="sub-h2",
+    )
+    cfg = generate_singbox_config(
+        decisions=[Decision(network_key="net", domain="example.org", layer="vpn", strategy_id="vpn-select")],
+        vpn_nodes=[*nodes, broken_vless, disallowed_tor, malformed_wg],
+        use_wireguard_endpoints=True,
+        extended_core=False,
+    )
+    out_tags = {ob.get("tag") for ob in cfg.get("outbounds", [])}
+    ep_tags = {ep.get("tag") for ep in cfg.get("endpoints", [])}
+    assert "good-vless" in out_tags
+    assert "good-wg" in ep_tags
+    assert "broken-vless" not in out_tags
+    assert "tor-direct" not in out_tags
+    assert "malformed-wg" not in ep_tags
+
+    singbox_exe = Path("bin") / "sing-box.exe"
+    if singbox_exe.is_file():
+        cfg_file = tmp_path / "sb-h2.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        proc = subprocess.run([str(singbox_exe), "check", "-c", str(cfg_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"sing-box check failed: {proc.stderr}\n{proc.stdout}"
+
+
+# ---------------------------------------------------------------------------
+# H6 + M4: Diagnostics Bundle Secret & MAC Scrubbing Hardening
+# ---------------------------------------------------------------------------
+
+
+def test_h6_m4_diagnostics_bundle_doh_path_encryption_and_mac_scrubbing(tmp_path: Path) -> None:
+    from netdoctor.diagnostics_bundle import _collect_db_secret_literals, _scrub_json_text, scrub_secrets
+    from netdoctor.storage import Storage
+
+    db_path = tmp_path / "h6.db"
+    st = Storage(db_path)
+    try:
+        st.set_setting("custom_doh_url", "https://dns.example.net/supersecret-doh-path")
+        st.save_custom_dns(
+            {
+                "id": "my-custom-doh",
+                "name": "Private DoH",
+                "ip": "198.51.100.53",
+                "doh_url": "https://doh.example.org/private-token-9876",
+            }
+        )
+        with st.conn:
+            st.conn.execute(
+                "INSERT INTO subscriptions (id, name, url_or_uri, nodes_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    "s1",
+                    "TestSub",
+                    "https://sub.example.com/list",
+                    json.dumps(
+                        [
+                            {
+                                "raw_outbound": {
+                                    "encryption": "mlkem768x25519plus.native.600s.SECRETKEY",
+                                    "plugin_opts": "obfs=http;obfs-host=secret.example",
+                                    "peer_public_key": "PEERPUBKEY1234567890",
+                                    "pbk": "REALITYPBK1234567890",
+                                    "sid": "0123456789abcdef",
+                                    "auth_key": "tskey-auth-SECRET999",
+                                    "control_url": "https://control.example.com/hs-secret",
+                                }
+                            }
+                        ]
+                    ),
+                    "2026-12-29T00:00:00Z",
+                ),
+            )
+    finally:
+        st.close()
+
+    lits = _collect_db_secret_literals(db_path)
+    for expected in (
+        "supersecret-doh-path",
+        "private-token-9876",
+        "mlkem768x25519plus.native.600s.SECRETKEY",
+        "obfs=http;obfs-host=secret.example",
+        "PEERPUBKEY1234567890",
+        "REALITYPBK1234567890",
+        "0123456789abcdef",
+        "tskey-auth-SECRET999",
+        "https://control.example.com/hs-secret",
+    ):
+        assert expected in lits, f"Missing secret literal: {expected}"
+
+    sb_json = json.dumps(
+        {
+            "dns": {
+                "servers": [
+                    {"tag": "doh-std", "type": "https", "server": "1.1.1.1", "path": "/dns-query"},
+                    {"tag": "doh-priv", "type": "https", "server": "dns.nextdns.io", "path": "/abc123priv"},
+                ]
+            },
+            "outbounds": [
+                {"type": "vless", "encryption": "none", "plugin_opts": "secret-plugin-opt"},
+                {"type": "vless", "encryption": "mlkem768x25519plus.native.xyz"},
+            ],
+        }
+    )
+    scrubbed_json = _scrub_json_text(sb_json, extra_literals=lits)
+    assert '"/dns-query"' in scrubbed_json
+    assert "abc123priv" not in scrubbed_json
+    assert '"/***REDACTED***"' in scrubbed_json
+    assert '"encryption": "none"' in scrubbed_json
+    assert "mlkem768x25519plus.native.xyz" not in scrubbed_json
+    assert "secret-plugin-opt" not in scrubbed_json
+
+    raw_log = "\n".join(
+        [
+            "net=AS12345:home:aa:bb:cc:dd:ee:ff started",
+            'cfg password="quoted-secret-val" encryption=none encryption="pq-secret-enc"',
+            "cmd --api-key=SUPERAPIKEY123 --token=MYTOK999",
+            "url https://single_bearer_tok@api.example.com/v1",
+            "link1 sing-box://import-remote-profile?url=https://secret.example/sub",
+            "link2 streisand://import/https://secret.example/sub2",
+            "link3 tg://proxy?server=1.2.3.4&port=443&secret=dd00112233445566",
+        ]
+    )
+    scrubbed_log = scrub_secrets(raw_log, extra_literals=lits)
+    for forbidden in (
+        "aa:bb:cc:dd:ee:ff",
+        "quoted-secret-val",
+        "pq-secret-enc",
+        "SUPERAPIKEY123",
+        "MYTOK999",
+        "single_bearer_tok",
+        "secret.example/sub",
+        "secret.example/sub2",
+        "dd00112233445566",
+    ):
+        assert forbidden not in scrubbed_log, f"Secret leaked in scrubbed log: {forbidden}\n{scrubbed_log}"
+    assert "AS12345:home:" in scrubbed_log
+    assert "encryption=none" in scrubbed_log

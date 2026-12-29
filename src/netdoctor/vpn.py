@@ -23,6 +23,66 @@ import yaml
 
 from netdoctor.models import VpnNode
 
+ALLOWED_SUBSCRIPTION_OUTBOUND_TYPES: frozenset[str] = frozenset({
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "tuic",
+    "wireguard",
+    "anytls",
+    "socks",
+    "http",
+})
+ALLOWED_SUBSCRIPTION_ENDPOINT_TYPES: frozenset[str] = frozenset({"wireguard"})
+_FORBIDDEN_OUTBOUND_TYPES: frozenset[str] = frozenset({"ssh", "tailscale", "tor"})
+_SYSTEM_DETOUR_TAGS: frozenset[str] = frozenset({
+    "direct",
+    "block",
+    "dns",
+    "dns-out",
+    "vpn-auto",
+    "vpn-select",
+    "vpn-probe",
+    "vpn-ai",
+})
+_FORBIDDEN_OUTBOUND_FIELDS: frozenset[str] = frozenset({"torrc", "plugin", "plugin_opts", "plugin-opts"})
+
+
+def sanitize_outbound_dict(obj: dict[str, Any], *, _root_tag: str | None = None) -> dict[str, Any]:
+    """Deep-copy a subscription outbound/endpoint dict, stripping dangerous file/command/detour fields."""
+    root_tag = (
+        _root_tag
+        if _root_tag is not None
+        else str(obj.get("tag") or "").strip().lower()
+    )
+
+    def _clean(val: Any, *, is_top: bool = False) -> Any:
+        if isinstance(val, list):
+            return [_clean(item) for item in val]
+        if not isinstance(val, dict):
+            return val
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            ks = str(k)
+            kl = ks.lower()
+            if kl.endswith("_path") or kl.endswith("_directory") or kl in _FORBIDDEN_OUTBOUND_FIELDS:
+                continue
+            if kl == "detour":
+                if not is_top or not isinstance(v, str):
+                    continue
+                dv = v.strip()
+                dl = dv.lower()
+                if not dv or dl in _SYSTEM_DETOUR_TAGS or (root_tag and dl == root_tag):
+                    continue
+                out[ks] = dv
+                continue
+            out[ks] = _clean(v)
+        return out
+
+    return _clean(obj, is_top=True)
+
 _SUBSCRIPTION_USER_AGENTS: tuple[str, ...] = (
     "v2rayN/7.0",
     "Happ/3.0",
@@ -534,12 +594,12 @@ def is_placeholder_node(node: VpnNode | dict[str, Any]) -> bool:
     else:
         return True
 
+    if protocol in _FORBIDDEN_OUTBOUND_TYPES:
+        return True
+
     node_uuid = str(raw_outbound.get("uuid") or raw_outbound.get("id") or "").strip().lower()
     if node_uuid == _ZERO_UUID:
         return True
-
-    if protocol == "tailscale" and server.lower() == "tailscale":
-        return False
 
     if raw_port is not None:
         try:
@@ -889,6 +949,8 @@ def _extract_xray_last_config_outbounds(
 
         # Support sing-box format inside last_config
         sb_type = str(ob.get("type") or "").strip().lower()
+        if sb_type in _FORBIDDEN_OUTBOUND_TYPES:
+            continue
         if sb_type in ("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic"):
             server = str(ob.get("server") or default_server).strip()
             if not server:
@@ -905,7 +967,7 @@ def _extract_xray_last_config_outbounds(
             else:
                 tag_seed = base_tag or fallback_tag
                 node_tag = tag_seed if not nodes else f"{tag_seed}-{idx}"
-            ob_copy = dict(ob)
+            ob_copy = sanitize_outbound_dict(ob, _root_tag=node_tag.lower())
             ob_copy["tag"] = node_tag
             ob_copy["server"] = server
             ob_copy["server_port"] = port
@@ -1438,6 +1500,8 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
         if not isinstance(p, dict):
             continue
         ptype = str(p.get("type") or "").strip().lower()
+        if ptype in _FORBIDDEN_OUTBOUND_TYPES:
+            continue
         server = str(p.get("server") or "").strip()
         port = _parse_int_opt(p.get("port")) or 443
         tag = str(p.get("name") or f"{ptype}-{idx}").strip()
@@ -1549,13 +1613,6 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                 "method": str(p.get("cipher") or "chacha20-ietf-poly1305"),
                 "password": str(p.get("password") or ""),
             }
-            if p.get("plugin"):
-                outbound["plugin"] = str(p["plugin"])
-                popts = p.get("plugin-opts")
-                if isinstance(popts, dict):
-                    outbound["plugin_opts"] = ";".join(f"{k}={v}" for k, v in popts.items())
-                elif isinstance(popts, str):
-                    outbound["plugin_opts"] = popts
         elif ptype == "hysteria2":
             outbound = {
                 "type": "hysteria2",
@@ -1765,7 +1822,6 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         "socks4a",
         "http",
         "https",
-        "ssh",
     )
     if scheme not in supported_schemes:
         return None
@@ -2004,14 +2060,6 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
             "method": method,
             "password": password,
         }
-        plugin_raw = urllib.parse.unquote(qs.get("plugin", [""])[0]).strip()
-        if plugin_raw:
-            if ";" in plugin_raw:
-                pname, popts = plugin_raw.split(";", 1)
-                outbound["plugin"] = pname.strip()
-                outbound["plugin_opts"] = popts.strip()
-            else:
-                outbound["plugin"] = plugin_raw
         return _make_vpn_node(tag=tag, protocol="shadowsocks", server=server, server_port=port, raw_outbound=outbound)
 
     if scheme == "tuic":
@@ -2223,22 +2271,6 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
             )
         return _make_vpn_node(tag=tag, protocol="http", server=server, server_port=http_port, raw_outbound=outbound)
 
-    if scheme == "ssh":
-        if not server:
-            return None
-        ssh_port = raw_port or 22
-        outbound = {
-            "type": "ssh",
-            "tag": tag,
-            "server": server,
-            "server_port": ssh_port,
-        }
-        if user:
-            outbound["user"] = user
-        if password_part:
-            outbound["password"] = password_part
-        return _make_vpn_node(tag=tag, protocol="ssh", server=server, server_port=ssh_port, raw_outbound=outbound)
-
     return None
 
 
@@ -2286,14 +2318,15 @@ def _parse_json_subscription(text: str, subscription_id: str) -> list[VpnNode] |
         for idx, item in enumerate(data):
             if not isinstance(item, dict):
                 continue
-            # Support native sing-box outbound objects directly inside a JSON array.
+            # Support native sing-box outbound objects directly inside a JSON array (strict allowlist).
             ob_type = str(item.get("type") or "").strip().lower()
-            if ob_type and ob_type not in ("direct", "block", "dns", "selector", "urltest") and item.get("server"):
+            if ob_type in ALLOWED_SUBSCRIPTION_OUTBOUND_TYPES and ob_type not in _FORBIDDEN_OUTBOUND_TYPES and item.get("server"):
                 server = str(item.get("server") or "").strip()
                 port = _parse_int_opt(item.get("server_port")) or 443
                 raw_tag = str(item.get("tag") or item.get("remarks") or f"{ob_type}-{idx}").strip()
                 tag = _dedup_tag(raw_tag, seen_json_tags, idx)
-                ob_copy = dict(item)
+                ob_copy = sanitize_outbound_dict(item, _root_tag=tag.lower())
+                ob_copy["type"] = ob_type
                 ob_copy["tag"] = tag
                 nodes.append(
                     _make_vpn_node(
@@ -2324,13 +2357,14 @@ def _parse_json_subscription(text: str, subscription_id: str) -> list[VpnNode] |
         for idx, ob in enumerate(outbounds):
             if not isinstance(ob, dict):
                 continue
-            ob_type = str(ob.get("type") or "")
-            if ob_type in ("direct", "block", "dns", "selector", "urltest", ""):
+            ob_type = str(ob.get("type") or "").strip().lower()
+            if ob_type not in ALLOWED_SUBSCRIPTION_OUTBOUND_TYPES or ob_type in _FORBIDDEN_OUTBOUND_TYPES:
                 continue
             server = str(ob.get("server") or "")
             port = _parse_int_opt(ob.get("server_port")) or 443
             tag = _dedup_tag(str(ob.get("tag") or f"{ob_type}-{idx}"), seen_json_tags, idx)
-            ob_copy = dict(ob)
+            ob_copy = sanitize_outbound_dict(ob, _root_tag=tag.lower())
+            ob_copy["type"] = ob_type
             ob_copy["tag"] = tag
             nodes.append(
                 _make_vpn_node(
@@ -2345,30 +2379,16 @@ def _parse_json_subscription(text: str, subscription_id: str) -> list[VpnNode] |
         for idx, ep in enumerate(endpoints):
             if not isinstance(ep, dict):
                 continue
-            ep_type = str(ep.get("type") or "")
-            if ep_type not in ("wireguard", "tailscale"):
-                continue
-            if ep_type == "tailscale":
-                tag = _dedup_tag(str(ep.get("tag") or f"tailscale-ep-{idx}"), seen_json_tags, idx)
-                ep_copy = dict(ep)
-                ep_copy["tag"] = tag
-                nodes.append(
-                    _make_vpn_node(
-                        tag=tag,
-                        protocol="tailscale",
-                        server=str(ep.get("control_url") or "tailscale"),
-                        server_port=443,
-                        raw_outbound=ep_copy,
-                        subscription_id=subscription_id,
-                    )
-                )
+            ep_type = str(ep.get("type") or "").strip().lower()
+            if ep_type not in ALLOWED_SUBSCRIPTION_ENDPOINT_TYPES or ep_type in _FORBIDDEN_OUTBOUND_TYPES:
                 continue
             peers = ep.get("peers") or []
             first_peer = peers[0] if isinstance(peers, list) and peers and isinstance(peers[0], dict) else {}
             server = str(first_peer.get("address") or ep.get("server") or "")
             port = _parse_int_opt(first_peer.get("port") or ep.get("server_port")) or 51820
             tag = _dedup_tag(str(ep.get("tag") or f"wireguard-ep-{idx}"), seen_json_tags, idx)
-            ep_copy = dict(ep)
+            ep_copy = sanitize_outbound_dict(ep, _root_tag=tag.lower())
+            ep_copy["type"] = ep_type
             ep_copy["tag"] = tag
             nodes.append(
                 _make_vpn_node(
@@ -2459,7 +2479,6 @@ def parse_subscription_payload(payload: str, subscription_id: str = "default") -
         "socks5://",
         "socks4://",
         "socks4a://",
-        "ssh://",
         "vpn://",
     )
     if not any(text.lower().startswith(p) for p in known_prefixes):

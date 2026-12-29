@@ -181,3 +181,110 @@ def test_real_strategy_family_passed_to_ranker(tmp_path: Path) -> None:
         assert mgr._get_top_dpi_strategies(st, nk, domain="discord.com", limit=1) == ["tls_hostfakesplit_ozon"]
     finally:
         st.close()
+
+
+def test_probe_stall_require_min_bytes_rejects_short_eof() -> None:
+    import asyncio
+    from netdoctor.probes import probe_stall
+
+    class _FakeReader:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = payload
+            self._sent = False
+
+        async def read(self, _n: int = 4096) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._buf
+
+    class _FakeWriter:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    short_resp = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+
+    async def _fake_open(*_args, **_kwargs):
+        return _FakeReader(short_resp), _FakeWriter()
+
+    with patch("netdoctor.probes._open_physical_connection", side_effect=_fake_open):
+        res_default = asyncio.run(
+            probe_stall("198.51.100.1", "googlevideo.com", expected_min_bytes=16384, require_min_bytes=False)
+        )
+        res_strict = asyncio.run(
+            probe_stall("198.51.100.1", "googlevideo.com", expected_min_bytes=16384, require_min_bytes=True)
+        )
+    assert res_default.result == "ok"
+    assert res_strict.result == "stall"
+    assert res_strict.bytes_read < 16384
+
+
+def test_calibrate_dpi_only_preserves_working_video_strategy_without_ggc_proof(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "winws2.exe").write_bytes(b"stub")
+    eng = _make_engine(tmp_path)
+    try:
+        st = eng._get_storage()
+        st.set_setting("stack_mode", "dpi_only")
+        eng._seed_default_strategies(st)
+        nk = eng._resolve_network_info(st)[0]
+        st.save_network_profile(
+            nk,
+            best_tls_strategy="tls_rostelecom_multidisorder",
+            best_tls_by_family={"video": "tls_rostelecom_multidisorder"},
+        )
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="googlevideo.com",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_rostelecom_multidisorder",
+                status="active",
+                consecutive_fails=0,
+            )
+        )
+
+        async def _fake_disc(*_args, **_kwargs):
+            # No signed /videoplayback stream discovered -> cannot verify real GGC bytes.
+            return ("", "")
+
+        async def _fake_waves(domain: str, ip: str, network_key: str, **kwargs):
+            fam = get_strategy_family(domain)
+            pick = "tls_alt12_1104_sferum_seqovl" if fam == "video" else "tls_multisplit_sni"
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id=pick,
+                ttfb_ms=30.0,
+            )
+
+        with (
+            patch("netdoctor.core.engine._is_admin", return_value=True),
+            patch("netdoctor.core.engine.discover_stream_media_target", side_effect=_fake_disc),
+            patch("netdoctor.selector.evaluate_domain_parallel_waves", side_effect=_fake_waves),
+            patch.object(eng, "trigger_apply_configs", return_value={}),
+        ):
+            res = eng.calibrate_dpi_only(force=True, timeout_sec=10.0)
+
+        assert res["best_tls_by_family"]["video"] == "tls_rostelecom_multidisorder"
+        gv_dec = next(
+            d
+            for d in st.get_decisions(nk, active_only=True)
+            if d.protocol == Protocol.TLS and d.domain == "googlevideo.com"
+        )
+        assert gv_dec.strategy_id == "tls_rostelecom_multidisorder"
+    finally:
+        eng.close_storage()

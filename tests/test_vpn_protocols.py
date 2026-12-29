@@ -93,8 +93,8 @@ def test_parse_modern_vpn_uris() -> None:
     assert ss_2022.protocol == "shadowsocks"
     assert ss_2022.raw_outbound["method"] == "2022-blake3-aes-128-gcm"
     assert ss_2022.raw_outbound["password"] == "AAAAAAAAAAAAAAAAAAAAAA=="
-    assert ss_2022.raw_outbound["plugin"] == "obfs-local"
-    assert ss_2022.raw_outbound["plugin_opts"] == "obfs=http;obfs-host=cdn.example.com"
+    assert "plugin" not in ss_2022.raw_outbound
+    assert "plugin_opts" not in ss_2022.raw_outbound
 
     stls = parse_single_uri("shadowtls://stpass@1.2.3.4:443?sni=gateway.icloud.com&version=3&fp=chrome#STLS")
     assert stls is not None
@@ -122,10 +122,9 @@ def test_parse_modern_vpn_uris() -> None:
     assert http_proxy.protocol == "http"
     assert http_proxy.raw_outbound["password"] == "hpass"
 
+    # H2: ssh:// is disallowed for security and must be rejected.
     ssh = parse_single_uri("ssh://root:sshpass@1.2.3.4:22#SSH")
-    assert ssh is not None
-    assert ssh.protocol == "ssh"
-    assert ssh.raw_outbound["user"] == "root"
+    assert ssh is None
 
     naive = parse_single_uri("naive+https://nuser:npass@naive.example.com:443?sni=naive.example.com#Naive")
     assert naive is not None
@@ -199,7 +198,7 @@ proxies:
     )
     b64_payload = base64.b64encode(raw_lines.encode("utf-8")).decode("ascii")
     b64_nodes = parse_subscription_payload(b64_payload, subscription_id="b64")
-    assert [n.protocol for n in b64_nodes] == ["anytls", "socks", "ssh"]
+    assert [n.protocol for n in b64_nodes] == ["anytls", "socks"]
 
     # Validate generated sing-box config containing all sing-box-native modern protocols via `sing-box check`
     singbox_exe = Path("bin") / "sing-box.exe"

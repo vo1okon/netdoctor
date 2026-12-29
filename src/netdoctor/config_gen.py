@@ -57,7 +57,86 @@ from datetime import datetime, timezone
 from netdoctor.models import Decision, Protocol, Strategy, VpnNode, parse_iso_utc
 
 logger = logging.getLogger(__name__)
-from netdoctor.vpn import _NON_ROUTABLE_IP_NETS, infer_node_region, is_placeholder_node
+from netdoctor.vpn import (
+    _FORBIDDEN_OUTBOUND_TYPES,
+    _NON_ROUTABLE_IP_NETS,
+    _SYSTEM_DETOUR_TAGS,
+    infer_node_region,
+    is_placeholder_node,
+    sanitize_outbound_dict,
+)
+
+_ALLOWED_SINGBOX_NODE_TYPES: frozenset[str] = frozenset({
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "wireguard",
+    "amneziawg",
+    "anytls",
+    "shadowtls",
+    "naive",
+    "socks",
+    "http",
+})
+_ALLOWED_TRANSPORT_TYPES: frozenset[str] = frozenset({"http", "ws", "quic", "grpc", "httpupgrade"})
+
+
+def _validate_singbox_node_outbound(ob: dict[str, Any], *, is_endpoint: bool = False) -> str | None:
+    """Return error string if a single VPN outbound/endpoint is structurally invalid, else None."""
+    ob_type = str(ob.get("type") or "").strip().lower()
+    if not ob_type or ob_type in _FORBIDDEN_OUTBOUND_TYPES or ob_type not in _ALLOWED_SINGBOX_NODE_TYPES:
+        return f"disallowed type {ob_type!r}"
+    if is_endpoint and ob_type == "wireguard":
+        if not str(ob.get("private_key") or "").strip():
+            return "wireguard missing private_key"
+        peers = ob.get("peers")
+        if not isinstance(peers, list) or not peers:
+            return "wireguard missing peers"
+        for peer in peers:
+            if not isinstance(peer, dict):
+                return "wireguard invalid peer"
+            if not str(peer.get("address") or "").strip() or not str(peer.get("public_key") or "").strip():
+                return "wireguard peer missing address or public_key"
+            if peer.get("port") is not None:
+                try:
+                    pp = int(peer["port"])
+                except (TypeError, ValueError):
+                    return "wireguard peer invalid port"
+                if pp <= 0 or pp > 65535:
+                    return "wireguard peer port out of range"
+        return None
+    if not str(ob.get("server") or "").strip():
+        return "missing server"
+    if ob.get("server_port") is not None:
+        try:
+            sp = int(ob["server_port"])
+        except (TypeError, ValueError):
+            return "invalid server_port"
+        if sp <= 0 or sp > 65535:
+            return "server_port out of range"
+        ob["server_port"] = sp
+    if ob_type in ("vless", "vmess", "tuic") and not str(ob.get("uuid") or "").strip():
+        return f"{ob_type} missing uuid"
+    if ob_type in ("trojan", "anytls") and not str(ob.get("password") or "").strip():
+        return f"{ob_type} missing password"
+    if ob_type == "shadowsocks" and (
+        not str(ob.get("method") or "").strip() or not str(ob.get("password") or "").strip()
+    ):
+        return "shadowsocks missing method or password"
+    if ob.get("tls") is not None and not isinstance(ob.get("tls"), dict):
+        return "invalid tls field"
+    tr = ob.get("transport")
+    if tr is not None:
+        if not isinstance(tr, dict):
+            return "invalid transport field"
+        tt = str(tr.get("type") or "").strip().lower()
+        if not tt or tt not in _ALLOWED_TRANSPORT_TYPES:
+            return f"unsupported transport type {tt!r}"
+    return None
 
 _log = logging.getLogger(__name__)
 
@@ -4071,10 +4150,19 @@ def generate_singbox_config(
             shown_name = getattr(node, "display_name", "") or node.tag
             region = infer_node_region(shown_name, node.server)
 
-        ob = dict(node.raw_outbound)
+        ob = sanitize_outbound_dict(dict(node.raw_outbound), _root_tag=unique_tag.lower())
+        ob_type_norm = str(ob.get("type") or node.protocol or "").strip().lower()
+        proto_norm = str(node.protocol or "").strip().lower()
+        if (
+            ob_type_norm in _FORBIDDEN_OUTBOUND_TYPES
+            or proto_norm in _FORBIDDEN_OUTBOUND_TYPES
+            or ob_type_norm not in _ALLOWED_SINGBOX_NODE_TYPES
+        ):
+            logger.warning("Skipping disallowed VPN node %r (type=%r, protocol=%r)", unique_tag, ob_type_norm, proto_norm)
+            continue
+        ob["type"] = "wireguard" if ob_type_norm == "amneziawg" else ob_type_norm
         ob["tag"] = unique_tag
-        is_wg = ob.get("type") == "wireguard" or node.protocol in ("wireguard", "amneziawg")
-        is_ts = ob.get("type") == "tailscale" or node.protocol == "tailscale"
+        is_wg = ob.get("type") == "wireguard" or proto_norm in ("wireguard", "amneziawg")
         tr = ob.get("transport")
         tr_type = str(tr.get("type") or "").strip().lower() if isinstance(tr, dict) else ""
 
@@ -4093,24 +4181,36 @@ def generate_singbox_config(
         ):
             # sing-box 1.14.4 rejects xhttp/splithttp transports and PQ VLESS encryption natively; skip unless bridged via Xray.
             continue
-        elif is_ts:
-            endpoints.append(_build_tailscale_endpoint(ob, node))
         elif is_wg and use_wireguard_endpoints:
-            endpoints.append(
-                _build_wireguard_endpoint(
-                    ob,
-                    node,
-                    extended_core=extended_core,
-                    domain_resolver=vpn_outbound_resolver,
-                    valid_dns_tags=dns_server_tags,
+            try:
+                wg_ep = sanitize_outbound_dict(
+                    _build_wireguard_endpoint(
+                        ob,
+                        node,
+                        extended_core=extended_core,
+                        domain_resolver=vpn_outbound_resolver,
+                        valid_dns_tags=dns_server_tags,
+                    ),
+                    _root_tag=unique_tag.lower(),
                 )
-            )
+            except (ValueError, TypeError, KeyError) as exc:
+                logger.warning("Skipping malformed WireGuard node %r: %s", unique_tag, exc)
+                continue
+            ep_err = _validate_singbox_node_outbound(wg_ep, is_endpoint=True)
+            if ep_err:
+                logger.warning("Skipping invalid WireGuard node %r: %s", unique_tag, ep_err)
+                continue
+            endpoints.append(wg_ep)
         else:
             if not extended_core and ob.get("type") == "wireguard":
                 for awg_key in _AMNEZIAWG_KEYS:
                     ob.pop(awg_key, None)
             srv_host = str(ob.get("server") or node.server or "").strip()
             if not srv_host:
+                continue
+            ob_err = _validate_singbox_node_outbound(ob, is_endpoint=False)
+            if ob_err:
+                logger.warning("Skipping invalid VPN node %r: %s", unique_tag, ob_err)
                 continue
             dom_res = ob.get("domain_resolver")
             if dom_res is not None:
@@ -4284,15 +4384,39 @@ def generate_singbox_config(
             }
         )
 
-    known_outbound_tags = {
-        str(item.get("tag") or "")
-        for item in (*outbounds, *endpoints)
-        if isinstance(item, dict) and item.get("tag")
-    }
+    # Only allow node-to-node detours (never system/selector tags, self-references, or cycles).
+    node_tag_set = {e.tag for e in node_entries if e.tag.lower() not in _SYSTEM_DETOUR_TAGS}
+    detour_map: dict[str, str] = {}
+    items_by_tag: dict[str, dict[str, Any]] = {}
     for item in (*outbounds, *endpoints):
-        if isinstance(item, dict) and item.get("detour") is not None:
-            if str(item["detour"]) not in known_outbound_tags:
+        if not isinstance(item, dict):
+            continue
+        itag = str(item.get("tag") or "")
+        if itag:
+            items_by_tag[itag] = item
+        if item.get("detour") is not None:
+            dtag = str(item["detour"]).strip()
+            if (
+                itag not in node_tag_set
+                or not dtag
+                or dtag.lower() in _SYSTEM_DETOUR_TAGS
+                or dtag == itag
+                or dtag not in node_tag_set
+            ):
                 item.pop("detour", None)
+            else:
+                detour_map[itag] = dtag
+    for start_tag in list(detour_map):
+        seen_chain: set[str] = {start_tag}
+        cur = detour_map.get(start_tag)
+        while cur is not None:
+            if cur in seen_chain:
+                if start_tag in items_by_tag:
+                    items_by_tag[start_tag].pop("detour", None)
+                detour_map.pop(start_tag, None)
+                break
+            seen_chain.add(cur)
+            cur = detour_map.get(cur)
 
     mtproto_vpn_active = eff_tg_route == "ws_proxy" and has_usable_vpn
     tg_ws_procs_low = {p.lower() for p in TG_WS_PROXY_PROCESSES}

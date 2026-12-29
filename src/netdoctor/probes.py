@@ -1205,6 +1205,7 @@ async def probe_stall(
     *,
     iface_idx: int | None = None,
     local_port: int | None = None,
+    require_min_bytes: bool = False,
 ) -> StallProbeResult:
     """Send an HTTPS GET after TLS handshake and check if data transfer stalls or resets (throttling / byte-counter block)."""
     silence_proactor_connection_reset()
@@ -1294,7 +1295,20 @@ async def probe_stall(
         kbps = round((total_read * 8 / 1000.0) / elapsed, 2)
 
         # Cleanly finished short HTTP response (EOF or full Content-Length < 16KB) is NOT a 16KB stall
+        # unless require_min_bytes=True (e.g., real GGC /videoplayback media stream verification).
         if (eof_clean or body_complete) and total_read > 0:
+            if require_min_bytes and total_read < expected_min_bytes:
+                return StallProbeResult(
+                    result="stall",
+                    bytes_read=total_read,
+                    throughput_kbps=kbps,
+                    http_status=http_status,
+                    geo_block_detected=geo_block,
+                    location=location,
+                    content_length=content_length,
+                    eof_clean=eof_clean,
+                    cf_challenge=cf_challenge,
+                )
             if min_kbps > 0 and kbps < min_kbps:
                 return StallProbeResult(
                     result="stall",

@@ -65,6 +65,7 @@ _SECRET_KEYS = (
     "username",
     "user",
     "private_key_passphrase",
+    "plugin_opts",
 )
 _SECRET_KEYS_LOWER = frozenset(k.lower() for k in _SECRET_KEYS)
 
@@ -72,16 +73,24 @@ _SENSITIVE_KEY_RE = re.compile(
     r'("(?:%s)"\s*:\s*)"(?:\\.|[^"\\])*"' % "|".join(re.escape(k) for k in _SECRET_KEYS),
     re.IGNORECASE,
 )
+_ENCRYPTION_KEY_RE = re.compile(
+    r'("encryption"\s*:\s*)"(?!none")((?:\\.|[^"\\])+)"',
+    re.IGNORECASE,
+)
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(%s)\s*([=:])\s*([^\s&,;\"'\]}]+)" % "|".join(re.escape(k) for k in _SECRET_KEYS)
+    r'''(?i)(?<![A-Za-z0-9_-])(%s)\s*([=:])\s*(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|[^\s&,;"'\]}]+)'''
+    % "|".join(re.escape(k) for k in _SECRET_KEYS)
+)
+_ENCRYPTION_KV_RE = re.compile(
+    r'''(?i)(?<![A-Za-z0-9_-])(encryption)\s*([=:])\s*(?:"(?!none")((?:\\.|[^"\\])+)"|'(?!none')((?:\\.|[^'\\])+)'|(?!none(?:\s|&|,|;|"|'|\]|\}|$))([^\s&,;"'\]}]+))'''
 )
 _CLI_SECRET_ARG_RE = re.compile(
-    r"(?i)(--(?:secret|token|password|api-key|clash-secret))(\s+)([^\s\"']+)"
+    r'''(?i)(--(?:secret|token|password|api-key|clash-secret))(\s+|=)(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|[^\s"']+)'''
 )
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
-_AUTH_URL_RE = re.compile(r"(?i)(https?://)([^/\s:@]+:[^/\s@]+)(@)")
+_AUTH_URL_RE = re.compile(r"(?i)(https?://)([^/\s@]+)(@)")
 _URI_RE = re.compile(
-    r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ|vpn|wg|awg|wireguard|hy|hysteria|anytls|shadowtls|naive\+https|socks|socks5|socks5h|ssh|v2raytun|hiddify)://[^\s\"'<>\]]+"
+    r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ|vpn|wg|awg|wireguard|hy|hysteria|anytls|shadowtls|naive\+https|socks|socks5|socks5h|ssh|v2raytun|hiddify|sing-box|streisand|tg)://[^\s\"'<>\]]+"
 )
 _CYGWIN_USERS_RE = re.compile(r"(?i)(/cygdrive/[a-z]/Users/)([^/\"'\s<>]+)")
 _WIN_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\"'\s<>]+)")
@@ -171,10 +180,17 @@ def _redact_json_obj(obj: Any, *, parent_key: str = "") -> Any:
         return obj
     out: dict[str, Any] = {}
     is_xray_user_obj = parent_key == "users" or any(k in obj for k in ("encryption", "flow", "alterId", "level"))
+    is_dns_server_obj = parent_key == "servers" or str(obj.get("type") or "").strip().lower() == "https"
     for k, v in obj.items():
         ks = str(k)
         kl = ks.lower()
-        if kl in _SECRET_KEYS_LOWER:
+        if kl == "path" and is_dns_server_obj and isinstance(v, str):
+            pv = v.strip()
+            out[ks] = "/***REDACTED***" if pv and pv != "/dns-query" else v
+        elif kl == "encryption" and isinstance(v, str):
+            ev = v.strip()
+            out[ks] = "***REDACTED***" if ev and ev.lower() != "none" else v
+        elif kl in _SECRET_KEYS_LOWER:
             if kl == "obfs" and isinstance(v, dict):
                 out[ks] = _redact_json_obj(v, parent_key=kl)
             elif isinstance(v, list):
@@ -204,10 +220,10 @@ def scrub_secrets(
     literals: set[str] = set()
     for raw_lit in extra_literals:
         lit = str(raw_lit or "").strip()
-        if len(lit) >= 8:
+        if len(lit) >= 6:
             literals.add(lit)
             stripped = lit.rstrip("/")
-            if len(stripped) >= 8:
+            if len(stripped) >= 6:
                 literals.add(stripped)
     for lit in sorted(literals, key=len, reverse=True):
         out = out.replace(lit, "***REDACTED***")
@@ -216,7 +232,10 @@ def scrub_secrets(
     out = _CLI_SECRET_ARG_RE.sub(r"\1\2***REDACTED***", out)
     out = _BEARER_RE.sub(r"\1 ***REDACTED***", out)
     out = _SENSITIVE_KEY_RE.sub(r'\1"***REDACTED***"', out)
+    out = _ENCRYPTION_KEY_RE.sub(r'\1"***REDACTED***"', out)
     out = _SENSITIVE_KV_RE.sub(r"\1\2***REDACTED***", out)
+    out = _ENCRYPTION_KV_RE.sub(r"\1\2***REDACTED***", out)
+    out = _mask_network_key(out)
     # Match known local usernames (raw and JSON \uXXXX-escaped, incl. spaces/Cyrillic) strictly BEFORE _WIN_USERS_RE.
     for name in _collect_local_usernames(extra_usernames):
         escaped_name = json.dumps(name, ensure_ascii=True)[1:-1]
@@ -320,8 +339,37 @@ _DB_NODE_SECRET_KEYS = frozenset(
         "shortid",
         "shortids",
         "privatekey",
+        "encryption",
+        "plugin_opts",
+        "peer_public_key",
+        "pbk",
+        "sid",
+        "auth_key",
+        "control_url",
     }
 )
+
+
+def _add_doh_url_literals(raw_url: str, literals: set[str]) -> None:
+    import urllib.parse
+
+    s = str(raw_url or "").strip()
+    if not s:
+        return
+    if len(s) >= 8:
+        literals.add(s)
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return
+    p = (parsed.path or "").strip()
+    if p and p != "/dns-query":
+        if len(p) >= 6:
+            literals.add(p)
+        for seg in p.split("/"):
+            seg_c = seg.strip()
+            if len(seg_c) >= 6 and seg_c.lower() not in ("dns-query", "resolve"):
+                literals.add(seg_c)
 
 
 def _extract_json_secret_literals(obj: Any, out: set[str]) -> None:
@@ -336,6 +384,8 @@ def _extract_json_secret_literals(obj: Any, out: set[str]) -> None:
         if kl in _DB_NODE_SECRET_KEYS:
             if isinstance(v, str):
                 s = v.strip()
+                if kl == "encryption" and s.lower() == "none":
+                    continue
                 if len(s) >= 8:
                     out.add(s)
             elif isinstance(v, list):
@@ -385,6 +435,11 @@ def _collect_db_secret_literals(db_path: Path) -> list[str]:
                         _extract_json_secret_literals(parsed_nodes, literals)
                     except (json.JSONDecodeError, ValueError):
                         pass
+        if "custom_dns" in tables:
+            cd_cols = {c[1] for c in conn.execute("PRAGMA table_info(custom_dns)").fetchall()}
+            if "doh_url" in cd_cols:
+                for (raw_doh,) in conn.execute("SELECT doh_url FROM custom_dns").fetchall():
+                    _add_doh_url_literals(str(raw_doh or ""), literals)
         if "settings" in tables:
             for k, v in conn.execute("SELECT key, value FROM settings").fetchall():
                 ks = str(k or "")
@@ -393,6 +448,8 @@ def _collect_db_secret_literals(db_path: Path) -> list[str]:
                     literals.add(vs)
                     if ks.lower() == "tg_ws_secret":
                         literals.add(f"dd{vs}")
+                    elif ks.lower() == "custom_doh_url":
+                        _add_doh_url_literals(vs, literals)
         return sorted(literals, key=len, reverse=True)
     except sqlite3.Error:
         return []

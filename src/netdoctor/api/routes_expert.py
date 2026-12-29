@@ -709,13 +709,13 @@ def _list_monitor_sites(
                 if is_def_dpi and item_source is None:
                     item_source = "default_dpi"
                     item_source_label = "Авто · DPI по умолчанию"
-            elif eff_layer == "direct" and default_on_dpi:
+            elif eff_layer == "direct":
                 strat_id, is_def_dpi = _resolve_dpi_strategy_for_host(
-                    dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=True
+                    dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=default_on_dpi
                 )
-                if is_def_dpi:
+                if strat_id:
                     eff_layer = "dpi"
-                    if item_source is None:
+                    if is_def_dpi and item_source is None:
                         item_source = "default_dpi"
                         item_source_label = "Авто · DPI по умолчанию"
             else:
@@ -726,15 +726,17 @@ def _list_monitor_sites(
             item_source = "vpn_verified" if u_status == "vpn_verified" else None
             item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
         else:
-            strat_id, is_def_dpi = (
-                _resolve_dpi_strategy_for_host(dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=True)
-                if default_on_dpi
-                else (None, False)
+            strat_id, is_def_dpi = _resolve_dpi_strategy_for_host(
+                dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=default_on_dpi
             )
-            if is_def_dpi:
+            if strat_id:
                 eff_layer = "dpi"
-                item_source = "default_dpi"
-                item_source_label = "Авто · DPI по умолчанию"
+                if is_def_dpi:
+                    item_source = "default_dpi"
+                    item_source_label = "Авто · DPI по умолчанию"
+                else:
+                    item_source = None
+                    item_source_label = None
             else:
                 eff_layer = "direct"
                 item_source = None
@@ -1098,22 +1100,39 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
 
     tot_up = sum(int(c.upload_bytes or 0) for c in active_sockets)
     tot_dn = sum(int(c.download_bytes or 0) for c in active_sockets)
-    if not site.strategy_id and site.effective_layer.lower() in ("dpi", "direct"):
+    if site.effective_layer.lower() in ("dpi", "direct"):
+        cur_sid = str(site.strategy_id or "").strip()
+        non_dpi_sids = {"direct", "auto_demotion", "vpn-select", "vpn-auto"}
+        resolved_sid: str | None = None
+        is_def_dpi = False
         try:
             def_on_dpi_det = _is_engine_default_on_dpi(engine)
             dpi_m, s2s = _load_dpi_maps(engine, default_on_dpi=def_on_dpi_det)
             resolved_sid, is_def_dpi = _resolve_dpi_strategy_for_host(
                 clean, dpi_m, s2s, {}, default_on_dpi=def_on_dpi_det
             )
-            if resolved_sid:
-                updates: dict[str, Any] = {"effective_layer": "dpi", "strategy_id": resolved_sid}
-                if is_def_dpi and rule_source == "default":
-                    updates["source"] = "default_dpi"
-                    updates["source_label"] = "Авто · DPI по умолчанию"
-                    rule_source = "default_dpi"
-                site = site.model_copy(update=updates)
         except Exception:  # noqa: BLE001
-            pass
+            resolved_sid = None
+            is_def_dpi = False
+        dpi_sock = next(
+            (c for c in active_sockets if str(getattr(c, "effective_layer", "") or "").lower() == "dpi"),
+            None,
+        )
+        eff_sid = cur_sid or resolved_sid or (str(dpi_sock.strategy_id or "").strip() if dpi_sock else "")
+        should_be_dpi = (
+            bool(resolved_sid)
+            or (bool(cur_sid) and cur_sid.lower() not in non_dpi_sids)
+            or (dpi_sock is not None)
+        )
+        if should_be_dpi and (site.effective_layer.lower() != "dpi" or (not cur_sid and eff_sid)):
+            updates: dict[str, Any] = {"effective_layer": "dpi"}
+            if eff_sid:
+                updates["strategy_id"] = eff_sid
+            if is_def_dpi and rule_source == "default" and not cur_sid:
+                updates["source"] = "default_dpi"
+                updates["source_label"] = "Авто · DPI по умолчанию"
+                rule_source = "default_dpi"
+            site = site.model_copy(update=updates)
     elif site.source == "default_dpi" and rule_source == "default":
         rule_source = "default_dpi"
     if active_sockets and tot_up > 512 and tot_dn == 0 and site.diagnosis in ("ok", "unknown"):
@@ -1593,6 +1612,19 @@ def create_expert_router() -> APIRouter:
                 if isinstance(winner, dict) and winner.get("strategy_id")
                 else (site.strategy_id if site else None)
             )
+            if not ok and eff_layer == "direct":
+                try:
+                    def_on_dpi_ap = _is_engine_default_on_dpi(ctx.engine)
+                    dpi_m_ap, s2s_ap = _load_dpi_maps(ctx.engine, default_on_dpi=def_on_dpi_ap)
+                    res_sid_ap, _ = _resolve_dpi_strategy_for_host(
+                        clean, dpi_m_ap, s2s_ap, {}, default_on_dpi=def_on_dpi_ap
+                    )
+                    if res_sid_ap:
+                        eff_layer = "dpi"
+                        if not strat_id:
+                            strat_id = res_sid_ap
+                except Exception:  # noqa: BLE001
+                    pass
             lat_raw = winner.get("latency_ms") if isinstance(winner, dict) else None
             latency_ms = float(lat_raw) if isinstance(lat_raw, (int, float)) else (site.ttfb_ms if site else None)
             diag = site.diagnosis if site else ("ok" if ok else "unknown")
@@ -1619,7 +1651,6 @@ def create_expert_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await ctx.push_status_now()
-        await ctx.broadcast_toast("info" if resp.ok else "warn", f"{clean}: {resp.message}")
         return resp
 
     @router.post("/monitor/sites/{domain:path}/probe", response_model=MonitorSiteProbeResponse)
