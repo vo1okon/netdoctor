@@ -185,7 +185,7 @@ export function AppsPage() {
           <button
             type="button"
             onClick={() => void handleAddApp()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>Добавить программу</span>
@@ -244,7 +244,7 @@ export function AppsPage() {
               <button
                 type="button"
                 onClick={() => void handleAddApp()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-strong bg-elevated px-3 text-xs font-medium text-primary transition-colors duration-150 hover:bg-hover focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Добавить программу</span>
@@ -252,7 +252,7 @@ export function AppsPage() {
             }
           />
         ) : (
-          <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-2.5 xl:grid-cols-2">
             {filtered.map((app) => {
               const isExpanded = Boolean(expanded[app.app_key]);
               const displayName = app.display_name || app.name || app.root_name;
@@ -267,14 +267,15 @@ export function AppsPage() {
                   className="rounded-xl border border-subtle bg-surface px-4 py-3 transition-colors duration-150 hover:border-strong"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
                       {expertMode && app.domains.length > 0 && (
                         <button
                           type="button"
-                          onClick={() =>
-                            setExpanded((prev) => ({ ...prev, [app.app_key]: !isExpanded }))
-                          }
-                          className="rounded-md p-0.5 text-muted transition-colors duration-150 hover:bg-hover hover:text-primary"
+                          onClick={(e) => {
+                            if (e.detail > 0) e.currentTarget.blur();
+                            setExpanded((prev) => ({ ...prev, [app.app_key]: !isExpanded }));
+                          }}
+                          className="rounded-md p-0.5 text-muted transition-colors duration-150 hover:bg-hover hover:text-primary focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                           aria-label="Показать домены"
                         >
                           {isExpanded ? (
@@ -353,13 +354,13 @@ export function AppsPage() {
                 <button
                   type="button"
                   onClick={() => setShowAddModal(false)}
-                  className="h-8 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
+                  className="h-8 rounded-lg border border-subtle bg-elevated px-3 text-xs font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                 >
                   Отмена
                 </button>
                 <button
                   type="submit"
-                  className="h-8 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500"
+                  className="h-8 rounded-lg bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-blue-500 focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
                 >
                   Добавить
                 </button>

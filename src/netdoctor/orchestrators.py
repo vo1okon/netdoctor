@@ -540,6 +540,14 @@ def _is_tg_ws_fronting_domain(domain: str | None) -> bool:
     return bool(low and _TG_WS_FRONTING_RE.match(low))
 
 
+def _is_ru_auto_heal_excluded(domain: str | None) -> bool:
+    """Return True for Russian ccTLDs (.ru, .su, .рф, .xn--p1ai) that auto_heal must never churn."""
+    low = (domain or "").strip().lower().strip(".")
+    if not low or low == "—":
+        return False
+    return low in ("ru", "su", "рф", "xn--p1ai") or low.endswith((".ru", ".su", ".рф", ".xn--p1ai"))
+
+
 def _is_telemetry_noise_domain(domain: str | None) -> bool:
     """Return True for OS telemetry / CRL / OCSP / NCSI / rDNS PTR / DNS-infra domains."""
     low = (domain or "").strip().lower().rstrip(".")
@@ -5982,7 +5990,7 @@ class VpnToDpiOffloadManager:
 class RealtimeConnectionMonitor:
     """Real-time connection scanner & automatic per-domain strategy orchestrator."""
 
-    def __init__(self, rdns_ttl_sec: float = 300.0, cooldown_sec: float = 12.0, app_graph: Any | None = None) -> None:
+    def __init__(self, rdns_ttl_sec: float = 300.0, cooldown_sec: float = 6.0, app_graph: Any | None = None) -> None:
         self._lock = threading.RLock()
         self.rdns_ttl_sec = rdns_ttl_sec
         self.cooldown_sec = cooldown_sec
@@ -6023,6 +6031,8 @@ class RealtimeConnectionMonitor:
         self._was_internet_down: bool = False
         self._internet_recovered_pending: bool = False
         self._strike_min_window_sec: float = 15.0
+        self._fast_stall_strike_min_window_sec: float = 2.0
+        self._stall_first_seen: dict[str, float] = {}
         self._strike_max_window_sec: float = 180.0
         self._clock_fn: Callable[[], float] = time.monotonic
         self.offload_manager = VpnToDpiOffloadManager(clock_fn=self._clock_fn)
@@ -6577,7 +6587,7 @@ class RealtimeConnectionMonitor:
                     (rip, rport) in failed_endpoints
                     or (
                         prev_snap is not None
-                        and snap_age_sec >= 1.5
+                        and snap_age_sec >= 1.0
                         and download_b == prev_snap[1]
                         and upload_b > prev_snap[0]
                     )
@@ -6589,10 +6599,15 @@ class RealtimeConnectionMonitor:
                     upload_b > 0
                     and download_b == 0
                     and proto in ("tls", "http", "tcp")
-                    and (age_sec is None or age_sec >= 3.0)
+                    and (age_sec is None or age_sec >= 1.5)
                 )
                 or is_16kb_stall
             )
+            stall_age_sec: float | None = None
+            if is_16kb_stall:
+                stall_age_sec = snap_age_sec if prev_snap is not None else (age_sec if age_sec is not None else 0.0)
+            elif is_stalled:
+                stall_age_sec = age_sec if age_sec is not None else 0.0
             if is_healthy:
                 healthy_clash_endpoints.add((rip, rport, t_proto))
                 if host:
@@ -6677,6 +6692,9 @@ class RealtimeConnectionMonitor:
             if prev_meta is not None:
                 prev_meta["upload_bytes"] = int(prev_meta.get("upload_bytes") or 0) + upload_b
                 prev_meta["download_bytes"] = int(prev_meta.get("download_bytes") or 0) + download_b
+                if stall_age_sec is not None:
+                    prev_sa = prev_meta.get("stall_age_sec")
+                    prev_meta["stall_age_sec"] = max(float(prev_sa), stall_age_sec) if prev_sa is not None else stall_age_sec
                 prev_meta["clash_chains"] = list(c.get("chains") or []) or prev_meta.get("clash_chains") or []
                 prev_meta["clash_rule"] = str(c.get("rule") or "") or prev_meta.get("clash_rule") or ""
                 prev_meta["clash_rule_payload"] = str(c.get("rulePayload") or "") or prev_meta.get("clash_rule_payload") or ""
@@ -6693,6 +6711,7 @@ class RealtimeConnectionMonitor:
                     "net_ip_display": net_ip_display,
                     "upload_bytes": upload_b,
                     "download_bytes": download_b,
+                    "stall_age_sec": stall_age_sec,
                 }
             clash_flows.append(
                 {
@@ -6705,6 +6724,7 @@ class RealtimeConnectionMonitor:
                     "is_healthy": is_healthy,
                     "is_stalled": is_stalled,
                     "is_16kb_stall": is_16kb_stall,
+                    "stall_age_sec": stall_age_sec,
                     "clash_chains": list(c.get("chains") or []),
                     "clash_rule": str(c.get("rule") or ""),
                     "clash_rule_payload": str(c.get("rulePayload") or ""),
@@ -6728,6 +6748,7 @@ class RealtimeConnectionMonitor:
             active_healthy: bool = False,
             upload_bytes: int | None = None,
             download_bytes: int | None = None,
+            stall_age_sec: float | None = None,
         ) -> dict[str, Any]:
             matched_domain, dec = _match_decision_domain(observed_host, decisions_map)
             display_domain = observed_host or matched_domain or "—"
@@ -6871,6 +6892,7 @@ class RealtimeConnectionMonitor:
                 "download_bytes": dn_b,
                 "upload": up_b,
                 "download": dn_b,
+                "stall_age_sec": stall_age_sec if stall_age_sec is not None else cmeta.get("stall_age_sec"),
                 "health": health,
                 "active_healthy": is_healthy_conn,
                 "has_decision": dec is not None,
@@ -7015,6 +7037,7 @@ class RealtimeConnectionMonitor:
                     active_healthy=bool(flow.get("is_healthy")),
                     upload_bytes=flow.get("upload_bytes"),
                     download_bytes=flow.get("download_bytes"),
+                    stall_age_sec=flow.get("stall_age_sec"),
                 )
             )
 
@@ -7154,6 +7177,12 @@ class RealtimeConnectionMonitor:
         } - needs_fix_domains
 
         vpn_proc_set = {str(p or "").strip().lower() for p in (vpn_processes or ()) if str(p or "").strip()}
+        now_clk = float(self._clock_fn())
+        with self._lock:
+            for h_dom in healthy_domains:
+                self._stall_first_seen.pop(h_dom, None)
+            for k in [k for k, ts in self._stall_first_seen.items() if (now_clk - ts) > 300.0]:
+                self._stall_first_seen.pop(k, None)
         ordered_conns = sorted(
             connections,
             key=lambda c: 0 if not c.get("has_decision") else 1,
@@ -7178,6 +7207,7 @@ class RealtimeConnectionMonitor:
                 or (is_game_process(proc_name) and not is_web_tcp)
                 or not dom
                 or dom == "—"
+                or _is_ru_auto_heal_excluded(dom)
                 or _is_rdns_ptr_hostname(dom)
                 or _is_telemetry_noise_domain(dom)
                 or _is_vpn_host(dom)
@@ -7192,11 +7222,18 @@ class RealtimeConnectionMonitor:
             if sock_st == "SYN_SENT":
                 reason = "SYN_SENT stall"
             elif sock_st == "16KB_STALL":
-                reason = "16KB stall"
+                reason = "16kb_stall"
             elif sock_st == "STALLED":
-                reason = "Clash stall"
+                reason = "0B_stall"
             else:
                 reason = "degraded/unprotected"
+            if sock_st in ("16KB_STALL", "STALLED", "SYN_SENT"):
+                try:
+                    s_age = max(0.0, float(conn.get("stall_age_sec") or 0.0))
+                except (TypeError, ValueError):
+                    s_age = 0.0
+                with self._lock:
+                    self._stall_first_seen.setdefault(dom.lower(), now_clk - s_age)
             candidates.append((dom, str(conn.get("process") or "system"), reason))
             if len(candidates) >= max_domains:
                 return candidates
@@ -7613,7 +7650,7 @@ class RealtimeConnectionMonitor:
 
                 def _set_post_cooldown(domain_key: str, ex_dec: Decision | None) -> None:
                     if ex_dec is None:
-                        cd_s = min(self.cooldown_sec, 6.0)
+                        cd_s = min(self.cooldown_sec, 4.0)
                     else:
                         prev_f = ex_dec.consecutive_fails
                         cd_s = min(300.0, self.cooldown_sec * (2 ** min(max(prev_f, 0), 4)))
@@ -7652,8 +7689,12 @@ class RealtimeConnectionMonitor:
                                 VerdictClass.UNKNOWN,
                             )
                         )
+                        reason_low = reason.lower()
+                        is_16kb_reason = "16kb" in reason_low
+                        is_0b_reason = "0b_stall" in reason_low or "clash stall" in reason_low
+                        is_hard_stall = is_16kb_reason or is_0b_reason
                         if (
-                            "16KB" in reason
+                            is_16kb_reason
                             and not probe_failed
                             and getattr(probes.stall, "result", "") == "ok"
                             and int(getattr(probes.stall, "bytes_read", 0) or 0) < 16384
@@ -7680,23 +7721,38 @@ class RealtimeConnectionMonitor:
                             and existing.domain.lower() == etld_dom
                         )
 
-                        # New domains (and new host-specific subdomain overrides) heal immediately;
-                        # existing active decisions still use the 2-strike anti-flapping FSM.
-                        if existing is not None and not preserve_sub:
+                        # New domains, host-specific subdomain overrides, and confirmed hard stalls in dpi_only heal immediately;
+                        # existing active decisions use 2-strike FSM (fast 2.0s window for hard stalls in hybrid, 15.0s otherwise).
+                        if existing is not None and not preserve_sub and not (is_hard_stall and is_dpi_only):
+                            min_win = self._fast_stall_strike_min_window_sec if is_hard_stall else self._strike_min_window_sec
                             now_st = float(self._clock_fn())
                             with self._lock:
                                 prev_strike = self.fail_strikes.get(dom_low)
                                 if prev_strike is None or (now_st - prev_strike[1]) > self._strike_max_window_sec:
                                     self.fail_strikes[dom_low] = (1, now_st, now_st)
                                     return
-                                cnt, first_ts, _last_ts = prev_strike
-                                if (now_st - first_ts) < self._strike_min_window_sec:
-                                    self.fail_strikes[dom_low] = (cnt, first_ts, now_st)
+                                cnt, first_ts_s, _last_ts = prev_strike
+                                if (now_st - first_ts_s) < min_win:
+                                    self.fail_strikes[dom_low] = (cnt, first_ts_s, now_st)
                                     return
                                 new_cnt = cnt + 1
-                                self.fail_strikes[dom_low] = (new_cnt, first_ts, now_st)
+                                self.fail_strikes[dom_low] = (new_cnt, first_ts_s, now_st)
                                 if new_cnt < 2:
                                     return
+
+                        now_trig = float(self._clock_fn())
+                        with self._lock:
+                            first_ts = self._stall_first_seen.pop(dom_low, None)
+                        reaction_sec = max(0.0, now_trig - first_ts) if first_ts is not None else 0.0
+                        reason_tag = "16kb_stall" if is_16kb_reason else ("0B_stall" if is_0b_reason else reason)
+                        logger.info(
+                            "auto_heal trigger: domain=%s reason=%s reaction=%.2fs mode=%s proc=%s",
+                            dom,
+                            reason_tag,
+                            reaction_sec,
+                            "dpi_only" if is_dpi_only else "hybrid",
+                            proc_name,
+                        )
 
                         ip = probes.tcp.target_ip or (
                             probes.dns.doh_ips[0]
@@ -7708,10 +7764,10 @@ class RealtimeConnectionMonitor:
                             v in report.verdicts
                             for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.UNKNOWN)
                         )
-                        tls_broken = (tls_failed or "circular" in reason or "16KB" in reason) and (
+                        tls_broken = (tls_failed or "circular" in reason or is_16kb_reason) and (
                             "SYN_SENT" in reason
-                            or "Clash stall" in reason
-                            or "16KB" in reason
+                            or is_0b_reason
+                            or is_16kb_reason
                             or "circular" in reason
                             or (existing is not None and existing.layer == "dpi" and bypass)
                         )
@@ -7735,7 +7791,7 @@ class RealtimeConnectionMonitor:
                             empirical_verdict = list(report.verdicts)
 
                             is_transport_stall = any(
-                                tok in reason for tok in ("16KB", "Clash stall", "SYN_SENT", "DIAL_FAILED", "sing-box error")
+                                tok in reason_low for tok in ("16kb", "0b_stall", "clash stall", "syn_sent", "dial_failed", "sing-box error")
                             )
 
                             if existing is not None and existing.layer == "dns" and bypass and tls_broken and can_dns_bypass:
@@ -7743,7 +7799,7 @@ class RealtimeConnectionMonitor:
                                     st_local, existing.model_copy(deep=True), vpn_available=effective_vpn_avail
                                 )
                                 action = f"DNS fallback ({reason}) -> {new_dec.layer}/{new_dec.strategy_id or '—'}"
-                            elif existing is not None and existing.layer == "dpi" and bypass and tls_broken and not (preserve_sub and "16KB" in reason):
+                            elif existing is not None and existing.layer == "dpi" and bypass and tls_broken and not (preserve_sub and is_16kb_reason):
                                 is_vpn_first_heal = bool(effective_vpn_avail and not is_dpi_only)
                                 if is_vpn_first_heal:
                                     # In vpn_first mode never downgrade a failing domain to unpinned direct/dpi.
@@ -7815,7 +7871,7 @@ class RealtimeConnectionMonitor:
                                         fb_source = existing.model_copy(deep=True)
                                         is_throttle_case = (
                                             VerdictClass.THROTTLE in report.verdicts
-                                            or "16KB" in reason
+                                            or is_16kb_reason
                                         )
                                         rec_strategy: str | None = None
                                         if is_throttle_case:
@@ -8132,6 +8188,14 @@ class RealtimeConnectionMonitor:
                                         "reason": reason,
                                     }
                                 )
+                            logger.info(
+                                "auto_heal applied: domain=%s reason=%s reaction=%.2fs result=%s/%s",
+                                dom,
+                                reason_tag,
+                                max(0.0, float(self._clock_fn()) - (first_ts if first_ts is not None else now_trig)),
+                                new_dec.layer,
+                                new_dec.strategy_id or "direct",
+                            )
                             self.record_event(dom, proc_name, action, new_dec.layer, new_dec.strategy_id)
                             _set_post_cooldown(dom, existing)
                         finally:

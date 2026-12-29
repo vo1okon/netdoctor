@@ -149,6 +149,38 @@ function formatUptime(sec: number): string {
   return [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
 }
 
+function buildSmoothAreaPath(
+  points: Array<{ x: number; y: number }>,
+  baselineY: number,
+  minY: number
+): { linePath: string; areaPath: string } {
+  if (points.length === 0) return { linePath: "", areaPath: "" };
+  const clampY = (y: number) => Math.max(minY, Math.min(baselineY, y));
+  let linePath = `M ${points[0].x.toFixed(1)},${clampY(points[0].y).toFixed(1)}`;
+  if (points.length === 1) {
+    const x = points[0].x.toFixed(1);
+    return {
+      linePath,
+      areaPath: `${linePath} L ${x},${baselineY.toFixed(1)} Z`,
+    };
+  }
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = clampY(p1.y + (p2.y - p0.y) / 6);
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = clampY(p2.y - (p3.y - p1.y) / 6);
+    linePath += ` C ${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2.x.toFixed(1)},${clampY(p2.y).toFixed(1)}`;
+  }
+  const lastX = points[points.length - 1].x.toFixed(1);
+  const firstX = points[0].x.toFixed(1);
+  const areaPath = `${linePath} L ${lastX},${baselineY.toFixed(1)} L ${firstX},${baselineY.toFixed(1)} Z`;
+  return { linePath, areaPath };
+}
+
 export function HomePage({ onNavigate }: HomePageProps) {
   const {
     status,
@@ -720,7 +752,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           </div>
         </section>
 
-        {/* Live layer-activity stacked-area chart */}
+        {/* Live independent layer-activity chart */}
         {(() => {
           const traffic = status?.traffic;
           const sessDown = isRunning ? (traffic?.session_down_bytes ?? 0) : 0;
@@ -742,8 +774,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
             : { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 };
           const bypassPct = isRunning ? (traffic?.bypass_vpn_percent ?? null) : null;
 
-          // Stack order bottom -> top
-          const stackSeries = isDpiOnly
+          // Draw order: background direct first, active bypass/VPN layers on top (all plotted from y = 0)
+          const chartSeries = isDpiOnly
             ? [
                 {
                   key: "direct" as const,
@@ -754,7 +786,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   tip: "Локальные сайты, банки, игры и CDN идут напрямую без прокси.",
                   dot: "bg-slate-400",
                   stroke: "#94A3B8",
-                  fill: "rgba(148, 163, 184, 0.20)",
+                  fill: "rgba(148, 163, 184, 0.18)",
                 },
                 {
                   key: "dns" as const,
@@ -764,8 +796,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   sockets: layers.dns ?? 0,
                   tip: "Сайты, которые открываются через SmartDNS, если DPI не помог.",
                   dot: "bg-cyan-400",
-                  stroke: "#22D3EE",
-                  fill: "rgba(34, 211, 238, 0.24)",
+                  stroke: "#06B6D4",
+                  fill: "rgba(6, 182, 212, 0.18)",
                 },
                 {
                   key: "dpi" as const,
@@ -775,8 +807,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   sockets: layers.dpi,
                   tip: "YouTube, Discord и другие сайты с обходом блокировок через winws2.",
                   dot: "bg-emerald-400",
-                  stroke: "#34D399",
-                  fill: "rgba(52, 211, 153, 0.24)",
+                  stroke: "#10B981",
+                  fill: "rgba(16, 185, 129, 0.18)",
                 },
               ]
             : [
@@ -789,7 +821,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   tip: "Локальные сайты, банки, игры и CDN идут напрямую без VPN.",
                   dot: "bg-slate-400",
                   stroke: "#94A3B8",
-                  fill: "rgba(148, 163, 184, 0.20)",
+                  fill: "rgba(148, 163, 184, 0.18)",
                 },
                 {
                   key: "dpi" as const,
@@ -799,8 +831,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   sockets: layers.dpi,
                   tip: "YouTube, Discord и другие сайты с обходом через winws2 без VPN.",
                   dot: "bg-emerald-400",
-                  stroke: "#34D399",
-                  fill: "rgba(52, 211, 153, 0.24)",
+                  stroke: "#10B981",
+                  fill: "rgba(16, 185, 129, 0.18)",
                 },
                 {
                   key: "vpn" as const,
@@ -810,17 +842,17 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   sockets: layers.vpn + (layers.ai ?? 0),
                   tip: "Сайты с блокировкой по IP, геоограничениями и нейросети.",
                   dot: "bg-blue-400",
-                  stroke: "#60A5FA",
-                  fill: "rgba(96, 165, 250, 0.26)",
+                  stroke: "#3B82F6",
+                  fill: "rgba(59, 130, 246, 0.18)",
                 },
               ];
 
           // Legend order: primary routing layers first
-          const legendSegments = [...stackSeries].reverse();
-          const totalLayerBytes = stackSeries.reduce((acc, seg) => acc + seg.bytes, 0);
+          const legendSegments = [...chartSeries].reverse();
+          const totalLayerBytes = chartSeries.reduce((acc, seg) => acc + seg.bytes, 0);
 
           const W = 480;
-          const H = 88;
+          const H = 92;
           const PAD = 6;
           const baseline = H - PAD;
           const usableH = H - PAD * 2;
@@ -832,27 +864,22 @@ export function HomePage({ onNavigate }: HomePageProps) {
           const padded = rawSamples.length === 1 ? [rawSamples[0], rawSamples[0]] : rawSamples;
           const peak = Math.max(
             16 * 1024,
-            ...padded.map((s) => stackSeries.reduce((acc, seg) => acc + (s[seg.key] ?? 0), 0))
+            ...padded.flatMap((s) => chartSeries.map((seg) => s[seg.key] ?? 0))
           );
 
           const xAt = (idx: number) => (idx / Math.max(1, padded.length - 1)) * W;
-          const yAt = (val: number) => baseline - (Math.min(peak, val) / peak) * usableH;
+          const yAt = (val: number) => baseline - (Math.min(peak, Math.max(0, val)) / peak) * usableH;
 
-          const runningBase = padded.map(() => 0);
-          const bands = stackSeries.map((seg) => {
-            const bottomPts = runningBase.map((v, idx) => `${xAt(idx).toFixed(1)},${yAt(v).toFixed(1)}`);
-            const nextTop = runningBase.map((v, idx) => v + (padded[idx][seg.key] ?? 0));
-            const topPts = nextTop.map((v, idx) => `${xAt(idx).toFixed(1)},${yAt(v).toFixed(1)}`);
-            for (let i = 0; i < runningBase.length; i += 1) {
-              runningBase[i] = nextTop[i];
-            }
-            const polygonPts = `${topPts.join(" ")} ${[...bottomPts].reverse().join(" ")}`;
-            return {
-              ...seg,
-              topLine: topPts.join(" "),
-              polygonPts,
-            };
-          });
+          const activePaths = chartSeries
+            .filter((seg) => padded.some((s) => (s[seg.key] ?? 0) > 0))
+            .map((seg) => {
+              const pts = padded.map((s, idx) => ({
+                x: xAt(idx),
+                y: yAt(s[seg.key] ?? 0),
+              }));
+              const { linePath, areaPath } = buildSmoothAreaPath(pts, baseline, PAD);
+              return { ...seg, linePath, areaPath };
+            });
 
           return (
             <section className="space-y-3 rounded-xl border border-subtle bg-surface px-5 py-4">
@@ -879,7 +906,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 </div>
               </div>
 
-              <div className="relative h-[88px] w-full overflow-hidden rounded-lg bg-canvas/80">
+              <div className="relative h-[92px] w-full overflow-hidden rounded-lg bg-canvas/80">
                 <svg
                   viewBox={`0 0 ${W} ${H}`}
                   preserveAspectRatio="none"
@@ -889,31 +916,40 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 >
                   <line
                     x1="0"
-                    y1={PAD + usableH * 0.33}
+                    y1={PAD}
                     x2={W}
-                    y2={PAD + usableH * 0.33}
-                    stroke="rgba(255,255,255,0.05)"
+                    y2={PAD}
+                    stroke="rgba(255,255,255,0.06)"
                     strokeWidth="1"
                     vectorEffect="non-scaling-stroke"
                   />
                   <line
                     x1="0"
-                    y1={PAD + usableH * 0.66}
+                    y1={PAD + usableH * 0.5}
                     x2={W}
-                    y2={PAD + usableH * 0.66}
-                    stroke="rgba(255,255,255,0.05)"
+                    y2={PAD + usableH * 0.5}
+                    stroke="rgba(255,255,255,0.06)"
                     strokeWidth="1"
                     vectorEffect="non-scaling-stroke"
                   />
-                  {isRunning ? (
-                    bands.map((band) => (
-                      <g key={band.key}>
-                        <polygon points={band.polygonPts} fill={band.fill} />
-                        <polyline
-                          points={band.topLine}
+                  <line
+                    x1="0"
+                    y1={baseline}
+                    x2={W}
+                    y2={baseline}
+                    stroke="rgba(255,255,255,0.06)"
+                    strokeWidth="1"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  {isRunning && activePaths.length > 0 ? (
+                    activePaths.map((series) => (
+                      <g key={series.key}>
+                        <path d={series.areaPath} fill={series.fill} />
+                        <path
+                          d={series.linePath}
                           fill="none"
-                          stroke={band.stroke}
-                          strokeWidth="1.5"
+                          stroke={series.stroke}
+                          strokeWidth="1.75"
                           strokeLinejoin="round"
                           strokeLinecap="round"
                           vectorEffect="non-scaling-stroke"
@@ -926,12 +962,17 @@ export function HomePage({ onNavigate }: HomePageProps) {
                       y1={baseline}
                       x2={W}
                       y2={baseline}
-                      stroke="rgba(255,255,255,0.10)"
+                      stroke="rgba(148,163,184,0.25)"
                       strokeWidth="1.5"
                       vectorEffect="non-scaling-stroke"
                     />
                   )}
                 </svg>
+                {isRunning && (
+                  <span className="pointer-events-none absolute right-2 top-1 font-mono text-[10px] text-muted tabular-nums">
+                    {formatSpeed(peak)}
+                  </span>
+                )}
                 {!isRunning && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                     <span className="text-xs text-muted">

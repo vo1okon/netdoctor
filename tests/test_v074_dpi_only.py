@@ -393,3 +393,248 @@ def test_find_best_bypass_dpi_only_stream_shard_failure_guards_best_tls(tmp_path
         assert prof.get("best_tls_strategy") == "tls_multisplit_sni"
     finally:
         engine.close_storage()
+
+
+def test_auto_heal_fast_0b_and_16kb_stall_in_dpi_only_logs_trigger(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    import asyncio
+    import logging
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    import netdoctor.orchestrators as orch_mod
+    from netdoctor.models import (
+        Decision,
+        DnsProbeResult,
+        NetworkFingerprint,
+        NetworkKind,
+        ProbesSummary,
+        Protocol,
+        QuicProbeResult,
+        StallProbeResult,
+        TcpProbeResult,
+        TlsProbeResult,
+    )
+    from netdoctor.orchestrators import RealtimeConnectionMonitor
+
+    engine = _make_engine(tmp_path)
+    try:
+        st = engine._get_storage()
+        st.set_setting("stack_mode", "dpi_only")
+        st.set_setting("active_zapret_preset_id", "auto")
+        engine._seed_default_strategies(st)
+        net_key = st.upsert_network(
+            NetworkFingerprint(asn=12389, kind=NetworkKind.HOME, isp="TestISP", gateway_mac="aa:bb:cc:dd:ee:ff")
+        )
+        # Existing active DPI decisions (default slot 1) + a pinned domain
+        st.save_decision(
+            Decision(
+                network_key=net_key,
+                domain="stall-zero.example",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_multisplit_sni",
+                fallback_strategies=["tls_fakedsplit_vk_kyber"],
+                status="active",
+            )
+        )
+        st.save_decision(
+            Decision(
+                network_key=net_key,
+                domain="stall-16k.example",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_multisplit_sni",
+                fallback_strategies=["tls_fakedsplit_vk_kyber"],
+                status="active",
+            )
+        )
+        st.save_decision(
+            Decision(
+                network_key=net_key,
+                domain="pinned-site.example",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_multisplit_sni",
+                status="active",
+                pinned=True,
+            )
+        )
+
+        # 1. Verify scan thresholds: 0B stall at >= 1.5s, 16KB stall at >= 1.0s, idle keep-alive ignored
+        mon = engine.orchestrator.monitor
+        now_clk = [1000.0]
+        mon._clock_fn = lambda: now_clk[0]
+        monkeypatch.setattr(RealtimeConnectionMonitor, "_read_inet_connections", staticmethod(lambda: []))
+
+        now_iso = lambda age_s: (datetime.now(timezone.utc) - timedelta(seconds=age_s)).isoformat().replace("+00:00", "Z")
+        base_conns = [
+            {
+                "id": "c-0b-young",
+                "upload": 900,
+                "download": 0,
+                "start": now_iso(0.8),
+                "metadata": {
+                    "processPath": r"C:\Apps\chrome.exe",
+                    "destinationIP": "198.51.100.11",
+                    "destinationPort": 443,
+                    "network": "tcp",
+                    "host": "young.example",
+                },
+            },
+            {
+                "id": "c-0b-stale",
+                "upload": 900,
+                "download": 0,
+                "start": now_iso(1.8),
+                "metadata": {
+                    "processPath": r"C:\Apps\chrome.exe",
+                    "destinationIP": "198.51.100.12",
+                    "destinationPort": 443,
+                    "network": "tcp",
+                    "host": "stall-zero.example",
+                },
+            },
+            {
+                "id": "c-16k",
+                "upload": 1200,
+                "download": 16000,
+                "start": now_iso(5.0),
+                "metadata": {
+                    "processPath": r"C:\Apps\chrome.exe",
+                    "destinationIP": "198.51.100.13",
+                    "destinationPort": 443,
+                    "network": "tcp",
+                    "host": "stall-16k.example",
+                },
+            },
+            {
+                "id": "c-idle-ws",
+                "upload": 1200,
+                "download": 16000,
+                "start": now_iso(20.0),
+                "metadata": {
+                    "processPath": r"C:\Apps\chrome.exe",
+                    "destinationIP": "198.51.100.14",
+                    "destinationPort": 443,
+                    "network": "tcp",
+                    "host": "ws-idle.example",
+                },
+            },
+            {
+                "id": "c-ru-0b",
+                "upload": 900,
+                "download": 0,
+                "start": now_iso(5.0),
+                "metadata": {
+                    "processPath": r"C:\Apps\chrome.exe",
+                    "destinationIP": "198.51.100.15",
+                    "destinationPort": 443,
+                    "network": "tcp",
+                    "host": "service.example.ru",
+                },
+            },
+            {
+                "id": "c-pinned-0b",
+                "upload": 900,
+                "download": 0,
+                "start": now_iso(5.0),
+                "metadata": {
+                    "processPath": r"C:\Apps\chrome.exe",
+                    "destinationIP": "198.51.100.16",
+                    "destinationPort": 443,
+                    "network": "tcp",
+                    "host": "pinned-site.example",
+                },
+            },
+        ]
+        # Tick 1 seeds byte snapshot baseline
+        r1 = mon.scan_active_connections(st, tmp_path / "logs", net_key=net_key, clash_connections=base_conns)
+        by_d1 = {r["domain"]: r for r in r1}
+        assert by_d1["young.example"]["socket_status"] == "ESTABLISHED"
+        assert by_d1["stall-zero.example"]["socket_status"] == "STALLED"
+        assert by_d1["ws-idle.example"]["socket_status"] == "ESTABLISHED"
+
+        # Tick 2 at +1.1s: stall-16k upload grew while download stayed frozen -> 16KB_STALL; ws-idle unchanged -> ESTABLISHED
+        now_clk[0] = 1001.1
+        tick2_conns = [dict(c) for c in base_conns]
+        tick2_conns[2] = {**base_conns[2], "upload": 2200}
+        r2 = mon.scan_active_connections(st, tmp_path / "logs", net_key=net_key, clash_connections=tick2_conns)
+        by_d2 = {r["domain"]: r for r in r2}
+        assert by_d2["stall-16k.example"]["socket_status"] == "16KB_STALL"
+        assert by_d2["ws-idle.example"]["socket_status"] == "ESTABLISHED"
+
+        # 2. _collect_fix_candidates skips RU domains and maps 0B_stall / 16kb_stall reasons
+        cands = mon._collect_fix_candidates(r2, tmp_path / "logs", max_domains=5)
+        cand_map = {dom: reason for dom, _proc, reason in cands}
+        assert "service.example.ru" not in cand_map
+        assert "ws-idle.example" not in cand_map
+        assert cand_map["stall-zero.example"] == "0B_stall"
+        assert cand_map["stall-16k.example"] == "16kb_stall"
+
+        # 3. auto_heal_connections in dpi_only heals BOTH immediately (1-strike) and skips pinned
+        async def _fake_net(timeout: float = 2.0):
+            return NetworkFingerprint(asn=12389, kind=NetworkKind.HOME, isp="TestISP", gateway_mac="aa:bb:cc:dd:ee:ff")
+
+        async def _fake_probes(domain: str, timeout: float = 2.0):
+            if "16k" in domain:
+                return ProbesSummary(
+                    dns=DnsProbeResult(system="ok", doh="ok", system_ips=["198.51.100.13"], doh_ips=["198.51.100.13"]),
+                    tcp=TcpProbeResult(result="ok", rtt_ms=20.0, target_ip="198.51.100.13"),
+                    tls=TlsProbeResult(real_sni="ok", neutral_sni="ok"),
+                    stall=StallProbeResult(result="ok", bytes_read=15000),
+                    quic=QuicProbeResult(result="ok"),
+                )
+            return ProbesSummary(
+                dns=DnsProbeResult(system="ok", doh="ok", system_ips=["198.51.100.12"], doh_ips=["198.51.100.12"]),
+                tcp=TcpProbeResult(result="ok", rtt_ms=20.0, target_ip="198.51.100.12"),
+                tls=TlsProbeResult(real_sni="reset", neutral_sni="ok"),
+                stall=StallProbeResult(result="ok"),
+                quic=QuicProbeResult(result="ok"),
+            )
+
+        monkeypatch.setattr(orch_mod, "detect_network_fingerprint", _fake_net)
+        monkeypatch.setattr(orch_mod, "run_domain_probes", _fake_probes)
+        monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
+        monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
+        monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+        monkeypatch.setattr(engine, "_collect_processes_state", lambda: {"sing-box": {"running": True}, "winws2-tcp": {"running": True}})
+        monkeypatch.setattr(engine, "apply_dpi_route_hot_reload", lambda *a, **kw: {"ok": True, "hot_reloaded": True})
+        now_clk[0] = 1002.2
+        tick3_conns = [dict(c) for c in base_conns]
+        tick3_conns[2] = {**base_conns[2], "upload": 3200}
+        engine.clash_api = SimpleNamespace(get_connections_sync=lambda: {"connections": tick3_conns})
+
+        with caplog.at_level(logging.INFO, logger="netdoctor.orchestrators"):
+            res = asyncio.run(mon.auto_heal_connections(engine, max_domains_per_tick=5))
+
+        healed_domains = {item["domain"] for item in res["healed"]}
+        assert "stall-zero.example" in healed_domains
+        assert "stall-16k.example" in healed_domains
+        assert "pinned-site.example" not in healed_domains
+        assert "service.example.ru" not in healed_domains
+
+        trigger_logs = [rec.getMessage() for rec in caplog.records if "auto_heal trigger:" in rec.getMessage()]
+        assert any("domain=stall-zero.example" in m and "reason=0B_stall" in m and "reaction=" in m for m in trigger_logs)
+        assert any("domain=stall-16k.example" in m and "reason=16kb_stall" in m and "reaction=" in m for m in trigger_logs)
+    finally:
+        engine.close_storage()
+
+
+def test_auto_heal_loop_starts_and_stops_in_dpi_only(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path)
+    try:
+        st = engine._get_storage()
+        st.set_setting("stack_mode", "dpi_only")
+        engine._auto_heal_poll_interval_sec = 60.0
+        engine._start_auto_heal_loop()
+        t = engine._auto_heal_thread
+        assert t is not None and t.is_alive() and t.name == "netdoctor-auto-heal-loop"
+        engine._stop_auto_heal_loop()
+        assert engine._auto_heal_thread is None
+        assert engine._auto_heal_stop_event.is_set()
+    finally:
+        engine.close_storage()

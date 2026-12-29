@@ -858,6 +858,9 @@ class NetdoctorEngine:
         self.demotion = AdaptiveDemotionManager(db_path=self.db_path)
         self._demotion_stop_event = threading.Event()
         self._demotion_thread: threading.Thread | None = None
+        self._auto_heal_stop_event = threading.Event()
+        self._auto_heal_thread: threading.Thread | None = None
+        self._auto_heal_poll_interval_sec: float = 2.0
         self._dpi_calib_in_progress: bool = False
         self._toast_callback: Callable[[str, str], None] | None = None
         self.orchestrator = MasterRoutingOrchestrator()
@@ -1142,6 +1145,7 @@ class NetdoctorEngine:
     def close_storage(self) -> None:
         """Close the cached Storage connection if open (useful for clean shutdown/tests)."""
         self._stop_demotion_loop()
+        self._stop_auto_heal_loop()
         with self._storage_lock:
             cached = self._storage_cache
             self._storage_cache = None
@@ -9229,6 +9233,7 @@ class NetdoctorEngine:
                     restore_windows_smhnr_guard(self.logs_dir)
                     self._stop_demotion_loop()
                     self._schedule_dpi_only_calibration_if_needed()
+                self._start_auto_heal_loop()
                 self.schedule_first_run_dns_pick()
                 self._schedule_clock_drift_check()
                 logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
@@ -9287,6 +9292,35 @@ class NetdoctorEngine:
     def _stop_demotion_loop(self) -> None:
         self._demotion_stop_event.set()
         self._demotion_thread = None
+
+    def _start_auto_heal_loop(self) -> None:
+        """Start background real-time auto_heal polling loop in both hybrid and dpi_only modes."""
+        if self._auto_heal_thread is not None and self._auto_heal_thread.is_alive():
+            return
+        stop_evt = threading.Event()
+        self._auto_heal_stop_event = stop_evt
+
+        def _loop() -> None:
+            while not stop_evt.wait(self._auto_heal_poll_interval_sec):
+                if self._shutting_down or self._stopping or not self._desired_running:
+                    continue
+                if not self.get_auto_heal_enabled():
+                    continue
+                try:
+                    self.run_realtime_auto_heal_tick(max_domains_per_tick=2, require_running=True)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Background auto_heal loop tick failed", exc_info=True)
+
+        self._auto_heal_thread = threading.Thread(
+            target=_loop,
+            name="netdoctor-auto-heal-loop",
+            daemon=True,
+        )
+        self._auto_heal_thread.start()
+
+    def _stop_auto_heal_loop(self) -> None:
+        self._auto_heal_stop_event.set()
+        self._auto_heal_thread = None
 
     def schedule_demotion_tick_if_due(self) -> bool:
         """Schedule a non-blocking AdaptiveDemotion tick with live DPI/VPN differential probes and reload."""
@@ -10152,6 +10186,7 @@ class NetdoctorEngine:
         self._desired_running = False
         self._invalidate_preflight_cache()
         self._stop_demotion_loop()
+        self._stop_auto_heal_loop()
         logger.info("Stopping services")
         try:
             with self._lock:

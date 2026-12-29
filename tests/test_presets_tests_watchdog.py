@@ -1493,10 +1493,10 @@ async def test_auto_heal_single_apply_parallel_probes_and_exponential_cooldown(
     assert len(res["healed"]) == 2
     assert inflight["max"] == 2
     assert apply_calls <= 3  # Zero-Restart hot-reload avoids winws2 full-config apply
-    # Exponential cooldown: fail1 had consecutive_fails=1 -> 2*12s=24s cooldown, fail2 had 0 -> 12s cooldown
+    # Exponential cooldown: fail1 had consecutive_fails=1 -> 2*6s=12s cooldown, fail2 had 0 -> 6s cooldown
     cd1 = mon.cooldown_until["fail1.example"] - t_before
     cd2 = mon.cooldown_until["fail2.example"] - t_before
-    assert cd1 > cd2 + 8.0
+    assert cd1 > cd2 + 4.0
 
     # Tick with no eligible candidates (on cooldown) skips second scan_active_connections
     scan_calls = 0
