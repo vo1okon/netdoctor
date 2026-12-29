@@ -12,6 +12,7 @@ import socket
 import threading
 import time
 import urllib.parse
+from collections import deque
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -164,6 +165,7 @@ class ApiContext:
         self._traffic_cache: dict[str, Any] | None = None
         self._session_started_ts: float | None = None
         self.session_layer_bytes: dict[str, int] = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
+        self._traffic_history: deque[dict[str, Any]] = deque(maxlen=40)
         self.conn_bytes_seen: dict[str, tuple[str, int, str]] = {}
         self.host_last_seen: dict[str, float] = {}
         self.host_last_layer: dict[str, str] = {}
@@ -204,6 +206,7 @@ class ApiContext:
             self._traffic_cache = None
             self._session_started_ts = None
             self.session_layer_bytes = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
+            self._traffic_history.clear()
             self.conn_bytes_seen = {}
             self.host_last_layer = {}
             self.host_session_bytes = {}
@@ -283,6 +286,8 @@ class ApiContext:
             "bypass_vpn_percent": None,
             "layers": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
             "layer_bytes": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layer_bps": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "traffic_history": [],
             "live_sockets": 0,
         }
         if not running:
@@ -295,6 +300,8 @@ class ApiContext:
                 cached = dict(self._traffic_cache)
                 cached["layers"] = dict(self._traffic_cache["layers"])
                 cached["layer_bytes"] = dict(self._traffic_cache["layer_bytes"])
+                cached["layer_bps"] = dict(self._traffic_cache["layer_bps"])
+                cached["traffic_history"] = list(self._traffic_history)
                 if self._session_started_ts is not None:
                     cached["uptime_sec"] = max(0, int(time.time() - self._session_started_ts))
                     cached["started_at"] = self._session_started_ts
@@ -437,20 +444,25 @@ class ApiContext:
 
             up_bps = 0
             down_bps = 0
+            layer_bps = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
             if clash_ok:
+                had_prev_tick = self._traffic_last_ts is not None
+                dt = (now_mono - self._traffic_last_ts) if had_prev_tick else 0.0
                 if (
-                    self._traffic_last_ts is not None
+                    had_prev_tick
                     and self._traffic_last_up is not None
                     and self._traffic_last_down is not None
+                    and dt >= 0.1
+                    and up_total >= self._traffic_last_up
+                    and down_total >= self._traffic_last_down
                 ):
-                    dt = now_mono - self._traffic_last_ts
-                    if dt >= 0.1 and up_total >= self._traffic_last_up and down_total >= self._traffic_last_down:
-                        up_bps = int((up_total - self._traffic_last_up) / dt)
-                        down_bps = int((down_total - self._traffic_last_down) / dt)
+                    up_bps = int((up_total - self._traffic_last_up) / dt)
+                    down_bps = int((down_total - self._traffic_last_down) / dt)
                 self._traffic_last_ts = now_mono
                 self._traffic_last_up = up_total
                 self._traffic_last_down = down_total
 
+                tick_layer_delta = {"direct": 0, "dpi": 0, "dns": 0, "vpn": 0, "ai": 0}
                 new_seen: dict[str, tuple[str, int, str]] = {}
                 for cid, (bucket, cur_total, host_h) in conn_totals.items():
                     prev_entry = self.conn_bytes_seen.get(cid)
@@ -459,11 +471,23 @@ class ApiContext:
                     if bucket not in self.session_layer_bytes:
                         self.session_layer_bytes[bucket] = 0
                     self.session_layer_bytes[bucket] += delta
+                    if bucket not in tick_layer_delta:
+                        tick_layer_delta[bucket] = 0
+                    tick_layer_delta[bucket] += delta
                     if host_h:
                         self.host_last_layer[host_h] = bucket
                         if delta > 0:
                             self.host_session_bytes[host_h] = self.host_session_bytes.get(host_h, 0) + delta
                     new_seen[cid] = (bucket, cur_total, host_h)
+                # Only compute per-layer bps after tick 1 so pre-existing socket totals don't spike.
+                if had_prev_tick and dt >= 0.1:
+                    layer_bps = {
+                        "direct": int(tick_layer_delta.get("direct", 0) / dt),
+                        "dpi": int(tick_layer_delta.get("dpi", 0) / dt),
+                        "dns": int(tick_layer_delta.get("dns", 0) / dt),
+                        "vpn": int((tick_layer_delta.get("vpn", 0) + tick_layer_delta.get("ai", 0)) / dt),
+                        "ai": 0,
+                    }
                 if len(self.host_last_layer) > 5000:
                     stale_keys = [k for k in self.host_last_layer if k not in self.host_last_seen][:500]
                     for k in stale_keys:
@@ -495,6 +519,18 @@ class ApiContext:
                 else None
             )
 
+            if running:
+                self._traffic_history.append(
+                    {
+                        "ts": round(now_wall, 1),
+                        "vpn_bps": int(layer_bps["vpn"]),
+                        "dpi_bps": int(layer_bps["dpi"]),
+                        "direct_bps": int(layer_bps["direct"]),
+                        "dns_bps": int(layer_bps["dns"]),
+                    }
+                )
+            history_snapshot = list(self._traffic_history)
+
             result = {
                 "up_bps": up_bps,
                 "down_bps": down_bps,
@@ -505,11 +541,15 @@ class ApiContext:
                 "bypass_vpn_percent": bypass_vpn_percent,
                 "layers": layers,
                 "layer_bytes": layer_bytes,
+                "layer_bps": layer_bps,
+                "traffic_history": history_snapshot,
                 "live_sockets": live_sockets,
             }
             self._traffic_cache = dict(result)
             self._traffic_cache["layers"] = dict(layers)
             self._traffic_cache["layer_bytes"] = dict(layer_bytes)
+            self._traffic_cache["layer_bps"] = dict(layer_bps)
+            self._traffic_cache["traffic_history"] = history_snapshot
             self._traffic_cache_ts = now_mono
             return result
 

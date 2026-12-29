@@ -27,6 +27,14 @@ export interface TrafficLayers {
   direct: number;
 }
 
+export interface TrafficHistoryPoint {
+  ts: number;
+  vpn_bps: number;
+  dpi_bps: number;
+  direct_bps: number;
+  dns_bps: number;
+}
+
 export interface TrafficTelemetry {
   up_bps: number;
   down_bps: number;
@@ -38,6 +46,8 @@ export interface TrafficTelemetry {
   demoted_count?: number;
   layers: TrafficLayers;
   layer_bytes?: TrafficLayers;
+  layer_bps?: TrafficLayers;
+  traffic_history?: TrafficHistoryPoint[];
 }
 
 export interface TelegramProxyInfo {

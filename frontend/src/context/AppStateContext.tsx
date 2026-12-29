@@ -32,11 +32,42 @@ interface CoalescedMutationOptions<T, R = unknown>
 }
 
 export interface TrafficSample {
-  up: number;
-  down: number;
+  vpn: number;
+  dpi: number;
+  direct: number;
+  dns: number;
 }
 
-const MAX_TRAFFIC_SAMPLES = 30;
+const MAX_TRAFFIC_SAMPLES = 40;
+
+function mergeTrafficHistory(prev: TrafficSample[], merged: StatusResponse): TrafficSample[] {
+  if (!merged.running) {
+    return prev.length === 0 ? prev : [];
+  }
+  const serverHistory = merged.traffic?.traffic_history;
+  if (Array.isArray(serverHistory) && serverHistory.length > 0) {
+    const mapped = serverHistory.map((pt) => ({
+      vpn: Math.max(0, pt.vpn_bps ?? 0),
+      dpi: Math.max(0, pt.dpi_bps ?? 0),
+      direct: Math.max(0, pt.direct_bps ?? 0),
+      dns: Math.max(0, pt.dns_bps ?? 0),
+    }));
+    return mapped.length > MAX_TRAFFIC_SAMPLES
+      ? mapped.slice(mapped.length - MAX_TRAFFIC_SAMPLES)
+      : mapped;
+  }
+  const lb = merged.traffic?.layer_bps;
+  const sample: TrafficSample = {
+    vpn: Math.max(0, (lb?.vpn ?? 0) + (lb?.ai ?? 0)),
+    dpi: Math.max(0, lb?.dpi ?? 0),
+    direct: Math.max(0, lb?.direct ?? 0),
+    dns: Math.max(0, lb?.dns ?? 0),
+  };
+  const updated = [...prev, sample];
+  return updated.length > MAX_TRAFFIC_SAMPLES
+    ? updated.slice(updated.length - MAX_TRAFFIC_SAMPLES)
+    : updated;
+}
 
 interface AppStateContextValue {
   status: StatusResponse | null;
@@ -187,7 +218,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const refreshStatus = useCallback(async () => {
     try {
       const next = await api.getStatus();
-      setStatus(applyStatusLocks(next));
+      const merged = applyStatusLocks(next);
+      setStatus(merged);
+      setTrafficHistory((prev) => mergeTrafficHistory(prev, merged));
     } catch {
       // handled gracefully via WS reconnect or user actions
     }
@@ -358,19 +391,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     onStatus: (next) => {
       const merged = applyStatusLocks(next);
       setStatus(merged);
-      setTrafficHistory((prev) => {
-        if (!merged.running) {
-          return prev.length === 0 ? prev : [];
-        }
-        const sample: TrafficSample = {
-          up: Math.max(0, merged.traffic?.up_bps ?? 0),
-          down: Math.max(0, merged.traffic?.down_bps ?? 0),
-        };
-        const updated = [...prev, sample];
-        return updated.length > MAX_TRAFFIC_SAMPLES
-          ? updated.slice(updated.length - MAX_TRAFFIC_SAMPLES)
-          : updated;
-      });
+      setTrafficHistory((prev) => mergeTrafficHistory(prev, merged));
     },
     onToast: pushToast,
   });

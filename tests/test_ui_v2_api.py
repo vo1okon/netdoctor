@@ -1153,6 +1153,8 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         assert t0["session_down_bytes"] == 0
         assert t0["uptime_sec"] == 0
         assert t0["layers"] == {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
+        assert t0["layer_bps"] == {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
+        assert t0["traffic_history"] == []
 
     # Running -> delta speed + layers + session totals + uptime
     payloads = iter([
@@ -1160,19 +1162,19 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
             "uploadTotal": 1000,
             "downloadTotal": 5000,
             "connections": [
-                {"chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
-                {"chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
-                {"chains": ["dpi-direct"], "rule": "dpi", "rulePayload": "youtube.com"},
-                {"chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
+                {"id": "c1", "upload": 200, "download": 800, "chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
+                {"id": "c2", "upload": 300, "download": 1200, "chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
+                {"id": "c3", "upload": 100, "download": 900, "chains": ["dpi-direct"], "rule": "dpi", "rulePayload": "youtube.com"},
+                {"id": "c4", "upload": 400, "download": 2100, "chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
             ],
         },
         {
             "uploadTotal": 3000,
             "downloadTotal": 25000,
             "connections": [
-                {"chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
-                {"chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
-                {"chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
+                {"id": "c1", "upload": 600, "download": 2400, "chains": ["ai-proxy"], "rule": "domain_suffix", "rulePayload": "openai.com"},
+                {"id": "c2", "upload": 900, "download": 6200, "chains": ["xray-out"], "rule": "domain_suffix", "rulePayload": "x.com"},
+                {"id": "c4", "upload": 1400, "download": 15100, "chains": ["direct"], "rule": "geoip", "rulePayload": "ru"},
             ],
         },
     ])
@@ -1197,6 +1199,8 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         assert t1["session_up_bytes"] == 1000
         assert t1["session_down_bytes"] == 5000
         assert t1["layers"] == {"dpi": 1, "dns": 0, "vpn": 2, "ai": 0, "direct": 1}
+        assert t1["layer_bps"] == {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0}
+        assert len(t1["traffic_history"]) == 1
         assert r1.json()["counts"]["live_sockets"] == 4
 
         # Advance monotonic clock past cache TTL (0.8s)
@@ -1209,6 +1213,17 @@ def test_status_traffic_telemetry_stopped_and_running(tmp_path: Path) -> None:
         assert t2["session_up_bytes"] == 3000
         assert t2["session_down_bytes"] == 25000
         assert t2["layers"] == {"dpi": 0, "dns": 0, "vpn": 2, "ai": 0, "direct": 1}
+        # dt = 2.0s; vpn delta = (3000-1000)+(7100-1500) = 7600 -> 3800 bps; direct delta = (16500-2500) = 14000 -> 7000 bps
+        assert t2["layer_bps"] == {"dpi": 0, "dns": 0, "vpn": 3800, "ai": 0, "direct": 7000}
+        assert len(t2["traffic_history"]) == 2
+        assert t2["traffic_history"][-1]["vpn_bps"] == 3800
+        assert t2["traffic_history"][-1]["direct_bps"] == 7000
+
+    # Stopped again -> history clears
+    with patch.object(engine, "get_status_snapshot", return_value={"running": False, "is_admin": True, "network_key": "AS1:test"}):
+        r3 = client.get("/api/v1/status", headers=headers)
+        assert r3.status_code == 200
+        assert r3.json()["traffic"]["traffic_history"] == []
 
 
 def test_monitor_site_details_and_probe_persistence(tmp_path: Path) -> None:

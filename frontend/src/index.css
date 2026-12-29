@@ -15,7 +15,7 @@
     --border-strong: rgba(255, 255, 255, 0.12);
     --text-primary: #f4f5f7;
     --text-secondary: #a1a7b5;
-    --text-muted: #6e7484;
+    --text-muted: #858b9b;
     --brand-frame: #2b2f3a;
     --brand-bg: #14161c;
     --brand-fg: #e4e4e7;
@@ -41,6 +41,11 @@
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: rgba(59, 130, 246, 0.3);
+    color: #f4f5f7;
   }
 }
 

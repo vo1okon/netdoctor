@@ -32,6 +32,7 @@ from netdoctor.api.schemas import (
     StatusCounts,
     StatusResponse,
     TelegramProxyInfo,
+    TrafficHistoryPoint,
     TrafficLayers,
     TrafficTelemetry,
     UpdateApplyRequest,
@@ -202,6 +203,8 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
             "bypass_vpn_percent": None,
             "layers": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
             "layer_bytes": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "layer_bps": {"dpi": 0, "dns": 0, "vpn": 0, "ai": 0, "direct": 0},
+            "traffic_history": [],
             "live_sockets": 0,
         }
     )
@@ -209,6 +212,8 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
     live_sockets = snap_sockets if snap_sockets > 0 else int(t_sample.get("live_sockets") or 0)
     t_layers = t_sample.get("layers") or {}
     t_layer_bytes = t_sample.get("layer_bytes") or {}
+    t_layer_bps = t_sample.get("layer_bps") or {}
+    t_history = t_sample.get("traffic_history") or []
     bypass_pct = t_sample.get("bypass_vpn_percent")
     started_at_val = t_sample.get("started_at")
 
@@ -317,6 +322,24 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
                 ai=0,
                 direct=int(t_layer_bytes.get("direct") or 0),
             ),
+            layer_bps=TrafficLayers(
+                dpi=int(t_layer_bps.get("dpi") or 0),
+                dns=int(t_layer_bps.get("dns") or 0),
+                vpn=int(t_layer_bps.get("vpn") or 0) + int(t_layer_bps.get("ai") or 0),
+                ai=0,
+                direct=int(t_layer_bps.get("direct") or 0),
+            ),
+            traffic_history=[
+                TrafficHistoryPoint(
+                    ts=float(pt.get("ts") or 0.0),
+                    vpn_bps=int(pt.get("vpn_bps") or 0),
+                    dpi_bps=int(pt.get("dpi_bps") or 0),
+                    direct_bps=int(pt.get("direct_bps") or 0),
+                    dns_bps=int(pt.get("dns_bps") or 0),
+                )
+                for pt in t_history
+                if isinstance(pt, dict)
+            ],
         ),
         vpn_degraded=bool(snap.get("vpn_degraded")),
         vpn_degraded_reason=str(snap.get("vpn_degraded_reason") or ""),

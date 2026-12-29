@@ -94,10 +94,10 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => onSelectTab(item.id)}
-                className={`flex h-9 w-full items-center gap-2.5 rounded-lg border px-2.5 text-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 ${
+                className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 ${
                   active
-                    ? "border-subtle bg-elevated font-medium text-primary"
-                    : "border-transparent text-secondary hover:bg-hover/60 hover:text-primary"
+                    ? "bg-elevated font-medium text-primary"
+                    : "text-secondary hover:bg-hover/60 hover:text-primary"
                 }`}
               >
                 <Icon className={`h-4 w-4 shrink-0 ${active ? "text-primary" : "text-muted"}`} />
@@ -123,10 +123,10 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
                       type="button"
                       aria-current={active ? "page" : undefined}
                       onClick={() => onSelectTab(item.id)}
-                      className={`flex h-9 w-full items-center gap-2.5 rounded-lg border px-2.5 text-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 ${
+                      className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 ${
                         active
-                          ? "border-subtle bg-elevated font-medium text-primary"
-                          : "border-transparent text-secondary hover:bg-hover/60 hover:text-primary"
+                          ? "bg-elevated font-medium text-primary"
+                          : "text-secondary hover:bg-hover/60 hover:text-primary"
                       }`}
                     >
                       <Icon className={`h-4 w-4 shrink-0 ${active ? "text-violet-300" : "text-muted"}`} />

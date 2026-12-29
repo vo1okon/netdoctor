@@ -349,3 +349,128 @@ def test_fail_closed_ai_in_hybrid_without_alive_vpn_and_open_in_dpi_only(tmp_pat
         stack_mode="dpi_only",
     )
     assert not any(r.get("rule_set") == ["rs-ai"] and r.get("action") == "reject" for r in cfg_dpi["route"]["rules"])
+
+
+def test_top5_pool_recalculates_after_latency_shift(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+
+    from netdoctor.api.server import create_app
+    from netdoctor.core.engine import NetdoctorEngine
+
+    engine = NetdoctorEngine(
+        db_path=str(tmp_path / "t.db"),
+        logs_dir=str(tmp_path / "logs"),
+        configs_dir=str(tmp_path / "configs"),
+        lists_dir=str(tmp_path / "lists"),
+        bin_dir=str(tmp_path / "bin"),
+    )
+    st = Storage(engine.db_path)
+    try:
+        node_rows = [
+            {
+                "tag": tag,
+                "display_name": f"NL {tag}",
+                "protocol": "vless",
+                "server": f"198.51.100.{idx}",
+                "port": 443,
+                "region": "nl",
+                "priority": 100,
+                "enabled": True,
+                "raw_config": {"type": "vless", "tag": tag, "server": f"198.51.100.{idx}", "server_port": 443},
+            }
+            for idx, tag in enumerate(["N1", "N2", "N3", "N4", "N5", "N6", "N7"], start=1)
+        ]
+        st.save_subscription("sub1", "https://example.com/sub", node_rows, name="Sub 1")
+        # Initial EWMA favors N1..N5 (100..250ms); N6/N7 are slower (750/850ms).
+        initial_ewma = {"N1": 100.0, "N2": 140.0, "N3": 180.0, "N4": 220.0, "N5": 250.0, "N6": 750.0, "N7": 850.0}
+        for tag, ewma in initial_ewma.items():
+            st.upsert_vpn_node_health(
+                {
+                    "node_tag": tag,
+                    "subscription_id": "sub1",
+                    "cb_state": "closed",
+                    "consecutive_fails": 0,
+                    "ewma_rtt_ms": ewma,
+                    "protocol_ok": 1,
+                    "https_verified": 1,
+                    "verified_country": "NL",
+                    "ru_egress": 0,
+                }
+            )
+        raw_nodes = st.get_all_subscription_nodes()
+    finally:
+        st.close()
+
+    # After re-probing, N4=602ms and N5=954ms become slow while N6=298ms and N7=573ms become faster,
+    # even though stale EWMA still favors N4/N5 over N6/N7.
+    shifted_pings = {"N1": 120.0, "N2": 150.0, "N3": 210.0, "N4": 602.0, "N5": 954.0, "N6": 298.0, "N7": 573.0}
+    probed_nodes = [
+        {
+            **n,
+            "alive": True,
+            "ping_ms": shifted_pings[n["tag"]],
+            "cb_state": "closed",
+            "consecutive_fails": 0,
+            "https_verified": True,
+            "verified_country": "NL",
+            "ru_egress": False,
+        }
+        for n in raw_nodes
+    ]
+
+    async def _fake_check_health(nodes, **_kw):
+        return {
+            "nodes": probed_nodes,
+            "alive_count": len(probed_nodes),
+            "best_node": "N1",
+            "best_ping_ms": 120.0,
+            "tg_proxy_alive": False,
+        }
+
+    app = create_app(engine, api_token="tok-top5")
+    client = TestClient(app)
+    headers = {"X-Netdoctor-Token": "tok-top5"}
+
+    with (
+        patch.object(engine, "_collect_processes_state", return_value={"sing-box": {"running": False}}),
+        patch.object(engine.orchestrator.vpn, "check_health", side_effect=_fake_check_health),
+        patch.object(engine, "trigger_apply_configs") as mock_apply,
+        patch.object(engine, "_ensure_auto_ai_node"),
+        patch.object(engine, "_maybe_trigger_sub_refresh_from_probes"),
+    ):
+        engine.probe_all_vpn_nodes()
+        assert mock_apply.call_count == 1
+
+    # 1. API overview immediately reflects recalculated Top-5 (excludes N4 602ms & N5 954ms)
+    resp = client.get("/api/v1/vpn/overview", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    expected_top5 = ["N1", "N2", "N3", "N6", "N7"]
+    assert body["top5_pool"] == expected_top5
+    rank_by_tag = {n["tag"]: n["top5_rank"] for n in body["nodes"]}
+    assert [rank_by_tag[t] for t in expected_top5] == [1, 2, 3, 4, 5]
+    assert rank_by_tag["N4"] is None
+    assert rank_by_tag["N5"] is None
+
+    # 2. Config helper and generate_singbox_config use the exact same Top-5 pool
+    st2 = Storage(engine.db_path)
+    try:
+        hmap = st2.get_vpn_node_health_map()
+    finally:
+        st2.close()
+    computed = engine._compute_verified_top5_tags(raw_nodes, hmap)
+    assert computed == expected_top5
+
+    vpn_objs = [_make_node(t, region="nl") for t in ["N1", "N2", "N3", "N4", "N5", "N6", "N7"]]
+    cfg = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=vpn_objs,
+        verified_top5_tags=computed,
+        ruleset_dir=tmp_path / "rs_top5",
+        write_rulesets=True,
+        routing_mode="vpn_first",
+        stack_mode="hybrid",
+    )
+    vpn_auto = next(o for o in cfg["outbounds"] if o.get("tag") == "vpn-auto")
+    assert vpn_auto["outbounds"] == expected_top5

@@ -362,7 +362,7 @@ export function VpnPage() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-4 rounded-lg border border-subtle bg-canvas/70 px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-4 border-t border-subtle pt-3.5">
               <div className="space-y-0.5">
                 <div className="text-xs font-medium text-primary">
                   Не менять сервер без сбоя (Sticky IP)
@@ -569,7 +569,7 @@ export function VpnPage() {
                           : isBad
                             ? "border-subtle bg-canvas/50 opacity-75 hover:border-strong"
                             : isInTop5
-                              ? "border-teal-500/35 border-l-2 border-l-teal-400/80 bg-canvas/70 hover:border-teal-400/50 hover:bg-hover/70"
+                              ? "border-teal-500/35 bg-teal-500/[0.04] hover:border-teal-400/50 hover:bg-teal-500/[0.08]"
                               : "border-transparent bg-canvas/70 hover:border-subtle hover:bg-hover/70"
                       }`}
                     >
@@ -637,7 +637,7 @@ export function VpnPage() {
 
                         {/* Always-visible quiet status badges */}
                         {isMainActive && (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-blue-300">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] leading-none text-blue-300">
                             <Check className="h-3 w-3" />
                             Активен
                           </span>
@@ -645,7 +645,7 @@ export function VpnPage() {
                         {isVerifiedOk && (
                           <span
                             title="HTTPS-доступ подтверждён, выходной IP за пределами РФ"
-                            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-emerald-300"
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] leading-none text-emerald-300"
                           >
                             <Check className="h-3 w-3" />
                             Проверен
@@ -654,13 +654,13 @@ export function VpnPage() {
                         {node.ru_egress && (
                           <span
                             title="Выходной IP находится в РФ, зарубежные сервисы и ИИ могут не открыться"
-                            className="rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-amber-300"
+                            className="rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] leading-none text-amber-300"
                           >
                             Выход: RU
                           </span>
                         )}
                         {node.quarantined && (
-                          <span className="rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none text-rose-300">
+                          <span className="rounded-md bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] leading-none text-rose-300">
                             Карантин
                           </span>
                         )}

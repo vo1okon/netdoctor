@@ -55,16 +55,17 @@ export function DpiStrategyListbox({
     !hasCurrentInPool && value ? [{ id: value }, ...options] : options;
 
   return (
-    <div ref={rootRef} className="relative min-w-0 max-w-[240px]">
+    <div ref={rootRef} className="relative w-[196px] shrink-0">
       <button
         type="button"
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel}
+        title={value || "По умолчанию"}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
-        className="flex h-8 w-full min-w-[140px] items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas px-2.5 font-mono text-[11px] text-primary transition-colors duration-150 hover:bg-hover/60 focus-visible:border-emerald-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+        className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas px-2.5 font-mono text-[11px] text-primary transition-colors duration-150 hover:bg-hover/60 focus-visible:border-emerald-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-50"
       >
         <span className="truncate">{value || "По умолчанию"}</span>
         <ChevronDown
@@ -151,22 +152,25 @@ export function DpiStrategiesList({
         return (
           <div
             key={family}
-            className={`flex flex-wrap items-center justify-between gap-2.5 ${
+            className={`grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 ${
               compact ? "px-3.5 py-2" : "px-4 py-2.5"
             }`}
           >
             <div className="min-w-0">
-              <div className="text-xs font-medium text-primary">{label}</div>
-              <div className="text-[11px] text-muted">{hint}</div>
+              <div className="truncate text-xs font-medium text-primary">{label}</div>
+              <div className="truncate text-[11px] text-muted">{hint}</div>
             </div>
 
             {readOnly ? (
-              <span className="max-w-[190px] truncate rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+              <span
+                title={current || "Авто"}
+                className="max-w-[196px] justify-self-end truncate rounded-md bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-300"
+              >
                 {current || "Авто"}
               </span>
             ) : (
-              <div className="flex items-center gap-2">
-                {isBusy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted" />}
+              <div className="flex shrink-0 items-center justify-end gap-2">
+                {isBusy && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted" />}
                 <DpiStrategyListbox
                   value={current}
                   options={info.available}

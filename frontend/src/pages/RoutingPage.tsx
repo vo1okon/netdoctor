@@ -300,7 +300,7 @@ export function RoutingPage() {
         </div>
 
         <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
-          <div className="space-y-4 xl:col-span-7">
+          <div className="space-y-4 xl:col-span-6">
             {loadingConfig && !config ? (
               <SkeletonRows count={5} heightClass="h-14" roundedClass="rounded-xl" />
             ) : (
@@ -410,7 +410,7 @@ export function RoutingPage() {
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-primary">Сайты моей страны (GeoIP)</span>
-                          <span className="rounded-md border border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary">
+                          <span className="rounded-md bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary">
                             Определено: {config.detected_country ?? "—"}
                           </span>
                         </div>
@@ -527,7 +527,7 @@ export function RoutingPage() {
           </div>
 
           {/* Rules and exceptions */}
-          <section className="overflow-hidden rounded-xl border border-subtle bg-surface xl:col-span-5">
+          <section className="overflow-hidden rounded-xl border border-subtle bg-surface xl:col-span-6">
             <button
               type="button"
               onClick={() => setRulesOpen((v) => !v)}
@@ -647,7 +647,7 @@ export function RoutingPage() {
                               <td className="px-3 py-2">
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <span
-                                    className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${badgeCls}`}
+                                    className={`inline-block rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none ${badgeCls}`}
                                   >
                                     {ACTION_LABELS[p.action] ?? p.action}
                                   </span>

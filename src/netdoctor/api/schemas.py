@@ -53,6 +53,14 @@ class TrafficLayers(BaseModel):
     direct: int = 0
 
 
+class TrafficHistoryPoint(BaseModel):
+    ts: float = 0.0
+    vpn_bps: int = 0
+    dpi_bps: int = 0
+    direct_bps: int = 0
+    dns_bps: int = 0
+
+
 class TrafficTelemetry(BaseModel):
     up_bps: int = 0
     down_bps: int = 0
@@ -64,6 +72,8 @@ class TrafficTelemetry(BaseModel):
     demoted_count: int = 0
     layers: TrafficLayers = Field(default_factory=TrafficLayers)
     layer_bytes: TrafficLayers = Field(default_factory=TrafficLayers)
+    layer_bps: TrafficLayers = Field(default_factory=TrafficLayers)
+    traffic_history: list[TrafficHistoryPoint] = Field(default_factory=list)
 
 
 class PreflightIssue(BaseModel):

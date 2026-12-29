@@ -2191,6 +2191,74 @@ class NetdoctorEngine:
             )
         )
 
+    def _compute_verified_top5_tags(
+        self,
+        raw_vpn_nodes: list[dict[str, Any]],
+        health_map: dict[str, Any],
+        *,
+        quarantined_tags: set[str] | None = None,
+        hard_blocked_tags: set[str] | None = None,
+        geo_ru_tainted_tags: set[str] | None = None,
+    ) -> list[str]:
+        """Compute Top-5 verified non-RU VPN tags sorted by fresh ping first."""
+        q_tags = quarantined_tags or set()
+        hb_tags = hard_blocked_tags or set()
+        gt_tags = geo_ru_tainted_tags or set()
+        with self._lock:
+            cached_raw = getattr(self, "_cached_vpn_nodes", None) or {}
+            cached_iter = cached_raw.values() if isinstance(cached_raw, dict) else cached_raw
+            cached_by_tag: dict[str, dict[str, Any]] = {
+                str(cn.get("tag") or "").strip(): cn
+                for cn in cached_iter
+                if isinstance(cn, dict) and str(cn.get("tag") or "").strip()
+            }
+
+        v_cands: list[dict[str, Any]] = []
+        for n in raw_vpn_nodes:
+            if not n.get("enabled", True) or is_placeholder_node(n):
+                continue
+            tag = str(n.get("tag") or "").strip()
+            if not tag or tag in q_tags or tag in hb_tags or tag in gt_tags:
+                continue
+            if str(n.get("region") or "").strip().lower() == "ru":
+                continue
+            rec = health_map.get(tag) or {}
+            cached = cached_by_tag.get(tag) or {}
+            cb_state = str(cached.get("cb_state") or rec.get("cb_state") or "closed").strip().lower()
+            if cb_state == "open":
+                continue
+            if cached and cached.get("alive") is False:
+                continue
+            https_verified = bool(cached["https_verified"]) if "https_verified" in cached else bool(rec.get("https_verified"))
+            if not https_verified:
+                continue
+            verified_cc = str(cached.get("verified_country") or rec.get("verified_country") or "").strip().upper()
+            ru_egress = bool(cached.get("ru_egress")) or bool(rec.get("ru_egress")) or verified_cc == "RU"
+            if ru_egress or is_egress_ru_tainted(rec) or (cached and is_egress_ru_tainted(cached)):
+                continue
+            v_cands.append(n)
+
+        def _top5_metric(n: dict[str, Any]) -> tuple[float, str]:
+            tag = str(n.get("tag") or "").strip()
+            rec = health_map.get(tag) or {}
+            cached = cached_by_tag.get(tag) or {}
+            ping = cached.get("ping_ms")
+            if ping is None:
+                ping = n.get("ping_ms")
+            if ping is None:
+                ping = rec.get("ping_ms")
+            ewma = rec.get("ewma_rtt_ms")
+            ttfb = rec.get("http_ttfb_ms")
+            val = (
+                ping
+                if ping is not None
+                else (ewma if ewma is not None else (ttfb if ttfb is not None else 99999.0))
+            )
+            return (float(val), tag)
+
+        v_cands.sort(key=_top5_metric)
+        return [str(n.get("tag") or "").strip() for n in v_cands[:5]]
+
     def probe_all_vpn_nodes(self) -> list[dict[str, Any]]:
         """Measure TCP + isolated Clash delay across VPN nodes without mutating live `vpn-select`."""
         acquired = self._vpn_reconcile_lock.acquire(timeout=30.0)
@@ -2214,9 +2282,11 @@ class NetdoctorEngine:
                 ]
                 if recheck_tags:
                     storage.reset_all_quarantined_to_half_open(recheck_tags)
+                prev_health_map = storage.get_vpn_node_health_map()
+                prev_top5 = self._compute_verified_top5_tags(nodes, prev_health_map)
                 prev_geo_tainted = {
                     tag: (is_egress_ru_tainted(rec), is_ai_ru_tainted(rec))
-                    for tag, rec in storage.get_vpn_node_health_map().items()
+                    for tag, rec in prev_health_map.items()
                 }
                 health = _run_coro_sync(
                     self.orchestrator.vpn.check_health(
@@ -2257,6 +2327,8 @@ class NetdoctorEngine:
                     "best_ping_ms": health.get("best_ping_ms"),
                     "tg_proxy_alive": health.get("tg_proxy_alive"),
                 }
+            new_top5 = self._compute_verified_top5_tags(nodes, latest_health_map)
+            top5_changed = new_top5 != prev_top5
             self._maybe_trigger_sub_refresh_from_probes(nodes, probed)
             if sb_running:
                 # Never mutate healthy live `vpn-select` from probe_all_vpn_nodes; unconditionally evacuate RU-tainted leaves.
@@ -2283,15 +2355,17 @@ class NetdoctorEngine:
                     )
                 else:
                     self.trigger_apply_configs()
-            elif geo_changed:
+            elif geo_changed or top5_changed:
+                reason = "Обновлён GeoIP VPN" if geo_changed else "Обновлён пул Top-5 VPN"
                 if sb_running and self._active_working_connections(service="sing-box"):
+                    self.trigger_apply_configs()
                     with self._lock:
                         self._pending_singbox_reload = True
-                        self._note_pending_reason("singbox", "Обновлён GeoIP VPN")
+                        self._note_pending_reason("singbox", reason)
                 elif not sb_running:
                     self.trigger_apply_configs()
                 else:
-                    self._reload_running_services(singbox=True, defer_if_active=True, reason="Обновлён GeoIP VPN")
+                    self._reload_running_services(singbox=True, defer_if_active=True, reason=reason)
             return probed
         finally:
             self._vpn_reconcile_lock.release()
@@ -7774,44 +7848,13 @@ class NetdoctorEngine:
                     pass
             verified_top5_tags: list[str] = []
             if has_real_vpn:
-                with self._lock:
-                    cached_ping_by_tag: dict[str, float] = {
-                        str(cn.get("tag") or "").strip(): float(cn["ping_ms"])
-                        for cn in (getattr(self, "_cached_vpn_nodes", None) or ())
-                        if isinstance(cn, dict) and cn.get("tag") and cn.get("ping_ms") is not None
-                    }
-                v_cands = [
-                    n
-                    for n in raw_vpn_nodes
-                    if n.get("enabled", True)
-                    and not is_placeholder_node(n)
-                    and str(n.get("tag") or "").strip() not in quarantined_tags
-                    and str(n.get("tag") or "").strip() not in hard_blocked_tags
-                    and str(n.get("tag") or "").strip() not in geo_ru_tainted_tags
-                    and bool((health_map.get(str(n.get("tag") or "").strip()) or {}).get("https_verified"))
-                    and not bool((health_map.get(str(n.get("tag") or "").strip()) or {}).get("ru_egress"))
-                    and str((health_map.get(str(n.get("tag") or "").strip()) or {}).get("cb_state") or "closed") != "open"
-                ]
-
-                def _top5_metric(n: dict[str, Any]) -> tuple[float, str]:
-                    tag = str(n.get("tag") or "").strip()
-                    rec = health_map.get(tag) or {}
-                    ewma = rec.get("ewma_rtt_ms")
-                    ping = n.get("ping_ms")
-                    if ping is None:
-                        ping = cached_ping_by_tag.get(tag)
-                    if ping is None:
-                        ping = rec.get("ping_ms")
-                    ttfb = rec.get("http_ttfb_ms")
-                    val = (
-                        ewma
-                        if ewma is not None
-                        else (ping if ping is not None else (ttfb if ttfb is not None else 99999.0))
-                    )
-                    return (float(val), tag)
-
-                v_cands.sort(key=_top5_metric)
-                verified_top5_tags = [str(n.get("tag") or "").strip() for n in v_cands[:5]]
+                verified_top5_tags = self._compute_verified_top5_tags(
+                    raw_vpn_nodes,
+                    health_map,
+                    quarantined_tags=quarantined_tags,
+                    hard_blocked_tags=hard_blocked_tags,
+                    geo_ru_tainted_tags=geo_ru_tainted_tags,
+                )
             generate_singbox_config(
                 decisions=singbox_decisions,
                 vpn_nodes=(vpn_nodes if has_real_vpn else []),

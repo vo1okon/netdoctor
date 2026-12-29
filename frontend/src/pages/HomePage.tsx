@@ -36,11 +36,11 @@ interface HomePageProps {
 }
 
 const LAYER_META: Record<string, { label: string; color: string; badgeClass: string }> = {
-  dpi: { label: "DPI", color: "#34D399", badgeClass: "text-emerald-300 bg-emerald-500/10 border-emerald-500/25" },
-  vpn: { label: "VPN", color: "#60A5FA", badgeClass: "text-blue-300 bg-blue-500/10 border-blue-500/25" },
-  ai: { label: "VPN", color: "#60A5FA", badgeClass: "text-blue-300 bg-blue-500/10 border-blue-500/25" },
-  dns: { label: "DNS", color: "#22D3EE", badgeClass: "text-cyan-300 bg-cyan-500/10 border-cyan-500/25" },
-  direct: { label: "Direct", color: "#A1A7B5", badgeClass: "text-secondary bg-elevated border-subtle" },
+  dpi: { label: "DPI", color: "#34D399", badgeClass: "text-emerald-300 bg-emerald-500/15" },
+  vpn: { label: "VPN", color: "#60A5FA", badgeClass: "text-blue-300 bg-blue-500/15" },
+  ai: { label: "VPN", color: "#60A5FA", badgeClass: "text-blue-300 bg-blue-500/15" },
+  dns: { label: "DNS", color: "#22D3EE", badgeClass: "text-cyan-300 bg-cyan-500/15" },
+  direct: { label: "Direct", color: "#94A3B8", badgeClass: "text-secondary bg-elevated" },
 };
 
 const GROUP_LABELS: Record<string, string> = {
@@ -408,8 +408,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
   }, [lastCheckedAt]);
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-[1440px] space-y-5">
+    <div className="h-full overflow-y-auto px-6 py-4">
+      <div className="mx-auto w-full max-w-[1440px] space-y-4">
         <div className="flex items-center justify-between gap-3">
           <h1 className="text-xl font-semibold tracking-tight text-primary">Главная</h1>
           {status && !status.admin && (
@@ -569,7 +569,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                       <div
                         role="dialog"
                         aria-label="Профили DPI"
-                        className="absolute left-0 top-full z-30 mt-2 w-[380px] max-w-[calc(100vw-3rem)] rounded-xl border border-strong bg-surface shadow-2xl animate-fade-slide-in"
+                        className="absolute left-0 top-full z-30 mt-2 w-[440px] min-w-[440px] max-w-[calc(100vw-3rem)] rounded-xl border border-strong bg-surface shadow-2xl animate-fade-slide-in"
                       >
                         <div className="flex items-center justify-between gap-2 border-b border-subtle px-3.5 py-2.5">
                           <span className="text-xs font-medium text-primary">Профили DPI</span>
@@ -720,11 +720,9 @@ export function HomePage({ onNavigate }: HomePageProps) {
           </div>
         </section>
 
-        {/* Live Traffic & Channels card */}
+        {/* Live layer-activity stacked-area chart */}
         {(() => {
           const traffic = status?.traffic;
-          const downBps = isRunning ? (traffic?.down_bps ?? 0) : 0;
-          const upBps = isRunning ? (traffic?.up_bps ?? 0) : 0;
           const sessDown = isRunning ? (traffic?.session_down_bytes ?? 0) : 0;
           const sessUp = isRunning ? (traffic?.session_up_bytes ?? 0) : 0;
           const startedAt = traffic?.started_at;
@@ -739,258 +737,241 @@ export function HomePage({ onNavigate }: HomePageProps) {
           const layerBytes = isRunning
             ? (traffic?.layer_bytes ?? { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 })
             : { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 };
+          const layerBps = isRunning
+            ? (traffic?.layer_bps ?? { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 })
+            : { dpi: 0, dns: 0, vpn: 0, ai: 0, direct: 0 };
           const bypassPct = isRunning ? (traffic?.bypass_vpn_percent ?? null) : null;
 
-          const W = 420;
-          const H = 56;
-          const PAD = 4;
-          const samples =
-            isRunning && trafficHistory.length > 0
-              ? trafficHistory
-              : [{ up: 0, down: 0 }, { up: 0, down: 0 }];
-          const padded = samples.length === 1 ? [samples[0], samples[0]] : samples;
-          const peak = Math.max(
-            16 * 1024,
-            ...padded.map((s) => Math.max(s.down, s.up))
-          );
-          const toPts = (key: "down" | "up") =>
-            padded
-              .map((s, idx) => {
-                const x = (idx / Math.max(1, padded.length - 1)) * W;
-                const y = H - PAD - (Math.min(peak, s[key]) / peak) * (H - PAD * 2);
-                return `${x.toFixed(1)},${y.toFixed(1)}`;
-              })
-              .join(" ");
-          const downPts = toPts("down");
-          const upPts = toPts("up");
-          const downArea = `0,${H} ${downPts} ${W},${H}`;
-
-          const layerSegments = isDpiOnly
+          // Stack order bottom -> top
+          const stackSeries = isDpiOnly
             ? [
                 {
-                  key: "dpi",
-                  label: "DPI",
-                  bytes: layerBytes.dpi,
-                  sockets: layers.dpi,
-                  tip: "YouTube, Discord и другие сайты с обходом блокировок через winws2.",
-                  dot: "bg-emerald-400",
-                  bar: "bg-emerald-500/85",
-                },
-                {
-                  key: "dns",
-                  label: "DNS (SmartDNS)",
-                  bytes: layerBytes.dns ?? 0,
-                  sockets: layers.dns ?? 0,
-                  tip: "Сайты, которые открываются через SmartDNS, если DPI не помог.",
-                  dot: "bg-cyan-400",
-                  bar: "bg-cyan-500/85",
-                },
-                {
-                  key: "direct",
-                  label: "Напрямую (Direct)",
+                  key: "direct" as const,
+                  label: "Напрямую",
                   bytes: layerBytes.direct,
+                  bps: layerBps.direct,
                   sockets: layers.direct,
                   tip: "Локальные сайты, банки, игры и CDN идут напрямую без прокси.",
                   dot: "bg-slate-400",
-                  bar: "bg-slate-400/80",
+                  stroke: "#94A3B8",
+                  fill: "rgba(148, 163, 184, 0.20)",
+                },
+                {
+                  key: "dns" as const,
+                  label: "SmartDNS",
+                  bytes: layerBytes.dns ?? 0,
+                  bps: layerBps.dns ?? 0,
+                  sockets: layers.dns ?? 0,
+                  tip: "Сайты, которые открываются через SmartDNS, если DPI не помог.",
+                  dot: "bg-cyan-400",
+                  stroke: "#22D3EE",
+                  fill: "rgba(34, 211, 238, 0.24)",
+                },
+                {
+                  key: "dpi" as const,
+                  label: "DPI",
+                  bytes: layerBytes.dpi,
+                  bps: layerBps.dpi,
+                  sockets: layers.dpi,
+                  tip: "YouTube, Discord и другие сайты с обходом блокировок через winws2.",
+                  dot: "bg-emerald-400",
+                  stroke: "#34D399",
+                  fill: "rgba(52, 211, 153, 0.24)",
                 },
               ]
             : [
                 {
-                  key: "vpn",
-                  label: "VPN",
-                  bytes: layerBytes.vpn + (layerBytes.ai ?? 0),
-                  sockets: layers.vpn + (layers.ai ?? 0),
-                  tip: "Сайты с блокировкой по IP, геоограничениями и нейросети.",
-                  dot: "bg-blue-400",
-                  bar: "bg-blue-500/85",
-                },
-                {
-                  key: "dpi",
-                  label: "DPI",
-                  bytes: layerBytes.dpi,
-                  sockets: layers.dpi,
-                  tip: "YouTube, Discord и другие сайты с обходом через winws2 без VPN.",
-                  dot: "bg-emerald-400",
-                  bar: "bg-emerald-500/85",
-                },
-                {
-                  key: "direct",
-                  label: "Напрямую (Direct)",
+                  key: "direct" as const,
+                  label: "Напрямую",
                   bytes: layerBytes.direct,
+                  bps: layerBps.direct,
                   sockets: layers.direct,
                   tip: "Локальные сайты, банки, игры и CDN идут напрямую без VPN.",
                   dot: "bg-slate-400",
-                  bar: "bg-slate-400/80",
+                  stroke: "#94A3B8",
+                  fill: "rgba(148, 163, 184, 0.20)",
+                },
+                {
+                  key: "dpi" as const,
+                  label: "DPI",
+                  bytes: layerBytes.dpi,
+                  bps: layerBps.dpi,
+                  sockets: layers.dpi,
+                  tip: "YouTube, Discord и другие сайты с обходом через winws2 без VPN.",
+                  dot: "bg-emerald-400",
+                  stroke: "#34D399",
+                  fill: "rgba(52, 211, 153, 0.24)",
+                },
+                {
+                  key: "vpn" as const,
+                  label: "VPN",
+                  bytes: layerBytes.vpn + (layerBytes.ai ?? 0),
+                  bps: layerBps.vpn + (layerBps.ai ?? 0),
+                  sockets: layers.vpn + (layers.ai ?? 0),
+                  tip: "Сайты с блокировкой по IP, геоограничениями и нейросети.",
+                  dot: "bg-blue-400",
+                  stroke: "#60A5FA",
+                  fill: "rgba(96, 165, 250, 0.26)",
                 },
               ];
-          const totalLayerBytes = layerSegments.reduce((acc, seg) => acc + seg.bytes, 0);
+
+          // Legend order: primary routing layers first
+          const legendSegments = [...stackSeries].reverse();
+          const totalLayerBytes = stackSeries.reduce((acc, seg) => acc + seg.bytes, 0);
+
+          const W = 480;
+          const H = 88;
+          const PAD = 6;
+          const baseline = H - PAD;
+          const usableH = H - PAD * 2;
+          const emptySample = { vpn: 0, dpi: 0, direct: 0, dns: 0 };
+          const rawSamples =
+            isRunning && trafficHistory.length > 0
+              ? trafficHistory
+              : [emptySample, emptySample];
+          const padded = rawSamples.length === 1 ? [rawSamples[0], rawSamples[0]] : rawSamples;
+          const peak = Math.max(
+            16 * 1024,
+            ...padded.map((s) => stackSeries.reduce((acc, seg) => acc + (s[seg.key] ?? 0), 0))
+          );
+
+          const xAt = (idx: number) => (idx / Math.max(1, padded.length - 1)) * W;
+          const yAt = (val: number) => baseline - (Math.min(peak, val) / peak) * usableH;
+
+          const runningBase = padded.map(() => 0);
+          const bands = stackSeries.map((seg) => {
+            const bottomPts = runningBase.map((v, idx) => `${xAt(idx).toFixed(1)},${yAt(v).toFixed(1)}`);
+            const nextTop = runningBase.map((v, idx) => v + (padded[idx][seg.key] ?? 0));
+            const topPts = nextTop.map((v, idx) => `${xAt(idx).toFixed(1)},${yAt(v).toFixed(1)}`);
+            for (let i = 0; i < runningBase.length; i += 1) {
+              runningBase[i] = nextTop[i];
+            }
+            const polygonPts = `${topPts.join(" ")} ${[...bottomPts].reverse().join(" ")}`;
+            return {
+              ...seg,
+              topLine: topPts.join(" "),
+              polygonPts,
+            };
+          });
 
           return (
-            <section className="space-y-4 rounded-xl border border-subtle bg-surface p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <h2 className="text-sm font-medium text-primary">Трафик и каналы</h2>
+            <section className="space-y-3 rounded-xl border border-subtle bg-surface px-5 py-4">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-sm font-medium text-primary">Активность по слоям</h2>
                   <span className="font-mono text-[11px] text-muted tabular-nums">
                     {formatUptime(uptimeSec)}
-                  </span>
-                </div>
-                <span className="font-mono text-[11px] text-muted tabular-nums">
-                  За сессию: ↓ {formatBytesCompact(sessDown)} · ↑ {formatBytesCompact(sessUp)}
-                </span>
-              </div>
-
-              {/* Section A: Speed chart (distinct non-layer colors) */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                    <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                      Скорость
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                      <span
-                        className={`inline-block h-0.5 w-3 rounded-full ${
-                          isRunning ? "bg-zinc-200" : "bg-zinc-600"
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="text-secondary">Загрузка</span>
-                      <span className={isRunning ? "text-primary" : "text-muted"}>
-                        ↓ {formatSpeed(downBps)}
-                      </span>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                      <span
-                        className={`inline-block w-3 border-t-2 border-dashed ${
-                          isRunning ? "border-amber-400" : "border-zinc-600"
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="text-secondary">Отдача</span>
-                      <span className={isRunning ? "text-amber-300" : "text-muted"}>
-                        ↑ {formatSpeed(upBps)}
-                      </span>
-                    </span>
-                  </div>
-                  <span className="font-mono text-[10px] text-muted tabular-nums">
-                    Пик: {formatSpeed(peak)}
-                  </span>
-                </div>
-
-                <div className="h-16 w-full overflow-hidden rounded-lg border border-subtle bg-canvas">
-                  <svg
-                    viewBox={`0 0 ${W} ${H}`}
-                    preserveAspectRatio="none"
-                    className="h-full w-full"
-                    role="img"
-                    aria-label={`График скорости: загрузка ${formatSpeed(downBps)}, отдача ${formatSpeed(upBps)}`}
-                  >
-                    <line
-                      x1="0"
-                      y1={H / 2}
-                      x2={W}
-                      y2={H / 2}
-                      stroke="rgba(255,255,255,0.05)"
-                      strokeWidth="1"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    {isRunning ? (
-                      <>
-                        <polygon points={downArea} fill="rgba(244, 245, 247, 0.10)" />
-                        <polyline
-                          points={upPts}
-                          fill="none"
-                          stroke="#F59E0B"
-                          strokeWidth="1.5"
-                          strokeDasharray="4 2"
-                          strokeLinejoin="round"
-                          strokeLinecap="round"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                        <polyline
-                          points={downPts}
-                          fill="none"
-                          stroke="#F4F5F7"
-                          strokeWidth="1.75"
-                          strokeLinejoin="round"
-                          strokeLinecap="round"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      </>
-                    ) : (
-                      <line
-                        x1="0"
-                        y1={H - PAD}
-                        x2={W}
-                        y2={H - PAD}
-                        stroke="rgba(255,255,255,0.08)"
-                        strokeWidth="1.5"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    )}
-                  </svg>
-                </div>
-              </div>
-
-              {/* Section B: Traffic breakdown by routing layers */}
-              <div className="space-y-2.5 border-t border-subtle pt-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
-                    Распределение по слоям
                   </span>
                   {stackMode === "hybrid" &&
                     isRunning &&
                     totalLayerBytes > 0 &&
                     bypassPct !== null && (
-                      <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 tabular-nums">
-                        В обход VPN (DPI + Напрямую): {Math.round(bypassPct)}%
+                      <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 tabular-nums">
+                        В обход VPN: {Math.round(bypassPct)}%
                       </span>
                     )}
                 </div>
-
-                <div className="flex h-2 w-full overflow-hidden rounded-full bg-elevated">
-                  {totalLayerBytes > 0 &&
-                    layerSegments.map((seg) =>
-                      seg.bytes > 0 ? (
-                        <div
-                          key={seg.key}
-                          className={`h-full ${seg.bar} transition-all duration-300`}
-                          style={{ width: `${(seg.bytes / totalLayerBytes) * 100}%` }}
-                        />
-                      ) : null
-                    )}
+                <div className="flex items-center gap-3 font-mono text-[11px] text-muted tabular-nums">
+                  <span>
+                    За сессию: ↓ {formatBytesCompact(sessDown)} · ↑ {formatBytesCompact(sessUp)}
+                  </span>
+                  <span>Пик: {formatSpeed(peak)}</span>
                 </div>
+              </div>
 
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 font-mono text-[11px] tabular-nums">
-                  {layerSegments.map((seg) => {
-                    const pct =
-                      totalLayerBytes > 0 ? Math.round((seg.bytes / totalLayerBytes) * 100) : 0;
-                    return (
+              <div className="relative h-[88px] w-full overflow-hidden rounded-lg bg-canvas/80">
+                <svg
+                  viewBox={`0 0 ${W} ${H}`}
+                  preserveAspectRatio="none"
+                  className="h-full w-full"
+                  role="img"
+                  aria-label="График живой активности по слоям маршрутизации"
+                >
+                  <line
+                    x1="0"
+                    y1={PAD + usableH * 0.33}
+                    x2={W}
+                    y2={PAD + usableH * 0.33}
+                    stroke="rgba(255,255,255,0.05)"
+                    strokeWidth="1"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <line
+                    x1="0"
+                    y1={PAD + usableH * 0.66}
+                    x2={W}
+                    y2={PAD + usableH * 0.66}
+                    stroke="rgba(255,255,255,0.05)"
+                    strokeWidth="1"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  {isRunning ? (
+                    bands.map((band) => (
+                      <g key={band.key}>
+                        <polygon points={band.polygonPts} fill={band.fill} />
+                        <polyline
+                          points={band.topLine}
+                          fill="none"
+                          stroke={band.stroke}
+                          strokeWidth="1.5"
+                          strokeLinejoin="round"
+                          strokeLinecap="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </g>
+                    ))
+                  ) : (
+                    <line
+                      x1="0"
+                      y1={baseline}
+                      x2={W}
+                      y2={baseline}
+                      stroke="rgba(255,255,255,0.10)"
+                      strokeWidth="1.5"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+                </svg>
+                {!isRunning && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                    <span className="text-xs text-muted">
+                      Запустите защиту для отображения активности по слоям
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 font-mono text-[11px] tabular-nums">
+                {legendSegments.map((seg) => {
+                  const pct =
+                    totalLayerBytes > 0 ? Math.round((seg.bytes / totalLayerBytes) * 100) : 0;
+                  return (
+                    <span
+                      key={seg.key}
+                      title={`Активных сокетов: ${seg.sockets}`}
+                      className="inline-flex items-center gap-1.5 text-secondary"
+                    >
                       <span
-                        key={seg.key}
-                        title={`Активных сокетов: ${seg.sockets}`}
-                        className="inline-flex items-center gap-1.5 text-secondary"
-                      >
-                        <span
-                          className={`h-2 w-2 rounded-sm ${isRunning ? seg.dot : "bg-zinc-600"}`}
-                        />
-                        <span>{seg.label}</span>
-                        <InfoTip text={seg.tip} />
-                        <span className={isRunning ? "text-primary" : "text-muted"}>
-                          {formatBytesCompact(seg.bytes)}
-                        </span>
-                        <span className="text-muted">({pct}%)</span>
+                        className={`h-2 w-2 rounded-sm ${isRunning ? seg.dot : "bg-zinc-600"}`}
+                      />
+                      <span>{seg.label}</span>
+                      <InfoTip text={seg.tip} />
+                      <span className={isRunning ? "text-primary" : "text-muted"}>
+                        {formatSpeed(seg.bps)}
                       </span>
-                    );
-                  })}
-                </div>
+                      <span className="text-muted">
+                        · {formatBytesCompact(seg.bytes)} ({pct}%)
+                      </span>
+                    </span>
+                  );
+                })}
               </div>
             </section>
           );
         })()}
 
         {/* Bottom grid: Connectivity check (7) + Domain fixer (5) on xl+ */}
-        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+        <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
           {/* Domain fixer */}
           <section className="overflow-hidden rounded-xl border border-subtle bg-surface xl:order-2 xl:col-span-5">
             <ProgressBar active={fixBusy} color="emerald" />
@@ -1092,11 +1073,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
                       return (
                         <span
                           key={rule.domain}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-subtle bg-canvas py-1 pl-2.5 pr-1.5 text-xs text-primary"
+                          className="inline-flex items-center gap-1.5 rounded-md bg-canvas/80 py-1 pl-2.5 pr-1.5 text-xs text-primary"
                         >
                           <span className="font-mono text-[11px]">{rule.domain}</span>
                           <span
-                            className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none ${meta.badgeClass}`}
+                            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-none ${meta.badgeClass}`}
                           >
                             {meta.label}
                           </span>
@@ -1191,7 +1172,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                               ? "border-rose-500/30 bg-rose-500/[0.08]"
                               : group.status === "partial"
                                 ? "border-amber-500/25 bg-amber-500/[0.06]"
-                                : "border-subtle bg-canvas"
+                                : "border-transparent bg-canvas/65 hover:border-subtle hover:bg-hover/60"
                           }`}
                         >
                           <div className="flex min-w-0 items-center gap-2">
@@ -1202,7 +1183,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                           </div>
                           <div className="flex items-center justify-between gap-2">
                             <span
-                              className={`rounded-md border px-1.5 py-0.5 font-mono text-[9px] uppercase leading-none ${layer.badgeClass}`}
+                              className={`rounded-md px-1.5 py-0.5 font-mono text-[9px] uppercase leading-none ${layer.badgeClass}`}
                             >
                               {layer.label}
                             </span>

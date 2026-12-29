@@ -878,7 +878,7 @@ export function MonitorPage() {
   };
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col gap-4 px-6 py-5">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1440px] flex-col gap-4 px-6 py-5">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">Монитор сети</h1>
@@ -1832,11 +1832,11 @@ export function MonitorPage() {
                     )}
                   </div>
                   {activeSockets.length > 0 ? (
-                    <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                    <div className="max-h-40 divide-y divide-subtle overflow-y-auto">
                       {activeSockets.slice(0, 8).map((sock) => (
                         <div
                           key={sock.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-[11px]"
+                          className="flex items-center justify-between gap-2 py-2 text-[11px] first:pt-0.5 last:pb-0.5"
                         >
                           <div className="min-w-0">
                             <div className="truncate font-mono text-primary">{sock.process || "—"}</div>
