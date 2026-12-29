@@ -280,15 +280,29 @@ def test_cleanup_dpi_primary_direct_demotions_preserves_pinned(tmp_path: Path) -
         ),
         source="user",
     )
+    st.save_decision(
+        Decision(
+            network_key="k",
+            domain="youtube.com",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id=None,
+            status="active",
+            pinned=False,
+            source="runtime",
+        ),
+        source="runtime",
+    )
     st.upsert_vpn_usage_batch(
         [{"host": "discord.com", "bytes_delta": 55 * 1024 * 1024, "visits_delta": 4, "updated_at": 100.0}]
     )
     st.update_vpn_usage_status("discord.com", "demoted_direct", demoted_strategy_id=DEMOTION_SOURCE)
 
     cleaned = st.cleanup_dpi_primary_direct_demotions(is_dpi_primary_domain, DEMOTION_SOURCE)
-    assert cleaned >= 3
+    assert cleaned >= 4
     assert st.get_decision_row("k", "discord.com", Protocol.TLS.value) is None
     assert st.get_decision_row("k", "cdn.discordapp.com", Protocol.TLS.value) is None
+    assert st.get_decision_row("k", "youtube.com", Protocol.TLS.value) is None
     assert st.get_decision_row("k", "gateway.discord.gg", Protocol.TLS.value) is not None
     assert st.get_vpn_usage("discord.com")["status"] == "tracking"
     st.close()

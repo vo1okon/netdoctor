@@ -4995,13 +4995,54 @@ class NetdoctorEngine:
                     decision_domain=(dec.domain if dec is not None else None),
                 )
                 if not r.get("ok") and dec is not None and dec.layer == "dpi" and not getattr(dec, "pinned", False):
-                    self.apply_dpi_route_hot_reload(dec.domain, None, layer="direct", save=False, storage=storage, net_key=net_key)
-                    if probe_fn is None and winws_running_now:
-                        time.sleep(0.15)
+                    if is_dpi_primary_domain(dec.domain or "") or is_dpi_primary_domain(dom):
+                        storage.record_domain_test(net_key, dom, ok=False, **rec_kwargs)
+                        if is_decision_expired(dec):
+                            prof = storage.get_network_profile(net_key)
+                            best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
+                            palette_now = dict(self._dpi_palette_index)
+                            if not palette_now:
+                                strats_now = {s.id: s for s in storage.get_strategies()}
+                                _, palette_now = build_dpi_palette(strats_now, isp_best_tls=best_tls or None)
+                            if best_tls and best_tls in palette_now:
+                                fallback_sid = best_tls
+                            elif palette_now:
+                                fallback_sid = next(iter(palette_now.keys()))
+                            else:
+                                fallback_sid = dec.strategy_id
+                            self.apply_dpi_route_hot_reload(
+                                dec.domain,
+                                fallback_sid,
+                                layer="dpi",
+                                save=False,
+                                storage=storage,
+                                net_key=net_key,
+                            )
+                            logger.info(
+                                "Expired DPI decision invalidated for dpi_primary %s after test failure -> fallback to DPI strategy %s",
+                                dec.domain,
+                                fallback_sid,
+                            )
+                        continue
                     t_meta = next((t for t in targets if str(t["domain"]) == dom), None)
                     t_url = str(t_meta["url"]) if t_meta else f"https://{dom}/"
                     t_grp = str(t_meta["service_group"]) if t_meta else infer_service_group(dom)
                     t_min_bytes = int(t_meta.get("min_bytes") or 0) if t_meta else 0
+                    probe_host_direct = (urllib.parse.urlsplit(t_url).hostname or "").strip().lower()
+                    direct_probe_hosts = list(
+                        dict.fromkeys(
+                            h for h in ((dec.domain or "").strip().lower(), dom.strip().lower(), probe_host_direct) if h
+                        )
+                    )
+                    direct_snap = self.stage_dpi_routes_temporary(
+                        direct_probe_hosts,
+                        "direct",
+                        slot_override=0,
+                        storage=storage,
+                        net_key=net_key,
+                    )
+                    if probe_fn is None and winws_running_now:
+                        time.sleep(0.15)
                     if probe_fn is not None:
                         d_kw: dict[str, Any] = {"url": t_url, "service_group": t_grp, "proxy_url": None, "timeout": timeout}
                         if probe_accepts_min_bytes:
@@ -5024,36 +5065,39 @@ class NetdoctorEngine:
                         r["layer"] = "direct"
                         r["strategy_id"] = ""
                         logger.info("DPI test failed for %s (%s) but direct OK -> switched to direct", dec.domain, r.get("error") or "")
-                    elif is_decision_expired(dec):
-                        prof = storage.get_network_profile(net_key)
-                        best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
-                        palette_now = dict(self._dpi_palette_index)
-                        if not palette_now:
-                            strats_now = {s.id: s for s in storage.get_strategies()}
-                            _, palette_now = build_dpi_palette(strats_now, isp_best_tls=best_tls or None)
-                        if best_tls and best_tls in palette_now:
-                            fallback_sid = best_tls
-                        elif palette_now:
-                            fallback_sid = next(iter(palette_now.keys()))
-                        else:
-                            fallback_sid = dec.strategy_id
-                        self.apply_dpi_route_hot_reload(
-                            dec.domain,
-                            fallback_sid,
-                            layer="dpi",
-                            save=False,
-                            storage=storage,
-                            net_key=net_key,
-                        )
-                        logger.info(
-                            "Expired DPI decision invalidated for %s after test failure -> fallback to DPI strategy %s",
-                            dec.domain,
-                            fallback_sid,
-                        )
                     else:
-                        self.apply_dpi_route_hot_reload(
-                            dec.domain, dec.strategy_id, layer="dpi", save=False, storage=storage, net_key=net_key
-                        )
+                        if direct_snap.get("ok"):
+                            self.restore_dpi_routes_snapshot(direct_snap)
+                        if is_decision_expired(dec):
+                            prof = storage.get_network_profile(net_key)
+                            best_tls = str((prof or {}).get("best_tls_strategy") or "").strip()
+                            palette_now = dict(self._dpi_palette_index)
+                            if not palette_now:
+                                strats_now = {s.id: s for s in storage.get_strategies()}
+                                _, palette_now = build_dpi_palette(strats_now, isp_best_tls=best_tls or None)
+                            if best_tls and best_tls in palette_now:
+                                fallback_sid = best_tls
+                            elif palette_now:
+                                fallback_sid = next(iter(palette_now.keys()))
+                            else:
+                                fallback_sid = dec.strategy_id
+                            self.apply_dpi_route_hot_reload(
+                                dec.domain,
+                                fallback_sid,
+                                layer="dpi",
+                                save=False,
+                                storage=storage,
+                                net_key=net_key,
+                            )
+                            logger.info(
+                                "Expired DPI decision invalidated for %s after test failure -> fallback to DPI strategy %s",
+                                dec.domain,
+                                fallback_sid,
+                            )
+                        else:
+                            self.apply_dpi_route_hot_reload(
+                                dec.domain, dec.strategy_id, layer="dpi", save=False, storage=storage, net_key=net_key
+                            )
                 else:
                     storage.record_domain_test(net_key, dom, ok=bool(r.get("ok")), **rec_kwargs)
             passed = sum(1 for r in results if r.get("ok"))
@@ -6098,12 +6142,11 @@ class NetdoctorEngine:
                         pinned=bool(pinned),
                     )
                 )
-            # Never allow unpinned auto_demotion `layer='direct'` on dpi_primary domains (in ANY mode).
+            # Never allow unpinned `layer='direct'` on dpi_primary domains (in ANY mode).
             active_decs = [
                 d for d in active_decs
                 if not (
                     d.layer == "direct"
-                    and d.strategy_id == "auto_demotion"
                     and not getattr(d, "pinned", False)
                     and is_dpi_primary_domain(d.domain or "")
                 )
@@ -7393,7 +7436,6 @@ class NetdoctorEngine:
             def _is_protected_demotion(d: Decision) -> bool:
                 return (
                     d.layer == "direct"
-                    and d.strategy_id == "auto_demotion"
                     and not getattr(d, "pinned", False)
                     and is_dpi_primary_domain(d.domain or "")
                 )
@@ -7405,7 +7447,7 @@ class NetdoctorEngine:
                 )
                 if _cleaned_bogus_direct > 0:
                     logger.info(
-                        "trigger_apply_configs: cleaned %d bogus direct auto_demotion rows on dpi_primary domains",
+                        "trigger_apply_configs: cleaned %d bogus unpinned direct rows on dpi_primary domains",
                         _cleaned_bogus_direct,
                     )
             except Exception:  # noqa: BLE001
@@ -9350,9 +9392,13 @@ class NetdoctorEngine:
         shard_host: str = "",
         probe_path: str = "",
         timeout: float = 3.0,
+        storage: Storage | None = None,
+        net_key: str = "",
+        candidate_strategy_id: str = "",
     ) -> bool:
         """Check whether the currently saved video DPI strategy actually passes live YouTube/GGC probes."""
-        if not (strategy_id or "").strip():
+        sid = (strategy_id or "").strip()
+        if not sid:
             return False
         try:
             if shard_host:
@@ -9367,6 +9413,25 @@ class NetdoctorEngine:
                     )
                 )
                 return bool(sh_res.get("ok"))
+            if storage is not None and net_key and hasattr(storage, "list_strategy_stats_for_family"):
+                stats_map = {
+                    str(r.get("strategy_id") or ""): r
+                    for r in (storage.list_strategy_stats_for_family(net_key, "video") or ())
+                }
+                cur_stat = stats_map.get(sid) or {}
+                cur_wins = float(cur_stat.get("ewma_wins") or 0.0)
+                cur_fails = float(cur_stat.get("ewma_fails") or 0.0)
+                if cur_fails > 0.0:
+                    return False
+                cand_sid = (candidate_strategy_id or "").strip()
+                if cand_sid and cand_sid != sid:
+                    cand_stat = stats_map.get(cand_sid) or {}
+                    cand_wins = float(cand_stat.get("ewma_wins") or 0.0)
+                    cand_fails = float(cand_stat.get("ewma_fails") or 0.0)
+                    cur_wr = cur_wins / (cur_wins + cur_fails) if (cur_wins + cur_fails) > 0 else 0.0
+                    cand_wr = cand_wins / (cand_wins + cand_fails) if (cand_wins + cand_fails) > 0 else 0.0
+                    if (cand_wr, cand_wins, -cand_fails) > (cur_wr, cur_wins, -cur_fails):
+                        return False
             yt_res = _run_coro_sync(probe_pq_tls_handshake("www.youtube.com", timeout=min(timeout, 2.5)))
             if not yt_res.get("ok"):
                 return False
@@ -9594,12 +9659,17 @@ class NetdoctorEngine:
                                     probe_require_min = bool(pb_path)
                                     wave_to = min(3.5, max(1.8, (deadline - time.monotonic()) / 2.0))
                         target_ip = _resolve_target_ip(probe_host_eff)
+                        tls_by_id = {str(s.id): s for s in all_tls}
+                        fam_order = ranked_by_family.get(fam) or []
+                        ordered_cands = [tls_by_id[s_id] for s_id in fam_order if s_id in tls_by_id]
+                        seen_cands = {str(s.id) for s in ordered_cands}
+                        ordered_cands.extend(s for s in all_tls if str(s.id) not in seen_cands)
                         dec = _run_coro_sync(
                             evaluate_domain_parallel_waves(
                                 probe_host_eff,
                                 target_ip,
                                 net_key,
-                                candidates=all_tls,
+                                candidates=ordered_cands,
                                 storage=st,
                                 bin_dir=self.bin_dir,
                                 configs_dir=self.configs_dir,
@@ -9776,6 +9846,7 @@ class NetdoctorEngine:
                     existing_video_sid = str(
                         (existing_prof.get("best_tls_by_family") or {}).get("video") or ""
                     ).strip()
+                cand_video_sid = str(best_tls_by_family.get("video") or "").strip()
                 preserve_existing_video = (
                     (not video_ggc_verified)
                     and bool(existing_video_sid)
@@ -9783,10 +9854,26 @@ class NetdoctorEngine:
                         existing_video_sid,
                         shard_host=discovered_video_shard,
                         probe_path=discovered_video_path,
+                        storage=st_save,
+                        net_key=net_key,
+                        candidate_strategy_id=cand_video_sid,
                     )
                 )
                 if preserve_existing_video:
                     best_tls_by_family["video"] = existing_video_sid
+                elif not cand_video_sid and hasattr(st_save, "list_strategy_stats_for_family"):
+                    v_stats = {
+                        str(r.get("strategy_id") or ""): r
+                        for r in (st_save.list_strategy_stats_for_family(net_key, "video") or ())
+                    }
+                    top_v_id = next(iter(ranked_by_family.get("video") or ()), "")
+                    top_v_stat = v_stats.get(top_v_id) or {}
+                    if (
+                        top_v_id
+                        and float(top_v_stat.get("ewma_wins") or 0.0) > 0.0
+                        and float(top_v_stat.get("ewma_fails") or 0.0) == 0.0
+                    ):
+                        best_tls_by_family["video"] = top_v_id
                 meta = dict(existing_prof.get("meta") or {})
                 meta["dpi_only_calibrated_at"] = now_iso
                 meta["dpi_only_passed"] = passed_best

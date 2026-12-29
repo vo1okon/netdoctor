@@ -324,8 +324,9 @@ clusters:
     recommended_dns: null
     domains:
       - youtube.com
-    companion_domains:
       - googlevideo.com
+    companion_domains:
+      - www.youtube.com
       - ytimg.com
       - i.ytimg.com
       - youtu.be

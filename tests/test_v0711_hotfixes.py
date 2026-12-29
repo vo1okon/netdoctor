@@ -788,3 +788,182 @@ def test_wintun_element_not_found_and_single_apply_on_mode_switch(tmp_path: Path
             assert mock_rs.call_args.kwargs.get("pre_applied") == fake_applied
     finally:
         eng.close_storage()
+
+
+def test_youtube_ggc_discovery_failed_never_downgrades_to_direct(tmp_path: Path) -> None:
+    eng = _make_engine(tmp_path)
+    try:
+        st = eng._get_storage()
+        eng._seed_default_strategies(st)
+        st.set_setting("stack_mode", "dpi_only")
+        net_key = "AS1:home:001122334455"
+        strategies = {s.id: s for s in st.get_strategies()}
+        tls_strat_id = next(
+            sid
+            for sid, s in strategies.items()
+            if s.protocol == Protocol.TLS and sid not in ("direct", "vpn-select", "vpn-ai", "quic_fallback_tcp")
+        )
+        st.upsert_network(NetworkFingerprint(asn=1, kind=NetworkKind.HOME, isp="TestISP", gateway_mac="00:11:22:33:44:55"))
+        st.save_network_profile(net_key, base_dns_id="quad9", best_tls_strategy=tls_strat_id)
+        st.save_decision(
+            Decision(
+                network_key=net_key,
+                domain="youtube.com",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id=tls_strat_id,
+                consecutive_fails=0,
+                status="active",
+                pinned=False,
+                source="calibration",
+            )
+        )
+        st.save_decision(
+            Decision(
+                network_key=net_key,
+                domain="example.org",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id=tls_strat_id,
+                consecutive_fails=0,
+                status="active",
+                pinned=False,
+                source="calibration",
+            )
+        )
+
+        staged_calls: list[list[str]] = []
+        orig_stage = eng.stage_dpi_routes_temporary
+
+        def _spy_stage(domains: Any, strategy_id: str, **kw: Any) -> dict[str, Any]:
+            staged_calls.append(list(domains))
+            return orig_stage(domains, strategy_id, **kw)
+
+        async def _probe_stub(dom: str, **_kw: Any) -> dict[str, Any]:
+            if dom == "youtube.com":
+                if _kw.get("proxy_url") is None and _kw.get("url") == "https://www.youtube.com/generate_204":
+                    return {"ok": True, "domain": dom, "status_code": 204, "latency_ms": 20.0}
+                return {"ok": False, "domain": dom, "stage": "ggc_discovery_failed", "error": "GGC shard discovery failed"}
+            return {"ok": False, "domain": dom, "status_code": None, "latency_ms": None, "error": "timeout"}
+
+        with (
+            patch.object(eng, "_resolve_network_info", return_value=(net_key, 1, "home", "TestISP")),
+            patch.object(eng, "stage_dpi_routes_temporary", side_effect=_spy_stage),
+            patch(
+                "netdoctor.core.engine.resolve_connectivity_probe_url",
+                side_effect=lambda d: (f"https://www.{d}/generate_204", f"www.{d}"),
+            ),
+        ):
+            res = eng.run_connectivity_tests(
+                domains=["youtube.com", "example.org"],
+                include_key_services=False,
+                include_picked_domains=False,
+                probe_fn=_probe_stub,
+            )
+
+        yt_item = next(x for x in res["results"] if x["domain"] == "youtube.com")
+        assert yt_item.get("recovered_to_direct") is not True
+        assert yt_item["layer"] == "dpi"
+        yt_dec = next(
+            d
+            for d in st.get_decisions(net_key, active_only=True)
+            if d.domain == "youtube.com" and d.protocol == Protocol.TLS
+        )
+        assert yt_dec.layer == "dpi"
+        assert all("youtube.com" not in call for call in staged_calls)
+        assert any("example.org" in call and "www.example.org" in call for call in staged_calls)
+
+        # Verify ggc_discovery_failed directly on youtube.com even when probe_fn returns failure.
+        staged_calls.clear()
+
+        async def _probe_ggc_fail(dom: str, **_kw: Any) -> dict[str, Any]:
+            if dom == "youtube.com" and _kw.get("proxy_url") is not None:
+                return {"ok": False, "domain": dom, "stage": "ggc_discovery_failed", "error": "GGC shard discovery failed"}
+            return {"ok": True, "domain": dom, "status_code": 204, "latency_ms": 20.0}
+
+        with (
+            patch.object(eng, "_resolve_network_info", return_value=(net_key, 1, "home", "TestISP")),
+            patch.object(eng, "stage_dpi_routes_temporary", side_effect=_spy_stage),
+        ):
+            res2 = eng.run_connectivity_tests(
+                domains=["youtube.com"],
+                include_key_services=False,
+                include_picked_domains=False,
+                probe_fn=_probe_ggc_fail,
+            )
+        yt_item2 = next(x for x in res2["results"] if x["domain"] == "youtube.com")
+        assert yt_item2.get("recovered_to_direct") is not True
+        assert yt_item2["layer"] == "dpi"
+        yt_dec2 = next(
+            d
+            for d in st.get_decisions(net_key, active_only=True)
+            if d.domain == "youtube.com" and d.protocol == Protocol.TLS
+        )
+        assert yt_dec2.layer == "dpi"
+        assert all("youtube.com" not in call for call in staged_calls)
+    finally:
+        eng.close_storage()
+
+
+def test_youtube_cluster_unifies_to_single_dpi_slot_and_excludes_direct_from_rs_direct(tmp_path: Path) -> None:
+    from netdoctor.config_gen import build_singbox_rulesets_payload
+
+    eng = _make_engine(tmp_path)
+    try:
+        st = eng._get_storage()
+        eng._seed_default_strategies(st)
+        strategies = {s.id: s for s in st.get_strategies()}
+        tls_ids = [
+            sid
+            for sid, s in strategies.items()
+            if s.protocol == Protocol.TLS and sid not in ("direct", "vpn-select", "vpn-ai", "quic_fallback_tcp")
+        ]
+        s_main, s_alt1, s_alt2 = tls_ids[0], tls_ids[1], tls_ids[2]
+        nk = "AS1:home:aa"
+
+        decisions = [
+            Decision(network_key=nk, domain="youtube.com", protocol=Protocol.TLS, layer="direct", strategy_id=None, status="active", pinned=False, source="runtime"),
+            Decision(network_key=nk, domain="googlevideo.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_main, status="active", pinned=False, source="calibration"),
+            Decision(network_key=nk, domain="www.youtube.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_alt1, status="offloaded", pinned=False, source="offload"),
+            Decision(network_key=nk, domain="i.ytimg.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_alt2, status="offloaded", pinned=False, source="offload"),
+            Decision(network_key=nk, domain="rr2---sn-5go7yner.googlevideo.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_alt1, status="offloaded", pinned=False, source="offload"),
+            Decision(network_key=nk, domain="ytimg.com", protocol=Protocol.TLS, layer="dpi", strategy_id=s_alt2, status="active", pinned=False, source="runtime"),
+        ]
+
+        out_cfg = tmp_path / "yt_cfg"
+        out_lists = tmp_path / "yt_lists"
+        _, palette_idx, routes = generate_winws2_tcp_config(
+            decisions=decisions,
+            strategies=strategies,
+            lists_dir=out_lists,
+            configs_dir=out_cfg,
+            bin_dir=Path("bin").resolve(),
+            isp_best_tls=s_main,
+        )
+        expected_slot = palette_idx[s_main]
+        assert expected_slot > 0
+        for dom in (
+            "youtube.com",
+            "www.youtube.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "i.ytimg.com",
+            "ggpht.com",
+            "youtu.be",
+            "rr2---sn-5go7yner.googlevideo.com",
+        ):
+            assert routes.get(dom) == expected_slot, f"{dom} expected unified slot {expected_slot}, got {routes.get(dom)}"
+
+        payload = build_singbox_rulesets_payload(
+            decisions=[decisions[0]],
+            has_usable_vpn=False,
+            routing_mode="dpi_only",
+        )
+        rs_direct_suffixes = {
+            str(d).strip().lower()
+            for r in payload.get("rs-direct", [])
+            for d in (r.get("domain_suffix") or ())
+        }
+        assert "youtube.com" not in rs_direct_suffixes
+    finally:
+        eng.close_storage()

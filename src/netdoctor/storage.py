@@ -3526,9 +3526,9 @@ class Storage:
         is_dpi_primary_fn: Any,
         demotion_source: str = "auto_demotion",
     ) -> int:
-        """Delete unpinned auto_demotion `layer='direct'` rows for dpi_primary domains and reset usage."""
+        """Delete unpinned `layer='direct'` rows for dpi_primary domains and reset demoted usage."""
+        _ = demotion_source
         cleaned = 0
-        src_low = str(demotion_source or "auto_demotion").strip().lower()
         with self._lock, self.conn:
             dec_rows = self.conn.execute(
                 """
@@ -3536,9 +3536,7 @@ class Storage:
                 FROM decisions
                 WHERE pinned = 0
                   AND layer = 'direct'
-                  AND (LOWER(COALESCE(source, '')) = ? OR LOWER(COALESCE(strategy_id, '')) = ?)
                 """,
-                (src_low, src_low),
             ).fetchall()
             for d_nk, d_dom, d_proto in dec_rows:
                 if d_dom and is_dpi_primary_fn(str(d_dom)):

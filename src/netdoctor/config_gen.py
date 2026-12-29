@@ -1253,6 +1253,8 @@ def build_dpi_routes_and_palette(
         elif d.layer == "dpi" and d.status in ("active", "offloaded") and _is_stale_failed_dpi(d) and is_dpi_primary_domain(dom):
             stale_dpi_primary_doms.add(dom)
         elif d.layer in ("direct", "dns") and d.status in ("active", "offloaded"):
+            if d.layer == "direct" and not getattr(d, "pinned", False) and is_dpi_primary_domain(dom):
+                continue
             routes[dom] = 0
             explicit_pass_doms.add(dom)
             targeted_demotion_doms.discard(dom)
@@ -1328,20 +1330,47 @@ def build_dpi_routes_and_palette(
         )
         if not _members:
             continue
-        _lead_dom = next(
-            (
-                d
-                for d in _primaries
-                if d in pinned_dpi_doms and routes.get(d, 0) > 0 and d not in targeted_demotion_doms
-            ),
-            None,
-        ) or next(
-            (
-                d
-                for d in _primaries
-                if routes.get(d, 0) > 0 and d not in targeted_demotion_doms
-            ),
-            None,
+        _lead_dom = (
+            next(
+                (
+                    d
+                    for d in _primaries
+                    if d in pinned_dpi_doms and routes.get(d, 0) > 0
+                ),
+                None,
+            )
+            or next(
+                (
+                    d
+                    for d in _members
+                    if d in pinned_dpi_doms and routes.get(d, 0) > 0
+                ),
+                None,
+            )
+            or next(
+                (
+                    d
+                    for d in _primaries
+                    if routes.get(d, 0) > 0 and d not in targeted_demotion_doms
+                ),
+                None,
+            )
+            or next(
+                (
+                    d
+                    for d in _members
+                    if routes.get(d, 0) > 0 and d not in targeted_demotion_doms
+                ),
+                None,
+            )
+            or next(
+                (
+                    d
+                    for d in _members
+                    if routes.get(d, 0) > 0
+                ),
+                None,
+            )
         )
         if not _lead_dom:
             continue
@@ -1354,7 +1383,6 @@ def build_dpi_routes_and_palette(
                 or _m in explicit_pass_doms
                 or _m in excl_low
                 or _m in pinned_dpi_doms
-                or _m in targeted_demotion_doms
             ):
                 continue
             routes[_m] = _lead_sid
@@ -1365,7 +1393,6 @@ def build_dpi_routes_and_palette(
                 or _r_dom in pinned_dpi_doms
                 or _r_dom in explicit_pass_doms
                 or _r_dom in excl_low
-                or _r_dom in targeted_demotion_doms
                 or _is_vpn_dom(_r_dom)
             ):
                 continue
@@ -2658,6 +2685,7 @@ def _collect_singbox_domain_buckets(
         if d.layer == "direct"
         and d.status in ("active", "offloaded")
         and _norm_domain(d.domain)
+        and (bool(getattr(d, "pinned", False)) or not is_dpi_primary_domain(d.domain))
         and not _is_geo_vpn_unpinned_bucket(d.domain)
         and (
             not is_vpn_first
