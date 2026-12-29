@@ -21,7 +21,9 @@ from netdoctor.core.services import (
     get_geo_vpn_domains,
     get_locked_session_roots,
     get_multi_tenant_cdn_suffixes,
+    is_dpi_primary_domain,
     load_service_catalog,
+    resolve_offload_target,
 )
 from netdoctor.core.strategy_ranker import StrategyRanker
 from netdoctor.models import Decision, Protocol
@@ -708,21 +710,49 @@ class AdaptiveDemotionManager:
                 vpn_ref_state["result"] = {"ok": False, "status_code": None, "error": str(exc)[:120]}
             return vpn_ref_state["result"]
 
-        # Step 1: Probe Direct
-        try:
-            if direct_probe_fn is not None:
-                d_res = direct_probe_fn(clean)
-            else:
-                d_res = asyncio.run(_default_direct_http_probe(clean, timeout=DIRECT_PROBE_TIMEOUT_SEC))
-        except Exception as exc:  # noqa: BLE001
-            d_res = {"ok": False, "error": str(exc)[:120]}
+        def _requires_dpi_layer_only() -> tuple[bool, str]:
+            if is_dpi_primary_domain(clean):
+                return True, "dpi_primary_catalog"
+            try:
+                if resolve_offload_target(clean).policy == "atomic_cluster":
+                    return True, "dpi_atomic_cluster"
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                for dec in storage.get_decisions(network_key, active_only=True):
+                    if dec.layer != "dpi" or dec.protocol == Protocol.QUIC:
+                        continue
+                    d_dom = normalize_fqdn(dec.domain)
+                    if d_dom and (clean == d_dom or clean.endswith("." + d_dom)):
+                        return True, "active_dpi_decision"
+            except Exception:  # noqa: BLE001
+                pass
+            return False, ""
 
-        direct_ok, direct_used_ref = _evaluate_probe_with_vpn_ref(
-            d_res,
-            max_latency_ms=DIRECT_MAX_LATENCY_MS,
-            get_vpn_ref=_get_vpn_ref,
-            host=clean,
-        )
+        dpi_only, dpi_only_reason = _requires_dpi_layer_only()
+
+        # Step 1: Probe Direct (skipped for dpi_primary / atomic_cluster / active DPI domains)
+        if dpi_only:
+            d_res: dict[str, Any] = {"ok": False, "skipped": True, "reason": dpi_only_reason}
+            direct_ok, direct_used_ref = False, False
+        else:
+            try:
+                if direct_probe_fn is not None:
+                    d_res = direct_probe_fn(clean)
+                else:
+                    d_res = asyncio.run(_default_direct_http_probe(clean, timeout=DIRECT_PROBE_TIMEOUT_SEC))
+            except Exception as exc:  # noqa: BLE001
+                d_res = {"ok": False, "error": str(exc)[:120]}
+
+            if d_res.get("isolated_direct") is False:
+                direct_ok, direct_used_ref = False, False
+            else:
+                direct_ok, direct_used_ref = _evaluate_probe_with_vpn_ref(
+                    d_res,
+                    max_latency_ms=DIRECT_MAX_LATENCY_MS,
+                    get_vpn_ref=_get_vpn_ref,
+                    host=clean,
+                )
         if direct_ok:
             lat = float(d_res.get("latency_ms") or 0.0)
             dec = Decision(
@@ -1002,7 +1032,20 @@ class AdaptiveDemotionManager:
         self.reset_legacy_vpn_verified_once(storage)
         self.reset_vpn_ref_bug_v074_once(storage)
         cleaned_v076 = self.cleanup_locked_roots_v076_once(storage)
-        if cleaned_v076 > 0 and callable(apply_configs_cb):
+        cleaned_dpi_primary = 0
+        try:
+            cleaned_dpi_primary = storage.cleanup_dpi_primary_direct_demotions(
+                is_dpi_primary_domain,
+                DEMOTION_SOURCE,
+            )
+            if cleaned_dpi_primary > 0:
+                logger.info(
+                    "AdaptiveDemotion: cleaned %d bogus direct auto_demotion rows on dpi_primary domains",
+                    cleaned_dpi_primary,
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("cleanup_dpi_primary_direct_demotions failed", exc_info=True)
+        if (cleaned_v076 > 0 or cleaned_dpi_primary > 0) and callable(apply_configs_cb):
             apply_configs_cb()
 
         candidates = storage.list_demotion_candidates(

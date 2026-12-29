@@ -294,7 +294,7 @@ def test_vpn_first_rule_order_quic_vpn_ai_and_unpinned_isolation(tmp_path: Path)
     idx_vpn = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-vpn"])
     idx_catchall = next(i for i, r in enumerate(rules) if isinstance(r.get("protocol"), list) and r.get("outbound") == "vpn-select")
 
-    assert idx_apps_direct < idx_ru_direct < idx_quic < idx_udp443 < idx_ai < idx_vpn < idx_catchall
+    assert idx_ru_direct < idx_ai < idx_vpn < idx_apps_direct < idx_quic < idx_udp443 < idx_catchall
     assert rules[idx_ai]["outbound"] == "vpn-select"
     assert rules[idx_catchall]["protocol"] == ["tls", "http"]
     assert "quic" not in rules[idx_catchall]["protocol"]

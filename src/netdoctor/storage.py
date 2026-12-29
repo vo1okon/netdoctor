@@ -3521,6 +3521,52 @@ class Storage:
                     cleaned += int(cur.rowcount or 0)
         return cleaned
 
+    def cleanup_dpi_primary_direct_demotions(
+        self,
+        is_dpi_primary_fn: Any,
+        demotion_source: str = "auto_demotion",
+    ) -> int:
+        """Delete unpinned auto_demotion `layer='direct'` rows for dpi_primary domains and reset usage."""
+        cleaned = 0
+        src_low = str(demotion_source or "auto_demotion").strip().lower()
+        with self._lock, self.conn:
+            dec_rows = self.conn.execute(
+                """
+                SELECT network_key, domain, protocol
+                FROM decisions
+                WHERE pinned = 0
+                  AND layer = 'direct'
+                  AND (LOWER(COALESCE(source, '')) = ? OR LOWER(COALESCE(strategy_id, '')) = ?)
+                """,
+                (src_low, src_low),
+            ).fetchall()
+            for d_nk, d_dom, d_proto in dec_rows:
+                if d_dom and is_dpi_primary_fn(str(d_dom)):
+                    cur = self.conn.execute(
+                        """
+                        DELETE FROM decisions
+                        WHERE network_key = ? AND domain = ? AND protocol = ? AND pinned = 0 AND layer = 'direct'
+                        """,
+                        (d_nk, d_dom, d_proto),
+                    )
+                    cleaned += int(cur.rowcount or 0)
+
+            usage_rows = self.conn.execute(
+                "SELECT host FROM domain_vpn_usage WHERE status = 'demoted_direct'"
+            ).fetchall()
+            for (raw_host,) in usage_rows:
+                if raw_host and is_dpi_primary_fn(str(raw_host)):
+                    cur = self.conn.execute(
+                        """
+                        UPDATE domain_vpn_usage
+                        SET status = 'tracking', demoted_strategy_id = '', cooldown_until = 0.0
+                        WHERE host = ? AND status = 'demoted_direct'
+                        """,
+                        (raw_host,),
+                    )
+                    cleaned += int(cur.rowcount or 0)
+        return cleaned
+
     def get_status_counts(self, network_key: str) -> tuple[int, int, int]:
         """Return `(domains_count, apps_count, subs_count)` for status snapshot."""
         with self._lock:

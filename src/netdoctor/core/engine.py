@@ -173,6 +173,7 @@ from netdoctor.supervisor import (
     ProcessSupervisor,
     RestartStormError,
     _is_admin,
+    enable_windows_smhnr_guard,
     fetch_all_bins,
     fetch_xray_binary,
     get_outdated_pinned_artifacts,
@@ -180,6 +181,7 @@ from netdoctor.supervisor import (
     is_local_port_busy,
     pick_free_local_port,
     read_supervisor_meta,
+    restore_windows_smhnr_guard,
     stop_persisted_supervisor,
     validate_singbox_config,
     validate_xray_config,
@@ -6096,17 +6098,20 @@ class NetdoctorEngine:
                         pinned=bool(pinned),
                     )
                 )
-            if hr_stack_mode == "dpi_only" or not has_real_vpn:
-                active_decs = [
-                    d for d in active_decs
-                    if not (
-                        d.layer == "direct"
-                        and d.strategy_id == "auto_demotion"
-                        and not getattr(d, "pinned", False)
-                        and is_dpi_primary_domain(d.domain or "")
-                    )
-                ]
+            # Never allow unpinned auto_demotion `layer='direct'` on dpi_primary domains (in ANY mode).
+            active_decs = [
+                d for d in active_decs
+                if not (
+                    d.layer == "direct"
+                    and d.strategy_id == "auto_demotion"
+                    and not getattr(d, "pinned", False)
+                    and is_dpi_primary_domain(d.domain or "")
+                )
+            ]
 
+            hr_country_cc = self.geo_region.get_effective_country(eff_nk, storage=st)
+            _hr_geo_r = st.get_setting("routing_geo_services_mode", "auto_region").strip().lower()
+            hr_geo_mode = _hr_geo_r if _hr_geo_r in ("auto_region", "always_vpn", "direct") else "auto_region"
             compiled_dyn = self._compile_dynamic_routing_rules(st, eff_nk)
             bundle_pass_domains = list(compiled_dyn.get("pass_domains") or ())
             bundle_dpi_domains = list(compiled_dyn.get("dpi_auth_domains") or ())
@@ -6132,6 +6137,9 @@ class NetdoctorEngine:
                     bundle_pass_domains=bundle_pass_domains,
                     bundle_dpi_domains=bundle_dpi_domains,
                     existing_palette_index=running_palette or None,
+                    is_vpn_first=(has_real_vpn and hr_stack_mode != "dpi_only"),
+                    country_cc=hr_country_cc,
+                    geo_services_mode=hr_geo_mode,
                 )
                 self._dpi_palette_index = palette
                 self._dpi_routes_cache = routes
@@ -6196,42 +6204,46 @@ class NetdoctorEngine:
         *,
         storage: Storage | None = None,
         net_key: str | None = None,
+        slot_override: int | None = None,
     ) -> dict[str, Any]:
         """Temporarily write strategy slot for domains into dpi_routes.tsv/.ver without touching DB or sing-box."""
         clean_domains = list(
             dict.fromkeys(str(d or "").strip().lower().strip(".") for d in domains if str(d or "").strip())
         )
         sid = str(strategy_id or "").strip()
-        if not clean_domains or not sid:
+        if not clean_domains or (slot_override is None and not sid):
             return {"ok": False, "error": "missing_domains_or_strategy"}
 
-        own_st = storage is None
-        st = storage if storage is not None else self._get_storage()
-        try:
-            palette = dict(self._dpi_palette_index)
-            if sid not in palette:
-                eff_nk = net_key
-                if not eff_nk:
-                    eff_nk, _, _, _ = self._resolve_network_info(st)
-                self._seed_default_strategies(st)
-                strategies = {s.id: s for s in st.get_strategies()}
-                prof = st.get_network_profile(eff_nk)
-                isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
-                start_idx = 1 if self._is_default_on_dpi(st) else 2
-                _, canonical_palette = build_dpi_palette(
-                    strategies, isp_best_tls=isp_best_tls, start_index=start_idx
-                )
-                if not palette or min(palette.values(), default=0) != start_idx:
-                    palette = canonical_palette
-                elif sid in canonical_palette:
-                    palette.setdefault(sid, canonical_palette[sid])
-        finally:
-            if own_st:
-                pass
+        if slot_override is not None:
+            slot = int(slot_override)
+        else:
+            own_st = storage is None
+            st = storage if storage is not None else self._get_storage()
+            try:
+                palette = dict(self._dpi_palette_index)
+                if sid not in palette:
+                    eff_nk = net_key
+                    if not eff_nk:
+                        eff_nk, _, _, _ = self._resolve_network_info(st)
+                    self._seed_default_strategies(st)
+                    strategies = {s.id: s for s in st.get_strategies()}
+                    prof = st.get_network_profile(eff_nk)
+                    isp_best_tls = str((prof or {}).get("best_tls_strategy") or "").strip() or None
+                    start_idx = 1 if self._is_default_on_dpi(st) else 2
+                    _, canonical_palette = build_dpi_palette(
+                        strategies, isp_best_tls=isp_best_tls, start_index=start_idx
+                    )
+                    if not palette or min(palette.values(), default=0) != start_idx:
+                        palette = canonical_palette
+                    elif sid in canonical_palette:
+                        palette.setdefault(sid, canonical_palette[sid])
+            finally:
+                if own_st:
+                    pass
 
-        slot = int(palette.get(sid) or 0)
-        if slot <= 0:
-            return {"ok": False, "error": f"strategy_not_in_palette:{sid}"}
+            slot = int(palette.get(sid) or 0)
+            if slot <= 0:
+                return {"ok": False, "error": f"strategy_not_in_palette:{sid}"}
 
         with self._lock:
             prev_routes, had_tsv = self._read_current_dpi_routes_map()
@@ -7375,27 +7387,39 @@ class NetdoctorEngine:
             if all_vpn_dead:
                 logger.warning(
                     "All enabled VPN nodes are dead/quarantined (0 alive); degrading vpn_first: "
-                    "dns.final -> dns-local and disabling TLS/HTTP VPN catch-all."
+                    "dns.final -> dns-doh and disabling TLS/HTTP VPN catch-all."
                 )
+
+            def _is_protected_demotion(d: Decision) -> bool:
+                return (
+                    d.layer == "direct"
+                    and d.strategy_id == "auto_demotion"
+                    and not getattr(d, "pinned", False)
+                    and is_dpi_primary_domain(d.domain or "")
+                )
+
+            try:
+                _cleaned_bogus_direct = self._get_storage().cleanup_dpi_primary_direct_demotions(
+                    is_dpi_primary_domain,
+                    "auto_demotion",
+                )
+                if _cleaned_bogus_direct > 0:
+                    logger.info(
+                        "trigger_apply_configs: cleaned %d bogus direct auto_demotion rows on dpi_primary domains",
+                        _cleaned_bogus_direct,
+                    )
+            except Exception:  # noqa: BLE001
+                logger.debug("cleanup_dpi_primary_direct_demotions in trigger_apply_configs failed", exc_info=True)
+
+            # Strip bogus unpinned auto_demotion direct rows on dpi_primary domains in ALL modes (hybrid + dpi_only).
+            decisions = [d for d in decisions if not _is_protected_demotion(d)]
             singbox_decisions = decisions
             winws_decisions = decisions
             if not has_real_vpn:
-                # Never route non-pinned rules into sing-box VPN when no usable VPN exists;
-                # strip auto_demotion on DPI-primary catalog roots & subdomains (e.g. rr*---sn-*.googlevideo.com)
-                # from BOTH sing-box and winws2 so they never fall to rs-direct or slot 0.
-                def _is_protected_demotion(d: Decision) -> bool:
-                    return (
-                        d.layer == "direct"
-                        and d.strategy_id == "auto_demotion"
-                        and not getattr(d, "pinned", False)
-                        and is_dpi_primary_domain(d.domain or "")
-                    )
-
                 singbox_decisions = [
                     d
                     for d in decisions
                     if not (d.layer == "vpn" and not getattr(d, "pinned", False))
-                    and not (stack_mode == "dpi_only" and _is_protected_demotion(d))
                 ]
                 if active_preset_id == "auto":
                     tls_pool = _ordered_pool(list(strategies.values()), Protocol.TLS)
@@ -7407,8 +7431,6 @@ class NetdoctorEngine:
                     remapped: list[Decision] = []
                     to_persist: list[Decision] = []
                     for d in decisions:
-                        if stack_mode == "dpi_only" and _is_protected_demotion(d):
-                            continue
                         if d.layer == "vpn" and not getattr(d, "pinned", False):
                             proto_pool = pool_by_proto.get(d.protocol, [])
                             if (
@@ -7490,6 +7512,10 @@ class NetdoctorEngine:
                         if p_clean and p_clean not in _skip_dpi_seed:
                             eff_bundle_dpi_domains.append(p_clean)
                             _skip_dpi_seed.add(p_clean)
+                _st_dpi_geo = self._get_storage()
+                _dpi_country_cc = self.geo_region.get_effective_country(net_key, storage=_st_dpi_geo)
+                _dpi_geo_raw = _st_dpi_geo.get_setting("routing_geo_services_mode", "auto_region").strip().lower()
+                _dpi_geo_mode = _dpi_geo_raw if _dpi_geo_raw in ("auto_region", "always_vpn", "direct") else "auto_region"
                 winws2_tcp_args, palette_idx, routes_map = generate_winws2_tcp_config(
                     decisions=winws_decisions,
                     strategies=strategies,
@@ -7507,6 +7533,9 @@ class NetdoctorEngine:
                     dns_infra_domains=dns_infra_domains,
                     xray_config_path=active_xray_path,
                     default_on_dpi=_eff_default_on_dpi,
+                    is_vpn_first=(has_real_vpn and stack_mode != "dpi_only"),
+                    country_cc=_dpi_country_cc,
+                    geo_services_mode=_dpi_geo_mode,
                 )
                 winws2_udp_args = generate_winws2_udp_config(
                     decisions=winws_decisions,
@@ -8979,6 +9008,7 @@ class NetdoctorEngine:
                 except Exception:  # noqa: BLE001
                     pass
                 if stack_mode != "dpi_only":
+                    enable_windows_smhnr_guard(self.logs_dir)
                     has_nodes = int(applied.get("vpn_nodes_count") or 0) > 0
 
                     def _post_start_clash_sync() -> None:
@@ -8993,6 +9023,7 @@ class NetdoctorEngine:
                     self._schedule_stale_subscription_refresh()
                     self._start_demotion_loop()
                 else:
+                    restore_windows_smhnr_guard(self.logs_dir)
                     self._stop_demotion_loop()
                     self._schedule_dpi_only_calibration_if_needed()
                 self.schedule_first_run_dns_pick()
@@ -9082,12 +9113,34 @@ class NetdoctorEngine:
 
         from netdoctor.core.demotion import _default_direct_http_probe, _default_vpn_http_probe
 
+        def _direct_probe(host: str) -> dict[str, Any]:
+            snap = self.stage_dpi_routes_temporary([host], "direct", slot_override=0)
+            if not snap.get("ok"):
+                return {
+                    "ok": False,
+                    "isolated_direct": False,
+                    "error": str(snap.get("error") or "direct_isolation_failed"),
+                }
+            try:
+                # Exceed netdoctor_router.lua's 1s dpi_routes.ver check throttle so winws2 truly passes slot=0.
+                time.sleep(1.15)
+                res = asyncio.run(_default_direct_http_probe(host, timeout=3.5))
+                if isinstance(res, dict):
+                    res = {**res, "isolated_direct": True}
+                return res
+            finally:
+                try:
+                    self.restore_dpi_routes_snapshot(snap)
+                except Exception:  # noqa: BLE001
+                    pass
+
         def _dpi_probe(host: str, strat_id: str) -> dict[str, Any]:
             snap = self.stage_dpi_routes_temporary([host], strat_id)
             if not snap.get("ok"):
                 return {"ok": False, "error": str(snap.get("error") or "stage_failed")}
             try:
-                time.sleep(0.15)
+                # Exceed netdoctor_router.lua's 1s dpi_routes.ver check throttle.
+                time.sleep(1.15)
                 return asyncio.run(_default_direct_http_probe(host, timeout=3.5))
             finally:
                 try:
@@ -9137,6 +9190,7 @@ class NetdoctorEngine:
             stack_mode="hybrid",
             offload_enabled=True,
             running=True,
+            direct_probe_fn=_direct_probe,
             dpi_probe_fn=_dpi_probe,
             vpn_probe_fn=_vpn_probe,
             update_dpi_routes_cb=_update_dpi_routes,
@@ -9785,6 +9839,7 @@ class NetdoctorEngine:
                 for name in stop_persisted_supervisor(logs_dir=self.logs_dir, bin_dir=self.bin_dir.resolve()):
                     if name not in stopped:
                         stopped.append(name)
+                restore_windows_smhnr_guard(self.logs_dir)
                 if hasattr(self.clash_api, "close"):
                     self.clash_api.close()
                 if "sing-box" in stopped:

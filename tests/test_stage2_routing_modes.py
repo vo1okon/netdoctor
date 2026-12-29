@@ -107,7 +107,16 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     dns_rules = cfg["dns"]["rules"]
     assert any(
         r.get("server") == "dns-local"
-        and set(r.get("rule_set") or ()) == {"geosite-ru", "rs-direct"}
+        and set(r.get("rule_set") or ()) == {"geosite-ru"}
+        for r in dns_rules
+    )
+    assert any(
+        r.get("server") == "dns-doh"
+        and set(r.get("rule_set") or ()) == {"rs-direct"}
+        for r in dns_rules
+    )
+    assert not any(
+        r.get("server") == "dns-local" and "rs-direct" in (r.get("rule_set") or ())
         for r in dns_rules
     )
     assert not any(
@@ -133,7 +142,7 @@ def test_vpn_first_singbox_structure_and_order(tmp_path: Path) -> None:
     i_rs_vpn = _idx(lambda r: r.get("rule_set") == ["rs-vpn"] and r.get("outbound") == "vpn-select")
     i_catchall = _idx(lambda r: r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select")
 
-    assert i_probe < i_sniff < i_hijack < i_priv < i_apps_dir < i_apps_vpn < i_ru_dir < i_quic_rej < i_ai < i_rs_vpn < i_catchall
+    assert i_probe < i_sniff < i_hijack < i_priv < i_ru_dir < i_ai < i_rs_vpn < i_apps_dir < i_apps_vpn < i_quic_rej < i_catchall
     assert route_rules[i_sniff]["timeout"] == "300ms"
     assert route_rules[i_sniff]["port"] == [53, 80, 443, 2053, 2083, 2087, 2096, 8080, 8443]
     assert cfg["route"]["final"] == "direct"

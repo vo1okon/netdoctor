@@ -458,14 +458,14 @@ def test_adaptive_demotion_media_cdn_differential_probe(tmp_path: Path) -> None:
     nk = "AS1:home"
     t0 = 1_700_000_000.0
     try:
-        for h in ("v.redd.it", "blocked.example.com", "akamai.example.com"):
+        for h in ("d123.cloudfront.net", "blocked.example.com", "akamai.example.com"):
             st.upsert_vpn_usage_batch(
                 [{"host": h, "bytes_delta": BYTES_THRESHOLD + 1024, "visits_delta": 3, "updated_at": t0}]
             )
 
         # 1) Media CDN root returns 404 both Direct and VPN -> safe to demote to direct
         r_cdn = mgr.probe_and_demote_host(
-            "v.redd.it",
+            "d123.cloudfront.net",
             storage=st,
             network_key=nk,
             direct_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 120.0},
@@ -474,7 +474,7 @@ def test_adaptive_demotion_media_cdn_differential_probe(tmp_path: Path) -> None:
         )
         assert r_cdn["action"] == "demoted_direct"
         assert r_cdn["vpn_ref_status"] == 404
-        assert st.get_vpn_usage("v.redd.it")["status"] == "demoted_direct"
+        assert st.get_vpn_usage("d123.cloudfront.net")["status"] == "demoted_direct"
 
         # 2) Geo-blocked host: Direct returns 403, VPN returns 200 -> DO NOT demote
         r_geo = mgr.probe_and_demote_host(
@@ -641,21 +641,21 @@ def test_demotion_calls_apply_configs_cb_and_resets_legacy_vpn_verified_once(tmp
     post_calls: list[tuple[str, str, str]] = []
     try:
         st.upsert_vpn_usage_batch(
-            [{"host": "v.redd.it", "bytes_delta": BYTES_THRESHOLD + 500, "visits_delta": 3, "updated_at": t0}]
+            [{"host": "d123.cloudfront.net", "bytes_delta": BYTES_THRESHOLD + 500, "visits_delta": 3, "updated_at": t0}]
         )
-        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        st.update_vpn_usage_status("d123.cloudfront.net", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
 
         assert mgr.reset_legacy_vpn_verified_once(st) == 1
-        assert st.get_vpn_usage("v.redd.it")["status"] == "tracking"
-        assert st.get_vpn_usage("v.redd.it")["cooldown_until"] == 0.0
+        assert st.get_vpn_usage("d123.cloudfront.net")["status"] == "tracking"
+        assert st.get_vpn_usage("d123.cloudfront.net")["cooldown_until"] == 0.0
         # Calling again is a no-op because flag is persisted
-        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        st.update_vpn_usage_status("d123.cloudfront.net", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
         assert mgr.reset_legacy_vpn_verified_once(st) == 0
 
         # Manually re-open for demotion callback test
-        st.update_vpn_usage_status("v.redd.it", "tracking", cooldown_until=0.0, updated_at=t0)
+        st.update_vpn_usage_status("d123.cloudfront.net", "tracking", cooldown_until=0.0, updated_at=t0)
         res = mgr.probe_and_demote_host(
-            "v.redd.it",
+            "d123.cloudfront.net",
             storage=st,
             network_key=nk,
             direct_probe_fn=lambda _h: {"ok": True, "status_code": 200, "latency_ms": 95.0},
@@ -665,7 +665,7 @@ def test_demotion_calls_apply_configs_cb_and_resets_legacy_vpn_verified_once(tmp
         )
         assert res["action"] == "demoted_direct"
         assert applied_calls == ["reloaded"]
-        assert post_calls == [("v.redd.it", "direct", DEMOTION_SOURCE)]
+        assert post_calls == [("d123.cloudfront.net", "direct", DEMOTION_SOURCE)]
     finally:
         st.close()
 
@@ -681,10 +681,10 @@ def test_v074_vpn_ref_none_sets_short_retry_cooldown_instead_of_vpn_verified(tmp
     t0 = 1_700_000_000.0
     try:
         st.upsert_vpn_usage_batch(
-            [{"host": "v.redd.it", "bytes_delta": BYTES_THRESHOLD + 500, "visits_delta": 3, "updated_at": t0}]
+            [{"host": "d123.cloudfront.net", "bytes_delta": BYTES_THRESHOLD + 500, "visits_delta": 3, "updated_at": t0}]
         )
         res = mgr.probe_and_demote_host(
-            "v.redd.it",
+            "d123.cloudfront.net",
             storage=st,
             network_key=nk,
             direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 671.0, "body_head": "forbidden"},
@@ -696,16 +696,16 @@ def test_v074_vpn_ref_none_sets_short_retry_cooldown_instead_of_vpn_verified(tmp
         assert res["reason"] == "vpn_ref_unavailable"
         assert res["cooldown_until"] == pytest.approx(t0 + VPN_REF_RETRY_COOLDOWN_SEC)
 
-        row = st.get_vpn_usage("v.redd.it")
+        row = st.get_vpn_usage("d123.cloudfront.net")
         assert row is not None
         assert row["status"] == "tracking"
         assert row["status"] != "vpn_verified"
         assert row["cooldown_until"] == pytest.approx(t0 + 600.0)
 
         # Also test timeout dict from vpn_ref
-        st.update_vpn_usage_status("v.redd.it", "tracking", cooldown_until=0.0, updated_at=t0)
+        st.update_vpn_usage_status("d123.cloudfront.net", "tracking", cooldown_until=0.0, updated_at=t0)
         res_to = mgr.probe_and_demote_host(
-            "v.redd.it",
+            "d123.cloudfront.net",
             storage=st,
             network_key=nk,
             direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 500.0, "body_head": "forbidden"},
@@ -714,15 +714,15 @@ def test_v074_vpn_ref_none_sets_short_retry_cooldown_instead_of_vpn_verified(tmp
             now=t0,
         )
         assert res_to["action"] == "retry_later"
-        assert st.get_vpn_usage("v.redd.it")["status"] == "tracking"
+        assert st.get_vpn_usage("d123.cloudfront.net")["status"] == "tracking"
 
         # One-time v0.7.4 reset unlocks vpn_verified rows and persists flag
-        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        st.update_vpn_usage_status("d123.cloudfront.net", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
         assert mgr.reset_vpn_ref_bug_v074_once(st) == 1
         assert st.get_setting("demotion_vpn_ref_fix_v074", "") == "1"
-        assert st.get_vpn_usage("v.redd.it")["status"] == "tracking"
-        assert st.get_vpn_usage("v.redd.it")["cooldown_until"] == 0.0
-        st.update_vpn_usage_status("v.redd.it", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
+        assert st.get_vpn_usage("d123.cloudfront.net")["status"] == "tracking"
+        assert st.get_vpn_usage("d123.cloudfront.net")["cooldown_until"] == 0.0
+        st.update_vpn_usage_status("d123.cloudfront.net", "vpn_verified", cooldown_until=t0 + COOLDOWN_SEC, updated_at=t0)
         assert mgr.reset_vpn_ref_bug_v074_once(st) == 0
     finally:
         st.close()

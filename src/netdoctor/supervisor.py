@@ -1357,6 +1357,80 @@ def _is_path_inside(candidate: str | Path | None, base: Path) -> bool:
         return False
 
 
+_SMHNR_POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"
+_SMHNR_VALUE_NAME = "DisableSmartNameResolution"
+
+
+def _flush_dns_cache_safe() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.dnsapi.DnsFlushResolverCache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def enable_windows_smhnr_guard(logs_dir: str | Path = Path("logs")) -> bool:
+    """Disable Windows SMHNR idempotently while hybrid TUN is active, saving original state for rollback."""
+    if sys.platform != "win32":
+        return False
+    state_path = Path(logs_dir) / "smhnr_guard_state.json"
+    try:
+        import winreg
+
+        if not state_path.is_file():
+            existed = False
+            prev_val: int | None = None
+            prev_type: int | None = None
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SMHNR_POLICY_KEY, 0, winreg.KEY_READ) as k:
+                    prev_val, prev_type = winreg.QueryValueEx(k, _SMHNR_VALUE_NAME)
+                    existed = True
+            except FileNotFoundError:
+                pass
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_bytes_atomic(
+                state_path,
+                json.dumps({"existed": existed, "value": prev_val, "type": prev_type}, indent=2).encode("utf-8"),
+            )
+
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, _SMHNR_POLICY_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, _SMHNR_VALUE_NAME, 0, winreg.REG_DWORD, 1)
+        _flush_dns_cache_safe()
+        return True
+    except (PermissionError, OSError):
+        return False
+
+
+def restore_windows_smhnr_guard(logs_dir: str | Path = Path("logs")) -> bool:
+    """Restore original Windows SMHNR policy state saved by `enable_windows_smhnr_guard`."""
+    if sys.platform != "win32":
+        return False
+    state_path = Path(logs_dir) / "smhnr_guard_state.json"
+    if not state_path.is_file():
+        return False
+    try:
+        import winreg
+
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        existed = bool(saved.get("existed"))
+        prev_val = saved.get("value")
+        prev_type = saved.get("type")
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, _SMHNR_POLICY_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if existed and prev_val is not None:
+                winreg.SetValueEx(k, _SMHNR_VALUE_NAME, 0, int(prev_type or winreg.REG_DWORD), prev_val)
+            else:
+                try:
+                    winreg.DeleteValue(k, _SMHNR_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        state_path.unlink(missing_ok=True)
+        _flush_dns_cache_safe()
+        return True
+    except (PermissionError, OSError, ValueError):
+        return False
+
+
 def stop_persisted_supervisor(
     state_path: str | Path | None = None,
     logs_dir: str | Path = Path("logs"),
@@ -1438,6 +1512,8 @@ def stop_persisted_supervisor(
                 _write_bytes_atomic(resolved_state, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
             else:
                 _write_bytes_atomic(resolved_state, b'{"processes": {}}\n')
+        if not remaining:
+            restore_windows_smhnr_guard(logs_dir)
         return stopped
 
 
