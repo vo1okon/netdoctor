@@ -277,7 +277,8 @@ class Storage:
                         protocol TEXT NOT NULL,
                         tier INTEGER NOT NULL,
                         args_json TEXT NOT NULL,
-                        description TEXT DEFAULT ''
+                        description TEXT DEFAULT '',
+                        source TEXT NOT NULL DEFAULT ''
                     );
 
                     CREATE TABLE IF NOT EXISTS subscriptions (
@@ -408,6 +409,14 @@ class Storage:
             if bm_cols and "pinned" not in bm_cols:
                 with self.conn:
                     self.conn.execute("ALTER TABLE bundle_modes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+
+            strat_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(strategies)").fetchall()
+            }
+            if strat_cols and "source" not in strat_cols:
+                with self.conn:
+                    self.conn.execute("ALTER TABLE strategies ADD COLUMN source TEXT NOT NULL DEFAULT ''")
 
             if ver < 4:
                 self.conn.executescript(
@@ -948,29 +957,53 @@ class Storage:
             for r in rows
         ]
 
-    def upsert_strategies(self, strategies: list[Strategy]) -> None:
+    def upsert_strategies(self, strategies: list[Strategy], *, source: str | None = None) -> None:
         with self._lock, self.conn:
             for s in strategies:
-                self.conn.execute(
-                    """
-                    INSERT INTO strategies (id, family, protocol, tier, args_json, description)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        family = excluded.family,
-                        protocol = excluded.protocol,
-                        tier = excluded.tier,
-                        args_json = excluded.args_json,
-                        description = excluded.description
-                    """,
-                    (
-                        s.id,
-                        s.family,
-                        s.protocol.value,
-                        s.tier,
-                        json.dumps(s.args_template),
-                        s.description,
-                    ),
-                )
+                if source is not None:
+                    self.conn.execute(
+                        """
+                        INSERT INTO strategies (id, family, protocol, tier, args_json, description, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            family = excluded.family,
+                            protocol = excluded.protocol,
+                            tier = excluded.tier,
+                            args_json = excluded.args_json,
+                            description = excluded.description,
+                            source = excluded.source
+                        """,
+                        (
+                            s.id,
+                            s.family,
+                            s.protocol.value,
+                            s.tier,
+                            json.dumps(s.args_template),
+                            s.description,
+                            source,
+                        ),
+                    )
+                else:
+                    self.conn.execute(
+                        """
+                        INSERT INTO strategies (id, family, protocol, tier, args_json, description, source)
+                        VALUES (?, ?, ?, ?, ?, ?, '')
+                        ON CONFLICT(id) DO UPDATE SET
+                            family = excluded.family,
+                            protocol = excluded.protocol,
+                            tier = excluded.tier,
+                            args_json = excluded.args_json,
+                            description = excluded.description
+                        """,
+                        (
+                            s.id,
+                            s.family,
+                            s.protocol.value,
+                            s.tier,
+                            json.dumps(s.args_template),
+                            s.description,
+                        ),
+                    )
 
     def prune_strategies_not_in(self, valid_ids: set[str]) -> int:
         if not valid_ids:
@@ -978,7 +1011,17 @@ class Storage:
         placeholders = ",".join("?" for _ in valid_ids)
         with self._lock, self.conn:
             cur = self.conn.execute(
-                f"DELETE FROM strategies WHERE id NOT IN ({placeholders})",
+                f"""
+                DELETE FROM strategies
+                WHERE id NOT IN ({placeholders})
+                  AND (
+                    source = 'builtin'
+                    OR (
+                      source = ''
+                      AND (id LIKE 'tls_%' OR id LIKE 'quic_%' OR id LIKE 'http_%' OR id LIKE 'udp_%')
+                    )
+                  )
+                """,
                 tuple(sorted(valid_ids)),
             )
             return int(cur.rowcount or 0)

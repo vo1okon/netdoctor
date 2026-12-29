@@ -155,7 +155,7 @@ def test_winws2_v2_circular_pass_discord_lock_and_game_cloud(tmp_path: Path) -> 
     joined_tcp = "\n".join(tcp_args)
     joined_udp = "\n".join(udp_args)
 
-    assert "inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443)" in (cfg_dir / "windivert_main_tcp.txt").read_text(encoding="utf-8")
+    assert "inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 5222 or tcp.SrcPort == 8443)" in (cfg_dir / "windivert_main_tcp.txt").read_text(encoding="utf-8")
     assert "--lua-desync=pass:strategy=1" in joined_tcp
     assert ":strategy=2" in joined_tcp
     assert "--filter-l7=discord,stun" in joined_udp

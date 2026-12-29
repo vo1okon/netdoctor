@@ -958,7 +958,7 @@ async def evaluate_domains_live_batch(
     if unresolved and pool and use_live_eval and _is_admin() and winws2_exe.is_file() and not detect_bypass_active():
         silence_proactor_connection_reset()
         effective_iface = iface if iface is not None else detect_physical_egress_iface()
-        wave1 = [s for s in pool if s.id in _CORE_TLS_RANK] or list(pool[:8])
+        wave1 = [s for s in pool if s.id in ORTHOGONAL_CORE_TLS] or list(pool[:8])
         tiered_pool = [*wave1, *[s for s in pool if s.id not in {w.id for w in wave1}][:8]]
         async with _WINWS2_LIVE_LOCK:
             if not detect_bypass_active():

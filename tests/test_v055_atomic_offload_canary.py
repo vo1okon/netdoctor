@@ -650,10 +650,10 @@ def test_v057_connectivity_tests_use_valid_probe_urls_for_headless_cdns(tmp_path
         include_key_services=False,
         probe_fn=_fake_probe,
     )
-    assert ("googlevideo.com", "https://www.youtube.com/") in seen
+    assert ("googlevideo.com", "https://googlevideo.com/") in seen
     assert ("ytimg.com", "https://i.ytimg.com/") in seen
     by_dom = {r["domain"]: r for r in res["results"]}
-    assert by_dom["googlevideo.com"]["probe_host"] == "www.youtube.com"
+    assert by_dom["googlevideo.com"]["probe_host"] == "googlevideo.com"
     assert by_dom["ytimg.com"]["probe_host"] == "i.ytimg.com"
 
 
@@ -805,9 +805,21 @@ def test_v058_offload_caches_local_shard_and_rejects_phase2_failure(
 
 
 def test_v058_collect_candidates_guarantees_proven_video_strategies(tmp_path: Path) -> None:
+    from netdoctor.core.services import get_strategy_family
+    from netdoctor.core.strategy_ranker import StrategyRanker
+
     st = Storage(tmp_path / "proven.db")
     try:
         nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        ranker = StrategyRanker(st)
+        yt_family = get_strategy_family("youtube.com")
+        for sid in (
+            "tls_alt12_1104_sferum_seqovl",
+            "tls_fake_tls_auto_alt2_1103",
+            "tls_alt1_199_fake_fakedsplit",
+            "tls_multidisorder_seqovl",
+        ):
+            ranker.record_outcome(nk, yt_family, sid, True, ttfb_ms=80.0)
 
         class _PaletteBackend:
             configs_dir = tmp_path / "cfg"
@@ -821,7 +833,7 @@ def test_v058_collect_candidates_guarantees_proven_video_strategies(tmp_path: Pa
                 "tls_other_5": 7,
                 "tls_fake_tls_auto_alt2_1103": 8,
                 "tls_other_6": 9,
-                "tls_alt9_youtube_video": 26,
+                "tls_alt1_199_fake_fakedsplit": 26,
                 "tls_multidisorder_seqovl": 33,
             }
 
@@ -832,7 +844,7 @@ def test_v058_collect_candidates_guarantees_proven_video_strategies(tmp_path: Pa
         for expected in (
             "tls_alt12_1104_sferum_seqovl",
             "tls_fake_tls_auto_alt2_1103",
-            "tls_alt9_youtube_video",
+            "tls_alt1_199_fake_fakedsplit",
             "tls_multidisorder_seqovl",
         ):
             assert expected in cands
@@ -969,7 +981,7 @@ def test_v059_singbox_apps_direct_above_quic_and_declarative_spotify_4070(tmp_pa
         i for i, r in enumerate(rules)
         if r.get("process_name") == ["Spotify.exe"] and r.get("port") == [4070] and r.get("network") == "tcp" and r.get("outbound") == "vpn-select"
     )
-    assert i_apps_dir < i_sp_4070 < i_quic_rej
+    assert i_quic_rej < i_apps_dir < i_sp_4070
 
     # When spotify.com is explicitly pinned in rs-direct, the :4070 rule MUST NOT be emitted.
     cfg_dir = generate_singbox_config(
@@ -1021,7 +1033,21 @@ def test_v059_youtube_discovery_fail_closed_and_proven_strategies_first(tmp_path
 
     st = Storage(tmp_path / "rank.db")
     try:
+        from netdoctor.core.services import get_strategy_family
+        from netdoctor.core.strategy_ranker import StrategyRanker
+
         nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        ranker = StrategyRanker(st)
+        yt_family = get_strategy_family("youtube.com")
+        for sid, wins, ttfb in (
+            ("tls_alt12_1104_sferum_seqovl", 6, 60.0),
+            ("tls_fake_tls_auto_alt2_1103", 5, 70.0),
+            ("tls_alt1_199_fake_fakedsplit", 4, 80.0),
+            ("tls_multidisorder_seqovl", 3, 90.0),
+        ):
+            for _ in range(wins):
+                ranker.record_outcome(nk, yt_family, sid, True, ttfb_ms=ttfb)
+        ranker.record_outcome(nk, yt_family, "tls_rostelecom_multidisorder", False)
 
         class _RankBackend:
             configs_dir = tmp_path / "cfg"
@@ -1030,7 +1056,7 @@ def test_v059_youtube_discovery_fail_closed_and_proven_strategies_first(tmp_path
                 "tls_rostelecom_multidisorder": 21,
                 "tls_alt12_1104_sferum_seqovl": 2,
                 "tls_fake_tls_auto_alt2_1103": 8,
-                "tls_alt9_youtube_video": 26,
+                "tls_alt1_199_fake_fakedsplit": 26,
                 "tls_multidisorder_seqovl": 33,
             }
 
@@ -1039,7 +1065,7 @@ def test_v059_youtube_discovery_fail_closed_and_proven_strategies_first(tmp_path
         assert cands[:4] == [
             "tls_alt12_1104_sferum_seqovl",
             "tls_fake_tls_auto_alt2_1103",
-            "tls_alt9_youtube_video",
+            "tls_alt1_199_fake_fakedsplit",
             "tls_multidisorder_seqovl",
         ]
         assert cands.index("tls_rostelecom_multidisorder") >= 4
@@ -1202,16 +1228,31 @@ def test_v0510_discord_declarative_profile_and_cf_candidate_ranking(tmp_path: Pa
     assert stream_h is None
     assert payload_h == "discord.com"
 
-    # Proven Cloudflare TLS strategies stay ranked at top instead of video-specific strategies.
+    # Per-family ranked Cloudflare TLS strategies stay at top instead of unranked video strategies.
     st = Storage(tmp_path / "dc_rank.db")
     try:
+        from netdoctor.core.services import get_strategy_family
+        from netdoctor.core.strategy_ranker import StrategyRanker
+
         nk = st.upsert_network(NetworkFingerprint(asn=8402, kind=NetworkKind.HOME, isp="Beeline"))
+        ranker = StrategyRanker(st)
+        dc_family = get_strategy_family("discord.com")
+        for sid, wins, ttfb in (
+            ("tls_hostfakesplit_ozon", 8, 50.0),
+            ("tls_alt1_199_fake_fakedsplit", 6, 60.0),
+            ("tls_alt12_1104_sferum_seqovl", 4, 70.0),
+            ("tls_fakedsplit_vk_kyber", 3, 80.0),
+            ("tls_alt13_1104_sochi_hostfakesplit", 2, 90.0),
+        ):
+            for _ in range(wins):
+                ranker.record_outcome(nk, dc_family, sid, True, ttfb_ms=ttfb)
+        ranker.record_outcome(nk, dc_family, "tls_rostelecom_multidisorder", False)
 
         class _CfBackend:
             configs_dir = tmp_path / "cfg"
             _dpi_palette_index = {
                 "pass": 1,
-                "tls_alt9_youtube_video": 26,
+                "tls_rostelecom_multidisorder": 26,
                 "tls_multidisorder_seqovl": 33,
                 "tls_fake_tls_auto_alt2_1103": 8,
                 "tls_other_1": 20,
@@ -1222,17 +1263,17 @@ def test_v0510_discord_declarative_profile_and_cf_candidate_ranking(tmp_path: Pa
                 "tls_alt1_199_fake_fakedsplit": 5,
                 "tls_alt12_1104_sferum_seqovl": 2,
                 "tls_fakedsplit_vk_kyber": 11,
-                "tls_simple_fake_badseq": 24,
+                "tls_alt13_1104_sochi_hostfakesplit": 24,
             }
 
         mgr = VpnToDpiOffloadManager()
-        cands = mgr.collect_candidate_strategies(dc, "tls_alt9_youtube_video", _CfBackend(), st, nk, max_candidates=8)
+        cands = mgr.collect_candidate_strategies(dc, "tls_rostelecom_multidisorder", _CfBackend(), st, nk, max_candidates=8)
         assert cands[:5] == [
             "tls_hostfakesplit_ozon",
             "tls_alt1_199_fake_fakedsplit",
             "tls_alt12_1104_sferum_seqovl",
             "tls_fakedsplit_vk_kyber",
-            "tls_simple_fake_badseq",
+            "tls_alt13_1104_sochi_hostfakesplit",
         ]
     finally:
         st.close()

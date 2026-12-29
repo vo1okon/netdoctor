@@ -221,7 +221,7 @@ def test_singbox_rule_order_and_rs_direct_vpn_mutual_exclusion(tmp_path: Path) -
     idx_ru_direct = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["geosite-ru", "rs-direct"])
     idx_catchall = next(i for i, r in enumerate(rules) if r.get("protocol") == ["tls", "http"])
 
-    assert idx_apps_direct < idx_quic_reject < idx_apps_vpn < idx_ru_direct < idx_catchall
+    assert idx_quic_reject < idx_apps_direct < idx_apps_vpn < idx_ru_direct < idx_catchall
 
     payload = build_singbox_rulesets_payload(
         decisions=decisions,

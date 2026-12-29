@@ -2487,6 +2487,9 @@ class ProcessSupervisor:
 
                 if target_pid is not None:
                     terminate_process_tree(target_pid, extra_pids=child_pids)
+                elif child_pids:
+                    for cpid in child_pids:
+                        terminate_process_tree(cpid)
 
                 if proc is not None:
                     try:
@@ -2508,23 +2511,25 @@ class ProcessSupervisor:
 
                 cleanup_orphaned_service_processes(self.bin_dir, names=(name,), exclude_pids=live_other_pids)
 
-                if proc is not None and getattr(proc, "stdout", None) is not None:
-                    try:
-                        proc.stdout.close()
-                    except Exception:
-                        pass
                 if log_pump is not None:
                     pump_thread, rot_handler = log_pump
                     pump_thread.join(timeout=0.5)
-                    try:
-                        rot_handler.close()
-                    except Exception:
-                        pass
-                elif log_fp is not None:
-                    try:
-                        log_fp.close()
-                    except OSError:
-                        pass
+                    if not pump_thread.is_alive():
+                        try:
+                            rot_handler.close()
+                        except Exception:
+                            pass
+                else:
+                    if proc is not None and getattr(proc, "stdout", None) is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+                    if log_fp is not None:
+                        try:
+                            log_fp.close()
+                        except OSError:
+                            pass
 
                 ports: list[int] = list(SERVICE_PORTS.get(name, ()))
                 if name == "sing-box":

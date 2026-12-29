@@ -59,8 +59,6 @@ def test_alt9_strategies_and_blob_injection(tmp_path: Path) -> None:
         "tls_hostfakesplit_ozon",
         "tls_hostfakesplit_google",
         "tls_fakedsplit_autottl",
-        "tls_alt9_youtube_video",
-        "tls_alt9_discord",
         "quic_fake_google_autottl",
     }
     assert expected_alt9.issubset(yaml_ids)
@@ -73,7 +71,7 @@ def test_alt9_strategies_and_blob_injection(tmp_path: Path) -> None:
             domain="googlevideo.com",
             protocol=Protocol.TLS,
             layer="dpi",
-            strategy_id="tls_alt9_youtube_video",
+            strategy_id="tls_alt1_199_fake_fakedsplit",
         ),
         Decision(
             network_key="AS12389:home:default",

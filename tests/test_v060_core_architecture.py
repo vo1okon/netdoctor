@@ -180,7 +180,7 @@ def test_singbox_rule_ordering_geoip_local_and_local_tld_dns(tmp_path: Path) -> 
     idx_vpn = _rule_index(route_rules, lambda r: "rs-vpn" in (r.get("rule_set") or ()))
     idx_geoip = _rule_index(route_rules, lambda r: "geoip-local" in (r.get("rule_set") or ()))
 
-    assert 0 <= idx_apps_direct < idx_quic < idx_apps_vpn
+    assert 0 <= idx_quic < idx_apps_direct < idx_apps_vpn
     assert idx_ai >= 0 and idx_vpn >= 0 and idx_geoip >= 0
     assert idx_geoip > idx_ai
     assert idx_geoip > idx_vpn

@@ -373,7 +373,8 @@ def test_block3_throttle_forbids_active_without_throughput_and_uses_recommended(
         Strategy(id="tls_syndata_multisplit_seqovl", family="seqovl", protocol=Protocol.TLS, tier=2, args_template=["--lua-desync=syndata"]),
     ]
     waves = build_parallel_dpi_waves(pool, verdicts=[VerdictClass.THROTTLE])
-    assert waves[0][0].id == "tls_syndata_multisplit_seqovl"
+    # Stage 2 removed hardcoded strategy-ID boost; without StrategyRanker history, pool order is preserved per family.
+    assert [s.id for s in waves[0]] == ["tls_simple_fake_badseq", "tls_syndata_multisplit_seqovl"]
 
     # Under THROTTLE, a strategy returning ok=True with throughput_kbps=None MUST be rejected
     def _fake_probe(strat: Strategy) -> dict[str, Any]:

@@ -911,7 +911,7 @@ async def test_tier3_batch_eval_circular_parser_and_byedpi_fallback(
         lists_dir=tmp_path / "lists",
     )
     assert not any("quic_fallback_tcp" in a for a in winws_args)
-    assert "inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443)" in build_main_tcp_windivert_filter(include_in=True)
+    assert "inbound and tcp and (tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 5222 or tcp.SrcPort == 8443)" in build_main_tcp_windivert_filter(include_in=True)
 
     sb_cfg = generate_singbox_config(decisions=[], vpn_nodes=[])
     assert not any(o["tag"] == "byedpi-out" for o in sb_cfg["outbounds"])

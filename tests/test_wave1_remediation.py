@@ -184,16 +184,16 @@ async def test_second_layer_windivert_blobs_syndata_plan_b_and_grace_window(tmp_
     plan_b_cmds = _build_second_layer_plan_b_cmds(winws2_exe, [s_syn], [62013], "1.2.3.4", configs_dir=cfg_dir)
     assert "--new" in plan_b_cmds[0] and "--out-range=-n1" in plan_b_cmds[0]
 
-    # Grace window (~150ms): tier=3 finishes immediately, tier=1 finishes in 50ms -> picks tier=1!
+    # Grace window (~150ms): s_heavy finishes immediately, faster-throughput s_light finishes in 50ms -> picks s_light!
     c_heavy = Strategy(id="s_heavy", family="f1", protocol=Protocol.TLS, tier=3, args_template=["--lua-desync=multisplit:pos=2"])
     c_light = Strategy(id="s_light", family="f2", protocol=Protocol.TLS, tier=1, args_template=["--lua-desync=fake:blob=fake_default_tls"])
 
     async def fake_probe(dom: str, ip: str, strat: Strategy, **_kw: Any) -> dict[str, Any]:
         if strat.id == "s_heavy":
             await asyncio.sleep(0.01)
-            return {"ok": True, "ttfb_ms": 10.0, "throughput_kbps": 2000.0}
+            return {"ok": True, "ttfb_ms": 10.0, "throughput_kbps": 1200.0}
         await asyncio.sleep(0.05)
-        return {"ok": True, "ttfb_ms": 20.0, "throughput_kbps": 1500.0}
+        return {"ok": True, "ttfb_ms": 20.0, "throughput_kbps": 2500.0}
 
     alloc = SrcPortAllocator(62100, 62120)
     win = await evaluate_domain_parallel_waves(

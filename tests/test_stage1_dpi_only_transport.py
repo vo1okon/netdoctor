@@ -12,6 +12,7 @@ from netdoctor.config_gen import (
     build_singbox_rulesets_payload,
     generate_singbox_config,
     generate_winws2_tcp_config,
+    is_cdn_safe_default_strategy,
 )
 from netdoctor.core.bundles import compile_bundle_rules, load_bundles
 from netdoctor.core.engine import NetdoctorEngine
@@ -113,8 +114,11 @@ def test_dpi_routes_slot_parity_and_stale_strategy_degradation(tmp_path: Path) -
     )
     assert min(pal_full.values()) == 1
     assert any("netdoctor_router:fails=2:time=60:retrans=2:nld=2:" in a for a in args)
-    # Deleted strategy degraded to default slot (1 = isp_best_tls), never dropped to 0/missing.
-    assert routes_full["discord.com"] == pal_full["tls_fakedsplit_vk_kyber"] == 1
+    # Deleted strategy degraded to CDN-safe default slot 1; non-CDN-safe isp_best_tls sits in slot 2.
+    slot1_sid = next(sid for sid, slot in pal_full.items() if slot == 1)
+    assert is_cdn_safe_default_strategy(strat_map[slot1_sid])
+    assert routes_full["discord.com"] == 1
+    assert pal_full["tls_fakedsplit_vk_kyber"] == 2
     assert routes_full["youtube.com"] == pal_full["tls_hostfakesplit_ozon"]
     assert routes_full["googlevideo.com"] == pal_full["tls_hostfakesplit_ozon"]
 
@@ -133,7 +137,8 @@ def test_dpi_routes_slot_parity_and_stale_strategy_degradation(tmp_path: Path) -
     tsv = _read_tsv(tmp_path / "configs" / "dpi_routes.tsv")
     assert tsv["youtube.com"] == routes_full["youtube.com"]
     assert tsv["googlevideo.com"] == routes_full["googlevideo.com"]
-    assert tsv["discord.com"] == routes_full["discord.com"]
+    assert tsv["discord.com"] == routes_full["discord.com"] == 1
+    assert eng._dpi_palette_index["tls_fakedsplit_vk_kyber"] == pal_full["tls_fakedsplit_vk_kyber"]
     assert min(eng._dpi_palette_index.values()) == 1
 
     # Hybrid mode uses start_index=2 (slot 1 reserved for pass).

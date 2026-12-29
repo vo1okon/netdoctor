@@ -229,19 +229,20 @@ def test_telegram_hosts_not_excluded_and_winws2_config_has_telegram_ipset(tmp_pa
 
 @pytest.mark.asyncio
 async def test_selector_quic_block_does_not_false_positive_tls_and_expanded_catalog() -> None:
-    assert len(DEFAULT_STRATEGIES) >= 35
+    assert len(DEFAULT_STRATEGIES) == 19
+    tls_strats = [s for s in DEFAULT_STRATEGIES if s.protocol == Protocol.TLS]
+    assert 8 <= len(tls_strats) <= 12
     ids = {s.id for s in DEFAULT_STRATEGIES}
     for orig in (
         "tls_multisplit_pos2",
         "tls_multisplit_sni",
-        "tls_fakedsplit_pos2",
-        "tls_fake_repeats6",
+        "tls_fakedsplit_vk_kyber",
         "tls_multidisorder_seqovl",
         "tls_hostfakesplit_ozon",
         "tls_hostfakesplit_google",
         "tls_alt1_199_fake_fakedsplit",
         "tls_fake_tls_auto_alt2_1103",
-        "quic_fake_repeats6",
+        "quic_fake_google_repeats6",
         "quic_fallback_tcp",
     ):
         assert orig in ids
@@ -979,12 +980,20 @@ def test_seed_default_strategies_syncs_updated_builtin_and_preserves_custom(tmp_
         st.upsert_strategies(
             [
                 Strategy(
+                    id="tls_fakedsplit_vk_kyber",
+                    family="fake_fakedsplit",
+                    protocol=Protocol.TLS,
+                    tier=2,
+                    args_template=["--lua-desync=fakedsplit:pos=2"],
+                    description="stale built-in",
+                ),
+                Strategy(
                     id="tls_fakedsplit_pos2",
                     family="fakedsplit",
                     protocol=Protocol.TLS,
                     tier=2,
                     args_template=["--lua-desync=fakedsplit:pos=2"],
-                    description="stale built-in",
+                    description="removed legacy built-in",
                 ),
                 Strategy(
                     id="bc2_tls_99",
@@ -996,11 +1005,26 @@ def test_seed_default_strategies_syncs_updated_builtin_and_preserves_custom(tmp_
                 ),
             ]
         )
+        st.upsert_strategies(
+            [
+                Strategy(
+                    id="tls_custom_user_test",
+                    family="fake",
+                    protocol=Protocol.TLS,
+                    tier=2,
+                    args_template=["--lua-desync=fake:blob=tls_google:repeats=2"],
+                    description="explicit custom strategy",
+                ),
+            ],
+            source="custom",
+        )
         backend._seed_default_strategies(st)
         by_id = {s.id: s for s in st.get_strategies()}
-        expected = next(s for s in DEFAULT_STRATEGIES if s.id == "tls_fakedsplit_pos2")
-        assert by_id["tls_fakedsplit_pos2"].args_template == expected.args_template
+        expected = next(s for s in DEFAULT_STRATEGIES if s.id == "tls_fakedsplit_vk_kyber")
+        assert by_id["tls_fakedsplit_vk_kyber"].args_template == expected.args_template
+        assert "tls_fakedsplit_pos2" not in by_id
         assert by_id["bc2_tls_99"].args_template == ["--lua-desync=fake:blob=tls_google:repeats=3"]
+        assert by_id["tls_custom_user_test"].args_template == ["--lua-desync=fake:blob=tls_google:repeats=2"]
     finally:
         st.close()
 
@@ -1112,12 +1136,13 @@ def test_stack_mode_order_invalid_singbox_guard_backoff_and_unbuffered_tg(
     assert "-u" in tg_spec[1]
 
     # 2. start_services rejects invalid sing-box.json before spawning any process
+    monkeypatch.setattr(backend.geo_region, "schedule_detect_direct_country", lambda *_a, **_kw: False)
     monkeypatch.setattr("netdoctor.core.engine._is_admin", lambda: True)
     monkeypatch.setattr("netdoctor.core.engine.detect_bypass_active", lambda: False)
     monkeypatch.setattr(
         backend,
         "trigger_apply_configs",
-        lambda iface=None: {
+        lambda iface=None, **_kw: {
             "winws2_args": ["--ctrack-disable=0"],
             "singbox_config": str(tmp_path / "configs" / "sing-box.json"),
             "singbox_valid": False,
@@ -1129,7 +1154,7 @@ def test_stack_mode_order_invalid_singbox_guard_backoff_and_unbuffered_tg(
     assert "Invalid sing-box.json" in str(bad_res["error"])
 
     # 3. Switching to hybrid reloads winws2 BEFORE starting sing-box TUN
-    monkeypatch.setattr(backend, "trigger_apply_configs", lambda iface=None: {"winws2_args": ["--wf-iface=10"], "singbox_config": str(tmp_path / "configs" / "sing-box.json"), "singbox_valid": True})
+    monkeypatch.setattr(backend, "trigger_apply_configs", lambda iface=None, **_kw: {"winws2_args": ["--wf-iface=10"], "singbox_config": str(tmp_path / "configs" / "sing-box.json"), "singbox_valid": True})
     monkeypatch.setattr(backend, "_collect_processes_state", lambda: {"winws2": {"running": True}, "sing-box": {"running": False}, "tg-ws-proxy": {"running": True}})
     order: list[str] = []
     monkeypatch.setattr(backend, "reload_winws2", lambda iface=None, **kw: (order.append("winws2"), {"ok": True})[1])
@@ -1791,6 +1816,8 @@ def test_start_autopilot_admin_single_apply_and_nonblocking_vpn_tasks(
 
     monkeypatch.setattr(backend, "_refresh_stale_subscriptions_if_needed", slow_sub_refresh)
     monkeypatch.setattr(backend, "_sync_singbox_vpn_selector", slow_vpn_sync)
+    monkeypatch.setattr(backend.geo_region, "schedule_detect_direct_country", lambda *_a, **_kw: False)
+    monkeypatch.setattr(backend, "schedule_first_run_dns_pick", lambda *_a, **_kw: False)
     monkeypatch.setattr(
         backend,
         "scan_live_connections",

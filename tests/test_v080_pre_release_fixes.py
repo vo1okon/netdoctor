@@ -22,7 +22,6 @@ from netdoctor.diagnostics_bundle import _extract_current_session_log, build_dia
 from netdoctor.models import Decision, Protocol, Strategy, VerdictClass
 from netdoctor.selector import (
     DEFAULT_STRATEGIES,
-    SIMPLE_SAFE_FRAGMENTATION_TLS,
     build_parallel_dpi_waves,
     evaluate_domain_parallel_waves,
 )
@@ -171,14 +170,15 @@ def test_dpi_waves_and_quic_reject_for_youtube_in_dpi_only() -> None:
     waves = build_parallel_dpi_waves(tls_strats, domain="googlevideo.com", wave_size=8)
     assert waves
     wave1_ids = [s.id for s in waves[0]]
-    assert wave1_ids[0] not in SIMPLE_SAFE_FRAGMENTATION_TLS
+    assert wave1_ids[0] not in {"tls_multisplit_pos2", "tls_multisplit_sni"}
+    assert wave1_ids[0] == "tls_fakedsplit_vk_kyber"
     assert any(
         sid in wave1_ids[:4]
         for sid in (
-            "tls_syndata_multisplit_seqovl",
-            "tls_alt1_199_fake_fakedsplit",
+            "tls_fakedsplit_vk_kyber",
+            "tls_fake_tls_auto_alt2_1103",
+            "tls_alt13_1104_sochi_hostfakesplit",
             "tls_hostfakesplit_ozon",
-            "tls_alt12_1104_sferum_seqovl",
         )
     )
 
@@ -454,12 +454,12 @@ def test_youtube_page_under_64kb_not_rejected_and_probe_stall_read_cap(
 
 def test_deep_search_continues_beyond_two_waves() -> None:
     tls_strats = [s for s in DEFAULT_STRATEGIES if s.protocol == Protocol.TLS]
-    assert len(tls_strats) > 16
+    assert len(tls_strats) >= 10
 
     waves = build_parallel_dpi_waves(
         tls_strats,
         domain="www.youtube.com",
-        wave_size=8,
+        wave_size=4,
         max_waves=2,
         deep_search=True,
     )
@@ -467,8 +467,8 @@ def test_deep_search_continues_beyond_two_waves() -> None:
     flat_ids = [s.id for w in waves for s in w]
     assert len(flat_ids) == len(tls_strats)
 
-    # First 16 strategies fail; 20th strategy (wave 3) succeeds.
-    winning_id = flat_ids[19]
+    # First 8 strategies fail; 10th strategy (wave 3) succeeds.
+    winning_id = flat_ids[9]
     tried_ids: list[str] = []
 
     async def _late_winner_probe(_dom, _ip, strat, **_kw):
@@ -485,7 +485,7 @@ def test_deep_search_continues_beyond_two_waves() -> None:
             candidates=tls_strats,
             probe_fn=_late_winner_probe,
             wave_timeout=0.5,
-            wave_size=8,
+            wave_size=4,
             max_waves=2,
             deep_search=True,
         )
@@ -493,7 +493,7 @@ def test_deep_search_continues_beyond_two_waves() -> None:
     assert dec is not None
     assert dec.layer == "dpi"
     assert dec.strategy_id == winning_id
-    assert len(tried_ids) > 16
+    assert len(tried_ids) > 8
 
 
 def test_discord_health_check_uses_lightweight_endpoint_and_no_em_dash(

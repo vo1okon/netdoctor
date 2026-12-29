@@ -272,7 +272,7 @@ def test_flowseal_1104_converter_and_new_zapret2_strategies(tmp_path: Path) -> N
     yaml_strats = load_strategies_from_yaml("configs/strategies.yaml")
     assert {s.id for s in yaml_strats} == {s.id for s in DEFAULT_STRATEGIES}
     assert "tls_alt12_1104_sferum_seqovl" in {s.id for s in DEFAULT_STRATEGIES}
-    assert "tls_clone_multisplit_sni" in {s.id for s in DEFAULT_STRATEGIES}
+    assert "tls_alt13_1104_sochi_hostfakesplit" in {s.id for s in DEFAULT_STRATEGIES}
     assert "tls_sferum" in KNOWN_BLOBS
 
     strat_map = {s.id: s for s in DEFAULT_STRATEGIES}

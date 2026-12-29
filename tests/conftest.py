@@ -40,14 +40,22 @@ def _is_live_repo_process(pid: int) -> bool:
     try:
         proc = _REAL_PSUTIL_PROCESS(int(pid))
         exe = proc.exe() or ""
-        if _is_inside(exe, _REPO_ROOT):
+        if _is_inside(exe, _REPO_BIN):
             return True
-        cmdline = " ".join(proc.cmdline() or ())
-        low_cmd = cmdline.lower()
+        if _is_inside(exe, _REPO_ROOT) and Path(exe).name.lower() in {
+            "tako.exe",
+            "sing-box.exe",
+            "winws2.exe",
+            "xray.exe",
+        }:
+            return True
+        args = proc.cmdline() or ()
+        args_low = " ".join(args[1:]).lower()
         repo_norm = os.path.normcase(str(_REPO_ROOT)).lower()
-        if repo_norm in os.path.normcase(cmdline).lower():
+        full_norm = os.path.normcase(" ".join(args)).lower()
+        if repo_norm in full_norm:
             return any(
-                tok in low_cmd
+                tok in args_low
                 for tok in ("tako.exe", "sing-box.exe", "winws2.exe", "xray.exe", "tg_ws_proxy.py", "netdoctor")
             )
     except (psutil.Error, OSError, ValueError):

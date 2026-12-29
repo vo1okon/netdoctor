@@ -915,7 +915,7 @@ def test_a6_circular_pass_fails1_retrans3_diverse_strategies_2_to_5(tmp_path: Pa
         isp_best_tls="tls_alt1_199_fake_fakedsplit",
     )
     joined = "\n".join(args)
-    assert any("netdoctor_router:fails=2:time=300:retrans=3:nld=2" in a for a in args)
+    assert any("netdoctor_router:fails=2:time=60:retrans=2:nld=2" in a for a in args)
     assert "--lua-desync=pass:strategy=1" in args
     for s_idx in range(2, 6):
         assert f":strategy={s_idx}" in joined

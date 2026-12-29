@@ -120,7 +120,7 @@ def cmd_diag(
         storage = Storage(db_path)
         try:
             net_key = storage.upsert_network(net)
-            storage.upsert_strategies(DEFAULT_STRATEGIES)
+            storage.upsert_strategies(DEFAULT_STRATEGIES, source="builtin")
             vpn_available = storage.has_usable_vpn()
 
             probes_list = await asyncio.gather(

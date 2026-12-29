@@ -1069,7 +1069,7 @@ class NetdoctorEngine:
             s for s in DEFAULT_STRATEGIES if existing_args.get(s.id) != json.dumps(s.args_template)
         ]
         if to_upsert:
-            storage.upsert_strategies(to_upsert)
+            storage.upsert_strategies(to_upsert, source="builtin")
         if len(DEFAULT_STRATEGIES) > 1 and hasattr(storage, "prune_strategies_not_in"):
             valid_ids = {s.id for s in DEFAULT_STRATEGIES}
             if set(existing_args.keys()) - valid_ids:
@@ -1139,6 +1139,7 @@ class NetdoctorEngine:
 
     def close_storage(self) -> None:
         """Close the cached Storage connection if open (useful for clean shutdown/tests)."""
+        self._stop_demotion_loop()
         with self._storage_lock:
             cached = self._storage_cache
             self._storage_cache = None
@@ -9021,10 +9022,11 @@ class NetdoctorEngine:
             return
         if self._demotion_thread is not None and self._demotion_thread.is_alive():
             return
-        self._demotion_stop_event.clear()
+        stop_evt = threading.Event()
+        self._demotion_stop_event = stop_evt
 
         def _loop() -> None:
-            while not self._demotion_stop_event.wait(15.0):
+            while not stop_evt.wait(15.0):
                 if self._shutting_down or self._stopping or not self._desired_running:
                     continue
                 if self.get_stack_mode() == "dpi_only":
@@ -11701,7 +11703,7 @@ class NetdoctorEngine:
         if discovered:
             storage = self._get_storage()
             try:
-                storage.upsert_strategies(discovered)
+                storage.upsert_strategies(discovered, source="custom")
             finally:
                 pass
         return {

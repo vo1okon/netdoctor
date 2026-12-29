@@ -666,11 +666,14 @@ def test_gui_backend_start_services_auto_fetches_missing_bins_and_surfaces_error
     )
     monkeypatch.setattr(backend_mod, "ProcessSupervisor", FakeSupervisor)
 
-    ok_res = backend.start_services(force=True)
-    assert ok_res["ok"] is True, ok_res
-    assert ok_res["started"] is True
-    assert fetched_paths == [bin_dir]
-    assert [s[0] for s in started_specs] == ["winws2-tcp", "winws2-udp", "sing-box"]
+    try:
+        ok_res = backend.start_services(force=True)
+        assert ok_res["ok"] is True, ok_res
+        assert ok_res["started"] is True
+        assert fetched_paths == [bin_dir]
+        assert [s[0] for s in started_specs] == ["winws2-tcp", "winws2-udp", "sing-box"]
+    finally:
+        backend._stop_demotion_loop()
 
 
 def test_cli_apply_auto_fetches_missing_binaries(
