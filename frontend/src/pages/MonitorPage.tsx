@@ -476,6 +476,28 @@ export function MonitorPage() {
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [groupStratOpen, inspectorStratOpen, sortMenuOpen]);
 
+  useEffect(() => {
+    if (!selectedSite && !selectedGroupKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (inspectorStratOpen) {
+        setInspectorStratOpen(false);
+        return;
+      }
+      if (groupStratOpen) {
+        setGroupStratOpen(false);
+        return;
+      }
+      if (selectedSite) {
+        setSelectedSite(null);
+      } else if (selectedGroupKey) {
+        setSelectedGroupKey(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [groupStratOpen, inspectorStratOpen, selectedGroupKey, selectedSite]);
+
   const selectedGroup = useMemo<SiteGroup | null>(
     () => (selectedGroupKey ? siteGroups.find((g) => g.key === selectedGroupKey) ?? null : null),
     [selectedGroupKey, siteGroups]
@@ -1015,7 +1037,7 @@ export function MonitorPage() {
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-subtle bg-surface">
               <div className="min-h-0 flex-1 overflow-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                  <thead className="sticky top-0 z-10 border-b border-subtle bg-table-head text-[11px] uppercase tracking-wider text-muted">
                     <tr>
                       <th className="px-3.5 py-2.5 font-medium">Домен / группа</th>
                       <th className="px-3 py-2.5 font-medium">Слой</th>
@@ -1323,7 +1345,7 @@ export function MonitorPage() {
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-subtle bg-surface">
               <div className="min-h-0 flex-1 overflow-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="sticky top-0 z-10 border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                  <thead className="sticky top-0 z-10 border-b border-subtle bg-table-head text-[11px] uppercase tracking-wider text-muted">
                     <tr>
                       <th className="px-3.5 py-2.5 font-medium">Процесс / хост</th>
                       <th className="px-3 py-2.5 font-medium">Слой</th>
@@ -1578,7 +1600,13 @@ export function MonitorPage() {
         };
 
         return (
-          <div className="fixed inset-0 z-40 flex justify-end bg-black/60" onClick={() => setSelectedSite(null)}>
+          <div
+            className="fixed inset-0 z-40 flex justify-end bg-black/60"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="domain-inspector-title"
+            onClick={() => setSelectedSite(null)}
+          >
             <div
               className="flex h-full w-full max-w-md flex-col border-l border-strong bg-surface shadow-2xl"
               onClick={(e) => e.stopPropagation()}
@@ -1588,13 +1616,14 @@ export function MonitorPage() {
                   <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
                     Инспектор домена
                   </div>
-                  <div className="mt-0.5 truncate font-mono text-sm font-semibold text-primary">
+                  <div id="domain-inspector-title" className="mt-0.5 truncate font-mono text-sm font-semibold text-primary">
                     {selectedSite.domain}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedSite(null)}
+                  aria-label="Закрыть инспектор домена"
                   className="inline-flex h-7 w-7 items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
                 >
                   <X className="h-4 w-4" />
@@ -1894,6 +1923,9 @@ export function MonitorPage() {
       {selectedGroup && (
         <div
           className="fixed inset-0 z-40 flex justify-end bg-black/60"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="group-inspector-title"
           onClick={() => {
             setSelectedGroupKey(null);
             setGroupStratOpen(false);
@@ -1908,12 +1940,13 @@ export function MonitorPage() {
                 <div className="text-[11px] font-medium uppercase tracking-wider text-muted">
                   Инспектор группы
                 </div>
-                <div className="mt-0.5 truncate text-sm font-semibold text-primary tabular-nums">
+                <div id="group-inspector-title" className="mt-0.5 truncate text-sm font-semibold text-primary tabular-nums">
                   {selectedGroup.label} · {pluralizeDomains(selectedGroup.items.length)}
                 </div>
               </div>
               <button
                 type="button"
+                aria-label="Закрыть инспектор группы"
                 onClick={() => {
                   setSelectedGroupKey(null);
                   setGroupStratOpen(false);

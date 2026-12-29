@@ -294,7 +294,7 @@ export function DnsDpiPage() {
 
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-[1520px] space-y-5">
+      <div className="mx-auto w-full max-w-[1440px] space-y-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">DNS и DPI</h1>
           <p className="text-sm text-muted">DoH-серверы, SmartDNS и рейтинг DPI-стратегий</p>
@@ -693,7 +693,7 @@ export function DnsDpiPage() {
             ) : (
               <div className="overflow-x-auto rounded-xl border border-subtle bg-canvas">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                  <thead className="border-b border-subtle bg-table-head text-[11px] uppercase tracking-wider text-muted">
                     <tr>
                       <th className="px-3 py-2.5 font-medium">Стратегия</th>
                       <th className="px-3 py-2.5 font-medium">Семейство</th>

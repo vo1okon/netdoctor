@@ -262,7 +262,7 @@ export function VpnPage() {
 
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-[1600px] space-y-4">
+      <div className="mx-auto w-full max-w-[1440px] space-y-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">VPN</h1>
           <p className="text-sm text-muted">Единый туннель для сайтов с геоблоком и нейросетей</p>
@@ -604,8 +604,8 @@ export function VpnPage() {
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2">
-                        {/* Hover-only explicit action */}
-                        <div className="flex items-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
+                        {/* Explicit action */}
+                        <div className="flex items-center gap-1.5 opacity-70 transition-opacity duration-150 hover:opacity-100 group-hover:opacity-100 focus-within:opacity-100">
                           {isBad ? (
                             <button
                               type="button"

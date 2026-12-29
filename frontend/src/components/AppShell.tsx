@@ -16,6 +16,7 @@ import { api } from "../api/client";
 import { useAppState } from "../context/AppStateContext";
 import type { NavTab, StatusResponse } from "../types";
 import { formatNodeDisplayName } from "../utils/vpnFormat";
+import { BrandMark } from "./BrandMark";
 import { HelpGuideModal } from "./HelpGuideModal";
 
 interface AppShellProps {
@@ -79,7 +80,11 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
   return (
     <div className="flex h-screen w-full overflow-hidden bg-canvas text-primary select-none">
       <aside className="flex w-[224px] shrink-0 flex-col border-r border-subtle bg-sidebar">
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 pt-3.5 pb-3">
+        <div className="flex items-center gap-2.5 border-b border-subtle px-4 py-3.5">
+          <BrandMark size={24} />
+          <span className="text-sm font-semibold tracking-tight text-primary">Tako</span>
+        </div>
+        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 pt-3 pb-3">
           {BASIC_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -87,6 +92,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => onSelectTab(item.id)}
                 className={`flex h-9 w-full items-center gap-2.5 rounded-lg border px-2.5 text-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 ${
                   active
@@ -115,6 +121,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
                     <button
                       key={item.id}
                       type="button"
+                      aria-current={active ? "page" : undefined}
                       onClick={() => onSelectTab(item.id)}
                       className={`flex h-9 w-full items-center gap-2.5 rounded-lg border px-2.5 text-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/45 ${
                         active

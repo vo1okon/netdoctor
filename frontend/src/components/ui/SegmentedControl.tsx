@@ -115,6 +115,7 @@ export function SegmentedControl<T extends string>({
               btnRefs.current[opt.value] = el;
             }}
             type="button"
+            aria-pressed={active}
             disabled={isDisabled}
             title={opt.title}
             onClick={() => {

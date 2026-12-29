@@ -293,7 +293,7 @@ export function RoutingPage() {
 
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-[1520px] space-y-5">
+      <div className="mx-auto w-full max-w-[1440px] space-y-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-primary">Маршрутизация</h1>
           <p className="text-sm text-muted">Правила трафика по категориям</p>
@@ -552,6 +552,7 @@ export function RoutingPage() {
                   <select
                     value={newScope}
                     onChange={(e) => setNewScope(e.target.value)}
+                    aria-label="Тип исключения"
                     className="h-8 rounded-lg border border-subtle bg-canvas px-2.5 text-xs text-primary transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
                   >
                     <option value="domain">Сайт</option>
@@ -569,6 +570,7 @@ export function RoutingPage() {
                   <select
                     value={newAction}
                     onChange={(e) => setNewAction(e.target.value)}
+                    aria-label="Маршрут исключения"
                     className="h-8 rounded-lg border border-subtle bg-canvas px-2.5 text-xs text-primary transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
                   >
                     <option value="direct">Напрямую</option>
@@ -616,7 +618,7 @@ export function RoutingPage() {
                 ) : (
                   <div className="overflow-x-auto rounded-xl border border-subtle bg-canvas">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-subtle bg-[#0D1016] text-[11px] uppercase tracking-wider text-muted">
+                      <thead className="border-b border-subtle bg-table-head text-[11px] uppercase tracking-wider text-muted">
                         <tr>
                           <th className="px-3 py-2 font-medium">Тип</th>
                           <th className="px-3 py-2 font-medium">Цель</th>
@@ -662,6 +664,7 @@ export function RoutingPage() {
                                   type="button"
                                   onClick={() => void handleDeletePolicy(p)}
                                   title="Удалить исключение"
+                                  aria-label={`Удалить исключение ${p.target}`}
                                   className="rounded-md p-1 text-muted opacity-60 transition-colors duration-150 hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />

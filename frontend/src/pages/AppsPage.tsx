@@ -99,6 +99,15 @@ export function AppsPage() {
     void refreshApps({ silent: appsLoaded });
   }, [appsLoaded, refreshApps]);
 
+  useEffect(() => {
+    if (!showAddModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowAddModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAddModal]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return apps.filter((a) => {
@@ -167,7 +176,7 @@ export function AppsPage() {
 
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-[1600px] space-y-4">
+      <div className="mx-auto w-full max-w-[1440px] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-primary">Программы</h1>
@@ -194,7 +203,7 @@ export function AppsPage() {
               className="h-8 w-full rounded-lg border border-subtle bg-surface pl-8 pr-3 text-xs text-primary placeholder:text-muted transition-colors duration-150 focus-visible:border-blue-500/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
             />
           </div>
-          <div className="flex h-8 items-center gap-3 rounded-lg border border-subtle bg-surface px-3">
+          <div className="flex min-h-8 flex-wrap items-center gap-3 rounded-lg border border-subtle bg-surface px-3 py-1">
             <Switch
               checked={onlyRunning}
               onChange={setOnlyRunning}
@@ -320,12 +329,19 @@ export function AppsPage() {
         )}
 
         {showAddModal && (
-          <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div
+            className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-app-modal-title"
+            onClick={() => setShowAddModal(false)}
+          >
             <form
               onSubmit={handleManualAddSubmit}
+              onClick={(e) => e.stopPropagation()}
               className="w-full max-w-md space-y-4 rounded-xl border border-strong bg-surface p-5 shadow-2xl animate-fade-slide-in"
             >
-              <h3 className="text-base font-medium text-primary">Добавить программу</h3>
+              <h3 id="add-app-modal-title" className="text-base font-medium text-primary">Добавить программу</h3>
               <input
                 type="text"
                 value={manualExe}

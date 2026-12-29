@@ -284,11 +284,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       <div className="mx-auto w-full max-w-[1440px] space-y-5">
         <h1 className="text-xl font-semibold tracking-tight text-primary">Настройки</h1>
 
-        <div
-          className={`grid grid-cols-1 items-start gap-5 ${
-            settings.expert_mode ? "xl:grid-cols-2" : "max-w-3xl"
-          }`}
-        >
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
           {/* Column 1: Basic Settings */}
           <div className="space-y-5">
             <section className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
@@ -305,6 +301,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 </div>
                 <Switch
                   checked={Boolean(settings.windows_autostart)}
+                  ariaLabel="Автозапуск с Windows"
                   onChange={(checked) =>
                     patch({ windows_autostart: checked, autostart_enabled: checked })
                   }
@@ -319,6 +316,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 </div>
                 <Switch
                   checked={Boolean(settings.start_minimized)}
+                  ariaLabel="Запускать свёрнутым"
                   onChange={(checked) => patch({ start_minimized: checked })}
                   accent="emerald"
                 />
@@ -331,6 +329,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 </div>
                 <Switch
                   checked={Boolean(settings.minimize_to_tray)}
+                  ariaLabel="Сворачивать в трей при закрытии"
                   onChange={(checked) => patch({ minimize_to_tray: checked })}
                   accent="emerald"
                 />
@@ -343,6 +342,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 </div>
                 <Switch
                   checked={settings.auto_start_protection}
+                  ariaLabel="Включать защиту при старте"
                   onChange={(checked) => patch({ auto_start_protection: checked })}
                   accent="emerald"
                 />
@@ -358,6 +358,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 </div>
                 <Switch
                   checked={Boolean(settings.adblock_dns_enabled)}
+                  ariaLabel="Блокировка рекламы (DNS)"
                   onChange={(checked) => patch({ adblock_dns_enabled: checked })}
                   accent="emerald"
                 />
@@ -502,6 +503,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 </div>
                 <Switch
                   checked={settings.expert_mode}
+                  ariaLabel="Режим эксперта"
                   onChange={(checked) => patch({ expert_mode: checked })}
                   accent="purple"
                 />
@@ -514,7 +516,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
             <div className="space-y-5 animate-fade-slide-in">
               <section className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
                 <div className="px-4 py-2.5">
-                  <h2 className="text-[11px] font-medium uppercase tracking-wider text-violet-300">
+                  <h2 className="text-[11px] font-medium uppercase tracking-wider text-muted">
                     Расширенные настройки
                   </h2>
                 </div>
@@ -549,6 +551,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     </select>
                     <Switch
                       checked={Boolean(settings.vpn_sub_auto_update_enabled)}
+                      ariaLabel="Автообновление VPN-подписок"
                       onChange={(checked) => patch({ vpn_sub_auto_update_enabled: checked })}
                       accent="purple"
                     />
@@ -584,6 +587,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   </div>
                   <Switch
                     checked={Boolean(settings.auto_heal_enabled)}
+                    ariaLabel="Автовосстановление доменов"
                     onChange={(checked) => patch({ auto_heal_enabled: checked })}
                     accent="purple"
                   />
@@ -616,6 +620,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   </div>
                   <Switch
                     checked={Boolean(settings.game_filter)}
+                    ariaLabel="Game Filter (UDP DPI)"
                     onChange={(checked) => patch({ game_filter: checked })}
                     accent="purple"
                   />
@@ -632,6 +637,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   </div>
                   <Switch
                     checked={Boolean(settings.winws2_debug_log)}
+                    ariaLabel="Подробный лог winws2"
                     onChange={(checked) => patch({ winws2_debug_log: checked })}
                     accent="purple"
                   />
@@ -678,6 +684,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     </div>
                     <Switch
                       checked={Boolean(settings.unlocker_guard)}
+                      ariaLabel="Защита от перехвата (Unlocker Guard)"
                       onChange={(checked) => patch({ unlocker_guard: checked })}
                       accent="emerald"
                     />

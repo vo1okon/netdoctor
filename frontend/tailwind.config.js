@@ -7,6 +7,7 @@ export default {
         canvas: "var(--bg-canvas)",
         sidebar: "var(--bg-sidebar)",
         surface: "var(--bg-surface)",
+        "table-head": "var(--bg-table-head)",
         elevated: "var(--bg-elevated)",
         hover: "var(--bg-hover)",
         subtle: "var(--border-subtle)",

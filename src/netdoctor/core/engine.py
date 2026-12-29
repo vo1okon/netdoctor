@@ -9798,7 +9798,11 @@ class NetdoctorEngine:
                                     stage=("tls" if not ok_r else None),
                                     error=("calibration_failed" if not ok_r else None),
                                 )
-                                stats_map = st.get_strategy_stats_map(net_key, fam) if hasattr(st, "get_strategy_stats_map") else {}
+                                stats_map = (
+                                    {str(r.get("strategy_id") or ""): r for r in (st.list_strategy_stats_for_family(net_key, fam) or ())}
+                                    if hasattr(st, "list_strategy_stats_for_family")
+                                    else {}
+                                )
                                 s_stat = stats_map.get(strat_id) or {}
                                 w = float(s_stat.get("ewma_wins") or 0.0)
                                 f = float(s_stat.get("ewma_fails") or 0.0)
