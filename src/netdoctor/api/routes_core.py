@@ -168,6 +168,13 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
     stack_mode = str(snap.get("stack_mode") or "hybrid")
     if stack_mode not in ("hybrid", "dpi_only"):
         stack_mode = "hybrid"
+    if stack_mode == "dpi_only":
+        st_dpi_def = Storage(engine.db_path)
+        try:
+            dpi_def_raw = (st_dpi_def.get_setting("dpi_only_default_route", "") or "").strip().lower()
+        finally:
+            st_dpi_def.close()
+        def_action = "direct" if dpi_def_raw == "direct" else "dpi"
 
     pending = snap.get("pending_changes") or {}
     running = bool(snap.get("running"))

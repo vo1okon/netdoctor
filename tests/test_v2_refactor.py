@@ -386,7 +386,7 @@ def test_start_autopilot_triggers_calibration_when_uncalibrated(tmp_path: Path, 
         logs_dir=tmp_path / "logs",
         bin_dir=tmp_path / "bin",
     )
-    res = eng.start_autopilot()
+    res = eng.start_autopilot(defer_calibration=False)
     assert called == [True]
     assert res["diagnosed_now"] is True
 

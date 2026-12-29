@@ -548,7 +548,7 @@ class MonitorConnectionsResponse(BaseModel):
     processes: list[str] = Field(default_factory=list)
 
 
-RuleSource = Literal["manual", "autopick", "offload", "auto_demotion", "catalog", "default"]
+RuleSource = Literal["manual", "autopick", "offload", "auto_demotion", "catalog", "default", "default_dpi"]
 
 
 class DomainLastCheck(BaseModel):

@@ -241,6 +241,7 @@ class ApiContext:
         smartdns_domains: set[str] | frozenset[str] | None = None,
         *,
         dpi_routes_map: dict[str, int] | None = None,
+        default_on_dpi: bool = False,
     ) -> str:
         layer, _ = classify_clash_connection(
             conn,
@@ -248,6 +249,7 @@ class ApiContext:
             ai_domains=ai_domains,
             smartdns_domains=smartdns_domains,
             dpi_routes_map=dpi_routes_map,
+            default_on_dpi=default_on_dpi,
         )
         return layer
 
@@ -330,6 +332,20 @@ class ApiContext:
                         dpi_map = {}
                     smartdns_domains = self._read_smartdns_domains_cached()
                     is_dpi_only = str(snap.get("stack_mode") or "hybrid").strip().lower() == "dpi_only"
+                    default_on_dpi = False
+                    if hasattr(self.engine, "_is_default_on_dpi") and isinstance(getattr(self.engine, "db_path", None), (str, Path)):
+                        try:
+                            from netdoctor.storage import Storage as _StorageDpi
+
+                            _st_dpi = _StorageDpi(self.engine.db_path)
+                            try:
+                                default_on_dpi = bool(self.engine._is_default_on_dpi(_st_dpi))
+                            finally:
+                                _st_dpi.close()
+                        except Exception:  # noqa: BLE001
+                            default_on_dpi = is_dpi_only
+                    else:
+                        default_on_dpi = is_dpi_only
                     ai_domains: set[str] | None = None
                     if not is_dpi_only:
                         try:
@@ -371,6 +387,7 @@ class ApiContext:
                             ai_domains=ai_domains,
                             smartdns_domains=smartdns_domains,
                             dpi_routes_map=dpi_map or {},
+                            default_on_dpi=default_on_dpi,
                         )
                         if bucket not in layers:
                             bucket = "direct"

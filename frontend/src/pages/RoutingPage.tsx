@@ -36,6 +36,11 @@ const AUTO_ESCALATE_OPTS: Array<{ value: AutoEscalateMode; label: string; active
   { value: "off", label: "Выкл", activeClass: "bg-elevated text-primary" },
 ];
 
+const AUTO_ESCALATE_DPI_ONLY_OPTS: Array<{ value: AutoEscalateMode; label: string; activeClass: string }> = [
+  { value: "dpi_only", label: "Только DPI", activeClass: "bg-emerald-500/15 text-emerald-300" },
+  { value: "off", label: "Выкл", activeClass: "bg-elevated text-primary" },
+];
+
 const AI_ROUTE_OPTS: Array<{ value: AiRouteMode; label: string; activeClass: string }> = [
   { value: "vpn_main", label: "Единый VPN", activeClass: "bg-blue-500/15 text-blue-300" },
   { value: "smartdns", label: "SmartDNS", activeClass: "bg-emerald-500/15 text-emerald-300" },
@@ -249,6 +254,42 @@ export function RoutingPage() {
 
   const isDpiOnly = config?.stack_mode === "dpi_only";
 
+  useEffect(() => {
+    if (isDpiOnly && (newAction === "vpn" || newAction === "tcp_vpn")) {
+      setNewAction("dpi");
+    }
+  }, [isDpiOnly, newAction]);
+
+  const aiRouteOptions = useMemo(
+    () =>
+      AI_ROUTE_OPTS.map((opt) =>
+        isDpiOnly && opt.value === "vpn_main"
+          ? { ...opt, disabled: true, title: "Доступно только в режиме с VPN" }
+          : opt
+      ),
+    [isDpiOnly]
+  );
+
+  const geoServicesOptions = useMemo(
+    () =>
+      GEO_SERVICES_OPTS.map((opt) =>
+        isDpiOnly && opt.value === "always_vpn"
+          ? { ...opt, disabled: true, title: "Доступно только в режиме с VPN" }
+          : opt
+      ),
+    [isDpiOnly]
+  );
+
+  const telegramOptions = useMemo(
+    () =>
+      TELEGRAM_OPTS.map((opt) =>
+        isDpiOnly && opt.value === "vpn"
+          ? { ...opt, disabled: true, title: "Доступно только в режиме с VPN" }
+          : opt
+      ),
+    [isDpiOnly]
+  );
+
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto w-full max-w-[1520px] space-y-5">
@@ -292,10 +333,15 @@ export function RoutingPage() {
                         <div className="text-xs text-muted">
                           Куда переключать сайт, если текущий маршрут не сработал
                         </div>
+                        {isDpiOnly && config.auto_escalate === "full" && (
+                          <div className="mt-1 text-[11px] text-amber-300/90">
+                            Эскалация в VPN недоступна без VPN — работает «Только DPI»
+                          </div>
+                        )}
                       </div>
                       <SegmentedControl
-                        value={config.auto_escalate}
-                        options={AUTO_ESCALATE_OPTS}
+                        value={isDpiOnly && config.auto_escalate === "full" ? "dpi_only" : config.auto_escalate}
+                        options={isDpiOnly ? AUTO_ESCALATE_DPI_ONLY_OPTS : AUTO_ESCALATE_OPTS}
                         onChange={(v) => patchField("auto_escalate", v)}
                       />
                     </div>
@@ -309,11 +355,18 @@ export function RoutingPage() {
                         <div className="text-xs text-muted">
                           Переводит частые сайты с VPN на прямой канал или DPI
                         </div>
+                        {isDpiOnly && (
+                          <div className="mt-1 text-[11px] text-muted">
+                            Работает только в режиме с VPN
+                          </div>
+                        )}
                       </div>
                       <Switch
-                        checked={config.offload_enabled}
+                        checked={isDpiOnly ? false : config.offload_enabled}
                         onChange={(checked) => patchField("offload_enabled", checked)}
-                        label={config.offload_enabled ? "Вкл" : "Выкл"}
+                        disabled={isDpiOnly}
+                        disabledReason="Работает только в режиме с VPN"
+                        label={isDpiOnly ? "Недоступно" : config.offload_enabled ? "Вкл" : "Выкл"}
                         accent="emerald"
                       />
                     </div>
@@ -333,10 +386,21 @@ export function RoutingPage() {
                         <div className="text-xs text-muted">
                           Маршрут для ChatGPT, Claude, Gemini и API нейросетей
                         </div>
+                        {isDpiOnly && (config.ai_route === "vpn_main" || config.ai_route === "vpn_ai") && (
+                          <div className="mt-1 text-[11px] text-amber-300/90">
+                            Без VPN используется SmartDNS (настройка VPN сохранена)
+                          </div>
+                        )}
                       </div>
                       <SegmentedControl
-                        value={config.ai_route === "vpn_ai" ? "vpn_main" : config.ai_route}
-                        options={AI_ROUTE_OPTS}
+                        value={
+                          isDpiOnly && (config.ai_route === "vpn_main" || config.ai_route === "vpn_ai")
+                            ? "smartdns"
+                            : config.ai_route === "vpn_ai"
+                              ? "vpn_main"
+                              : config.ai_route
+                        }
+                        options={aiRouteOptions}
                         onChange={(v) => patchField("ai_route", v)}
                       />
                     </div>
@@ -391,10 +455,15 @@ export function RoutingPage() {
                         <div className="text-xs text-muted">
                           Spotify, Netflix и сервисы с региональными ограничениями
                         </div>
+                        {isDpiOnly && config.geo_services_mode === "always_vpn" && (
+                          <div className="mt-1 text-[11px] text-amber-300/90">
+                            Без VPN используется SmartDNS / напрямую (настройка VPN сохранена)
+                          </div>
+                        )}
                       </div>
                       <SegmentedControl
-                        value={config.geo_services_mode}
-                        options={GEO_SERVICES_OPTS}
+                        value={isDpiOnly && config.geo_services_mode === "always_vpn" ? "auto_region" : config.geo_services_mode}
+                        options={geoServicesOptions}
                         onChange={(v) => patchField("geo_services_mode", v)}
                       />
                     </div>
@@ -414,10 +483,15 @@ export function RoutingPage() {
                         <div className="text-xs text-muted">
                           Встроенный WS-прокси (MTProto), VPN или напрямую
                         </div>
+                        {isDpiOnly && config.telegram_route === "vpn" && (
+                          <div className="mt-1 text-[11px] text-amber-300/90">
+                            Без VPN используется WS-прокси (настройка VPN сохранена)
+                          </div>
+                        )}
                       </div>
                       <SegmentedControl
-                        value={config.telegram_route}
-                        options={TELEGRAM_OPTS}
+                        value={isDpiOnly && config.telegram_route === "vpn" ? "ws_proxy" : config.telegram_route}
+                        options={telegramOptions}
                         onChange={(v) => patchField("telegram_route", v)}
                       />
                     </div>
@@ -491,8 +565,8 @@ export function RoutingPage() {
                   >
                     <option value="direct">Напрямую</option>
                     <option value="dpi">DPI</option>
-                    <option value="vpn">VPN</option>
-                    <option value="tcp_vpn">TCP → VPN</option>
+                    {!isDpiOnly && <option value="vpn">VPN</option>}
+                    {!isDpiOnly && <option value="tcp_vpn">TCP → VPN</option>}
                   </select>
                   <button
                     type="submit"
@@ -547,21 +621,30 @@ export function RoutingPage() {
                         {filteredPolicies.map((p) => {
                           const badgeCls =
                             ACTION_BADGES[p.action] ?? "border-subtle bg-elevated text-secondary";
+                          const inactiveInDpiOnly =
+                            isDpiOnly && (p.action === "vpn" || p.action === "tcp_vpn" || p.action === "ai");
                           return (
                             <tr
                               key={`${p.source}:${p.scope}:${p.target}`}
-                              className="group transition-colors duration-150 hover:bg-hover/55"
+                              className={`group transition-colors duration-150 hover:bg-hover/55 ${
+                                inactiveInDpiOnly ? "opacity-55" : ""
+                              }`}
                             >
                               <td className="px-3 py-2 text-[11px] text-secondary">
                                 {SCOPE_LABELS[p.scope] ?? p.scope}
                               </td>
                               <td className="px-3 py-2 font-mono text-primary">{p.target}</td>
                               <td className="px-3 py-2">
-                                <span
-                                  className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${badgeCls}`}
-                                >
-                                  {ACTION_LABELS[p.action] ?? p.action}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${badgeCls}`}
+                                  >
+                                    {ACTION_LABELS[p.action] ?? p.action}
+                                  </span>
+                                  {inactiveInDpiOnly && (
+                                    <span className="text-[10px] text-muted">неактивно без VPN</span>
+                                  )}
+                                </div>
                               </td>
                               <td className="px-3 py-2 text-[11px] text-muted">
                                 {SOURCE_LABELS[p.source] ?? "Авто"}

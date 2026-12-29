@@ -427,7 +427,7 @@ export interface MonitorConnectionsResponse {
   processes: string[];
 }
 
-export type RuleSource = "manual" | "autopick" | "offload" | "auto_demotion" | "catalog" | "default";
+export type RuleSource = "manual" | "autopick" | "offload" | "auto_demotion" | "catalog" | "default" | "default_dpi";
 
 export interface DomainLastCheck {
   ok: boolean | null;

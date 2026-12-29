@@ -2386,8 +2386,35 @@ class NetdoctorEngine:
             self.trigger_apply_configs()
         return res
 
-    def start_autopilot(self, iface: int | None = None, force: bool = True) -> dict[str, Any]:
-        """One-click workflow: check admin first, calibrate if uncalibrated/empty, generate configs, and start stack."""
+    def _schedule_background_calibration(self) -> bool:
+        """Run clean-network calibration in a daemon thread so cold start never blocks."""
+        if self._shutting_down or self._stopping:
+            return False
+        with self._lock:
+            if getattr(self, "_bg_calib_in_progress", False):
+                return False
+            self._bg_calib_in_progress = True
+
+        def _worker() -> None:
+            try:
+                self.run_calibration_sync(apply_configs=True)
+            except Exception:  # noqa: BLE001
+                logger.debug("Background calibration failed", exc_info=True)
+            finally:
+                with self._lock:
+                    self._bg_calib_in_progress = False
+
+        threading.Thread(target=_worker, name="netdoctor-bg-calibrate", daemon=True).start()
+        return True
+
+    def start_autopilot(
+        self,
+        iface: int | None = None,
+        force: bool = True,
+        *,
+        defer_calibration: bool = True,
+    ) -> dict[str, Any]:
+        """One-click workflow: check admin first, generate configs, start stack fast, and calibrate in background."""
         epoch = self._stop_epoch
         is_admin = _is_admin()
         storage = self._get_storage()
@@ -2400,9 +2427,10 @@ class NetdoctorEngine:
         finally:
             pass
 
+        needs_calibration = network_profile is None or not existing_decisions
         diagnosed_now = False
         calibration_result: dict[str, Any] | None = None
-        if network_profile is None or not existing_decisions:
+        if needs_calibration and not defer_calibration:
             calibration_result = self.run_calibration_sync(apply_configs=False)
             diagnosed_now = True
 
@@ -2427,10 +2455,13 @@ class NetdoctorEngine:
             srv_res = self.start_services(iface=iface, force=force)
             applied = srv_res.get("applied") or {}
         else:
-            applied = self.trigger_apply_configs(iface=iface)
+            applied = self.trigger_apply_configs(iface=iface, skip_network_probes=defer_calibration)
             srv_res = self.start_services(iface=iface, force=force)
         if self.get_stack_mode() != "dpi_only":
             self._ensure_auto_ai_node(sync_clash=bool(srv_res.get("started")))
+        if needs_calibration and defer_calibration:
+            if not (self.get_stack_mode() == "dpi_only" and srv_res.get("started")):
+                self._schedule_background_calibration()
         orchestrators = self.get_orchestrators_summary(probe_live=False, use_clash=False)
 
         storage = self._get_storage()
@@ -5972,7 +6003,10 @@ class NetdoctorEngine:
     def _is_default_on_dpi(self, st: Storage) -> bool:
         """Mirror `generate_and_apply_configs`'s `default_on_dpi` flag so hot-reload shares slot numbering."""
         stack_mode = (st.get_setting("stack_mode", "hybrid") or "hybrid").strip().lower()
-        has_real_vpn = stack_mode != "dpi_only" and st.has_usable_vpn()
+        if stack_mode == "dpi_only":
+            dpi_def = (st.get_setting("dpi_only_default_route", "") or "").strip().lower()
+            return dpi_def != "direct"
+        has_real_vpn = st.has_usable_vpn()
         def_pol_action: str | None = None
         try:
             from netdoctor.core.policy_engine import PolicyEngine as _HrPolicyEngine
@@ -5980,7 +6014,7 @@ class NetdoctorEngine:
             def_pol_action = _HrPolicyEngine(st).get_default_policy().action
         except Exception:  # noqa: BLE001
             def_pol_action = None
-        return stack_mode == "dpi_only" or def_pol_action == "dpi" or (not has_real_vpn and def_pol_action != "direct")
+        return def_pol_action == "dpi" or (not has_real_vpn and def_pol_action != "direct")
 
     def apply_dpi_route_hot_reload(
         self,
@@ -6948,6 +6982,7 @@ class NetdoctorEngine:
         strategy_filter: str | None = None,
         *,
         allow_live_xray_port_change: bool = True,
+        skip_network_probes: bool = False,
     ) -> dict[str, Any]:
         """Generate winws2 preset, hostlist files, and sing-box config from current DB decisions."""
         if iface is not None and (iface <= 0 or iface > 65535):
@@ -7041,7 +7076,19 @@ class NetdoctorEngine:
                 )
                 if is_smartdns_server(active_dns) and base_is_clean_doh and not needs_doh_validation:
                     active_dns = dict(base_dns)  # type: ignore[arg-type]
-                if needs_doh_validation:
+                if needs_doh_validation and skip_network_probes:
+                    if isinstance(base_dns, dict) and not is_smartdns_server(base_dns) and str(base_dns.get("doh_url") or "").strip().startswith("https://"):
+                        active_dns = dict(base_dns)
+                    else:
+                        fallback_srvs = [
+                            s for s in self.orchestrator.dns.get_all_dns_servers(storage)
+                            if not is_smartdns_server(s)
+                            and str(s.get("doh_url") or "").strip().startswith("https://")
+                            and (allow_filtered_dns or not is_filtered_dns_server(s))
+                        ]
+                        if fallback_srvs:
+                            active_dns = dict(fallback_srvs[0])
+                elif needs_doh_validation:
                     pref_doh = (
                         None
                         if (
@@ -7429,22 +7476,7 @@ class NetdoctorEngine:
                         winws_file.unlink()
                     except OSError:
                         pass
-                _pre_def_pol_action: str | None = None
-                try:
-                    from netdoctor.core.policy_engine import PolicyEngine as _PrePolicyEngine
-
-                    _st_pre_pol = self._get_storage()
-                    try:
-                        _pre_def_pol_action = _PrePolicyEngine(_st_pre_pol).get_default_policy().action
-                    finally:
-                        pass
-                except Exception:  # noqa: BLE001
-                    _pre_def_pol_action = None
-                _eff_default_on_dpi = (
-                    stack_mode == "dpi_only"
-                    or _pre_def_pol_action == "dpi"
-                    or (not has_real_vpn and _pre_def_pol_action != "direct")
-                )
+                _eff_default_on_dpi = self._is_default_on_dpi(self._get_storage())
                 eff_bundle_dpi_domains = list(bundle_dpi_domains)
                 if not has_real_vpn:
                     _skip_dpi_seed = {
@@ -8008,15 +8040,6 @@ class NetdoctorEngine:
                 storage = self._get_storage()
                 try:
                     storage.set_setting("stack_mode", clean)
-                    try:
-                        from netdoctor.core.policy_engine import PolicyEngine
-
-                        PolicyEngine(storage).set_default_policy(
-                            "direct" if clean == "dpi_only" else "vpn",
-                            auto_escalate=True,
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
                 finally:
                     pass
                 applied = self.trigger_apply_configs()
@@ -8789,9 +8812,7 @@ class NetdoctorEngine:
                                 self.geo_region.get_local_country_setting(st_heal) == "auto"
                                 and self.geo_region.get_effective_country(nk_boot, storage=st_heal) is None
                             ):
-                                _run_coro_sync(
-                                    self.geo_region.detect_direct_country(nk_boot, storage=st_heal, timeout=2.0)
-                                )
+                                self.geo_region.schedule_detect_direct_country(nk_boot, storage=st_heal)
                         except Exception:  # noqa: BLE001
                             pass
                     finally:
@@ -8802,7 +8823,7 @@ class NetdoctorEngine:
                 if self._tun_interface_exists(self._tun_interface_name):
                     self._rotate_tun_interface_name()
                 try:
-                    applied = self.trigger_apply_configs(iface=iface)
+                    applied = self.trigger_apply_configs(iface=iface, skip_network_probes=True)
                 except Exception:
                     _cleanup_failed_start()
                     raise
@@ -8973,6 +8994,7 @@ class NetdoctorEngine:
                 else:
                     self._stop_demotion_loop()
                     self._schedule_dpi_only_calibration_if_needed()
+                self.schedule_first_run_dns_pick()
                 self._schedule_clock_drift_check()
                 logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
                 start_res: dict[str, Any] = {
@@ -9005,6 +9027,8 @@ class NetdoctorEngine:
             while not self._demotion_stop_event.wait(15.0):
                 if self._shutting_down or self._stopping or not self._desired_running:
                     continue
+                if self.get_stack_mode() == "dpi_only":
+                    break
                 try:
                     clash_api = getattr(self, "clash_api", None)
                     if clash_api is not None:

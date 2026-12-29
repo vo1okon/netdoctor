@@ -5,6 +5,7 @@ export interface SegmentOption<T extends string> {
   label: string;
   activeClass?: string;
   disabled?: boolean;
+  title?: string;
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -115,6 +116,7 @@ export function SegmentedControl<T extends string>({
             }}
             type="button"
             disabled={isDisabled}
+            title={opt.title}
             onClick={() => {
               if (!active) onChange(opt.value);
             }}

@@ -93,7 +93,11 @@ def _read_routing_config(engine: Any) -> RoutingConfigResponse:
         if stack_mode not in ("hybrid", "dpi_only"):
             stack_mode = "hybrid"
 
-        default_route = def_pol.action if def_pol.action in ("vpn", "dpi", "direct") else "vpn"
+        if stack_mode == "dpi_only":
+            dpi_def_raw = (st.get_setting("dpi_only_default_route", "") or "").strip().lower()
+            default_route = "direct" if dpi_def_raw == "direct" else "dpi"
+        else:
+            default_route = def_pol.action if def_pol.action in ("vpn", "dpi", "direct") else "vpn"
 
         auto_esc_raw = st.get_setting("routing_auto_escalate", "").strip().lower()
         if auto_esc_raw in ("full", "dpi_only", "off"):
@@ -171,27 +175,35 @@ def _apply_routing_config(engine: Any, body: RoutingConfigPatchRequest) -> Routi
         if stack_mode not in ("hybrid", "dpi_only"):
             stack_mode = "hybrid"
 
-        if body.default_route == "vpn" and stack_mode == "dpi_only":
-            raise ValueError("Нельзя выбрать маршрут по умолчанию VPN в режиме Без VPN (dpi_only)")
-
-        cur_def = pe.get_default_policy()
-        new_def_action = body.default_route or cur_def.action
-        new_auto_esc_flag = cur_def.auto_escalate
-
-        if body.auto_escalate is not None:
-            st.set_setting("routing_auto_escalate", body.auto_escalate)
+        if stack_mode == "dpi_only":
+            if body.default_route == "vpn":
+                raise ValueError("Нельзя выбрать маршрут по умолчанию VPN в режиме Без VPN (dpi_only)")
             if body.auto_escalate == "full":
-                auto_heal_to_set = True
-                new_auto_esc_flag = True
-            elif body.auto_escalate == "dpi_only":
-                auto_heal_to_set = True
-                new_auto_esc_flag = False
-            else:
-                auto_heal_to_set = False
-                new_auto_esc_flag = False
+                raise ValueError("Эскалация в VPN недоступна в режиме Без VPN (dpi_only)")
+            if body.default_route is not None:
+                st.set_setting("dpi_only_default_route", body.default_route)
+            if body.auto_escalate is not None:
+                st.set_setting("routing_auto_escalate", body.auto_escalate)
+                auto_heal_to_set = body.auto_escalate == "dpi_only"
+        else:
+            cur_def = pe.get_default_policy()
+            new_def_action = body.default_route or cur_def.action
+            new_auto_esc_flag = cur_def.auto_escalate
 
-        if body.default_route is not None or body.auto_escalate is not None:
-            pe.set_default_policy(new_def_action, auto_escalate=new_auto_esc_flag)
+            if body.auto_escalate is not None:
+                st.set_setting("routing_auto_escalate", body.auto_escalate)
+                if body.auto_escalate == "full":
+                    auto_heal_to_set = True
+                    new_auto_esc_flag = True
+                elif body.auto_escalate == "dpi_only":
+                    auto_heal_to_set = True
+                    new_auto_esc_flag = False
+                else:
+                    auto_heal_to_set = False
+                    new_auto_esc_flag = False
+
+            if body.default_route is not None or body.auto_escalate is not None:
+                pe.set_default_policy(new_def_action, auto_escalate=new_auto_esc_flag)
 
         if body.offload_enabled is not None:
             st.set_setting("routing_offload_enabled", "1" if body.offload_enabled else "0")
@@ -323,7 +335,22 @@ def _parse_ts_safe(raw: str | None) -> float | None:
         return None
 
 
-def _load_dpi_maps(engine: Any, *, is_dpi_only: bool = False) -> tuple[dict[str, int], dict[int, str]]:
+def _is_engine_default_on_dpi(engine: Any) -> bool:
+    st_d = Storage(engine.db_path)
+    try:
+        if hasattr(engine, "_is_default_on_dpi"):
+            return bool(engine._is_default_on_dpi(st_d))
+        sm = st_d.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
+        if sm == "dpi_only":
+            return (st_d.get_setting("dpi_only_default_route", "") or "").strip().lower() != "direct"
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        st_d.close()
+
+
+def _load_dpi_maps(engine: Any, *, default_on_dpi: bool = False) -> tuple[dict[str, int], dict[int, str]]:
     dpi_map = getattr(engine, "_dpi_routes_cache", None)
     if not dpi_map and hasattr(engine, "_read_current_dpi_routes_map"):
         try:
@@ -344,7 +371,7 @@ def _load_dpi_maps(engine: Any, *, is_dpi_only: bool = False) -> tuple[dict[str,
                 _, pal = build_dpi_palette(
                     strats,
                     isp_best_tls=str(prof.get("best_tls_strategy") or "").strip() or None,
-                    start_index=1 if is_dpi_only else 2,
+                    start_index=1 if default_on_dpi else 2,
                 )
             finally:
                 st_p.close()
@@ -359,21 +386,27 @@ def _resolve_dpi_strategy_for_host(
     dpi_map: dict[str, int],
     slot_to_sid: dict[int, str],
     by_domain: dict[str, MonitorSiteItem],
-) -> str | None:
+    *,
+    default_on_dpi: bool = False,
+) -> tuple[str | None, bool]:
     matched = lookup_dpi_slot_match(host, dpi_map)
     if matched is not None:
         _, slot = matched
         if slot == 0:
-            return None
+            return None, False
         sid = slot_to_sid.get(slot)
         if sid:
-            return sid
+            return sid, False
     parent_match = lookup_domain_suffix_value(host, by_domain)
     if parent_match is not None:
         parent_item = parent_match[1]
         if parent_item.effective_layer == "dpi" and parent_item.strategy_id:
-            return parent_item.strategy_id
-    return None
+            return parent_item.strategy_id, (parent_item.source == "default_dpi")
+    if default_on_dpi and host and not is_ip_address(host) and not host.endswith(
+        (".local", ".localhost", ".lan", ".internal", ".home.arpa", ".in-addr.arpa", ".ip6.arpa")
+    ):
+        return (slot_to_sid.get(1) or "dpi"), True
+    return None, False
 
 
 def _detect_stalled_hosts(
@@ -438,7 +471,8 @@ def _list_monitor_sites(
         st.close()
 
     is_dpi_only = stack_mode == "dpi_only"
-    dpi_map, slot_to_sid = _load_dpi_maps(engine, is_dpi_only=is_dpi_only)
+    default_on_dpi = _is_engine_default_on_dpi(engine)
+    dpi_map, slot_to_sid = _load_dpi_maps(engine, default_on_dpi=default_on_dpi)
     stalled_hosts: set[str] = set()
     try:
         snap_s = engine.get_connections_snapshot(include_live=True)
@@ -668,17 +702,43 @@ def _list_monitor_sites(
             eff_layer = str(last_layer_map[dom] or "direct").strip().lower() or "direct"
             item_source = "vpn_verified" if u_status == "vpn_verified" else None
             item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
-            strat_id = _resolve_dpi_strategy_for_host(dom, dpi_map, slot_to_sid, by_domain) if eff_layer == "dpi" else None
+            if eff_layer == "dpi":
+                strat_id, is_def_dpi = _resolve_dpi_strategy_for_host(
+                    dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=default_on_dpi
+                )
+                if is_def_dpi and item_source is None:
+                    item_source = "default_dpi"
+                    item_source_label = "Авто · DPI по умолчанию"
+            elif eff_layer == "direct" and default_on_dpi:
+                strat_id, is_def_dpi = _resolve_dpi_strategy_for_host(
+                    dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=True
+                )
+                if is_def_dpi:
+                    eff_layer = "dpi"
+                    if item_source is None:
+                        item_source = "default_dpi"
+                        item_source_label = "Авто · DPI по умолчанию"
+            else:
+                strat_id = None
         elif u_row:
             eff_layer = "vpn"
             strat_id = "vpn-select"
             item_source = "vpn_verified" if u_status == "vpn_verified" else None
             item_source_label = "Проверено: VPN" if u_status == "vpn_verified" else None
         else:
-            eff_layer = "direct"
-            item_source = None
-            item_source_label = None
-            strat_id = None
+            strat_id, is_def_dpi = (
+                _resolve_dpi_strategy_for_host(dom, dpi_map, slot_to_sid, by_domain, default_on_dpi=True)
+                if default_on_dpi
+                else (None, False)
+            )
+            if is_def_dpi:
+                eff_layer = "dpi"
+                item_source = "default_dpi"
+                item_source_label = "Авто · DPI по умолчанию"
+            else:
+                eff_layer = "direct"
+                item_source = None
+                item_source_label = None
         is_stalled = dom in stalled_hosts
         diag = "stalled" if is_stalled else "ok"
         diag_label = "Зависает · ↓ 0 B" if is_stalled else "OK"
@@ -847,6 +907,7 @@ _RULE_SOURCE_LABELS: dict[str, str] = {
     "auto_demotion": "Авто-разгрузка",
     "catalog": "Каталог",
     "default": "По умолчанию",
+    "default_dpi": "Авто · DPI по умолчанию",
 }
 
 
@@ -958,7 +1019,7 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
         else:
             try:
                 svc = pe._match_service_for_domain(clean)
-                if svc is not None:
+                if svc[0] is not None:
                     rule_source = "catalog"
             except Exception:  # noqa: BLE001
                 pass
@@ -1039,12 +1100,22 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
     tot_dn = sum(int(c.download_bytes or 0) for c in active_sockets)
     if not site.strategy_id and site.effective_layer.lower() in ("dpi", "direct"):
         try:
-            dpi_m, s2s = _load_dpi_maps(engine)
-            resolved_sid = _resolve_dpi_strategy_for_host(clean, dpi_m, s2s, {})
+            def_on_dpi_det = _is_engine_default_on_dpi(engine)
+            dpi_m, s2s = _load_dpi_maps(engine, default_on_dpi=def_on_dpi_det)
+            resolved_sid, is_def_dpi = _resolve_dpi_strategy_for_host(
+                clean, dpi_m, s2s, {}, default_on_dpi=def_on_dpi_det
+            )
             if resolved_sid:
-                site = site.model_copy(update={"effective_layer": "dpi", "strategy_id": resolved_sid})
+                updates: dict[str, Any] = {"effective_layer": "dpi", "strategy_id": resolved_sid}
+                if is_def_dpi and rule_source == "default":
+                    updates["source"] = "default_dpi"
+                    updates["source_label"] = "Авто · DPI по умолчанию"
+                    rule_source = "default_dpi"
+                site = site.model_copy(update=updates)
         except Exception:  # noqa: BLE001
             pass
+    elif site.source == "default_dpi" and rule_source == "default":
+        rule_source = "default_dpi"
     if active_sockets and tot_up > 512 and tot_dn == 0 and site.diagnosis in ("ok", "unknown"):
         site = site.model_copy(
             update={"diagnosis": "stalled", "diagnosis_label": "Зависает · ↓ 0 B", "has_problem": True}
@@ -1072,18 +1143,8 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
 def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = "") -> MonitorConnectionsResponse:
     snap = engine.get_connections_snapshot(include_live=True)
     raw_conns = snap.get("active_connections") or []
-    dpi_map = getattr(engine, "_dpi_routes_cache", None)
-    if not dpi_map and hasattr(engine, "_read_current_dpi_routes_map"):
-        try:
-            dpi_map = engine._read_current_dpi_routes_map()[0]
-        except Exception:  # noqa: BLE001
-            dpi_map = {}
-    if not isinstance(dpi_map, Mapping):
-        dpi_map = {}
-    slot_to_sid = {
-        int(v): str(k)
-        for k, v in (getattr(engine, "_dpi_palette_index", None) or {}).items()
-    }
+    default_on_dpi = _is_engine_default_on_dpi(engine)
+    dpi_map, slot_to_sid = _load_dpi_maps(engine, default_on_dpi=default_on_dpi)
     ai_domains_conn: set[str] | None = None
     try:
         st_c = Storage(engine.db_path)
@@ -1113,11 +1174,13 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
             host = ""
         raw_chains = c.get("clash_chains") or c.get("chains") or []
         strat = str(c.get("strategy_id") or c.get("node") or c.get("route_display") or "").strip()
+        is_default_dpi_conn = False
         if (raw_chains or c.get("clash_rule") or c.get("rule")) and eff_layer != "unlocker":
             c_layer, matched_outbound = classify_clash_connection(
                 c,
                 ai_domains=ai_domains_conn,
                 dpi_routes_map=dpi_map or {},
+                default_on_dpi=default_on_dpi,
             )
             if raw_chains or c_layer in ("ai", "vpn", "dpi"):
                 eff_layer = c_layer
@@ -1133,8 +1196,14 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
                         "vpn-ai",
                     ):
                         matched_slot = lookup_dpi_slot(host, dpi_map or {})
-                        slot_sid = slot_to_sid.get(matched_slot) if (matched_slot is not None and matched_slot > 0) else None
-                        strat = slot_sid or "dpi"
+                        if matched_slot is not None and matched_slot > 0:
+                            slot_sid = slot_to_sid.get(matched_slot)
+                            strat = slot_sid or "dpi"
+                        elif matched_slot is None and default_on_dpi:
+                            strat = slot_to_sid.get(1) or "dpi"
+                            is_default_dpi_conn = True
+                        else:
+                            strat = "dpi"
                 elif c_layer == "direct":
                     # Never show a VPN node tag in Strategy for DIRECT rows.
                     if strat and strat.lower() not in ("direct", "direct-out", "auto_demotion"):
@@ -1156,7 +1225,10 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
             rule = raw_rule
 
         if eff_layer == "dpi" and rule.strip().lower() in ("", "final"):
-            rule = f"DPI · {strat}" if (strat and strat.lower() != "dpi") else "DPI"
+            if is_default_dpi_conn:
+                rule = f"Авто · DPI по умолчанию · {strat}" if (strat and strat.lower() != "dpi") else "Авто · DPI по умолчанию"
+            else:
+                rule = f"DPI · {strat}" if (strat and strat.lower() != "dpi") else "DPI"
         if eff_layer == "ai":
             eff_layer = "vpn"
         if strat.lower() == "vpn-ai":

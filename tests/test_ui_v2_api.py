@@ -1959,7 +1959,9 @@ def test_monitor_and_telemetry_classify_vpn_node_and_dpi_consistently(tmp_path: 
                 },
             ]
         }
-        with patch.object(engine, "get_connections_snapshot", return_value=fake_snap):
+        with patch.object(engine, "get_connections_snapshot", return_value=fake_snap), patch.object(
+            engine, "_is_default_on_dpi", return_value=False
+        ):
             r = client.get("/api/v1/monitor/connections", headers=headers)
         assert r.status_code == 200
         by_host = {it["host"]: it for it in r.json()["items"]}

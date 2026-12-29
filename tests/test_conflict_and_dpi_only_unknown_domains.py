@@ -213,9 +213,24 @@ def test_dpi_only_clean_db_slot1_uses_general_best_and_ru_gets_slot0(
     PolicyEngine(st).set_default_policy("direct", auto_escalate=True)
 
     applied = eng.trigger_apply_configs(iface=1)
-    assert eng._dpi_palette_index[chosen_general] == 1
+    from netdoctor.config_gen import is_cdn_safe_default_strategy
+
+    strats_by_id = {s.id: s for s in st.get_strategies()}
+    slot1_sid = next(sid for sid, slot in eng._dpi_palette_index.items() if slot == 1)
+    if is_cdn_safe_default_strategy(strats_by_id[chosen_general]):
+        assert slot1_sid == chosen_general
+    else:
+        assert is_cdn_safe_default_strategy(strats_by_id[slot1_sid])
+        assert eng._dpi_palette_index[chosen_general] == 2
     tcp_args = applied["winws2_tcp_args"]
     assert not any("pass:strategy=1" in a for a in tcp_args)
+
+    # When dpi_only_default_route="direct", default_on_dpi flips False (pass:strategy=1 present)
+    st.set_setting("dpi_only_default_route", "direct")
+    applied_direct = eng.trigger_apply_configs(iface=1)
+    assert any("pass:strategy=1" in a for a in applied_direct["winws2_tcp_args"])
+    st.set_setting("dpi_only_default_route", "dpi")
+    applied = eng.trigger_apply_configs(iface=1)
 
     # RU domains must be mapped to VERDICT_PASS (slot 0) in dpi_routes.tsv on clean DB
     tsv_lines = (eng.configs_dir / "dpi_routes.tsv").read_text(encoding="utf-8").splitlines()

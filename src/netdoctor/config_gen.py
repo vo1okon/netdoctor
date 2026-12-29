@@ -787,6 +787,16 @@ end
     return lua_path
 
 
+def is_cdn_safe_default_strategy(strat: Strategy) -> bool:
+    """Return True for pure in-order multisplit TLS strategies safe as slot-1 default on strict CDNs."""
+    if strat.protocol != Protocol.TLS or not strat.args_template:
+        return False
+    joined = " ".join(strat.args_template).lower()
+    if "multisplit" not in joined:
+        return False
+    return not any(tok in joined for tok in ("fake:", "fakedsplit", "hostfakesplit", "multidisorder", "seqovl="))
+
+
 def build_dpi_palette(
     strategies: dict[str, Strategy],
     *,
@@ -805,7 +815,17 @@ def build_dpi_palette(
         seen_sids.add(strat.id)
         palette_strats.append(strat)
 
-    if isp_best_tls and isp_best_tls in strategies:
+    if start_index == 1:
+        isp_strat = strategies.get(isp_best_tls) if isp_best_tls else None
+        if isp_strat is not None and is_cdn_safe_default_strategy(isp_strat):
+            _add(isp_strat)
+        else:
+            cdn_safe = [s for s in strategies.values() if is_cdn_safe_default_strategy(s)]
+            if cdn_safe:
+                cdn_safe.sort(key=lambda s: (s.tier, 0 if "midsld" in " ".join(s.args_template).lower() else 1, s.id))
+                _add(cdn_safe[0])
+            _add(isp_strat)
+    elif isp_best_tls and isp_best_tls in strategies:
         _add(strategies[isp_best_tls])
     for s in sorted(strategies.values(), key=lambda x: (x.tier, x.id)):
         _add(s)

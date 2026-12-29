@@ -13,7 +13,7 @@ from typing import Any, Iterable, Mapping
 
 import httpx
 
-from netdoctor.core.domain_utils import lookup_dpi_slot, normalize_host
+from netdoctor.core.domain_utils import is_ip_address, lookup_dpi_slot, normalize_host
 from netdoctor.paths import hidden_subprocess_kwargs
 
 _NON_VPN_OUTBOUND_TAGS: frozenset[str] = frozenset(
@@ -55,6 +55,7 @@ def classify_clash_connection(
     smartdns_domains: Iterable[str] | None = None,
     *,
     dpi_routes_map: Mapping[str, int] | None = None,
+    default_on_dpi: bool = False,
 ) -> tuple[str, str]:
     """Classify a Clash API `/connections` object into `(effective_layer, matched_outbound)`.
 
@@ -102,16 +103,17 @@ def classify_clash_connection(
     ):
         return "vpn", (raw_chains[0] if raw_chains else "vpn-select")
 
-    # 2) VPN layer (any selector or real VPN node tag — never demote to direct)
+    # 2) VPN layer (any selector, rs-vpn rule, or real VPN node tag — never demote to direct)
     has_vpn_chain = any(
         tag in ("vpn-select", "vpn-auto")
         or (tag not in _NON_VPN_OUTBOUND_TAGS and not tag.startswith(_DPI_OUTBOUND_PREFIXES))
         for tag in chains_low
     )
-    if has_vpn_chain:
+    if has_vpn_chain or "rs-vpn" in rule_low:
         return "vpn", (raw_chains[0] if raw_chains else "vpn-select")
 
     # 3) DPI layer
+    dpi_slot: int | None = None
     if eff_dpi_map is not None:
         dpi_slot = lookup_dpi_slot(host, eff_dpi_map)
         if dpi_slot == 0:
@@ -138,6 +140,29 @@ def classify_clash_connection(
         or _host_matches_any_suffix(host, smartdns_domains)
     ):
         return "dns", (raw_chains[0] if raw_chains else "direct")
+
+    # 3c) Default-on-DPI catch-all for unknown non-excluded TCP hosts
+    if default_on_dpi and dpi_slot is None:
+        net_low = str(meta.get("network") or conn.get("network") or conn.get("protocol") or "").strip().lower()
+        explicit_direct = (
+            "geosite-ru" in rule_low
+            or "rs-direct" in rule_low
+            or "rs-exclude" in rule_low
+            or net_low == "udp"
+            or not host
+            or is_ip_address(host)
+            or host.endswith((".local", ".localhost", ".lan", ".internal", ".home.arpa", ".in-addr.arpa", ".ip6.arpa"))
+        )
+        if not explicit_direct:
+            try:
+                from netdoctor.core.services import get_ru_direct_domains
+
+                if _host_matches_any_suffix(host, get_ru_direct_domains()):
+                    explicit_direct = True
+            except Exception:  # noqa: BLE001
+                pass
+        if not explicit_direct:
+            return "dpi", (raw_chains[0] if raw_chains else "dpi")
 
     # 4) Direct layer
     return "direct", (raw_chains[0] if raw_chains else "direct")
