@@ -110,6 +110,15 @@ def _extract_vpn_brief(
     )
 
 
+def _safe_dpi_strategies(engine: Any, net_key: str) -> Any:
+    try:
+        from netdoctor.api.routes_expert import build_dpi_strategies_info
+
+        return build_dpi_strategies_info(engine, net_key=net_key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusResponse:
     from netdoctor.core.engine import NetdoctorEngine
 
@@ -318,6 +327,7 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
         restart_required=restart_req,
         restart_reason=restart_reason,
         active_dpi_strategy=str(snap.get("active_dpi_strategy") or ""),
+        dpi_strategies=_safe_dpi_strategies(engine, net_key),
         telegram_proxy=tg_proxy_info,
     )
 

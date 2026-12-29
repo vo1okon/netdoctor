@@ -99,6 +99,7 @@ class StatusResponse(BaseModel):
     restart_required: bool = False
     restart_reason: str | None = None
     active_dpi_strategy: str = ""
+    dpi_strategies: DpiStrategiesInfo | None = None
     telegram_proxy: TelegramProxyInfo | None = None
 
 
@@ -422,6 +423,23 @@ class DpiStatItem(BaseModel):
     updated_at: str = ""
 
 
+class DpiStrategyOption(BaseModel):
+    id: str
+    name: str
+
+
+class DpiStrategiesInfo(BaseModel):
+    network_key: str = ""
+    default_strategy: str = ""
+    by_family: dict[str, str] = Field(default_factory=dict)
+    available: list[DpiStrategyOption] = Field(default_factory=list)
+
+
+class DpiFamilyStrategyPatchRequest(BaseModel):
+    family: Literal["video", "discord", "cloudflare", "general"]
+    strategy_id: str
+
+
 class DpiStatsResponse(BaseModel):
     network_key: str = ""
     total_pool_size: int = 0
@@ -451,6 +469,7 @@ class RoutingConfigResponse(BaseModel):
     geo_services_mode: GeoServicesMode = "auto_region"
     telegram_route: TelegramRouteMode = "ws_proxy"
     quic_policy: QuicPolicyMode = "reject"
+    dpi_strategies: DpiStrategiesInfo | None = None
 
 
 class RoutingConfigPatchRequest(BaseModel):

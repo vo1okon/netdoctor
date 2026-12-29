@@ -2260,6 +2260,61 @@ def test_v076_monitor_grouping_recent_sort_and_index_no_cache(tmp_path: Path) ->
     assert r_traffic.json()["items"][0]["domain"] == "older.example.com"
 
 
+def test_dpi_strategies_api_get_and_patch(tmp_path: Path) -> None:
+    client, engine = _make_client(tmp_path)
+    headers = {"X-Netdoctor-Token": TOKEN}
+
+    st = Storage(engine.db_path)
+    try:
+        engine._seed_default_strategies(st)
+    finally:
+        st.close()
+
+    r_status = client.get("/api/v1/status", headers=headers)
+    assert r_status.status_code == 200
+    st_dpi = r_status.json().get("dpi_strategies")
+    assert st_dpi is not None
+    assert len(st_dpi["available"]) > 0
+    chosen = st_dpi["available"][0]["id"]
+
+    r_routing = client.get("/api/v1/routing/config", headers=headers)
+    assert r_routing.status_code == 200
+    rt_dpi = r_routing.json().get("dpi_strategies")
+    assert rt_dpi is not None
+    assert set(("video", "discord", "cloudflare", "general")).issubset(rt_dpi["by_family"].keys())
+
+    r_bad = client.patch(
+        "/api/v1/dpi/strategies",
+        json={"family": "video", "strategy_id": "nonexistent_strategy_xyz"},
+        headers=headers,
+    )
+    assert r_bad.status_code == 400
+
+    with patch.object(engine, "trigger_apply_configs", return_value={}):
+        r_patch = client.patch(
+            "/api/v1/dpi/strategies",
+            json={"family": "video", "strategy_id": chosen},
+            headers=headers,
+        )
+    assert r_patch.status_code == 200
+    body = r_patch.json()
+    assert body["by_family"]["video"] == chosen
+
+    st2 = Storage(engine.db_path)
+    try:
+        nk = engine._resolve_network_info(st2)[0]
+        prof = st2.get_network_profile(nk) or {}
+        assert (prof.get("best_tls_by_family") or {}).get("video") == chosen
+        gv = next(
+            d for d in st2.get_decisions(nk, active_only=True)
+            if d.domain == "googlevideo.com"
+        )
+        assert gv.strategy_id == chosen
+        assert gv.layer == "dpi"
+    finally:
+        st2.close()
+
+
 
 
 

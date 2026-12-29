@@ -90,7 +90,22 @@ export interface StatusResponse {
   restart_required: boolean;
   restart_reason: string | null;
   active_dpi_strategy?: string;
+  dpi_strategies?: DpiStrategiesInfo | null;
   telegram_proxy?: TelegramProxyInfo | null;
+}
+
+export type DpiStrategyFamily = "video" | "discord" | "cloudflare" | "general";
+
+export interface DpiStrategyOption {
+  id: string;
+  name: string;
+}
+
+export interface DpiStrategiesInfo {
+  network_key: string;
+  default_strategy: string;
+  by_family: Partial<Record<DpiStrategyFamily, string>>;
+  available: DpiStrategyOption[];
 }
 
 export interface ActionResult {
@@ -317,9 +332,10 @@ export interface RoutingConfigResponse {
   geo_services_mode: GeoServicesMode;
   telegram_route: TelegramRouteMode;
   quic_policy: QuicPolicyMode;
+  dpi_strategies?: DpiStrategiesInfo | null;
 }
 
-export type RoutingConfigPatch = Partial<Omit<RoutingConfigResponse, "stack_mode" | "detected_country">>;
+export type RoutingConfigPatch = Partial<Omit<RoutingConfigResponse, "stack_mode" | "detected_country" | "dpi_strategies">>;
 
 export interface PolicyItem {
   id?: number | null;

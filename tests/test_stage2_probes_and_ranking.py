@@ -275,6 +275,69 @@ def test_calibrate_dpi_only_preserves_working_video_strategy_without_ggc_proof(t
             patch("netdoctor.core.engine._is_admin", return_value=True),
             patch("netdoctor.core.engine.discover_stream_media_target", side_effect=_fake_disc),
             patch("netdoctor.selector.evaluate_domain_parallel_waves", side_effect=_fake_waves),
+            patch.object(eng, "_verify_existing_video_strategy_alive", return_value=True),
+            patch.object(eng, "trigger_apply_configs", return_value={}),
+        ):
+            res = eng.calibrate_dpi_only(force=True, timeout_sec=10.0)
+
+        assert res["best_tls_by_family"]["video"] == "tls_rostelecom_multidisorder"
+        gv_dec = next(
+            d
+            for d in st.get_decisions(nk, active_only=True)
+            if d.protocol == Protocol.TLS and d.domain == "googlevideo.com"
+        )
+        assert gv_dec.strategy_id == "tls_rostelecom_multidisorder"
+    finally:
+        eng.close_storage()
+
+
+def test_calibrate_dpi_only_overwrites_dead_video_strategy(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "winws2.exe").write_bytes(b"stub")
+    eng = _make_engine(tmp_path)
+    try:
+        st = eng._get_storage()
+        st.set_setting("stack_mode", "dpi_only")
+        eng._seed_default_strategies(st)
+        nk = eng._resolve_network_info(st)[0]
+        st.save_network_profile(
+            nk,
+            best_tls_strategy="tls_alt12_1104_sferum_seqovl",
+            best_tls_by_family={"video": "tls_alt12_1104_sferum_seqovl"},
+        )
+        st.save_decision(
+            Decision(
+                network_key=nk,
+                domain="googlevideo.com",
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id="tls_alt12_1104_sferum_seqovl",
+                status="active",
+                consecutive_fails=0,
+            )
+        )
+
+        async def _fake_disc(*_args, **_kwargs):
+            return ("", "")
+
+        async def _fake_waves(domain: str, ip: str, network_key: str, **kwargs):
+            fam = get_strategy_family(domain)
+            pick = "tls_rostelecom_multidisorder" if fam == "video" else "tls_multisplit_sni"
+            return Decision(
+                network_key=network_key,
+                domain=domain,
+                protocol=Protocol.TLS,
+                layer="dpi",
+                strategy_id=pick,
+                ttfb_ms=25.0,
+            )
+
+        with (
+            patch("netdoctor.core.engine._is_admin", return_value=True),
+            patch("netdoctor.core.engine.discover_stream_media_target", side_effect=_fake_disc),
+            patch("netdoctor.selector.evaluate_domain_parallel_waves", side_effect=_fake_waves),
+            patch.object(eng, "_verify_existing_video_strategy_alive", return_value=False),
             patch.object(eng, "trigger_apply_configs", return_value={}),
         ):
             res = eng.calibrate_dpi_only(force=True, timeout_sec=10.0)

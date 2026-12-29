@@ -9343,6 +9343,38 @@ class NetdoctorEngine:
         threading.Thread(target=_worker, name="netdoctor-dpi-calibrate", daemon=True).start()
         return True
 
+    def _verify_existing_video_strategy_alive(
+        self,
+        strategy_id: str,
+        *,
+        shard_host: str = "",
+        probe_path: str = "",
+        timeout: float = 3.0,
+    ) -> bool:
+        """Check whether the currently saved video DPI strategy actually passes live YouTube/GGC probes."""
+        if not (strategy_id or "").strip():
+            return False
+        try:
+            if shard_host:
+                sh_res = _run_coro_sync(
+                    probe_stream_shard(
+                        shard_host,
+                        stream_domain="googlevideo.com",
+                        probe_path=(probe_path or "/generate_204"),
+                        timeout=min(timeout, 3.0),
+                        require_pq_handshake=True,
+                        require_sustained=bool(probe_path),
+                    )
+                )
+                return bool(sh_res.get("ok"))
+            yt_res = _run_coro_sync(probe_pq_tls_handshake("www.youtube.com", timeout=min(timeout, 2.5)))
+            if not yt_res.get("ok"):
+                return False
+            gv_res = _run_coro_sync(probe_pq_tls_handshake("googlevideo.com", timeout=min(timeout, 2.5)))
+            return bool(gv_res.get("ok"))
+        except Exception:  # noqa: BLE001
+            return False
+
     def calibrate_dpi_only(
         self,
         *,
@@ -9517,6 +9549,8 @@ class NetdoctorEngine:
             best_targets: list[dict[str, Any]] = []
             used_parallel_waves = False
             video_ggc_verified = False
+            discovered_video_shard = ""
+            discovered_video_path = ""
             can_use_layer2 = (
                 probe_fn is None
                 and _is_admin()
@@ -9552,10 +9586,12 @@ class NetdoctorEngine:
                                     )
                                 except Exception:  # noqa: BLE001
                                     shard_host, pb_path = "", ""
-                                if shard_host and pb_path:
+                                if shard_host:
+                                    discovered_video_shard = str(shard_host)
+                                    discovered_video_path = str(pb_path or "")
                                     probe_host_eff = shard_host
-                                    probe_path_eff = pb_path
-                                    probe_require_min = True
+                                    probe_path_eff = pb_path or "/generate_204"
+                                    probe_require_min = bool(pb_path)
                                     wave_to = min(3.5, max(1.8, (deadline - time.monotonic()) / 2.0))
                         target_ip = _resolve_target_ip(probe_host_eff)
                         dec = _run_coro_sync(
@@ -9580,7 +9616,7 @@ class NetdoctorEngine:
                             sid = str(dec.strategy_id)
                             lat_val = float(dec.ttfb_ms) if isinstance(dec.ttfb_ms, (int, float)) else None
                             best_tls_by_family[fam] = sid
-                            if is_video and probe_require_min:
+                            if is_video and discovered_video_shard and probe_host_eff == discovered_video_shard:
                                 video_ggc_verified = True
                             ranker.record_outcome(net_key, fam, sid, True, ttfb_ms=lat_val)
                             wave_results.append(
@@ -9740,7 +9776,15 @@ class NetdoctorEngine:
                     existing_video_sid = str(
                         (existing_prof.get("best_tls_by_family") or {}).get("video") or ""
                     ).strip()
-                preserve_existing_video = (not video_ggc_verified) and bool(existing_video_sid)
+                preserve_existing_video = (
+                    (not video_ggc_verified)
+                    and bool(existing_video_sid)
+                    and self._verify_existing_video_strategy_alive(
+                        existing_video_sid,
+                        shard_host=discovered_video_shard,
+                        probe_path=discovered_video_path,
+                    )
+                )
                 if preserve_existing_video:
                     best_tls_by_family["video"] = existing_video_sid
                 meta = dict(existing_prof.get("meta") or {})

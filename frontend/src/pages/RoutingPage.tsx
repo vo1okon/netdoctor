@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Lock, Plus, Route, Search, Trash2 } from "lucide-react";
 import { api } from "../api/client";
+import { DpiStrategiesDropdown } from "../components/DpiStrategiesDropdown";
 import { EmptyState } from "../components/ui/EmptyState";
 import { InfoTip } from "../components/ui/InfoTip";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
@@ -513,6 +514,13 @@ export function RoutingPage() {
                       />
                     </div>
                   </section>
+
+                  <DpiStrategiesDropdown
+                    info={config.dpi_strategies}
+                    onUpdated={(next) =>
+                      setConfig((prev) => (prev ? { ...prev, dpi_strategies: next } : prev))
+                    }
+                  />
                 </div>
               )
             )}

@@ -18,6 +18,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
+import { DpiStrategiesDropdown } from "../components/DpiStrategiesDropdown";
 import { EmptyState } from "../components/ui/EmptyState";
 import { InfoTip } from "../components/ui/InfoTip";
 import { ProgressBar } from "../components/ui/ProgressBar";
@@ -649,6 +650,8 @@ export function HomePage({ onNavigate }: HomePageProps) {
                     })}
                   </div>
                 )}
+
+                <DpiStrategiesDropdown info={status?.dpi_strategies} />
               </div>
             ) : stackMode === "hybrid" && !hasSubs ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-blue-500/25 bg-blue-500/10 px-3.5 py-2.5 text-xs text-primary">

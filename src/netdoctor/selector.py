@@ -1253,7 +1253,8 @@ async def evaluate_domain_parallel_waves(
         return None
 
     pool = [s for w in waves for s in w]
-    eff_timeout = max(2.0, min(float(wave_timeout), 2.5)) if probe_fn is None else max(0.05, float(wave_timeout))
+    max_to = 4.0 if require_min_bytes else 2.5
+    eff_timeout = max(2.0, min(float(wave_timeout), max_to)) if probe_fn is None else max(0.05, float(wave_timeout))
     bin_path = Path(bin_dir).resolve()
     cfg_path = Path(configs_dir).resolve()
     winws2_exe = bin_path / "winws2.exe"

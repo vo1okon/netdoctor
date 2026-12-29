@@ -11,6 +11,8 @@ import type {
   DomainFixResponse,
   DpiCalibrateResponse,
   DpiHealthCheckResponse,
+  DpiStrategiesInfo,
+  DpiStrategyFamily,
   DpiStatsResponse,
   MonitorConnectionsResponse,
   MonitorLogsDirResponse,
@@ -321,6 +323,11 @@ export const api = {
     const suffix = networkKey ? `?network_key=${encodeURIComponent(networkKey)}` : "";
     return request<ActionResult>(`/api/v1/dpi/stats/reset${suffix}`, { method: "POST" });
   },
+  patchDpiStrategy: (family: DpiStrategyFamily, strategy_id: string) =>
+    request<DpiStrategiesInfo>("/api/v1/dpi/strategies", {
+      method: "PATCH",
+      body: JSON.stringify({ family, strategy_id }),
+    }),
   calibrateDpi: () =>
     request<DpiCalibrateResponse>("/api/v1/dpi/calibrate", { method: "POST" }),
   checkDpiHealth: () =>

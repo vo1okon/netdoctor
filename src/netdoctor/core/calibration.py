@@ -212,7 +212,16 @@ async def calibrate_network(
         or existing_prof_by_fam.get("video")
         or ""
     ).strip()
-    if not video_tp_verified and existing_video_sid:
+    video_failed_under_bypass = bool(
+        bypass
+        and any(
+            get_strategy_family(d) == "video"
+            and any(v in r.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE))
+            for d, r in reports.items()
+        )
+    )
+    preserve_existing_video = (not video_tp_verified) and bool(existing_video_sid) and (not video_failed_under_bypass)
+    if preserve_existing_video:
         best_tls_by_family["video"] = existing_video_sid
 
     geo_sensitive_set = set(get_geo_sensitive_domains())
@@ -240,7 +249,7 @@ async def calibrate_network(
             if any(v in rep.verdicts for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE)):
                 skip_video_overwrite = (
                     dom_fam == "video"
-                    and not dom_win_verified
+                    and preserve_existing_video
                     and dom.lower() in existing_working_tls
                 )
                 if not skip_video_overwrite:
@@ -302,7 +311,7 @@ async def calibrate_network(
                     comp_fam = get_strategy_family(comp_dom)
                     skip_comp_overwrite = (
                         (dom_fam == "video" or comp_fam == "video")
-                        and not dom_win_verified
+                        and preserve_existing_video
                         and comp_dom.lower() in existing_working_tls
                     )
                     if not skip_comp_overwrite:

@@ -23,7 +23,10 @@ from netdoctor.api.schemas import (
     DnsOverviewResponse,
     DnsProviderItem,
     DomainLastCheck,
+    DpiFamilyStrategyPatchRequest,
     DpiStatItem,
+    DpiStrategiesInfo,
+    DpiStrategyOption,
     MonitorConnectionItem,
     MonitorConnectionsResponse,
     MonitorLogLine,
@@ -49,14 +52,16 @@ from netdoctor.core.domain_utils import (
     normalize_host,
 )
 from netdoctor.core.policy_engine import PolicyEngine
+from netdoctor.config_gen import bump_dpi_routes_ver_atomic
 from netdoctor.core.services import (
     get_ai_cluster_domains,
     get_direct_cdn_domains,
     get_domain_group,
+    get_domains_for_strategy_family,
     get_locked_session_roots,
     load_service_catalog,
 )
-from netdoctor.models import parse_iso_utc
+from netdoctor.models import Decision, Protocol, parse_iso_utc
 from netdoctor.orchestrators import is_filtered_dns_server, is_smartdns_server
 from netdoctor.selector import DEFAULT_STRATEGIES
 from netdoctor.storage import Storage
@@ -81,6 +86,111 @@ _TOP_DNS_IDS: tuple[str, ...] = (
     "controld_free",
     "controld_adblock",
 )
+
+
+_NON_DPI_STRATEGY_IDS: frozenset[str] = frozenset(
+    {"direct", "vpn-select", "vpn-ai", "quic_fallback_tcp"}
+)
+
+_DISCORD_DOMAINS: tuple[str, ...] = (
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.media",
+    "discordcdn.com",
+    "gateway.discord.gg",
+)
+
+
+def _list_available_tls_strategies(st: Storage) -> list[DpiStrategyOption]:
+    pool = list(st.get_strategies(protocol=Protocol.TLS) or [])
+    if not pool:
+        pool = [s for s in DEFAULT_STRATEGIES if getattr(s, "protocol", None) == Protocol.TLS]
+    out: list[DpiStrategyOption] = []
+    seen: set[str] = set()
+    for s in pool:
+        sid = str(getattr(s, "id", "") or "").strip()
+        if not sid or sid in seen or sid in _NON_DPI_STRATEGY_IDS:
+            continue
+        if not getattr(s, "args_template", None):
+            continue
+        seen.add(sid)
+        out.append(DpiStrategyOption(id=sid, name=str(getattr(s, "name", "") or sid)))
+    return out
+
+
+def _domains_for_dpi_family(family: str) -> tuple[str, ...]:
+    if family == "discord":
+        return _DISCORD_DOMAINS
+    if family == "cloudflare":
+        cf_doms = [d for d in get_domains_for_strategy_family("cloudflare") if "discord" not in d]
+        return tuple(dict.fromkeys([*cf_doms, "cloudflare.com"]))
+    if family == "video":
+        return tuple(get_domains_for_strategy_family("video"))
+    return tuple(get_domains_for_strategy_family("general"))
+
+
+def build_dpi_strategies_info(
+    engine: Any,
+    *,
+    st: Storage | None = None,
+    net_key: str | None = None,
+) -> DpiStrategiesInfo:
+    own_st = st is None
+    store = st if st is not None else Storage(engine.db_path)
+    try:
+        nk = net_key if net_key is not None else engine._resolve_network_info(store)[0]
+        prof = store.get_network_profile(nk) or {}
+        raw_by_fam = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in dict(prof.get("best_tls_by_family") or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        tls_decs: dict[str, str] = {}
+        for d in store.get_decisions(nk, active_only=True):
+            if (
+                d.protocol == Protocol.TLS
+                and getattr(d, "layer", "") == "dpi"
+                and getattr(d, "strategy_id", "")
+                and d.domain
+            ):
+                tls_decs[d.domain.strip().lower()] = str(d.strategy_id).strip()
+        default_strat = str(
+            prof.get("best_tls_strategy")
+            or raw_by_fam.get("general")
+            or ""
+        ).strip()
+        by_family = {
+            "video": (
+                raw_by_fam.get("video")
+                or tls_decs.get("googlevideo.com")
+                or tls_decs.get("youtube.com")
+                or default_strat
+            ),
+            "discord": (
+                raw_by_fam.get("discord")
+                or tls_decs.get("discord.com")
+                or raw_by_fam.get("cloudflare")
+                or default_strat
+            ),
+            "cloudflare": (
+                raw_by_fam.get("cloudflare")
+                or tls_decs.get("cloudflare.com")
+                or default_strat
+            ),
+            "general": raw_by_fam.get("general") or default_strat,
+        }
+        available = _list_available_tls_strategies(store)
+    finally:
+        if own_st:
+            store.close()
+    return DpiStrategiesInfo(
+        network_key=nk,
+        default_strategy=default_strat,
+        by_family=by_family,
+        available=available,
+    )
 
 
 def _read_routing_config(engine: Any) -> RoutingConfigResponse:
@@ -146,6 +256,7 @@ def _read_routing_config(engine: Any) -> RoutingConfigResponse:
 
         quic_raw = st.get_setting("routing_quic_policy", "reject").strip().lower()
         quic_policy = quic_raw if quic_raw in ("reject", "allow") else "reject"
+        dpi_strategies = build_dpi_strategies_info(engine, st=st, net_key=net_key)
     finally:
         st.close()
 
@@ -161,6 +272,7 @@ def _read_routing_config(engine: Any) -> RoutingConfigResponse:
         geo_services_mode=geo_services_mode,  # type: ignore[arg-type]
         telegram_route=telegram_route,  # type: ignore[arg-type]
         quic_policy=quic_policy,  # type: ignore[arg-type]
+        dpi_strategies=dpi_strategies,
     )
 
 
@@ -1829,6 +1941,90 @@ def create_expert_router() -> APIRouter:
         await asyncio.to_thread(ctx.mark_restart_required_if_running, "Изменены настройки DNS")
         await ctx.push_status_now()
         return res
+
+    @router.patch("/dpi/strategies", response_model=DpiStrategiesInfo)
+    async def patch_dpi_strategy(
+        body: DpiFamilyStrategyPatchRequest,
+        request: Request,
+    ) -> DpiStrategiesInfo:
+        ctx = request.app.state.ctx
+        family = body.family
+        strategy_id = (body.strategy_id or "").strip()
+
+        def _do() -> DpiStrategiesInfo:
+            st = Storage(ctx.engine.db_path)
+            try:
+                available = _list_available_tls_strategies(st)
+                valid_ids = {opt.id for opt in available}
+                if strategy_id not in valid_ids:
+                    raise ValueError(f"Неизвестная TLS-стратегия: {strategy_id}")
+                nk = ctx.engine._resolve_network_info(st)[0]
+                prof = st.get_network_profile(nk) or {}
+                by_fam = {
+                    str(k).strip().lower(): str(v).strip()
+                    for k, v in dict(prof.get("best_tls_by_family") or {}).items()
+                    if str(k).strip() and str(v).strip()
+                }
+                by_fam[family] = strategy_id
+                best_tls_strategy = (
+                    strategy_id
+                    if family == "general"
+                    else str(prof.get("best_tls_strategy") or strategy_id).strip()
+                )
+                meta = dict(prof.get("meta") or {})
+                meta["best_tls_by_family"] = dict(by_fam)
+                st.save_network_profile(
+                    nk,
+                    base_dns_id=str(prof.get("base_dns_id") or ""),
+                    best_tls_strategy=best_tls_strategy,
+                    best_tls_by_family=by_fam,
+                    quic_blocked=bool(prof.get("quic_blocked", True)),
+                    calibrated_at=str(prof.get("calibrated_at") or ""),
+                    meta=meta,
+                )
+                if family == "general":
+                    st.set_setting(f"dpi_only_calibrated:{nk}", strategy_id)
+                existing_pinned = {
+                    (d.domain or "").strip().lower()
+                    for d in st.get_decisions(nk, active_only=False)
+                    if d.protocol == Protocol.TLS and d.domain and getattr(d, "pinned", False)
+                }
+                for dom_to_save in _domains_for_dpi_family(family):
+                    clean_dom = dom_to_save.strip().lower()
+                    if not clean_dom or clean_dom in existing_pinned:
+                        continue
+                    st.save_decision(
+                        Decision(
+                            network_key=nk,
+                            domain=clean_dom,
+                            protocol=Protocol.TLS,
+                            layer="dpi",
+                            strategy_id=strategy_id,
+                            status="active",
+                            consecutive_fails=0,
+                            pinned=False,
+                            source="user",
+                        ),
+                        preserve_subdomain=True,
+                        source="user",
+                    )
+                info = build_dpi_strategies_info(ctx.engine, st=st, net_key=nk)
+            finally:
+                st.close()
+
+            try:
+                ctx.engine.trigger_apply_configs()
+                bump_dpi_routes_ver_atomic(ctx.engine.configs_dir)
+            except Exception:  # noqa: BLE001
+                pass
+            return info
+
+        try:
+            info = await asyncio.to_thread(_do)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await ctx.push_status_now()
+        return info
 
     @router.post("/dpi/stats/reset", response_model=ActionResult)
     async def reset_dpi_stats(
