@@ -58,8 +58,11 @@ from netdoctor.paths import get_windows_hosts_path, resolve_workspace_root
 from netdoctor.models import (
     Decision,
     DiagnosticReport,
+    ProbesSummary,
     Protocol,
+    RecommendedAction,
     Strategy,
+    TcpProbeResult,
     VerdictClass,
     ensure_utc,
     parse_iso_utc,
@@ -67,6 +70,7 @@ from netdoctor.models import (
 from netdoctor.probes import (
     _apply_windows_unicast_if,
     _single_tls_handshake,
+    check_tls_certificate_and_dns_stub,
     detect_bypass_active,
     detect_network_fingerprint,
     detect_physical_egress_iface,
@@ -5987,6 +5991,177 @@ class VpnToDpiOffloadManager:
         return results
 
 
+class UnansweredWatch:
+    """Detect TCP IP-blocks from SYN_SENT / 0B TCP connections hanging >= 7s."""
+
+    SYN_SENT_THRESHOLD_SEC: float = 7.0
+    OUTAGE_IP_THRESHOLD: int = 8
+    CLOSED_IP_TTL_SEC: float = 3600.0
+
+    def __init__(
+        self,
+        *,
+        threshold_sec: float = SYN_SENT_THRESHOLD_SEC,
+        outage_ip_threshold: int = OUTAGE_IP_THRESHOLD,
+        closed_ip_ttl_sec: float = CLOSED_IP_TTL_SEC,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.threshold_sec = float(threshold_sec)
+        self.outage_ip_threshold = int(outage_ip_threshold)
+        self.closed_ip_ttl_sec = float(closed_ip_ttl_sec)
+        self._clock_fn: Callable[[], float] = clock_fn or time.monotonic
+        self._syn_first_seen: dict[str, float] = {}
+        self.closed_ips: dict[str, tuple[float, str]] = {}
+
+    def _prune_closed_locked(self, now: float) -> None:
+        expired = [ip for ip, (exp, _dom) in self.closed_ips.items() if exp <= now]
+        for ip in expired:
+            self.closed_ips.pop(ip, None)
+
+    def is_ip_closed(self, ip: str, now: float | None = None) -> bool:
+        clean = str(ip or "").strip().split("%", 1)[0]
+        if not clean:
+            return False
+        cur = float(self._clock_fn()) if now is None else float(now)
+        with self._lock:
+            self._prune_closed_locked(cur)
+            entry = self.closed_ips.get(clean)
+            return entry is not None and entry[0] > cur
+
+    def mark_ip_closed(
+        self,
+        ip: str,
+        domain: str = "",
+        ttl_sec: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        clean = str(ip or "").strip().split("%", 1)[0]
+        if not clean:
+            return
+        cur = float(self._clock_fn()) if now is None else float(now)
+        ttl = self.closed_ip_ttl_sec if ttl_sec is None else float(ttl_sec)
+        with self._lock:
+            self._prune_closed_locked(cur)
+            self.closed_ips[clean] = (cur + max(1.0, ttl), str(domain or "").strip().lower().rstrip("."))
+
+    def list_closed_ips(self, now: float | None = None) -> dict[str, str]:
+        cur = float(self._clock_fn()) if now is None else float(now)
+        with self._lock:
+            self._prune_closed_locked(cur)
+            return {ip: dom for ip, (_exp, dom) in self.closed_ips.items()}
+
+    def observe_tick(
+        self,
+        inet_conns: Sequence[Any],
+        clash_conns: Sequence[dict[str, Any]],
+        ip_to_domain: dict[str, str],
+        *,
+        vpn_ips: Iterable[str] = (),
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        cur = float(self._clock_fn()) if now is None else float(now)
+        vpn_ip_set = {str(x).strip().split("%", 1)[0].strip("[]") for x in vpn_ips if str(x or "").strip()}
+        ep_ip_to_host: dict[str, str] = {}
+        healthy_ips: set[str] = set()
+        pending_ips: dict[str, float] = {}
+
+        for c in clash_conns or ():
+            if not isinstance(c, dict):
+                continue
+            meta = c.get("metadata") or {}
+            rip = str(meta.get("destinationIP") or "").strip().split("%", 1)[0]
+            if not rip or not _is_external_ip(rip) or rip in vpn_ip_set:
+                continue
+            raw_host = str(meta.get("host") or meta.get("sniffHost") or "").strip().lower().rstrip(".")
+            if raw_host and not _is_ip_literal(raw_host):
+                ep_ip_to_host.setdefault(rip, raw_host)
+            try:
+                up_b = int(c.get("upload") or 0)
+            except (TypeError, ValueError):
+                up_b = 0
+            try:
+                dn_b = int(c.get("download") or 0)
+            except (TypeError, ValueError):
+                dn_b = 0
+            if dn_b > 0:
+                healthy_ips.add(rip)
+                continue
+            network = str(meta.get("network") or "tcp").strip().lower()
+            try:
+                rport = int(meta.get("destinationPort") or 0)
+            except (TypeError, ValueError):
+                rport = 0
+            if network != "tcp" or rport not in (80, 443):
+                continue
+            age_sec = _parse_clash_conn_age_sec(c.get("start"))
+            if up_b == 0 or (age_sec is not None and age_sec >= self.threshold_sec):
+                prev_age = pending_ips.get(rip, 0.0)
+                eff_age = float(age_sec) if age_sec is not None else 0.0
+                pending_ips[rip] = max(prev_age, eff_age)
+
+        for c in inet_conns or ():
+            sock_status = str(getattr(c, "status", "") or "").upper()
+            if sock_status != "SYN_SENT":
+                continue
+            raddr = getattr(c, "raddr", None)
+            if not raddr:
+                continue
+            rip = str(getattr(raddr, "ip", None) or (raddr[0] if len(raddr) >= 1 else "")).split("%", 1)[0].strip()
+            try:
+                rport = int(getattr(raddr, "port", None) or (raddr[1] if len(raddr) >= 2 else 0))
+            except (TypeError, ValueError):
+                rport = 0
+            if rport not in (80, 443) or not rip or not _is_external_ip(rip) or rip in vpn_ip_set:
+                continue
+            laddr = getattr(c, "laddr", None)
+            lport = int(getattr(laddr, "port", 0) if laddr else 0)
+            if is_probe_port(lport):
+                continue
+            if rip not in pending_ips:
+                pending_ips[rip] = 0.0
+
+        for hip in healthy_ips:
+            pending_ips.pop(hip, None)
+
+        confirmed: list[tuple[str, str, float]] = []
+        with self._lock:
+            self._prune_closed_locked(cur)
+            for k in [k for k in self._syn_first_seen if k not in pending_ips]:
+                self._syn_first_seen.pop(k, None)
+            if len(pending_ips) >= self.outage_ip_threshold:
+                return {
+                    "outage_suppressed": True,
+                    "pending_count": len(pending_ips),
+                    "confirmed": [],
+                }
+            for rip, clash_age in pending_ips.items():
+                init_ts = (cur - clash_age) if clash_age > 0.0 else cur
+                first_ts = self._syn_first_seen.setdefault(rip, init_ts)
+                if clash_age > 0.0 and (cur - clash_age) < first_ts:
+                    first_ts = cur - clash_age
+                    self._syn_first_seen[rip] = first_ts
+                elapsed = max(0.0, cur - first_ts)
+                if elapsed < self.threshold_sec:
+                    continue
+                dom = (ep_ip_to_host.get(rip) or ip_to_domain.get(rip) or "").strip().lower().rstrip(".")
+                if (
+                    not dom
+                    or _is_ip_literal(dom)
+                    or _is_ru_auto_heal_excluded(dom)
+                    or _is_telemetry_noise_domain(dom)
+                    or _is_rdns_ptr_hostname(dom)
+                ):
+                    continue
+                confirmed.append((rip, dom, elapsed))
+
+        return {
+            "outage_suppressed": False,
+            "pending_count": len(pending_ips),
+            "confirmed": confirmed,
+        }
+
+
 class RealtimeConnectionMonitor:
     """Real-time connection scanner & automatic per-domain strategy orchestrator."""
 
@@ -6036,6 +6211,8 @@ class RealtimeConnectionMonitor:
         self._strike_max_window_sec: float = 180.0
         self._clock_fn: Callable[[], float] = time.monotonic
         self.offload_manager = VpnToDpiOffloadManager(clock_fn=self._clock_fn)
+        self.unanswered_watch = UnansweredWatch(clock_fn=self._clock_fn)
+        self._last_inet_conns: list[Any] = []
 
     def _record_dead_host_backoff(self, dom: str) -> float:
         dom_low = dom.strip().lower()
@@ -6900,6 +7077,8 @@ class RealtimeConnectionMonitor:
             }
 
         conns = self._read_inet_connections()
+        with self._lock:
+            self._last_inet_conns = list(conns)
         seen_keys: set[tuple[str, str, int, str]] = set()
         rows_out: list[dict[str, Any]] = []
 
@@ -7212,6 +7391,7 @@ class RealtimeConnectionMonitor:
                 or _is_telemetry_noise_domain(dom)
                 or _is_vpn_host(dom)
                 or is_self_excluded_host(str(conn.get("remote_ip") or ""), vpn_hosts, vpn_ips)
+                or self.unanswered_watch.is_ip_closed(str(conn.get("remote_ip") or ""))
                 or dom.lower() in healthy_domains
             ):
                 continue
@@ -7439,6 +7619,139 @@ class RealtimeConnectionMonitor:
             vpn_hosts_set = _collect_vpn_infra(_raw_nodes, _subs)
             _, vpn_ips_set = extract_vpn_node_targets(_raw_nodes)
             vpn_server_hosts = vpn_hosts_set | vpn_ips_set
+
+            # UnansweredWatch: detect TCP IP-blocks (SYN_SENT / 0B TCP >= 7s)
+            uw_healed: list[dict[str, Any]] = []
+            uw_changed_vpn = False
+            self.unanswered_watch._clock_fn = self._clock_fn
+            with self._lock:
+                inet_snap = list(self._last_inet_conns)
+                ip_dom_snap = dict(self.ip_to_domain)
+            uw_res = self.unanswered_watch.observe_tick(
+                inet_snap,
+                shared_clash_conns if shared_clash_conns is not None else [],
+                ip_dom_snap,
+                vpn_ips=vpn_ips_set,
+                now=now_mono,
+            )
+            if uw_res.get("confirmed"):
+                uw_pinned = storage.get_pinned_domains(net_key)
+                uw_decisions = {
+                    (d.domain.lower(), d.protocol): d for d in storage.get_decisions(net_key, active_only=False)
+                }
+                for uw_ip, uw_dom, uw_elapsed in uw_res["confirmed"]:
+                    uw_low = uw_dom.lower().strip(".")
+                    if _is_ru_auto_heal_excluded(uw_low):
+                        continue
+                    uw_etld = normalize_domain_etld1(uw_low)
+                    uw_ex = uw_decisions.get((uw_low, Protocol.TLS)) or uw_decisions.get((uw_etld, Protocol.TLS))
+                    if (
+                        any(uw_low == p or uw_low.endswith("." + p) for p in uw_pinned)
+                        or (uw_ex is not None and getattr(uw_ex, "pinned", False))
+                    ):
+                        continue
+                    if not is_dpi_only and has_real_vpn:
+                        if uw_ex is not None and uw_ex.status == "active" and uw_ex.layer == "vpn":
+                            continue
+                        uw_dec = Decision(
+                            network_key=net_key,
+                            domain=uw_low,
+                            protocol=Protocol.TLS,
+                            layer="vpn",
+                            strategy_id="vpn-select",
+                            status="active",
+                            consecutive_fails=0,
+                        )
+                        storage.save_decision(uw_dec)
+                        storage.save_verdict(
+                            net_key,
+                            DiagnosticReport(
+                                domain=uw_low,
+                                network={"network_key": net_key},
+                                probes=ProbesSummary(
+                                    tcp=TcpProbeResult(result="timeout", target_ip=uw_ip)
+                                ),
+                                verdicts=[VerdictClass.IP_BLOCK],
+                                confidence=0.9,
+                                recommended=[RecommendedAction(layer="vpn", action="vpn-select")],
+                            ),
+                            protocol=Protocol.TLS,
+                        )
+                        try:
+                            storage.record_domain_test(
+                                net_key,
+                                uw_low,
+                                ok=False,
+                                layer="vpn",
+                                stage="syn_timeout",
+                                error=f"ip_block: SYN_SENT >= {uw_elapsed:.1f}s ({uw_ip}) -> VPN",
+                            )
+                        except Exception:
+                            pass
+                        with self._lock:
+                            self.cooldown_until[uw_low] = now_mono + 60.0
+                            self.auto_healed_count += 1
+                        self.record_event(
+                            uw_low,
+                            "unanswered-watch",
+                            f"IP-блок (SYN_SENT {uw_elapsed:.1f}s) -> vpn/vpn-select",
+                            "vpn",
+                            "vpn-select",
+                        )
+                        uw_healed.append(
+                            {
+                                "domain": uw_low,
+                                "process": "unanswered-watch",
+                                "layer": "vpn",
+                                "strategy_id": "vpn-select",
+                                "reason": "ip_block",
+                            }
+                        )
+                        uw_changed_vpn = True
+                    else:
+                        if self.unanswered_watch.is_ip_closed(uw_ip, now=now_mono):
+                            continue
+                        self.unanswered_watch.mark_ip_closed(
+                            uw_ip,
+                            domain=uw_low,
+                            ttl_sec=self.unanswered_watch.CLOSED_IP_TTL_SEC,
+                            now=now_mono,
+                        )
+                        storage.save_verdict(
+                            net_key,
+                            DiagnosticReport(
+                                domain=uw_low,
+                                network={"network_key": net_key},
+                                probes=ProbesSummary(
+                                    tcp=TcpProbeResult(result="timeout", target_ip=uw_ip)
+                                ),
+                                verdicts=[VerdictClass.IP_BLOCK],
+                                confidence=0.9,
+                                recommended=[RecommendedAction(layer="direct", action="needs_vpn")],
+                            ),
+                            protocol=Protocol.TLS,
+                        )
+                        try:
+                            storage.record_domain_test(
+                                net_key,
+                                uw_low,
+                                ok=False,
+                                layer="direct",
+                                stage="ip_block",
+                                error=f"ip_block: SYN_SENT >= {uw_elapsed:.1f}s ({uw_ip}) — needs_vpn",
+                            )
+                        except Exception:
+                            pass
+                        with self._lock:
+                            self.cooldown_until[uw_low] = now_mono + self.unanswered_watch.CLOSED_IP_TTL_SEC
+                        self.record_event(
+                            uw_low,
+                            "unanswered-watch",
+                            f"IP-блок ({uw_ip}, SYN_SENT {uw_elapsed:.1f}s) — нужен VPN",
+                            "direct",
+                            "needs_vpn",
+                        )
+
             candidates = self._collect_fix_candidates(
                 connections,
                 logs_dir,
@@ -7536,7 +7849,19 @@ class RealtimeConnectionMonitor:
                     }
                 )
 
-        healed: list[dict[str, Any]] = []
+        healed: list[dict[str, Any]] = list(uw_healed)
+        if uw_changed_vpn:
+            self.invalidate_scan_cache()
+            if hasattr(backend, "sync_rulesets_live"):
+                try:
+                    backend.sync_rulesets_live()
+                except Exception:  # noqa: BLE001
+                    pass
+            elif hasattr(backend, "trigger_apply_configs"):
+                try:
+                    backend.trigger_apply_configs()
+                except Exception:  # noqa: BLE001
+                    pass
         if not candidates:
             with self._lock:
                 was_down = self._was_internet_down
@@ -7760,6 +8085,50 @@ class RealtimeConnectionMonitor:
                             else (probes.dns.system_ips[0] if probes.dns.system_ips else "")
                         )
 
+                        tls_state = getattr(probes.tls, "real_sni", "")
+                        if ip and tls_state in ("cert_mismatch", "reset", "timeout") and (
+                            tls_state == "cert_mismatch"
+                            or self.domain_fail_counts.get(dom_low, 0) >= 1
+                            or existing is not None
+                        ):
+                            try:
+                                cert_chk = await check_tls_certificate_and_dns_stub(
+                                    probe_host, ip, timeout=min(float(timeout), 2.0)
+                                )
+                            except Exception:  # noqa: BLE001
+                                cert_chk = {"ok": True, "stage": "ok"}
+                            c_stage = str(cert_chk.get("stage") or "ok")
+                            if c_stage in ("dns_stub", "cert_mismatch", "russian_trusted_ca", "isp_stub_cert"):
+                                c_err = str(cert_chk.get("error") or c_stage)
+                                st_cert = Storage(backend.db_path)
+                                try:
+                                    st_cert.save_verdict(
+                                        net_key,
+                                        build_empirical_verdict_report(
+                                            dom,
+                                            probes,
+                                            [VerdictClass.DNS_POISON if c_stage == "dns_stub" else VerdictClass.UNKNOWN],
+                                            recommended_layer="direct",
+                                            recommended_action=c_stage,
+                                            network=net,
+                                            bypass_active=bypass,
+                                        ),
+                                        protocol=Protocol.TLS,
+                                    )
+                                    st_cert.record_domain_test(
+                                        net_key,
+                                        dom,
+                                        ok=False,
+                                        layer=existing.layer if existing is not None else "direct",
+                                        stage=c_stage,
+                                        error=c_err,
+                                    )
+                                finally:
+                                    st_cert.close()
+                                self.record_event(dom, proc_name, f"Заглушка/сертификат ({c_stage})", "direct", None)
+                                _set_post_cooldown(dom, existing)
+                                return
+
                         tls_failed = any(
                             v in report.verdicts
                             for v in (VerdictClass.SNI_DPI, VerdictClass.THROTTLE, VerdictClass.IP_BLOCK, VerdictClass.UNKNOWN)
@@ -7947,7 +8316,8 @@ class RealtimeConnectionMonitor:
                                 )
                                 dpi_ip = ip or (probes.dns.doh_ips[0] if probes.dns.doh_ips else "")
                                 blocked_dpi_verdicts = (VerdictClass.IP_BLOCK, VerdictClass.GEO_BLOCK, VerdictClass.PROTOCOL_BLOCK, *(tuple() if is_transport_stall else (VerdictClass.DNS_POISON,)))
-                                can_try_dpi = (not is_vpn_first_heal) and bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))
+                                ip_is_closed = is_dpi_only and bool(dpi_ip) and self.unanswered_watch.is_ip_closed(dpi_ip)
+                                can_try_dpi = (not is_vpn_first_heal) and (not ip_is_closed) and bool(dpi_ip and dpi_ip != "127.0.0.1" and probes.tcp.result == "ok" and not any(v in report.verdicts for v in blocked_dpi_verdicts))
                                 custom_eval = live_winws2_strategy_evaluator if (can_try_dpi and winws_running_pre and _is_admin() and live_winws2_strategy_evaluator is not _ORIG_LIVE_WINWS2_EVAL) else None
                                 pipe_layers = ("vpn",) if is_vpn_first_heal else (("dns", "vpn") if (allow_dns_step and not is_transport_stall) else ((("dns", "dpi", "vpn") if allow_dns_step else ("dpi", "vpn")) if can_try_dpi else (("dns", "vpn") if allow_dns_step else ("vpn",))))
 

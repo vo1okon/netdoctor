@@ -2160,6 +2160,10 @@ class NetdoctorEngine:
             "events": events,
         }
 
+    def get_closed_ips(self) -> dict[str, str]:
+        """Return currently cached closed/blackholed IPs mapped to their domain."""
+        return self.orchestrator.monitor.unanswered_watch.list_closed_ips()
+
     def scan_live_connections(self) -> dict[str, Any]:
         """Scan active outbound host sockets and return unified snapshot (`connections` + `all_connections`)."""
         snap = self.get_connections_snapshot(include_live=True)

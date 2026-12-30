@@ -19,7 +19,30 @@ _PRIOR_LOW = 0.35
 _PRIOR_UNLISTED = 0.25
 _TTFB_TIE_WEIGHT = 1e-6
 
-_NON_DPI_STAGES: frozenset[str] = frozenset({"http_400", "http_403", "http_404"})
+_NON_DPI_STAGES: frozenset[str] = frozenset(
+    {
+        "http_400",
+        "http_403",
+        "http_404",
+        "dns_stub",
+        "dns_poison",
+        "cert_mismatch",
+        "russian_trusted_ca",
+        "isp_stub_cert",
+        "isp_block",
+        "ip_block",
+        "syn_timeout",
+        "needs_vpn",
+    }
+)
+_NON_DPI_ERROR_MARKERS: tuple[str, ...] = (
+    "sslcertverificationerror",
+    "certificate_verify_failed",
+    "cert_mismatch",
+    "russian_trusted_ca",
+    "dns_stub",
+    "isp_stub_cert",
+)
 
 
 def normalize_ewma_weights(
@@ -40,9 +63,9 @@ def normalize_ewma_weights(
 
 def is_non_dpi_failure(*, stage: str | None = None, error: str | None = None) -> bool:
     """Return True for deterministic non-DPI errors that must not penalize a DPI strategy."""
-    err = str(error or "")
+    err_low = str(error or "").lower()
     st = str(stage or "").strip().lower()
-    if "SSLCertVerificationError" in err:
+    if any(marker in err_low for marker in _NON_DPI_ERROR_MARKERS):
         return True
     if st in _NON_DPI_STAGES:
         return True

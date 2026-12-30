@@ -102,6 +102,7 @@ const LAYER_BADGE: Record<string, { label: string; cls: string }> = {
 const DIAGNOSIS_BADGE: Record<SiteDiagnosis, string> = {
   ok: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
   stalled: "border-amber-500/30 bg-amber-500/15 text-amber-300",
+  ip_block: "border-rose-500/30 bg-rose-500/15 text-rose-300",
   offloaded: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
   dpi_rst: "border-rose-500/25 bg-rose-500/10 text-rose-300",
   timeout: "border-amber-500/25 bg-amber-500/10 text-amber-300",
@@ -1083,7 +1084,10 @@ export function MonitorPage() {
                                     {site.source_label}
                                   </span>
                                 ) : site.has_problem ? (
-                                  <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                  <span
+                                    title={site.block_picture || site.diagnosis_label}
+                                    className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
+                                  >
                                     {site.diagnosis_label}
                                   </span>
                                 ) : (
@@ -1193,7 +1197,10 @@ export function MonitorPage() {
                                       {site.source_label}
                                     </span>
                                   ) : site.has_problem ? (
-                                    <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                    <span
+                                      title={site.block_picture || site.diagnosis_label}
+                                      className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
+                                    >
                                       {site.diagnosis_label}
                                     </span>
                                   ) : (
@@ -1247,7 +1254,10 @@ export function MonitorPage() {
                                   {site.source_label}
                                 </span>
                               ) : site.has_problem ? (
-                                <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}>
+                                <span
+                                  title={site.block_picture || site.diagnosis_label}
+                                  className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
+                                >
                                   {site.diagnosis_label}
                                 </span>
                               ) : (
@@ -1755,6 +1765,14 @@ export function MonitorPage() {
                       {selectedSite.diagnosis_label}
                     </span>
                   </div>
+                  {selectedSite.block_picture && (
+                    <div className="flex items-start justify-between gap-3 text-secondary">
+                      <span className="shrink-0">Картина</span>
+                      <span className="text-right text-[11px] text-primary">
+                        {selectedSite.block_picture}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between text-secondary">
                     <span>Текущий слой</span>
                     <span className="font-mono uppercase text-primary">{selectedSite.effective_layer}</span>

@@ -494,7 +494,7 @@ class RoutingConfigPatchRequest(BaseModel):
     quic_policy: QuicPolicyMode | None = None
 
 
-SiteDiagnosis = Literal["ok", "stalled", "dpi_rst", "timeout", "geo_403", "dns_poison", "offloaded", "unknown"]
+SiteDiagnosis = Literal["ok", "stalled", "ip_block", "dpi_rst", "timeout", "geo_403", "dns_poison", "offloaded", "unknown"]
 
 
 class MonitorSiteItem(BaseModel):
@@ -508,6 +508,7 @@ class MonitorSiteItem(BaseModel):
     updated_at: str = ""
     diagnosis: SiteDiagnosis = "ok"
     diagnosis_label: str = "OK"
+    block_picture: str = ""
     has_problem: bool = False
     source: str | None = None
     source_label: str | None = None

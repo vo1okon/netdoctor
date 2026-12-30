@@ -384,31 +384,92 @@ def _apply_routing_config(engine: Any, body: RoutingConfigPatchRequest) -> Routi
     return _read_routing_config(engine)
 
 
-def _classify_site_diagnosis(row: dict[str, Any]) -> tuple[str, str, bool]:
+def build_block_picture(
+    stage: str = "",
+    error: str = "",
+    verdicts: Any = (),
+    *,
+    has_problem: bool = False,
+    status: str = "active",
+    effective_layer: str = "",
+) -> tuple[str, str, str]:
+    """Map technical stage/error/verdicts to (diagnosis, short_label, block_picture)."""
+    st_low = str(stage or "").strip().lower()
+    err_low = str(error or "").strip().lower()
+    verdicts_txt = " ".join(str(v).lower() for v in (verdicts or ()))
+    combined = f"{st_low} {err_low} {verdicts_txt}"
+    status_low = str(status or "active").strip().lower()
+
+    if status_low == "offloaded" and not has_problem:
+        return "offloaded", "DPI Offload", ""
+    if has_problem:
+        if any(k in combined for k in ("stall_16kb", "16kb", "throttle")):
+            return "stalled", "Обрыв ~16 КБ", "Обрыв по объёму (~16 КБ ТСПУ)"
+        if any(k in combined for k in ("0b_stall", "stalled")):
+            return "stalled", "Зависает · ↓ 0 B", "Зависание после рукопожатия (↓ 0 Б)"
+        if any(k in combined for k in ("ip_block", "syn_timeout", "syn_sent", "needs_vpn")):
+            return "ip_block", "Блок по IP", "Блокировка по IP — нужен VPN"
+        if any(
+            k in combined
+            for k in (
+                "dns_stub",
+                "cert_mismatch",
+                "russian_trusted_ca",
+                "isp_stub_cert",
+                "dns_poison",
+                "dns",
+                "nxdomain",
+                "poison",
+                "spoof",
+                "resolve",
+            )
+        ):
+            return "dns_poison", "Заглушка DNS / TLS", "Заглушка DNS / чужой сертификат"
+        if any(
+            k in combined
+            for k in ("sni_dpi", "dpi_rst", "rst", "reset", "connectionreset", "dpi", "tspu", "eof")
+        ):
+            return "dpi_rst", "Сброс по SNI", "Сброс по SNI (ТСПУ)"
+        if any(
+            k in combined
+            for k in ("geo_403", "geo_block", "403", "forbidden", "geo", "unavailable_for_legal", "451")
+        ):
+            return "geo_403", "Геоблок (403)", "Ограничение по региону (Geo 403)"
+        if any(k in combined for k in ("timeout", "timed out", "deadline")):
+            return "timeout", "Таймаут", "Превышено время ожидания"
+        return "timeout", "Сбой", "Неопределённый сбой соединения"
+    if any(k in verdicts_txt for k in ("ip_block", "syn_timeout", "needs_vpn")):
+        return "ip_block", "Блок по IP", "Блокировка по IP — нужен VPN"
+    if any(k in verdicts_txt for k in ("geo", "403")) and str(effective_layer or "") == "vpn":
+        return "geo_403", "Геоблок (403)", "Ограничение по региону (Geo 403)"
+    return "ok", "OK", ""
+
+
+def _classify_site_diagnosis_with_picture(row: dict[str, Any]) -> tuple[str, str, bool, str]:
     status = str(row.get("status") or "active").strip().lower()
     fails = int(row.get("consecutive_fails") or 0)
     last_ok = row.get("last_test_ok")
-    last_err = str(row.get("last_test_error") or "").lower()
+    last_stage = str(row.get("last_test_stage") or "").strip()
+    last_err = str(row.get("last_test_error") or "").strip()
     verdicts_raw = row.get("verdicts") or []
-    verdicts_txt = " ".join(str(v).lower() for v in verdicts_raw)
-    combined = f"{last_err} {verdicts_txt}"
     has_problem = (fails > 0) or (last_ok is False) or status in ("failed", "error", "stale", "degraded")
+    diag, diag_label, block_pic = build_block_picture(
+        stage=last_stage,
+        error=last_err,
+        verdicts=verdicts_raw,
+        has_problem=has_problem,
+        status=status,
+        effective_layer=str(row.get("effective_layer") or ""),
+    )
+    if has_problem and fails == 0 and diag == "timeout" and diag_label == "Сбой":
+        diag = "unknown"
+        diag_label = "Неизвестно"
+    return diag, diag_label, has_problem, block_pic
 
-    if status == "offloaded" and not has_problem:
-        return "offloaded", "DPI Offload", False
-    if has_problem:
-        if any(k in combined for k in ("rst", "reset", "connectionreset", "dpi", "tspu", "eof")):
-            return "dpi_rst", "ТСПУ / RST", True
-        if any(k in combined for k in ("403", "forbidden", "geo", "unavailable_for_legal", "451")):
-            return "geo_403", "Geo 403", True
-        if any(k in combined for k in ("dns", "nxdomain", "poison", "spoof", "resolve")):
-            return "dns_poison", "DNS сбой", True
-        if any(k in combined for k in ("timeout", "timed out", "deadline")):
-            return "timeout", "Timeout", True
-        return "timeout" if fails > 0 else "unknown", "Сбой" if fails > 0 else "Неизвестно", True
-    if any(k in verdicts_txt for k in ("geo", "403")) and str(row.get("effective_layer") or "") == "vpn":
-        return "geo_403", "Geo 403", False
-    return "ok", "OK", False
+
+def _classify_site_diagnosis(row: dict[str, Any]) -> tuple[str, str, bool]:
+    diag, diag_label, has_problem, _block_pic = _classify_site_diagnosis_with_picture(row)
+    return diag, diag_label, has_problem
 
 
 def _classify_probe_error(err: str, status_code: int | None) -> tuple[bool, str, str]:
@@ -651,7 +712,7 @@ def _list_monitor_sites(
             if not r_strat:
                 r_strat = "vpn-select"
         ttfb = r.get("ttfb_ms")
-        diag, diag_label, has_problem = _classify_site_diagnosis(r)
+        diag, diag_label, has_problem, block_pic = _classify_site_diagnosis_with_picture(r)
         u_row = usage_map.get(dom)
         u_status = str(u_row.get("status") or "") if u_row else ""
         is_demoted_row = u_status in ("demoted_direct", "demoted_dpi") or r_strat_low == "auto_demotion"
@@ -694,6 +755,7 @@ def _list_monitor_sites(
             updated_at=upd_iso,
             diagnosis=diag,  # type: ignore[arg-type]
             diagnosis_label=diag_label,
+            block_picture=block_pic,
             has_problem=has_problem,
             source=item_source,
             source_label=item_source_label,
@@ -856,6 +918,7 @@ def _list_monitor_sites(
         is_stalled = dom in stalled_hosts
         diag = "stalled" if is_stalled else "ok"
         diag_label = "Зависает · ↓ 0 B" if is_stalled else "OK"
+        block_pic = "Зависание после рукопожатия (↓ 0 Б)" if is_stalled else ""
         last_seen_val = _compute_last_seen(dom, "", u_row, decision_source="runtime")
         grp_key, grp_label = get_domain_group(dom, catalog)
         by_domain[dom] = MonitorSiteItem(
@@ -869,6 +932,7 @@ def _list_monitor_sites(
             updated_at="",
             diagnosis=diag,  # type: ignore[arg-type]
             diagnosis_label=diag_label,
+            block_picture=block_pic,
             has_problem=is_stalled,
             source=item_source,
             source_label=item_source_label,
@@ -1249,7 +1313,12 @@ def _get_monitor_site_details(engine: Any, domain: str, *, ctx: Any | None = Non
         rule_source = "default_dpi"
     if active_sockets and tot_up > 512 and tot_dn == 0 and site.diagnosis in ("ok", "unknown"):
         site = site.model_copy(
-            update={"diagnosis": "stalled", "diagnosis_label": "Зависает · ↓ 0 B", "has_problem": True}
+            update={
+                "diagnosis": "stalled",
+                "diagnosis_label": "Зависает · ↓ 0 B",
+                "block_picture": "Зависание после рукопожатия (↓ 0 Б)",
+                "has_problem": True,
+            }
         )
 
     rule_source_label = _RULE_SOURCE_LABELS.get(rule_source, "По умолчанию")

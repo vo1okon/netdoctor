@@ -1061,6 +1061,213 @@ async def _single_tls_handshake(
         return "reset", None
 
 
+_RUSSIAN_TRUSTED_CA_MARKERS: tuple[str, ...] = (
+    "russian trusted",
+    "mincifry",
+    "минцифры",
+)
+_ISP_STUB_CERT_MARKERS: tuple[str, ...] = (
+    "warning.rt.ru",
+    "zapret-info",
+    "eais",
+    "blockpage",
+    "isp-stub",
+)
+
+
+def _cert_hostname_matches(pattern: str, sni: str) -> bool:
+    pat = (pattern or "").strip().lower().rstrip(".")
+    host = (sni or "").strip().lower().rstrip(".")
+    if not pat or not host:
+        return False
+    if pat == host:
+        return True
+    if pat.startswith("*.") and pat.count(".") >= 2:
+        suffix = pat[2:]
+        if host.endswith("." + suffix):
+            left = host[: -(len(suffix) + 1)]
+            return bool(left and "." not in left)
+    return False
+
+
+def _extract_cert_info_from_der(der_bytes: bytes) -> dict[str, Any]:
+    from cryptography import x509
+    from cryptography.x509.oid import ExtensionOID, NameOID
+
+    cert = x509.load_der_x509_certificate(der_bytes)
+    issuer_parts: list[str] = []
+    for attr in cert.issuer:
+        issuer_parts.append(str(attr.value or ""))
+    issuer_str = " ".join(p for p in issuer_parts if p).strip()
+
+    san_names: list[str] = []
+    try:
+        ext = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+        san_names = [str(v).strip().lower() for v in ext.value.get_values_for_type(x509.DNSName) if str(v).strip()]
+    except x509.ExtensionNotFound:
+        san_names = []
+
+    cn_names: list[str] = []
+    try:
+        for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
+            val = str(attr.value or "").strip().lower()
+            if val:
+                cn_names.append(val)
+    except Exception:
+        cn_names = []
+
+    return {
+        "issuer": issuer_str,
+        "san_dns": san_names,
+        "common_names": cn_names,
+    }
+
+
+def _analyze_peer_certificate(cert_info: dict[str, Any] | None, sni: str) -> dict[str, Any]:
+    if not cert_info:
+        return {
+            "ok": False,
+            "hostname_match": False,
+            "russian_trusted_ca": False,
+            "isp_stub_cert": False,
+            "issuer": "",
+            "matched_names": [],
+            "reason": "no_cert",
+        }
+    issuer = str(cert_info.get("issuer") or "").strip()
+    issuer_low = issuer.lower()
+    san_dns = [str(x).strip().lower() for x in (cert_info.get("san_dns") or ()) if str(x).strip()]
+    common_names = [str(x).strip().lower() for x in (cert_info.get("common_names") or ()) if str(x).strip()]
+    candidate_names = list(dict.fromkeys([*san_dns, *common_names]))
+    names_low = " ".join(candidate_names)
+
+    russian_ca = any(m in issuer_low for m in _RUSSIAN_TRUSTED_CA_MARKERS)
+    isp_stub = any(m in issuer_low or m in names_low for m in _ISP_STUB_CERT_MARKERS)
+    matched = [pat for pat in candidate_names if _cert_hostname_matches(pat, sni)]
+    hostname_match = bool(matched)
+
+    if russian_ca:
+        reason = "russian_trusted_ca"
+        ok = False
+    elif isp_stub:
+        reason = "isp_stub_cert"
+        ok = False
+    elif not hostname_match:
+        reason = "cert_mismatch"
+        ok = False
+    else:
+        reason = "ok"
+        ok = True
+
+    return {
+        "ok": ok,
+        "hostname_match": hostname_match,
+        "russian_trusted_ca": russian_ca,
+        "isp_stub_cert": isp_stub,
+        "issuer": issuer,
+        "matched_names": matched,
+        "reason": reason,
+    }
+
+
+async def check_tls_certificate_and_dns_stub(
+    domain: str,
+    ip: str,
+    *,
+    port: int = 443,
+    doh_url: str = "https://1.1.1.1/dns-query",
+    timeout: float = 2.5,
+    iface_idx: int | None = None,
+) -> dict[str, Any]:
+    """Check if resolved IP is a DNS stub (vs DoH) and inspect peer certificate against SNI/ISP stubs."""
+    clean_dom = (domain or "").strip().lower().rstrip(".")
+    clean_ip = (ip or "").strip().split("%", 1)[0]
+    eff_to = min(max(0.5, float(timeout)), 2.0)
+
+    doh_ips: list[str] = []
+    doh_ok = False
+    try:
+        dns_res = await probe_dns(clean_dom, doh_url=doh_url, timeout=eff_to)
+        doh_ok = dns_res.doh == "ok"
+        doh_ips = list(dns_res.doh_ips or ())
+    except Exception:
+        doh_ok = False
+        doh_ips = []
+
+    dns_stub = bool(clean_ip) and (
+        is_stub_ip(clean_ip)
+        or (doh_ok and bool(doh_ips) and not ips_overlap_or_same_subnet24([clean_ip], doh_ips))
+    )
+
+    cert_res: dict[str, Any] = {
+        "ok": True,
+        "hostname_match": True,
+        "russian_trusted_ca": False,
+        "isp_stub_cert": False,
+        "issuer": "",
+        "matched_names": [],
+        "reason": "skipped",
+    }
+    cert_err = ""
+    if clean_ip and clean_dom:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        writer: asyncio.StreamWriter | None = None
+        try:
+            _reader, writer = await _open_physical_connection(
+                clean_ip,
+                port,
+                timeout=eff_to,
+                ssl_ctx=ctx,
+                server_hostname=clean_dom,
+                iface_idx=iface_idx,
+            )
+            ssl_obj = writer.get_extra_info("ssl_object")
+            der = ssl_obj.getpeercert(binary_form=True) if ssl_obj is not None else None
+            if der:
+                cert_info = _extract_cert_info_from_der(der)
+                cert_res = _analyze_peer_certificate(cert_info, clean_dom)
+            else:
+                cert_res = _analyze_peer_certificate(None, clean_dom)
+        except Exception as exc:  # noqa: BLE001
+            cert_err = f"{type(exc).__name__}: {exc}"[:160]
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    if dns_stub:
+        stage = "dns_stub"
+        err = f"dns_stub: {clean_ip} not in DoH {doh_ips[:3]}"
+        ok = False
+    elif not cert_res.get("ok") and cert_res.get("reason") in (
+        "russian_trusted_ca",
+        "isp_stub_cert",
+        "cert_mismatch",
+    ):
+        stage = str(cert_res["reason"])
+        err = f"{stage}: sni={clean_dom} issuer={cert_res.get('issuer', '')}"[:200]
+        ok = False
+    else:
+        stage = "ok"
+        err = cert_err
+        ok = not cert_err
+
+    return {
+        "ok": ok,
+        "stage": stage,
+        "cert": cert_res,
+        "dns_stub": dns_stub,
+        "resolved_ip": clean_ip,
+        "doh_ips": doh_ips,
+        "error": err,
+    }
+
+
 async def probe_tls(
     ip: str,
     real_sni: str,

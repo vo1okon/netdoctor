@@ -372,6 +372,7 @@ export interface PolicyUpsertRequest {
 export type SiteDiagnosis =
   | "ok"
   | "stalled"
+  | "ip_block"
   | "dpi_rst"
   | "timeout"
   | "geo_403"
@@ -390,6 +391,7 @@ export interface MonitorSiteItem {
   updated_at: string;
   diagnosis: SiteDiagnosis;
   diagnosis_label: string;
+  block_picture?: string;
   has_problem: boolean;
   source?: string | null;
   source_label?: string | null;
