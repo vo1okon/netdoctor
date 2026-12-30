@@ -1459,6 +1459,11 @@ async def test_auto_heal_single_apply_parallel_probes_and_exponential_cooldown(
 
     monkeypatch.setattr(orch_mod, "detect_network_fingerprint", fake_net)
     monkeypatch.setattr(orch_mod, "run_domain_probes", fake_probes)
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
 
     backend = GuiBackend(
         db_path=db_path,
@@ -1482,6 +1487,7 @@ async def test_auto_heal_single_apply_parallel_probes_and_exponential_cooldown(
     monkeypatch.setattr(backend, "reload_winws2", lambda iface=None, applied=None: {"ok": True, "reloaded": True})
 
     mon = backend.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     fake_now = [1000.0]
     mon._clock_fn = lambda: fake_now[0]
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))

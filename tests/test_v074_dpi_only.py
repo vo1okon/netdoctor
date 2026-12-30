@@ -598,6 +598,11 @@ def test_auto_heal_fast_0b_and_16kb_stall_in_dpi_only_logs_trigger(
 
         monkeypatch.setattr(orch_mod, "detect_network_fingerprint", _fake_net)
         monkeypatch.setattr(orch_mod, "run_domain_probes", _fake_probes)
+        monkeypatch.setattr(
+            orch_mod,
+            "check_tls_certificate_and_dns_stub",
+            lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+        )
         monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
         monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
         monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))

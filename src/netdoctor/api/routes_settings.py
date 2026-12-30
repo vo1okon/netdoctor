@@ -303,6 +303,7 @@ def create_settings_router() -> APIRouter:
         target: str,
         action: str,
         *,
+        meta: dict[str, Any] | None = None,
         enabled: bool = True,
         deleted: bool = False,
     ) -> None:
@@ -314,16 +315,38 @@ def create_settings_router() -> APIRouter:
             return
         net_key = engine._resolve_network_info(st)[0]
         if sc == "app":
+            app_action_map = {
+                "direct": "direct",
+                "vpn": "vpn",
+                "dpi": "direct_dpi",
+                "direct_dpi": "direct_dpi",
+                "tcp_vpn": "tcp_vpn_udp_direct",
+                "tcp_vpn_udp_direct": "tcp_vpn_udp_direct",
+            }
             if deleted or not enabled:
                 mode = "auto"
-            elif act in ("direct", "vpn"):
-                mode = act
             else:
-                mode = "auto"
-            if hasattr(st, "set_app_route_mode"):
-                st.set_app_route_mode(tgt, mode)
-            elif hasattr(engine, "app_graph") and hasattr(engine.app_graph, "set_route_mode"):
-                engine.app_graph.set_route_mode(st, tgt, mode, include_group=True)
+                mode = app_action_map.get(act, "auto")
+            raw_meta_exe = str((meta or {}).get("exe_path") or "").strip()
+            raw_target = str(target or "").strip()
+            exe_target = raw_meta_exe
+            if not exe_target:
+                if "\\" in raw_target or "/" in raw_target:
+                    exe_target = raw_target
+                elif hasattr(st, "list_apps"):
+                    for row in st.list_apps() or ():
+                        row_exe = str(row.get("exe_path") or "").strip()
+                        if row_exe and Path(row_exe.replace("\\", "/")).name.strip().lower() == tgt:
+                            exe_target = row_exe
+                            break
+            if not exe_target:
+                exe_target = raw_target or tgt
+            if hasattr(engine, "app_graph") and hasattr(engine.app_graph, "set_route_mode"):
+                engine.app_graph.set_route_mode(st, exe_target, mode, include_group=True)
+            elif hasattr(st, "set_app_route_mode"):
+                st.set_app_route_mode(exe_target, mode)
+            if hasattr(engine, "sync_rulesets_live"):
+                engine.sync_rulesets_live(storage=st)
             return
 
         doms: list[str] = [tgt]
@@ -394,6 +417,7 @@ def create_settings_router() -> APIRouter:
                     p.scope,
                     p.target,
                     p.action,
+                    meta=p.meta,
                     enabled=p.enabled,
                 )
             finally:
@@ -426,6 +450,13 @@ def create_settings_router() -> APIRouter:
             st = Storage(ctx.engine.db_path)
             try:
                 pe = PolicyEngine(st)
+                existing_meta: dict[str, Any] | None = None
+                if (body.scope or "").strip().lower() == "app":
+                    tgt_low = (body.target or "").strip().lower()
+                    for pol in pe.list_policies(scope="app", source=body.source, enabled_only=False):
+                        if pol.target.strip().lower() == tgt_low:
+                            existing_meta = pol.meta
+                            break
                 deleted = pe.delete_policy(body.scope, body.target, source=body.source)
                 if deleted:
                     _sync_policy_to_runtime(
@@ -434,6 +465,7 @@ def create_settings_router() -> APIRouter:
                         body.scope,
                         body.target,
                         "",
+                        meta=existing_meta,
                         deleted=True,
                     )
             finally:

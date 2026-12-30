@@ -357,6 +357,7 @@ def build_status_response(engine: Any, *, ctx: Any | None = None) -> StatusRespo
 
 def create_core_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["core"])
+    stack_lifecycle_lock = asyncio.Lock()
 
     @router.get("/status", response_model=StatusResponse)
     async def get_status(request: Request) -> StatusResponse:
@@ -366,61 +367,72 @@ def create_core_router() -> APIRouter:
     @router.post("/stack/start", response_model=ActionResult)
     async def start_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
-        if callable(getattr(ctx, "reset_session_traffic", None)):
-            ctx.reset_session_traffic()
-        res = await asyncio.to_thread(ctx.engine.start_autopilot, force=True)
-        ctx.clear_restart_required()
-        await ctx.push_status_now()
-        ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
-        msg = "Защита запущена" if ok else str((res or {}).get("error") or "Не удалось запустить защиту")
-        if not ok:
-            logger.error("POST /api/v1/stack/start failed: %s", msg)
-        await ctx.broadcast_toast("info" if ok else "error", msg)
-        return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
+        async with stack_lifecycle_lock:
+            if callable(getattr(ctx, "reset_session_traffic", None)):
+                ctx.reset_session_traffic()
+            res = await asyncio.to_thread(ctx.engine.start_autopilot, force=True)
+            ctx.clear_restart_required()
+            await ctx.push_status_now()
+            ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+            msg = "Защита запущена" if ok else str((res or {}).get("error") or "Не удалось запустить защиту")
+            if not ok:
+                logger.error("POST /api/v1/stack/start failed: %s", msg)
+            await ctx.broadcast_toast("info" if ok else "error", msg)
+            return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
 
     @router.post("/stack/stop", response_model=ActionResult)
     async def stop_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
-        stopped = await asyncio.to_thread(ctx.engine.stop_services)
-        if callable(getattr(ctx, "reset_session_traffic", None)):
-            ctx.reset_session_traffic()
-        ctx.clear_restart_required()
-        await ctx.push_status_now()
-        msg = "Защита остановлена"
-        await ctx.broadcast_toast("info", msg)
-        return ActionResult(ok=True, message=msg, data={"stopped": list(stopped or [])})
+        async with stack_lifecycle_lock:
+            stopped = await asyncio.to_thread(ctx.engine.stop_services)
+            if callable(getattr(ctx, "reset_session_traffic", None)):
+                ctx.reset_session_traffic()
+            ctx.clear_restart_required()
+            await ctx.push_status_now()
+            msg = "Защита остановлена"
+            await ctx.broadcast_toast("info", msg)
+            return ActionResult(ok=True, message=msg, data={"stopped": list(stopped or [])})
 
     @router.post("/stack/restart", response_model=ActionResult)
     async def restart_stack(request: Request) -> ActionResult:
         ctx = request.app.state.ctx
-        if callable(getattr(ctx, "reset_session_traffic", None)):
-            ctx.reset_session_traffic()
+        async with stack_lifecycle_lock:
+            if callable(getattr(ctx, "reset_session_traffic", None)):
+                ctx.reset_session_traffic()
 
-        def _do_restart() -> dict[str, Any]:
-            stopped = ctx.engine.stop_services()
-            res = ctx.engine.start_autopilot(force=True)
-            out = dict(res) if isinstance(res, dict) else {}
-            out["stopped"] = list(stopped or [])
-            return out
+            def _do_restart() -> dict[str, Any]:
+                stopped = ctx.engine.stop_services()
+                res = ctx.engine.start_autopilot(force=True)
+                out = dict(res) if isinstance(res, dict) else {}
+                out["stopped"] = list(stopped or [])
+                return out
 
-        res = await asyncio.to_thread(_do_restart)
-        ctx.clear_restart_required()
-        await ctx.push_status_now()
-        ok = bool(res.get("ok", True))
-        msg = "Защита перезапущена" if ok else str(res.get("error") or "Не удалось перезапустить защиту")
-        if not ok:
-            logger.error("POST /api/v1/stack/restart failed: %s", msg)
-        await ctx.broadcast_toast("info" if ok else "error", msg)
-        return ActionResult(ok=ok, message=msg, data=res)
+            res = await asyncio.to_thread(_do_restart)
+            ctx.clear_restart_required()
+            await ctx.push_status_now()
+            ok = bool(res.get("ok", True))
+            msg = "Защита перезапущена" if ok else str(res.get("error") or "Не удалось перезапустить защиту")
+            if not ok:
+                logger.error("POST /api/v1/stack/restart failed: %s", msg)
+            await ctx.broadcast_toast("info" if ok else "error", msg)
+            return ActionResult(ok=ok, message=msg, data=res)
 
     @router.post("/stack/mode", response_model=ActionResult)
     async def set_stack_mode(body: StackModeRequest, request: Request) -> ActionResult:
         ctx = request.app.state.ctx
-        res = await asyncio.to_thread(ctx.engine.set_stack_mode, body.mode)
-        await ctx.push_status_now()
-        label = "С VPN" if body.mode == "hybrid" else "Без VPN (только DPI)"
-        await ctx.broadcast_toast("info", f"Режим изменён: {label}")
-        return ActionResult(ok=bool(res.get("ok", True)), message=label, data=res if isinstance(res, dict) else {})
+        async with stack_lifecycle_lock:
+            res = await asyncio.to_thread(ctx.engine.set_stack_mode, body.mode)
+            await ctx.push_status_now()
+            ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+            label = "С VPN" if body.mode == "hybrid" else "Без VPN (только DPI)"
+            if ok:
+                msg = label
+                await ctx.broadcast_toast("info", f"Режим изменён: {label}")
+            else:
+                err = str((res or {}).get("error") or "Ошибка переключения режима")
+                msg = err
+                await ctx.broadcast_toast("error", err)
+            return ActionResult(ok=ok, message=msg, data=res if isinstance(res, dict) else {})
 
     @router.get("/diagnostics/last", response_model=DiagnosticCheckResponse | None)
     async def diagnostics_last(request: Request) -> DiagnosticCheckResponse | None:

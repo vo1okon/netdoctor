@@ -3968,7 +3968,7 @@ class NetdoctorEngine:
                 )
             )
             all_srvs = {s["id"]: s for s in self.orchestrator.dns.get_all_dns_servers(st)}
-            if st.has_usable_vpn():
+            if st.has_usable_vpn() or sm_now == "dpi_only":
                 net_key = self._resolve_network_info(st)[0]
                 if net_key:
                     existing_decs = st.get_decisions(net_key, active_only=False)
@@ -3982,24 +3982,25 @@ class NetdoctorEngine:
                         for d in existing_decs
                         if d.protocol == Protocol.TLS and d.status == "active"
                     }
-                    for dom in res.get("failed_domains") or ():
-                        clean_d = str(dom or "").strip().lower()
-                        if not clean_d or clean_d in pinned_tls:
-                            continue
-                        cur = cur_active_tls.get(clean_d)
-                        if cur is None or cur.layer != "vpn" or cur.strategy_id != "vpn-select":
-                            st.save_decision(
-                                Decision(
-                                    network_key=net_key,
-                                    domain=clean_d,
-                                    protocol=Protocol.TLS,
-                                    layer="vpn",
-                                    strategy_id="vpn-select",
-                                    status="active",
-                                    consecutive_fails=0,
+                    if sm_now != "dpi_only" and st.has_usable_vpn():
+                        for dom in res.get("failed_domains") or ():
+                            clean_d = str(dom or "").strip().lower()
+                            if not clean_d or clean_d in pinned_tls:
+                                continue
+                            cur = cur_active_tls.get(clean_d)
+                            if cur is None or cur.layer != "vpn" or cur.strategy_id != "vpn-select":
+                                st.save_decision(
+                                    Decision(
+                                        network_key=net_key,
+                                        domain=clean_d,
+                                        protocol=Protocol.TLS,
+                                        layer="vpn",
+                                        strategy_id="vpn-select",
+                                        status="active",
+                                        consecutive_fails=0,
+                                    )
                                 )
-                            )
-                            decisions_changed = True
+                                decisions_changed = True
                     domain_providers = res.get("domain_providers") or {}
                     provider_rtts = res.get("provider_rtts") or {}
                     for dom in res.get("passed_domains") or ():
@@ -8330,7 +8331,10 @@ class NetdoctorEngine:
                 winws_running = _is_winws_running(procs)
                 sb_running = bool((procs.get("sing-box") or {}).get("running"))
                 logger.info("Stack mode switched to %s", clean)
+                reload_winws_res: dict[str, Any] | None = None
+                reload_sb_res: dict[str, Any] | None = None
                 if clean == "dpi_only":
+                    restore_windows_smhnr_guard(self.logs_dir)
                     self._stop_demotion_loop()
                     if self._supervisor is None:
                         self._supervisor = ProcessSupervisor(
@@ -8342,17 +8346,36 @@ class NetdoctorEngine:
                     self._running_xray_bridge_ports.clear()
                     self._last_xray_hash = ""
                     if _is_admin() and winws_running:
-                        self.reload_winws2(applied=applied)
+                        reload_winws_res = self.reload_winws2(applied=applied)
                     if _is_admin() and (winws_running or sb_running or self._desired_running):
-                        self.reload_singbox(pre_applied=applied)
+                        reload_sb_res = self.reload_singbox(pre_applied=applied)
                 else:
                     # Reload winws2 with physical --wf-iface BEFORE starting/reloading sing-box TUN
                     if _is_admin() and winws_running:
-                        self.reload_winws2(applied=applied)
+                        reload_winws_res = self.reload_winws2(applied=applied)
                     if _is_admin() and (winws_running or sb_running or self._desired_running):
-                        self.reload_singbox(pre_applied=applied)
+                        reload_sb_res = self.reload_singbox(pre_applied=applied)
+                    if winws_running or sb_running or self._desired_running:
+                        enable_windows_smhnr_guard(self.logs_dir)
+                        self._start_demotion_loop()
                 self.flush_windows_dns_cache()
-                return {"stack_mode": clean, "applied": applied}
+                errors: list[str] = []
+                if isinstance(reload_winws_res, dict) and reload_winws_res.get("ok") is False:
+                    errors.append(f"winws2: {reload_winws_res.get('error') or 'reload failed'}")
+                if isinstance(reload_sb_res, dict) and reload_sb_res.get("ok") is False:
+                    errors.append(f"sing-box: {reload_sb_res.get('error') or 'reload failed'}")
+                result: dict[str, Any] = {
+                    "ok": not errors,
+                    "stack_mode": clean,
+                    "applied": applied,
+                }
+                if reload_winws_res is not None:
+                    result["reload_winws2"] = reload_winws_res
+                if reload_sb_res is not None:
+                    result["reload_singbox"] = reload_sb_res
+                if errors:
+                    result["error"] = "; ".join(errors)
+                return result
         finally:
             self._mode_switching = False
             self._last_stack_transition_ts = time.monotonic()
@@ -10730,6 +10753,14 @@ class NetdoctorEngine:
     ) -> dict[str, Any]:
         """Hot-reload winws2 ONLY if its generated args changed AND cooldown interval elapsed."""
         with self._lock:
+            epoch = self._stop_epoch
+            if self._stopping or self._shutting_down:
+                return {
+                    "ok": True,
+                    "reloaded": False,
+                    "skipped": "stopped",
+                    "processes": self._collect_processes_state(),
+                }
             applied = self.trigger_apply_configs(iface=iface, allow_live_xray_port_change=False)
             new_hash = self._winws2_split_hash(applied)
             procs = self._collect_processes_state()
@@ -10779,9 +10810,22 @@ class NetdoctorEngine:
                         "applied": applied,
                         "processes": procs,
                     }
-        if getattr(self.reload_winws2, "__func__", None) is NetdoctorEngine.reload_winws2:
-            return self.reload_winws2(iface=iface, applied=applied)
-        return self.reload_winws2(iface=iface)
+            if (
+                self._stopping
+                or self._shutting_down
+                or self._stop_epoch != epoch
+                or (not self._desired_running and not winws_running)
+            ):
+                return {
+                    "ok": True,
+                    "reloaded": False,
+                    "skipped": "stopped",
+                    "applied": applied,
+                    "processes": procs,
+                }
+            if getattr(self.reload_winws2, "__func__", None) is NetdoctorEngine.reload_winws2:
+                return self.reload_winws2(iface=iface, applied=applied)
+            return self.reload_winws2(iface=iface)
 
     def ensure_services_healthy(
         self,
@@ -11350,6 +11394,14 @@ class NetdoctorEngine:
     ) -> dict[str, Any]:
         """Hot-reload sing-box (and xray bridge) ONLY if config changed AND cooldown interval elapsed."""
         with self._lock:
+            epoch = self._stop_epoch
+            if self._stopping or self._shutting_down:
+                return {
+                    "ok": True,
+                    "reloaded": False,
+                    "skipped": "stopped",
+                    "processes": self._collect_processes_state(),
+                }
             applied = self.trigger_apply_configs(
                 iface=iface,
                 allow_live_xray_port_change=not defer_if_active,
@@ -11429,7 +11481,20 @@ class NetdoctorEngine:
                         "applied": applied,
                         "processes": procs,
                     }
-        return self.reload_singbox(iface=iface, pre_applied=applied)
+            if (
+                self._stopping
+                or self._shutting_down
+                or self._stop_epoch != epoch
+                or (not self._desired_running and not sb_running)
+            ):
+                return {
+                    "ok": True,
+                    "reloaded": False,
+                    "skipped": "stopped",
+                    "applied": applied,
+                    "processes": procs,
+                }
+            return self.reload_singbox(iface=iface, pre_applied=applied)
 
     def _reload_running_services(
         self,
@@ -12138,36 +12203,65 @@ class NetdoctorEngine:
         is_adm = _is_admin()
         reloaded: list[str] = []
         vpn_switched: str | None = None
+        winws_running = _is_winws_running(procs)
+        sb_running = bool((procs.get("sing-box") or {}).get("running"))
+        winws_ok = True
+        sb_ok = True
+        errors: list[str] = []
 
-        if _is_winws_running(procs) and is_adm:
-            w_res = self.reload_winws2_if_changed(iface=iface, min_interval_sec=0.0, defer_if_active=False)
-            if isinstance(w_res, dict) and w_res.get("reloaded"):
-                for svc_name in (w_res.get("services") or ["winws2"]):
-                    if svc_name not in reloaded:
-                        reloaded.append(svc_name)
+        if winws_running:
+            if is_adm:
+                w_res = self.reload_winws2_if_changed(iface=iface, min_interval_sec=0.0, defer_if_active=False)
+                if isinstance(w_res, dict) and w_res.get("ok") is False:
+                    winws_ok = False
+                    errors.append(f"winws2: {w_res.get('error') or 'reload failed'}")
+                elif isinstance(w_res, dict) and w_res.get("reloaded"):
+                    for svc_name in (w_res.get("services") or ["winws2"]):
+                        if svc_name not in reloaded:
+                            reloaded.append(svc_name)
+            else:
+                winws_ok = False
+        elif not is_adm and self._pending_winws2_reload:
+            winws_ok = False
 
-        if bool((procs.get("sing-box") or {}).get("running")) and is_adm:
-            sb_res = self.reload_singbox_if_changed(iface=iface, min_interval_sec=0.0, defer_if_active=False)
-            if isinstance(sb_res, dict) and sb_res.get("reloaded"):
-                reloaded.append("sing-box")
-            if getattr(self.orchestrator.vpn, "_pending_optimal_node", None):
-                vpn_res = self.reconcile_vpn_health(min_interval_sec=0.0, force=True)
-                if isinstance(vpn_res, dict) and vpn_res.get("selected"):
-                    vpn_switched = str(vpn_res["selected"])
+        if sb_running:
+            if is_adm:
+                sb_res = self.reload_singbox_if_changed(iface=iface, min_interval_sec=0.0, defer_if_active=False)
+                if isinstance(sb_res, dict) and sb_res.get("ok") is False:
+                    sb_ok = False
+                    errors.append(f"sing-box: {sb_res.get('error') or 'reload failed'}")
+                elif isinstance(sb_res, dict) and sb_res.get("reloaded"):
+                    reloaded.append("sing-box")
+                if getattr(self.orchestrator.vpn, "_pending_optimal_node", None):
+                    vpn_res = self.reconcile_vpn_health(min_interval_sec=0.0, force=True)
+                    if isinstance(vpn_res, dict) and vpn_res.get("selected"):
+                        vpn_switched = str(vpn_res["selected"])
+            else:
+                sb_ok = False
+        elif not is_adm and self._pending_singbox_reload:
+            sb_ok = False
 
         with self._lock:
-            self._pending_winws2_reload = False
-            self._pending_singbox_reload = False
-            self._pending_reasons["winws2"].clear()
-            self._pending_reasons["singbox"].clear()
+            if is_adm and winws_ok:
+                self._pending_winws2_reload = False
+                self._pending_reasons["winws2"].clear()
+            if is_adm and sb_ok:
+                self._pending_singbox_reload = False
+                self._pending_reasons["singbox"].clear()
+            requires_admin = (not is_adm) and (self._pending_winws2_reload or self._pending_singbox_reload)
 
-        return {
-            "ok": True,
+        out: dict[str, Any] = {
+            "ok": bool(winws_ok and sb_ok),
             "reloaded": reloaded,
             "vpn_switched": vpn_switched,
             "applied_items": applied_items,
             "applied": applied,
         }
+        if requires_admin:
+            out["requires_admin"] = True
+        if errors:
+            out["error"] = "; ".join(errors)
+        return out
 
     def set_byedpi_fallback(self, enabled: bool) -> dict[str, Any]:
         """Deprecated no-op: ByeDPI (ciadpi.exe) has been removed in favor of winws2."""
