@@ -313,6 +313,9 @@ export interface UpdatesInfo {
   update_available?: boolean;
   current_version?: string;
   latest_version?: string;
+  download_url?: string;
+  expected_sha256?: string;
+  sha256?: string;
   error?: string;
   [key: string]: unknown;
 }

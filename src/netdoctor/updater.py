@@ -246,7 +246,6 @@ def _pick_release_checksum_url(release: dict[str, Any], download_url: str) -> st
 def _parse_expected_sha256(checksum_text: str, filename_hint: str = "") -> str:
     hint = PurePosixPath(filename_hint.split("?", 1)[0]).name.lower() if filename_hint else ""
     lines = [line.strip() for line in (checksum_text or "").splitlines() if line.strip() and not line.strip().startswith("#")]
-    single_hex = ""
     for line in lines:
         m = re.match(r"^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$", line)
         if not m:
@@ -260,9 +259,7 @@ def _parse_expected_sha256(checksum_text: str, filename_hint: str = "") -> str:
             return digest
         if not fname and len(lines) == 1:
             return digest
-        if not single_hex:
-            single_hex = digest
-    return single_hex if len(lines) == 1 else ""
+    return ""
 
 
 def _extract_tag_from_release_url(url: str) -> str:
@@ -354,6 +351,18 @@ async def check_for_updates(
         latest_version = tag_name[1:].strip() if tag_name[:1].lower() == "v" else tag_name
         if not latest_version:
             return None
+        asset_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/tako-{tag_name}.zip"
+        download_url = f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag_name}.zip"
+        try:
+            head_resp = await active_client.head(
+                asset_url,
+                headers={"User-Agent": f"netdoctor/{current_version}"},
+                follow_redirects=False,
+            )
+            if head_resp.status_code in (200, 301, 302, 303, 307, 308):
+                download_url = asset_url
+        except Exception:  # noqa: BLE001
+            pass
         result = {
             **base_result,
             "ok": True,
@@ -361,7 +370,7 @@ async def check_for_updates(
             "latest_version": latest_version,
             "release_tag": tag_name,
             "release_url": f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}",
-            "download_url": f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag_name}.zip",
+            "download_url": download_url,
         }
         if storage is not None:
             storage.set_setting(UPDATE_CACHE_SETTING_KEY, json.dumps(result, ensure_ascii=False))

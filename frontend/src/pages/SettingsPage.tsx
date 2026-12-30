@@ -137,7 +137,11 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       const res = await api.applyUpdate({
         target_version: typeof updateInfo?.latest_version === "string" ? updateInfo.latest_version : undefined,
         download_url: typeof updateInfo?.download_url === "string" ? updateInfo.download_url : undefined,
-        expected_sha256: typeof updateInfo?.sha256 === "string" ? updateInfo.sha256 : undefined,
+        expected_sha256:
+          typeof (updateInfo?.expected_sha256 ?? updateInfo?.sha256) === "string" &&
+          String(updateInfo?.expected_sha256 ?? updateInfo?.sha256).trim()
+            ? String(updateInfo?.expected_sha256 ?? updateInfo?.sha256).trim()
+            : undefined,
       });
       pushToast(res.ok ? "info" : "error", res.message || "Обновление установлено");
     } catch (err) {

@@ -802,3 +802,53 @@ def test_updater_cleans_missing_record_metadata_writes_record_and_recovers_pip_i
     ok_deps, _, _ = updater_mod.ensure_python_deps(tmp_path)
     assert ok_deps is True
     assert dep_cmds and "--disable-pip-version-check" in dep_cmds[0]
+
+
+async def test_rate_limit_fallback_prefers_release_asset_and_sha256_strict_filename() -> None:
+    from netdoctor.updater import (
+        GITHUB_RELEASES_API,
+        GITHUB_RELEASES_LATEST_PAGE,
+        _parse_expected_sha256,
+        check_for_updates,
+    )
+
+    digest = "a" * 64
+    sums_text = f"{digest}  tako-v0.7.13.zip\n"
+    assert _parse_expected_sha256(sums_text, "https://github.com/vo1okon/netdoctor/archive/refs/tags/v0.7.13.zip") == ""
+    assert _parse_expected_sha256(sums_text, "https://github.com/vo1okon/netdoctor/releases/download/v0.7.13/tako-v0.7.13.zip") == digest
+    assert _parse_expected_sha256(f"{digest}\n", "https://github.com/vo1okon/netdoctor/archive/refs/tags/v0.7.13.zip") == digest
+
+    asset_url = "https://github.com/vo1okon/netdoctor/releases/download/v0.7.13/tako-v0.7.13.zip"
+    archive_url = "https://github.com/vo1okon/netdoctor/archive/refs/tags/v0.7.13.zip"
+
+    # 1. HEAD returns 302 -> use release asset URL matching SHA256SUMS.txt
+    async def _handler_asset_ok(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GITHUB_RELEASES_API:
+            return httpx.Response(403, json={"message": "API rate limit exceeded"})
+        if str(request.url) == GITHUB_RELEASES_LATEST_PAGE:
+            return httpx.Response(302, headers={"location": "https://github.com/vo1okon/netdoctor/releases/tag/v0.7.13"})
+        if request.method == "HEAD" and str(request.url) == asset_url:
+            return httpx.Response(302, headers={"location": "https://objects.githubusercontent.com/tako-v0.7.13.zip"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_asset_ok)) as cli:
+        res_ok = await check_for_updates(current_version="0.7.12", force=True, client=cli)
+    assert res_ok["ok"] is True
+    assert res_ok["latest_version"] == "0.7.13"
+    assert res_ok["download_url"] == asset_url
+
+    # 2. HEAD returns 404 -> fall back to GitHub source archive URL
+    async def _handler_asset_missing(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GITHUB_RELEASES_API:
+            return httpx.Response(403, json={"message": "API rate limit exceeded"})
+        if str(request.url) == GITHUB_RELEASES_LATEST_PAGE:
+            return httpx.Response(302, headers={"location": "https://github.com/vo1okon/netdoctor/releases/tag/v0.7.13"})
+        if request.method == "HEAD" and str(request.url) == asset_url:
+            return httpx.Response(404)
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_asset_missing)) as cli:
+        res_fb = await check_for_updates(current_version="0.7.12", force=True, client=cli)
+    assert res_fb["ok"] is True
+    assert res_fb["latest_version"] == "0.7.13"
+    assert res_fb["download_url"] == archive_url
