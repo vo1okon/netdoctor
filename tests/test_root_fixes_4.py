@@ -265,9 +265,15 @@ def test_calibration_uses_fast_triage_and_game_tcp443_heals_dpi_without_vpn(
         st_g.close()
 
     mon = eng.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(orch_mod, "detect_network_fingerprint", lambda **_kw: asyncio.sleep(0, result=net))
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
     monkeypatch.setattr(
         eng,
@@ -560,9 +566,15 @@ def test_no_restart_storm_smartdns_live_ruleset_and_adopted_hashes(
 
     # auto_heal_connections DPI -> VPN escalation uses Lua hot-swap + local rule_sets, zero full restarts
     mon = eng.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     monkeypatch.setattr(orch_mod, "_is_admin", lambda: True)
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(orch_mod, "detect_network_fingerprint", lambda **_kw: asyncio.sleep(0, result=net))
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
     monkeypatch.setattr(
         mon,

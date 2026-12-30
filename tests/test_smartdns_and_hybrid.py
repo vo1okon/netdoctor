@@ -177,9 +177,17 @@ def test_smartdns_auto_failover_pool_and_vpn_fallback_singbox_check(tmp_path: Pa
     sb1 = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     srvs1 = {s["tag"]: s for s in sb1["dns"]["servers"]}
     assert srvs1["dns-smartdns"]["server"] == "164.5.224.81"
-    rs_sd1 = json.loads((tmp_path / "configs" / "rules" / "rs-smartdns.json").read_text(encoding="utf-8"))
-    assert any("chatgpt.com" in (r.get("domain_suffix") or []) for r in rs_sd1["rules"])
-    assert any(r.get("rule_set") == ["rs-smartdns"] and r.get("server") == "dns-smartdns" for r in sb1["dns"]["rules"])
+    rs_sd_all_doms = set()
+    for rs_file in (tmp_path / "configs" / "rules").glob("rs-smartdns*.json"):
+        rs_body = json.loads(rs_file.read_text(encoding="utf-8"))
+        for r in rs_body.get("rules") or ():
+            rs_sd_all_doms.update(r.get("domain_suffix") or ())
+    assert "chatgpt.com" in rs_sd_all_doms
+    assert any(
+        str(r.get("server") or "").startswith("dns-smartdns")
+        and any(str(t).startswith("rs-smartdns") for t in (r.get("rule_set") or ()))
+        for r in sb1["dns"]["rules"]
+    )
 
     # Phase 2: ALL SmartDNS fail -> dns-smartdns removed, decision escalates to vpn-select for VPN-first mode
     async def probe_all_dead(domain: str, srv: dict[str, Any]) -> dict[str, Any]:

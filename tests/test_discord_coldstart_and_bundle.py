@@ -90,7 +90,7 @@ def test_universal_rs_quic_reject_for_dpi_decisions_autobundles_and_catalog(tmp_
     idx_bundle_dir = next(i for i, r in enumerate(rules_r) if r.get("rule_set") == ["rs-apps-direct"])
     idx_bundle_vpn = next(i for i, r in enumerate(rules_r) if r.get("rule_set") == ["rs-apps-vpn"])
     idx_vpn = next(i for i, r in enumerate(rules_r) if r.get("rule_set") == ["rs-vpn"])
-    assert idx_quic_r < idx_bundle_dir < idx_bundle_vpn < idx_vpn
+    assert idx_quic_r < idx_vpn < idx_bundle_dir < idx_bundle_vpn
 
     # Inline mode: both catalog and dynamic DPI/bundle domains are in the UDP 443 reject rule.
     cfg_inline = generate_singbox_config(

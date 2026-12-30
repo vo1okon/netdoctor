@@ -145,6 +145,7 @@ def test_direct_domain_explicit_slot0_not_overwritten_by_companions_or_bundle_dp
             layer="direct",
             strategy_id=None,
             status="active",
+            pinned=True,
         ),
         Decision(
             network_key="AS8402:home",

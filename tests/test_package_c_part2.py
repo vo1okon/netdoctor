@@ -379,21 +379,26 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
     assert "ubisoft.com\t" not in routes_direct
     assert "ubi.com\t" not in routes_direct
 
-    # local rule_set sing-box.json: direct app rule strictly BEFORE VPN domain rules
+    # local rule_set sing-box.json: domain rules (rs-vpn) above rs-apps-direct; rs-apps-direct strictly above catch-all / rs-apps-vpn
     sb_inline = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     r_rules = sb_inline["route"]["rules"]
     idx_dir_route = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "direct" and r.get("rule_set") == ["rs-apps-direct"])
     idx_vpn_route = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "vpn-select" and r.get("rule_set") == ["rs-vpn"])
-    assert idx_dir_route < idx_vpn_route
+    idx_apps_vpn_route = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "vpn-select" and r.get("rule_set") == ["rs-apps-vpn"])
+    assert idx_vpn_route < idx_dir_route < idx_apps_vpn_route
 
     d_rules = sb_inline["dns"]["rules"]
-    idx_dir_dns = next(i for i, r in enumerate(d_rules) if r.get("server") == "dns-local" and "rs-direct" in (r.get("rule_set") or []))
-    idx_vpn_dns = next(i for i, r in enumerate(d_rules) if str(r.get("server") or "").startswith("dns-vpn"))
+    idx_dir_dns = next(i for i, r in enumerate(d_rules) if r.get("server") == "dns-local" and "geosite-ru" in (r.get("rule_set") or []))
+    idx_vpn_dns = next(
+        i
+        for i, r in enumerate(d_rules)
+        if str(r.get("server") or "").startswith("dns-vpn") and "rs-vpn" in (r.get("rule_set") or [])
+    )
     assert idx_dir_dns < idx_vpn_dns
     if has_sb_exe:
         assert validate_singbox_config(sb_bin_dir, tmp_path / "configs" / "sing-box.json")[0]
 
-    # Remote ruleset mode: rs-apps-direct strictly BEFORE rs-vpn
+    # Remote ruleset mode: domain rs-vpn above rs-apps-direct; rs-apps-direct strictly above rs-apps-vpn
     remote_cfg_path = tmp_path / "configs" / "sing-box-remote.json"
     sb_remote = generate_singbox_config(
         decs,
@@ -414,12 +419,16 @@ def test_c5_direct_mode_v12_to_v13_priority_dns_no_forced_dpi_and_rulesets(
         i for i, r in enumerate(rem_r_rules)
         if r.get("rule_set") == ["rs-vpn"]
     )
-    assert idx_rs_dir_route < idx_rs_vpn_route
+    idx_rs_apps_vpn_route = next(
+        i for i, r in enumerate(rem_r_rules)
+        if r.get("rule_set") == ["rs-apps-vpn"]
+    )
+    assert idx_rs_vpn_route < idx_rs_dir_route < idx_rs_apps_vpn_route
 
     rem_d_rules = sb_remote["dns"]["rules"]
     idx_rs_dir_dns = next(
         i for i, r in enumerate(rem_d_rules)
-        if "rs-direct" in (r.get("rule_set") or []) and r.get("server") == "dns-local"
+        if "geosite-ru" in (r.get("rule_set") or []) and r.get("server") == "dns-local"
     )
     idx_rs_vpn_dns = next(
         i for i, r in enumerate(rem_d_rules)

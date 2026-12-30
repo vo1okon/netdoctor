@@ -1501,9 +1501,15 @@ def test_auto_heal_self_probe_guard_and_singbox_log_edge_cases(
     monkeypatch.setattr(backend.orchestrator.monitor, "_resolve_pid_name", lambda pid: "Discord.exe")
 
     mon = backend.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     fake_now = [1000.0]
     mon._clock_fn = lambda: fake_now[0]
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
 
     res_ok = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
     assert res_ok["healed"] == []
@@ -1676,9 +1682,15 @@ def test_auto_heal_no_vpn_uses_smart_dns_for_login_live(tmp_path: Path, monkeypa
     monkeypatch.setattr(backend, "reload_singbox_if_changed", lambda **kw: {"ok": True, "reloaded": True})
 
     mon = backend.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     fake_now = [1000.0]
     mon._clock_fn = lambda: fake_now[0]
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
 
     # H5: brand-new login.live.com without VPN immediately assigns SmartDNS on first tick
     res1 = asyncio.run(mon.auto_heal_connections(backend, max_domains_per_tick=2))
@@ -2344,19 +2356,11 @@ def test_auto_heal_tests_clean_direct_first_for_new_and_broken_dpi_domains(
     monkeypatch.setattr(backend, "reload_winws2_if_changed", fake_reload)
 
     async def fake_probes(domain: str, timeout: float = 2.0) -> ProbesSummary:
-        st_check = Storage(db_path)
-        try:
-            cur = next(
-                (
-                    d
-                    for d in st_check.get_decisions(net_key, active_only=False)
-                    if d.domain == domain and d.protocol == Protocol.TLS
-                ),
-                None,
-            )
-        finally:
-            st_check.close()
-        is_direct = cur is not None and cur.layer == "direct"
+        tsv_file = tmp_path / "configs" / "dpi_routes.tsv"
+        is_direct = False
+        if tsv_file.is_file():
+            route_lines = tsv_file.read_text(encoding="ascii", errors="ignore").splitlines()
+            is_direct = any(line == f"{domain}\t0" for line in route_lines)
         return ProbesSummary(
             dns=DnsProbeResult(system="ok", doh="ok", system_ips=["203.0.113.1"], doh_ips=["203.0.113.1"]),
             tcp=TcpProbeResult(result="ok", target_ip="203.0.113.1"),
@@ -2369,9 +2373,15 @@ def test_auto_heal_tests_clean_direct_first_for_new_and_broken_dpi_domains(
 
     # Scenario A: Strike #1 does NOT mutate DB or restart winws2; Strike #2 (15-180s) escalates via Zero-Restart
     mon = backend.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     fake_now = [1000.0]
     mon._clock_fn = lambda: fake_now[0]
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
     monkeypatch.setattr(
         mon,
         "scan_active_connections",

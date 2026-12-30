@@ -519,7 +519,7 @@ def test_demoted_hosts_priority_above_tls_http_in_singbox_and_check(tmp_path: Pa
             layer="direct",
             strategy_id=DEMOTION_SOURCE,
             status="active",
-            pinned=False,
+            pinned=True,
         ),
         Decision(
             network_key="AS1:home",

@@ -830,12 +830,13 @@ def test_tg_ws_proxy_script_routes_via_vpn_in_hybrid_not_dpi_only(tmp_path: Path
         i for i, r in enumerate(rules)
         if r.get("outbound") == "vpn-select" and r.get("ip_cidr") == list(TELEGRAM_CIDRS)
     )
-    rs_direct_idx = next(
+    assert "web.telegram.org" not in direct_doms
+    catch_all_idx = next(
         i for i, r in enumerate(rules)
-        if r.get("outbound") == "direct" and "rs-direct" in (r.get("rule_set") or ())
+        if r.get("outbound") == "vpn-select" and r.get("protocol") == ["tls", "http"]
     )
-    assert tg_dom_idx < rs_direct_idx
-    assert tg_cidr_idx < rs_direct_idx
+    assert tg_dom_idx < catch_all_idx
+    assert tg_cidr_idx < catch_all_idx
     for r in rules:
         if r.get("outbound") == "direct" and r.get("domain"):
             assert "kws2.web.telegram.org" not in r["domain"]

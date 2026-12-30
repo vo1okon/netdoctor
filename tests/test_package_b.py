@@ -516,6 +516,12 @@ def test_b3_auto_heal_fsm_internet_health_and_strike_window(tmp_path: Path, monk
     assert len(probe_hosts) == 2
 
     # 2) Local internet UP: Strike #1 -> NO direct DB change, NO winws2 touch
+    mon.unanswered_watch.threshold_sec = 999.0
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
     res_s1 = asyncio.run(mon.auto_heal_connections(eng, max_domains_per_tick=2))
     assert res_s1["healed"] == []

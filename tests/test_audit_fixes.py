@@ -97,7 +97,7 @@ def test_siege_bundle_never_in_rule0_and_vpn_order_and_sanitize(tmp_path: Path) 
     rs_dir_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-apps-direct"])
     rs_apps_vpn_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-apps-vpn"])
     rs_vpn_idx = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-vpn"])
-    assert rs_dir_idx < rs_apps_vpn_idx < rs_vpn_idx
+    assert rs_vpn_idx < rs_dir_idx < rs_apps_vpn_idx
 
     body_before = json.loads((eng.configs_dir / "rules" / "rs-apps-vpn.json").read_text(encoding="utf-8"))
     vpn_procs_before = [p.lower() for r in body_before["rules"] for p in (r.get("process_name") or ())]

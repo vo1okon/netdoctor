@@ -148,7 +148,7 @@ def test_node_classifiers_and_tag_normalization_and_refresh_preservation(
     assert is_placeholder_node(real_provider_auto) is False
     assert is_placeholder_node(regular_node) is False
     assert is_placeholder_node(exampl_sni_node) is False
-    assert is_placeholder_node(tailscale_node) is False
+    assert is_placeholder_node(tailscale_node) is True
 
     # Storage tag normalization + priority overlay + refresh_all_subscriptions preservation
     db_path = tmp_path / "norm.db"

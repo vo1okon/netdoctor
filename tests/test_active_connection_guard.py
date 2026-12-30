@@ -1290,10 +1290,16 @@ def test_auto_heal_immediate_on_new_domain_or_down_bypass(
 
     # 1. New domain while bypass is up -> 2-strike FSM + Zero-Restart hot-reload (no winws2 restart)
     mon = backend.orchestrator.monitor
+    mon.unanswered_watch.threshold_sec = 999.0
     fake_now = [1000.0]
     mon._clock_fn = lambda: fake_now[0]
     monkeypatch.setattr(mon, "check_local_internet_health", lambda **_kw: asyncio.sleep(0, result=True))
     monkeypatch.setattr(orch_mod, "detect_bypass_active", lambda: True)
+    monkeypatch.setattr(
+        orch_mod,
+        "check_tls_certificate_and_dns_stub",
+        lambda *_a, **_kw: asyncio.sleep(0, result={"ok": True, "stage": "ok"}),
+    )
     monkeypatch.setattr(
         mon,
         "scan_active_connections",

@@ -8301,6 +8301,7 @@ class RealtimeConnectionMonitor:
                                                 )
                                             )
                                             if not direct_blocked:
+                                                st_local.save_decision(direct_dec)
                                                 new_dec = direct_dec
                                                 empirical_verdict = [VerdictClass.OK]
                                                 with self._lock:
