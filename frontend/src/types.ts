@@ -376,6 +376,7 @@ export type SiteDiagnosis =
   | "dpi_rst"
   | "timeout"
   | "geo_403"
+  | "needs_vpn"
   | "dns_poison"
   | "offloaded"
   | "unknown";

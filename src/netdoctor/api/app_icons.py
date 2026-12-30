@@ -286,6 +286,19 @@ def _extract_icon_png_win32(exe_path: str, size: int = 32) -> bytes | None:
             user32.DestroyIcon(hicon)
 
 
+def has_exe_icon_fast(exe_path: str) -> bool:
+    """Fast check without GDI icon extraction: False if missing or cached negative, True otherwise."""
+    if sys.platform != "win32":
+        return False
+    key = _file_cache_key(exe_path)
+    if key is None:
+        return False
+    with _CACHE_LOCK:
+        if key in _ICON_CACHE:
+            return _ICON_CACHE[key] is not None
+    return True
+
+
 def extract_exe_icon_png(exe_path: str, size: int = 32) -> bytes | None:
     """Extract a 32x32 RGBA PNG icon from a Windows executable with in-memory (path, mtime) caching."""
     if sys.platform != "win32":

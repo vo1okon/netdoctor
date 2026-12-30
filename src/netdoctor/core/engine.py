@@ -328,6 +328,7 @@ def _build_gui_cli_args(
     working_dir: Path | None = None,
     replace_pid: int | None = None,
     auto_start: bool = False,
+    autostart: bool = False,
     minimized: bool = False,
     no_elevate: bool = False,
     legacy: bool = False,
@@ -355,6 +356,8 @@ def _build_gui_cli_args(
         args.extend(["--replace-pid", str(int(replace_pid))])
     if auto_start:
         args.append("--auto-start")
+    if autostart:
+        args.append("--autostart")
     if minimized:
         args.append("--minimized")
     if no_elevate:
@@ -429,6 +432,7 @@ def elevate_gui(
     bin_dir: str | Path | None = None,
     replace_pid: int | None = None,
     auto_start: bool = False,
+    autostart: bool = False,
     minimized: bool = False,
     legacy: bool = False,
 ) -> dict[str, Any]:
@@ -449,6 +453,7 @@ def elevate_gui(
                 working_dir=cwd,
                 replace_pid=replace_pid,
                 auto_start=auto_start,
+                autostart=autostart,
                 minimized=minimized,
                 legacy=legacy,
             ),
@@ -846,6 +851,8 @@ class NetdoctorEngine:
         self._deps_lock = threading.Lock()
         self._first_run_dns_started = False
         self.app_graph = AppGraphIndexer()
+        self._app_groups_cache: list[dict[str, Any]] | None = None
+        self._app_groups_cache_ts: float = 0.0
         from netdoctor.core.geo_region import GeoRegionManager
 
         self.geo_region = GeoRegionManager(
@@ -3193,8 +3200,17 @@ class NetdoctorEngine:
         extra_procs = list(guard.get("processes") or ())
         return decisions, exclude_domains, exclude_ips, extra_procs
 
-    def get_app_groups_snapshot(self, *, storage: Storage | None = None) -> list[dict[str, Any]]:
+    def get_app_groups_snapshot(
+        self,
+        *,
+        storage: Storage | None = None,
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return read-only structural app_groups enriched with live process running state."""
+        now = time.monotonic()
+        if not force and self._app_groups_cache is not None and (now - self._app_groups_cache_ts) < 3.0:
+            return [dict(g) for g in self._app_groups_cache]
+
         running_exes: set[str] = set()
         running_names: set[str] = set()
         try:
@@ -3218,7 +3234,10 @@ class NetdoctorEngine:
         own_st = storage is None
         st = storage if storage is not None else self._get_storage()
         try:
-            return self.app_graph.list_app_groups(st, running_exes=running_exes, running_names=running_names)
+            groups = self.app_graph.list_app_groups(st, running_exes=running_exes, running_names=running_names)
+            self._app_groups_cache = [dict(g) for g in groups]
+            self._app_groups_cache_ts = time.monotonic()
+            return groups
         finally:
             if own_st:
                 pass
@@ -3263,6 +3282,8 @@ class NetdoctorEngine:
                 pass
         finally:
             pass
+        self._app_groups_cache = None
+        self._app_groups_cache_ts = 0.0
         applied = self.trigger_apply_configs()
         self.sync_rulesets_live()
         try:

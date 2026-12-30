@@ -1823,7 +1823,7 @@ def ensure_gui_shortcuts(
 
     native_exe = app_root / "Tako.exe"
     assets_dir = Path(__file__).resolve().parent / "assets"
-    stub_sources = (assets_dir / "launcher_stub.cs", assets_dir / "launcher_stub.manifest")
+    stub_sources = (assets_dir / "launcher_stub.cs", assets_dir / "launcher_stub.manifest", ico)
     native_stale = False
     if native_exe.is_file():
         try:

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowUpDown,
@@ -107,9 +107,13 @@ const DIAGNOSIS_BADGE: Record<SiteDiagnosis, string> = {
   dpi_rst: "border-rose-500/25 bg-rose-500/10 text-rose-300",
   timeout: "border-amber-500/25 bg-amber-500/10 text-amber-300",
   geo_403: "border-violet-500/25 bg-violet-500/10 text-violet-300",
+  needs_vpn: "border-rose-500/30 bg-rose-500/15 text-rose-300",
   dns_poison: "border-rose-500/25 bg-rose-500/10 text-rose-300",
   unknown: "border-subtle bg-elevated text-muted",
 };
+
+const NEEDS_VPN_DIAGNOSES: ReadonlySet<SiteDiagnosis> = new Set(["ip_block", "geo_403", "needs_vpn"]);
+const NEEDS_VPN_TOOLTIP = "Блокировка по IP/региону — без VPN не открыть";
 
 const VIEW_MODE_OPTS: Array<{ value: MonitorSitesView; label: string; activeClass: string }> = [
   { value: "grouped", label: "По группам", activeClass: "bg-elevated text-primary" },
@@ -133,6 +137,7 @@ interface SiteGroup {
   summaryLabel: string;
   summaryCls: string;
   hasProblem: boolean;
+  hasNeedsVpn: boolean;
 }
 
 interface ConnectionProcessGroup {
@@ -194,6 +199,8 @@ export function MonitorPage() {
   const [availableStrategies, setAvailableStrategies] = useState<string[]>([]);
   const [sitesLoading, setSitesLoading] = useState(false);
   const [siteQuery, setSiteQuery] = useState("");
+  const [debouncedSiteQuery, setDebouncedSiteQuery] = useState("");
+  const deferredSiteQuery = useDeferredValue(siteQuery);
   const [siteLayer, setSiteLayer] = useState<LayerFilter>("all");
   const [siteView, setSiteView] = useState<MonitorSitesView>("grouped");
   const [siteSort, setSiteSort] = useState<MonitorSitesSort>("recent");
@@ -227,24 +234,37 @@ export function MonitorPage() {
   const [connLoading, setConnLoading] = useState(false);
   const [connPaused, setConnPaused] = useState(false);
   const [connQuery, setConnQuery] = useState("");
+  const [debouncedConnQuery, setDebouncedConnQuery] = useState("");
+  const deferredConnQuery = useDeferredValue(connQuery);
   const [connLayer, setConnLayer] = useState<LayerFilter>("all");
 
   // Logs state
   const [logSource, setLogSource] = useState<LogSource>("netdoctor");
   const [logLevel, setLogLevel] = useState<LogLevelFilter>("all");
   const [logQuery, setLogQuery] = useState("");
+  const deferredLogQuery = useDeferredValue(logQuery);
   const [logData, setLogData] = useState<MonitorLogsResponse | null>(null);
   const [logLoading, setLogLoading] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [bundleModalOpen, setBundleModalOpen] = useState(false);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedSiteQuery(siteQuery), 150);
+    return () => window.clearTimeout(id);
+  }, [siteQuery]);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedConnQuery(connQuery), 150);
+    return () => window.clearTimeout(id);
+  }, [connQuery]);
+
   const loadSites = useCallback(
     async (silent = false) => {
       if (!silent) setSitesLoading(true);
       try {
         const res = await api.getMonitorSites({
-          q: siteQuery.trim(),
+          q: debouncedSiteQuery.trim(),
           layer: siteLayer,
           limit: 300,
           problems_only: problemsOnly,
@@ -261,7 +281,7 @@ export function MonitorPage() {
         if (!silent) setSitesLoading(false);
       }
     },
-    [includeCatalog, problemsOnly, pushToast, siteLayer, siteQuery, siteSort]
+    [debouncedSiteQuery, includeCatalog, problemsOnly, pushToast, siteLayer, siteSort]
   );
 
   const loadConnections = useCallback(
@@ -269,7 +289,7 @@ export function MonitorPage() {
       if (!silent) setConnLoading(true);
       try {
         const res = await api.getMonitorConnections({
-          q: connQuery.trim(),
+          q: debouncedConnQuery.trim(),
           layer: connLayer,
         });
         setConnections(res.items);
@@ -281,7 +301,7 @@ export function MonitorPage() {
         if (!silent) setConnLoading(false);
       }
     },
-    [connLayer, connQuery, pushToast]
+    [connLayer, debouncedConnQuery, pushToast]
   );
 
   const loadLogs = useCallback(
@@ -312,31 +332,45 @@ export function MonitorPage() {
 
   useEffect(() => {
     if (tab !== "sites") return;
-    void loadSites();
+    void loadSites(sites.length > 0);
     const id = window.setInterval(() => {
       void loadSites(true);
     }, 3000);
     return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, loadSites]);
 
   useEffect(() => {
     if (tab !== "connections") return;
-    void loadConnections();
+    void loadConnections(connections.length > 0);
     if (connPaused) return;
     const id = window.setInterval(() => {
       void loadConnections(true);
     }, 2000);
     return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, connPaused, loadConnections]);
 
   useEffect(() => {
     if (tab === "logs") void loadLogs();
   }, [tab, loadLogs]);
 
+  const filteredSites = useMemo<MonitorSiteItem[]>(() => {
+    const q = deferredSiteQuery.trim().toLowerCase();
+    if (!q) return sites;
+    return sites.filter(
+      (s) =>
+        s.domain.toLowerCase().includes(q) ||
+        (s.group_label || "").toLowerCase().includes(q) ||
+        (s.strategy_id || "").toLowerCase().includes(q) ||
+        (s.diagnosis_label || "").toLowerCase().includes(q)
+    );
+  }, [sites, deferredSiteQuery]);
+
   const siteGroups = useMemo<SiteGroup[]>(() => {
     const map = new Map<string, MonitorSiteItem[]>();
     const labels = new Map<string, string>();
-    for (const s of sites) {
+    for (const s of filteredSites) {
       const k = s.group_key || `host:${s.domain}`;
       const lbl = s.group_label || s.domain;
       if (!map.has(k)) {
@@ -388,6 +422,7 @@ export function MonitorPage() {
         summaryLabel,
         summaryCls,
         hasProblem: sortedItems.some((it) => it.has_problem),
+        hasNeedsVpn: sortedItems.some((it) => NEEDS_VPN_DIAGNOSES.has(it.diagnosis)),
       });
     }
 
@@ -407,11 +442,24 @@ export function MonitorPage() {
       return a.label.localeCompare(b.label);
     });
     return groups;
-  }, [sites, siteSort]);
+  }, [filteredSites, siteSort]);
+
+  const filteredConnections = useMemo<MonitorConnectionItem[]>(() => {
+    const q = deferredConnQuery.trim().toLowerCase();
+    if (!q) return connections;
+    return connections.filter(
+      (c) =>
+        (c.process || "").toLowerCase().includes(q) ||
+        (c.host || "").toLowerCase().includes(q) ||
+        (c.dst_ip || "").toLowerCase().includes(q) ||
+        (c.rule || "").toLowerCase().includes(q) ||
+        (c.strategy_id || "").toLowerCase().includes(q)
+    );
+  }, [connections, deferredConnQuery]);
 
   const connectionGroups = useMemo<ConnectionProcessGroup[]>(() => {
     const map = new Map<string, MonitorConnectionItem[]>();
-    for (const c of connections) {
+    for (const c of filteredConnections) {
       const rawProc = (c.process || "").trim();
       const proc = !rawProc || rawProc === "—" ? "Система / Стек" : rawProc;
       if (!map.has(proc)) map.set(proc, []);
@@ -454,7 +502,7 @@ export function MonitorPage() {
 
     groups.sort((a, b) => a.process.toLowerCase().localeCompare(b.process.toLowerCase()));
     return groups;
-  }, [connections]);
+  }, [filteredConnections]);
 
   const toggleProcessExpanded = useCallback((proc: string) => {
     setExpandedProcesses((prev) => ({ ...prev, [proc]: !prev[proc] }));
@@ -577,10 +625,10 @@ export function MonitorPage() {
 
   const visibleLogs = useMemo(() => {
     const lines = logData?.lines ?? [];
-    const q = logQuery.trim().toLowerCase();
+    const q = deferredLogQuery.trim().toLowerCase();
     if (!q) return lines;
     return lines.filter((l) => l.text.toLowerCase().includes(q));
-  }, [logData, logQuery]);
+  }, [logData, deferredLogQuery]);
 
   useEffect(() => {
     if (tab === "logs" && autoScroll && logBoxRef.current) {
@@ -1009,7 +1057,7 @@ export function MonitorPage() {
 
           {sitesLoading && sites.length === 0 ? (
             <SkeletonRows count={8} heightClass="h-10" roundedClass="rounded-lg" />
-          ) : sites.length === 0 ? (
+          ) : filteredSites.length === 0 ? (
             <EmptyState
               icon={Globe}
               title="Домены не найдены"
@@ -1078,21 +1126,31 @@ export function MonitorPage() {
                                 </span>
                               </td>
                               <td className="px-3 py-2">
-                                {site.source_label ? (
-                                  <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
-                                    {site.pinned && <Pin className="h-2.5 w-2.5" />}
-                                    {site.source_label}
-                                  </span>
-                                ) : site.has_problem ? (
-                                  <span
-                                    title={site.block_picture || site.diagnosis_label}
-                                    className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
-                                  >
-                                    {site.diagnosis_label}
-                                  </span>
-                                ) : (
-                                  <span className="font-mono text-[10px] text-muted">{site.status}</span>
-                                )}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {isDpiOnly && NEEDS_VPN_DIAGNOSES.has(site.diagnosis) && (
+                                    <span
+                                      title={NEEDS_VPN_TOOLTIP}
+                                      className="inline-block rounded-md border border-rose-500/35 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300"
+                                    >
+                                      Нужен VPN
+                                    </span>
+                                  )}
+                                  {site.source_label ? (
+                                    <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
+                                      {site.pinned && <Pin className="h-2.5 w-2.5" />}
+                                      {site.source_label}
+                                    </span>
+                                  ) : site.has_problem ? (
+                                    <span
+                                      title={site.block_picture || site.diagnosis_label}
+                                      className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
+                                    >
+                                      {site.diagnosis_label}
+                                    </span>
+                                  ) : !(isDpiOnly && NEEDS_VPN_DIAGNOSES.has(site.diagnosis)) ? (
+                                    <span className="font-mono text-[10px] text-muted">{site.status}</span>
+                                  ) : null}
+                                </div>
                               </td>
                               <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                 {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
@@ -1137,13 +1195,23 @@ export function MonitorPage() {
                               </span>
                             </td>
                             <td className="px-3 py-2.5 text-[11px] text-muted">
-                              {group.hasProblem ? (
-                                <span className="rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300">
-                                  Есть сбои
-                                </span>
-                              ) : (
-                                <span>Группа доменов</span>
-                              )}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isDpiOnly && group.hasNeedsVpn && (
+                                  <span
+                                    title={NEEDS_VPN_TOOLTIP}
+                                    className="inline-block rounded-md border border-rose-500/35 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300"
+                                  >
+                                    Нужен VPN
+                                  </span>
+                                )}
+                                {group.hasProblem ? (
+                                  <span className="rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300">
+                                    Есть сбои
+                                  </span>
+                                ) : !(isDpiOnly && group.hasNeedsVpn) ? (
+                                  <span>Группа доменов</span>
+                                ) : null}
+                              </div>
                             </td>
                             <td className="px-3 py-2.5 text-right font-mono text-[11px] text-primary tabular-nums whitespace-nowrap">
                               {group.totalBytes > 0 ? formatBytes(group.totalBytes) : "—"}
@@ -1191,21 +1259,31 @@ export function MonitorPage() {
                                   </span>
                                 </td>
                                 <td className="px-3 py-2">
-                                  {site.source_label ? (
-                                    <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
-                                      {site.pinned && <Pin className="h-2.5 w-2.5" />}
-                                      {site.source_label}
-                                    </span>
-                                  ) : site.has_problem ? (
-                                    <span
-                                      title={site.block_picture || site.diagnosis_label}
-                                      className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
-                                    >
-                                      {site.diagnosis_label}
-                                    </span>
-                                  ) : (
-                                    <span className="font-mono text-[10px] text-muted">{site.status}</span>
-                                  )}
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {isDpiOnly && NEEDS_VPN_DIAGNOSES.has(site.diagnosis) && (
+                                      <span
+                                        title={NEEDS_VPN_TOOLTIP}
+                                        className="inline-block rounded-md border border-rose-500/35 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300"
+                                      >
+                                        Нужен VPN
+                                      </span>
+                                    )}
+                                    {site.source_label ? (
+                                      <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
+                                        {site.pinned && <Pin className="h-2.5 w-2.5" />}
+                                        {site.source_label}
+                                      </span>
+                                    ) : site.has_problem ? (
+                                      <span
+                                        title={site.block_picture || site.diagnosis_label}
+                                        className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
+                                      >
+                                        {site.diagnosis_label}
+                                      </span>
+                                    ) : !(isDpiOnly && NEEDS_VPN_DIAGNOSES.has(site.diagnosis)) ? (
+                                      <span className="font-mono text-[10px] text-muted">{site.status}</span>
+                                    ) : null}
+                                  </div>
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                                   {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
@@ -1222,7 +1300,7 @@ export function MonitorPage() {
                         }
                         return groupRows;
                       })
-                    : sites.map((site) => {
+                    : filteredSites.map((site) => {
                         const badge = LAYER_BADGE[site.effective_layer] ?? {
                           label: site.effective_layer,
                           cls: "border-subtle bg-elevated text-secondary",
@@ -1248,21 +1326,31 @@ export function MonitorPage() {
                               </span>
                             </td>
                             <td className="px-3 py-2">
-                              {site.source_label ? (
-                                <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
-                                  {site.pinned && <Pin className="h-2.5 w-2.5" />}
-                                  {site.source_label}
-                                </span>
-                              ) : site.has_problem ? (
-                                <span
-                                  title={site.block_picture || site.diagnosis_label}
-                                  className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
-                                >
-                                  {site.diagnosis_label}
-                                </span>
-                              ) : (
-                                <span className="font-mono text-[10px] text-muted">{site.status}</span>
-                              )}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isDpiOnly && NEEDS_VPN_DIAGNOSES.has(site.diagnosis) && (
+                                  <span
+                                    title={NEEDS_VPN_TOOLTIP}
+                                    className="inline-block rounded-md border border-rose-500/35 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300"
+                                  >
+                                    Нужен VPN
+                                  </span>
+                                )}
+                                {site.source_label ? (
+                                  <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${srcCls}`}>
+                                    {site.pinned && <Pin className="h-2.5 w-2.5" />}
+                                    {site.source_label}
+                                  </span>
+                                ) : site.has_problem ? (
+                                  <span
+                                    title={site.block_picture || site.diagnosis_label}
+                                    className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${DIAGNOSIS_BADGE[site.diagnosis] ?? DIAGNOSIS_BADGE.unknown}`}
+                                  >
+                                    {site.diagnosis_label}
+                                  </span>
+                                ) : !(isDpiOnly && NEEDS_VPN_DIAGNOSES.has(site.diagnosis)) ? (
+                                  <span className="font-mono text-[10px] text-muted">{site.status}</span>
+                                ) : null}
+                              </div>
                             </td>
                             <td className="px-3 py-2 text-right font-mono text-[11px] text-secondary tabular-nums whitespace-nowrap">
                               {siteTrafficBytes(site) > 0 ? formatBytes(siteTrafficBytes(site)) : "—"}
@@ -1323,7 +1411,7 @@ export function MonitorPage() {
 
           {connLoading && connections.length === 0 ? (
             <SkeletonRows count={7} heightClass="h-10" roundedClass="rounded-lg" />
-          ) : connections.length === 0 ? (
+          ) : filteredConnections.length === 0 ? (
             <EmptyState
               icon={Network}
               title={

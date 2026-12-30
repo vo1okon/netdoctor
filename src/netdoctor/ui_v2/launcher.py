@@ -646,7 +646,7 @@ def launch_ui_v2(
     except Exception as exc:  # noqa: BLE001
         logger.debug("Failed to read startup preferences: %s", exc)
     effective_minimized = bool(minimized or (autostart and stored_start_minimized))
-    effective_auto_start = bool(auto_start_stack or (autostart and stored_auto_start_prot))
+    effective_auto_start = bool(auto_start_stack or stored_auto_start_prot)
 
     if sys.platform == "win32":
         try:
@@ -1060,6 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
             bin_dir=app_paths.bin_dir,
             replace_pid=args.replace_pid,
             auto_start=args.auto_start,
+            autostart=bool(args.autostart),
             minimized=req_minimized,
         )
         if res.get("ok") or res.get("cancelled"):

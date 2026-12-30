@@ -43,7 +43,21 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
   const { pushToast, refreshStatus } = useAppState();
   const [restarting, setRestarting] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [isWebView, setIsWebView] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      Boolean(
+        window.pywebview ||
+          (window as unknown as { chrome?: { webview?: unknown } }).chrome?.webview
+      )
+  );
   const isRunning = Boolean(status?.running);
+
+  useEffect(() => {
+    const onReady = () => setIsWebView(true);
+    window.addEventListener("pywebviewready", onReady);
+    return () => window.removeEventListener("pywebviewready", onReady);
+  }, []);
 
   useEffect(() => {
     // Prevent WebView2 initial auto-focus ring on the first nav button before Tab is pressed.
@@ -80,10 +94,12 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
   return (
     <div className="flex h-screen w-full overflow-hidden bg-canvas text-primary select-none">
       <aside className="flex w-[224px] shrink-0 flex-col border-r border-subtle bg-sidebar">
-        <div className="flex items-center gap-2.5 border-b border-subtle px-4 py-3.5">
-          <BrandMark size={24} />
-          <span className="text-sm font-semibold tracking-tight text-primary">Tako</span>
-        </div>
+        {!isWebView && (
+          <div className="flex items-center gap-2.5 border-b border-subtle px-4 py-3.5">
+            <BrandMark size={24} />
+            <span className="text-sm font-semibold tracking-tight text-primary">Tako</span>
+          </div>
+        )}
         <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 pt-3 pb-3">
           {BASIC_ITEMS.map((item) => {
             const Icon = item.icon;

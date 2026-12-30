@@ -432,7 +432,16 @@ def build_block_picture(
             return "dpi_rst", "Сброс по SNI", "Сброс по SNI (ТСПУ)"
         if any(
             k in combined
-            for k in ("geo_403", "geo_block", "403", "forbidden", "geo", "unavailable_for_legal", "451")
+            for k in (
+                "geo_403",
+                "geo_block",
+                "403",
+                "forbidden",
+                "geo",
+                "unavailable_for_legal",
+                "unavailable in your region",
+                "451",
+            )
         ):
             return "geo_403", "Геоблок (403)", "Ограничение по региону (Geo 403)"
         if any(k in combined for k in ("timeout", "timed out", "deadline")):
