@@ -375,20 +375,43 @@ def test_tako_tray_state_icons_and_state_mapping() -> None:
                     assert h
                     u32.DestroyIcon(h)
 
-    # 3. tako.ico optical micro layers (transparent #F4F4F5 glyph) + preserved squircle large layers
+    # 3. tako.ico: 8 transparent floating mint-emerald octopus layers (no dark squircle)
     tako_path = Path(__file__).resolve().parent.parent / "src" / "netdoctor" / "tako.ico"
     tako_layers = _read_ico_layers(tako_path)
     assert [s for s, _ in tako_layers] == [16, 20, 24, 32, 48, 64, 128, 256]
-    tako_map = dict(tako_layers)
-    for micro_sz in (16, 20, 24):
-        payload = tako_map[micro_sz]
-        assert _bmp_corner_alpha(payload, micro_sz) == 0
-        # No dark squircle border near top-center-left edge (row 0 has zero opaque pixels in glyph margin)
-        assert payload[40 + (micro_sz - 1) * micro_sz * 4 + (micro_sz // 2) * 4 + 3] == 0
-        assert _bmp_has_rgb(payload, micro_sz, (244, 244, 245))
-    # Large layers (32px+) keep the dark squircle near top-center (row 1, col 16)
-    p32 = tako_map[32]
-    assert p32[40 + (32 - 2) * 32 * 4 + 16 * 4 + 3] == 255
+
+    def _bmp_all_corners_alpha(payload: bytes, size: int) -> list[int]:
+        coords = ((0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1))
+        return [payload[40 + (size - 1 - y) * size * 4 + x * 4 + 3] for x, y in coords]
+
+    def _bmp_has_mint_pixel(payload: bytes, size: int) -> bool:
+        xor_data = payload[40 : 40 + size * size * 4]
+        for idx in range(0, len(xor_data), 4):
+            b, g, r, a = xor_data[idx], xor_data[idx + 1], xor_data[idx + 2], xor_data[idx + 3]
+            if a >= 200 and g >= 150 and g > r and b >= 80:
+                return True
+        return False
+
+    for s, payload in tako_layers:
+        assert _bmp_all_corners_alpha(payload, s) == [0, 0, 0, 0], f"tako.ico {s}px corners must be transparent"
+        assert _bmp_has_mint_pixel(payload, s), f"tako.ico {s}px missing mint-emerald octopus pixels"
+        if sys.platform == "win32":
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            u32.LoadImageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            u32.LoadImageW.restype = ctypes.c_void_p
+            u32.DestroyIcon.argtypes = [ctypes.c_void_p]
+            h = u32.LoadImageW(None, str(tako_path.resolve()), 1, s, s, 0x0010)
+            assert h
+            u32.DestroyIcon(h)
 
 
 def test_apply_win32_window_chrome_uses_system_metrics_and_dwm_fallback() -> None:

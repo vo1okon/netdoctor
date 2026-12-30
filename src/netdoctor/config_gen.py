@@ -315,6 +315,10 @@ def _stage_ascii_runtime_file(src: Path, stage_dir: Path | None = None) -> Path 
             if dst_stat.st_size == src_stat.st_size and dst_stat.st_mtime_ns == src_stat.st_mtime_ns:
                 return dst
         _write_bytes_atomic(dst, src_resolved.read_bytes())
+        try:
+            os.utime(dst, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+        except OSError:
+            pass
         return dst
     except OSError:
         return None

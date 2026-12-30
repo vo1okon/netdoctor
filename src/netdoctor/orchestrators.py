@@ -5663,7 +5663,6 @@ class VpnToDpiOffloadManager:
                         break
 
                 if chosen_strategy is None:
-                    _restore_initial_snapshot()
                     with self._lock:
                         self._cooldown_until[target.key] = t + effective_cooldown
                         self._traffic_events.pop(target.key, None)

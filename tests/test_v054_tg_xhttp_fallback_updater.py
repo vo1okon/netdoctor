@@ -130,7 +130,7 @@ def test_block2_soft_fail_opens_cb_at_3_and_zero_alive_degrades_vpn_first(tmp_pa
         routing_mode="vpn_first",
         quarantined_tags={"NODE-X"},
     )
-    assert degraded_cfg["dns"]["final"] == "dns-local"
+    assert degraded_cfg["dns"]["final"] == "dns-doh"
     assert not any(r.get("protocol") == ["tls", "http"] and r.get("outbound") == "vpn-select" for r in degraded_cfg["route"]["rules"])
 
     # Node alive again -> full vpn_first restored
