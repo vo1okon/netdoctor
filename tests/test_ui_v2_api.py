@@ -1392,7 +1392,18 @@ def test_cli_and_gui_default_ui_v2_legacy_and_fallback(tmp_path: Path, monkeypat
             raise ImportError("pywebview missing")
         return real_import(name, *args, **kwargs)
 
+    class _FakeTray:
+        def __init__(self, *, on_exit, **_kwargs):
+            self._on_exit = on_exit
+            self.is_running = False
+            self.icon_added = False
+        def start(self):
+            self._on_exit()
+        def stop(self):
+            pass
+
     monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
+    monkeypatch.setattr(launcher_mod, "NetdoctorTrayIcon", _FakeTray)
     monkeypatch.setattr(launcher_mod, "acquire_single_instance_mutex", lambda: (True, None))
     monkeypatch.setattr(launcher_mod, "release_single_instance_mutex", lambda _h: None)
     monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: True)
@@ -1553,10 +1564,21 @@ def test_launcher_fallbacks_to_browser_when_webview2_missing(tmp_path: Path, mon
         def stop(self):
             pass
 
+    class _FakeTray:
+        is_running = False
+        icon_added = False
+        def __init__(self, *, on_exit, **_kwargs):
+            self._on_exit = on_exit
+        def start(self):
+            self._on_exit()
+        def stop(self):
+            pass
+
     monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: False)
     monkeypatch.setattr(launcher_mod, "acquire_single_instance_mutex", lambda: (True, None))
     monkeypatch.setattr(launcher_mod, "release_single_instance_mutex", lambda _h: None)
     monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
+    monkeypatch.setattr(launcher_mod, "NetdoctorTrayIcon", _FakeTray)
     monkeypatch.setattr(launcher_mod.webbrowser, "open", lambda url: (opened_urls.append(url), True)[1])
     monkeypatch.setitem(__import__("sys").modules, "webview", _FakeWebview)
 

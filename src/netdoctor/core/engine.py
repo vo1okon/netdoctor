@@ -3332,6 +3332,33 @@ class NetdoctorEngine:
             stack_mode = st.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
             if stack_mode not in ("hybrid", "dpi_only"):
                 stack_mode = "hybrid"
+            health_map = st.get_vpn_node_health_map()
+            hard_blocked_tags = {
+                tag
+                for tag, rec in health_map.items()
+                if _is_tls_cert_error(str(rec.get("last_error") or ""))
+            }
+            quarantined_tags = {
+                tag
+                for tag, rec in health_map.items()
+                if tag in hard_blocked_tags
+                or str(rec.get("cb_state") or "").strip().lower() == "open"
+            }
+            geo_ru_tainted_tags = {
+                tag for tag, rec in health_map.items() if is_egress_ru_tainted(rec)
+            }
+            usable_tags = {
+                str(n.get("tag") or "").strip()
+                for n in raw_vpn
+                if bool(n.get("enabled", True)) and not is_placeholder_node(n) and str(n.get("tag") or "").strip()
+            }
+            has_clean_ai_vpn = bool(
+                has_real_vpn
+                and any(
+                    tag not in quarantined_tags and tag not in hard_blocked_tags and tag not in geo_ru_tainted_tags
+                    for tag in usable_tags
+                )
+            )
             payload = build_singbox_rulesets_payload(
                 sb_decs,
                 bypass_domains=bypass_domains,
@@ -3349,6 +3376,7 @@ class NetdoctorEngine:
                 ai_route=routing_ai_route,
                 stack_mode=stack_mode,
                 vpn_all_dead=bool(self._vpn_degraded_no_alive),
+                has_clean_ai_vpn=has_clean_ai_vpn,
             )
         finally:
             if own_st:
@@ -6251,6 +6279,8 @@ class NetdoctorEngine:
                         bundle_dpi_domains.append(p_clean)
                         _skip_seed.add(p_clean)
 
+            tsv_path = self.configs_dir / "dpi_routes.tsv"
+            ver_path = self.configs_dir / "dpi_routes.ver"
             with self._lock:
                 prev_routes = dict(self._dpi_routes_cache)
                 running_palette = dict(self._dpi_palette_index)
@@ -6268,29 +6298,25 @@ class NetdoctorEngine:
                 )
                 self._dpi_palette_index = palette
                 self._dpi_routes_cache = routes
+                matched_slot = (lookup_dpi_slot_match(dom_clean, routes) or ("", 0))[1]
+                if routes == prev_routes and tsv_path.is_file() and ver_path.is_file():
+                    return {
+                        "ok": True,
+                        "hot_reloaded": False,
+                        "restarted": False,
+                        "domain": dom_clean,
+                        "layer": layer,
+                        "strategy_id": strategy_id,
+                        "strategy_slot": matched_slot,
+                        "tsv_path": str(tsv_path),
+                        "ver_path": str(ver_path),
+                        "version": "",
+                    }
+                tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, routes)
         finally:
             if own_st:
                 pass
 
-        tsv_path = self.configs_dir / "dpi_routes.tsv"
-        ver_path = self.configs_dir / "dpi_routes.ver"
-        matched_slot = (lookup_dpi_slot_match(dom_clean, routes) or ("", 0))[1]
-        if routes == prev_routes and tsv_path.is_file() and ver_path.is_file():
-            return {
-                "ok": True,
-                "hot_reloaded": False,
-                "restarted": False,
-                "domain": dom_clean,
-                "layer": layer,
-                "strategy_id": strategy_id,
-                "strategy_slot": matched_slot,
-                "tsv_path": str(tsv_path),
-                "ver_path": str(ver_path),
-                "version": "",
-            }
-
-        with self._lock:
-            tsv_path, ver_path, ver_token = update_dpi_routes_atomic(self.configs_dir, routes)
         return {
             "ok": True,
             "hot_reloaded": True,
@@ -6393,16 +6419,31 @@ class NetdoctorEngine:
         if not isinstance(snapshot, dict) or "prev_routes" not in snapshot:
             return False
         prev_routes = dict(snapshot.get("prev_routes") or {})
+        snap_domains = [
+            str(d or "").strip().lower().strip(".")
+            for d in (snapshot.get("domains") or ())
+            if str(d or "").strip()
+        ]
         with self._lock:
             tsv_path = self.configs_dir / "dpi_routes.tsv"
             ver_path = self.configs_dir / "dpi_routes.ver"
-            if not snapshot.get("had_tsv", True) and not prev_routes:
+            if snap_domains:
+                current_routes, _ = self._read_current_dpi_routes_map()
+                merged = dict(current_routes)
+                for dom in snap_domains:
+                    if dom in prev_routes:
+                        merged[dom] = prev_routes[dom]
+                    else:
+                        merged.pop(dom, None)
+            else:
+                merged = prev_routes
+            if not snapshot.get("had_tsv", True) and not merged:
                 tsv_path.unlink(missing_ok=True)
                 ver_path.unlink(missing_ok=True)
                 self._dpi_routes_cache = {}
                 return True
-            update_dpi_routes_atomic(self.configs_dir, prev_routes)
-            self._dpi_routes_cache = prev_routes
+            update_dpi_routes_atomic(self.configs_dir, merged)
+            self._dpi_routes_cache = merged
         return True
 
     def select_speculative_dpi_preset(self, storage: Storage | None = None, net_key: str | None = None) -> str:
@@ -7819,7 +7860,8 @@ class NetdoctorEngine:
                 quic_policy=routing_quic_policy,
                 ai_route=routing_ai_route,
                 stack_mode=stack_mode,
-                vpn_all_dead=(vpn_all_dead or ai_no_clean_vpn),
+                vpn_all_dead=vpn_all_dead,
+                has_clean_ai_vpn=(has_real_vpn and not ai_no_clean_vpn),
             )
             rules_dir = (self.configs_dir / "rules").resolve()
             _, rs_hashes, _ = write_singbox_rulesets_atomic(
@@ -8349,7 +8391,7 @@ class NetdoctorEngine:
         finally:
             sock.close()
 
-    def _build_winws2_cmd(self, winws_args: list[str]) -> list[str]:
+    def _build_winws2_cmd(self, winws_args: list[str], *, role: str | None = None) -> list[str]:
         bin_path = self.bin_dir.resolve()
         lists_path = self.lists_dir.resolve()
         configs_path = self.configs_dir.resolve()
@@ -8374,6 +8416,7 @@ class NetdoctorEngine:
             live_args,
             configs_dir=configs_path,
             bin_path=bin_path,
+            role=role,
         )
 
     def _build_stack_specs(
@@ -8432,9 +8475,9 @@ class NetdoctorEngine:
 
         if winws2_tcp_args is not None or winws2_udp_args is not None:
             if winws2_tcp_args:
-                specs.append(("winws2-tcp", self._build_winws2_cmd(winws2_tcp_args), bin_path))
+                specs.append(("winws2-tcp", self._build_winws2_cmd(winws2_tcp_args, role="tcp"), bin_path))
             if winws2_udp_args:
-                specs.append(("winws2-udp", self._build_winws2_cmd(winws2_udp_args), bin_path))
+                specs.append(("winws2-udp", self._build_winws2_cmd(winws2_udp_args, role="udp"), bin_path))
         elif winws_args:
             specs.append(("winws2", self._build_winws2_cmd(winws_args), bin_path))
         if stack_mode != "dpi_only":

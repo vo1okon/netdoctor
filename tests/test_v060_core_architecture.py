@@ -213,6 +213,7 @@ def test_policy_engine_migration_precedence_and_dpi_overlay(tmp_path: Path) -> N
     )
     st.upsert_app(r"C:\Program Files\Google\Chrome\Application\chrome.exe", route_mode="vpn")
     st.conn.execute("DELETE FROM routing_policies")
+    st.conn.execute("DELETE FROM settings WHERE key = 'legacy_policies_migrated'")
     st.conn.commit()
 
     # First migration imports legacy rows; second call is a strict no-op.
@@ -453,10 +454,11 @@ def test_ewma_normalization_in_storage_and_ranker(tmp_path: Path) -> None:
         """,
         ("net1", "general", "bloated_strat", 162.0, 14.0, 0, None, 0.0, "2026-12-25T00:00:00+03:00"),
     )
+    st.conn.execute("PRAGMA user_version = 15")
     st.conn.commit()
     st.close()
 
-    # Reopen Storage to trigger idempotent init cleanup
+    # Reopen Storage from an older schema version to trigger idempotent init cleanup
     st2 = Storage(db_path)
     try:
         row = st2.conn.execute(

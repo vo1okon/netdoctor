@@ -166,8 +166,10 @@ def test_user_working_preset_snippet_bat_and_at_file_launch(tmp_path: Path) -> N
     )
     assert len(big_cmd) == 2
     assert big_cmd[1].startswith("@")
-    assert (configs_path / "winws2_live_at.txt").is_file()
-    assert all(ord(ch) < 128 for ch in to_cygwin_safe_path(configs_path / "winws2_live_at.txt", base_dir=bin_path))
+    at_rel = big_cmd[1][1:]
+    at_path = (bin_path / at_rel) if not Path(at_rel).is_absolute() else Path(at_rel)
+    assert at_path.is_file()
+    assert all(ord(ch) < 128 for ch in to_cygwin_safe_path(at_path, base_dir=bin_path))
 
 
 def test_telegram_hosts_not_excluded_and_winws2_config_has_telegram_ipset(tmp_path: Path) -> None:

@@ -238,29 +238,83 @@ def _default_ascii_stage_dir() -> Path | None:
     return None
 
 
-def _stage_ascii_runtime_file(src: Path, stage_dir: Path | None = None) -> Path | None:
-    """Copy `src` to an ASCII/space-free path deterministically, updating only when size or mtime changes."""
-    if not src.is_file():
-        return None
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Atomically write raw bytes via a unique temp file (pid + tid + random) and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _staged_ascii_path_for(src: Path, stage_dir: Path | None = None) -> Path | None:
+    """Compute the deterministic ASCII/space-free staged path for `src` without copying."""
     target_dir = Path(stage_dir) if stage_dir is not None else _default_ascii_stage_dir()
     if target_dir is None:
         return None
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         src_resolved = src.resolve()
-        src_stat = src_resolved.stat()
     except OSError:
         return None
     digest = hashlib.sha1(str(src_resolved).encode("utf-8")).hexdigest()[:10]
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src_resolved.stem).strip("_") or "file"
     safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", src_resolved.suffix)
-    dst = target_dir / f"{digest}_{safe_stem[:32]}{safe_suffix[:16]}"
+    return target_dir / f"{digest}_{safe_stem[:32]}{safe_suffix[:16]}"
+
+
+def _sync_staged_ascii_copy_atomic(
+    src: Path,
+    data: bytes,
+    *,
+    stage_dir: Path | None = None,
+) -> Path | None:
+    """Atomically mirror `data` to the ASCII staged copy when `src` contains non-ASCII chars or spaces."""
+    try:
+        raw = str(src.resolve())
+    except OSError:
+        raw = str(src)
+    if raw.isascii() and " " not in raw:
+        return None
+    dst = _staged_ascii_path_for(src, stage_dir=stage_dir)
+    if dst is None:
+        return None
+    try:
+        if dst.is_file() and dst.read_bytes() == data:
+            return dst
+    except OSError:
+        pass
+    try:
+        _write_bytes_atomic(dst, data)
+        return dst
+    except OSError:
+        return None
+
+
+def _stage_ascii_runtime_file(src: Path, stage_dir: Path | None = None) -> Path | None:
+    """Copy `src` to an ASCII/space-free path deterministically, updating only when size or mtime changes."""
+    if not src.is_file():
+        return None
+    dst = _staged_ascii_path_for(src, stage_dir=stage_dir)
+    if dst is None:
+        return None
+    try:
+        src_resolved = src.resolve()
+        src_stat = src_resolved.stat()
+    except OSError:
+        return None
     try:
         if dst.is_file():
             dst_stat = dst.stat()
             if dst_stat.st_size == src_stat.st_size and dst_stat.st_mtime_ns == src_stat.st_mtime_ns:
                 return dst
-        shutil.copy2(src_resolved, dst)
+        _write_bytes_atomic(dst, src_resolved.read_bytes())
         return dst
     except OSError:
         return None
@@ -1077,14 +1131,14 @@ def _sanitize_dpi_route_domain(raw: Any) -> str | None:
 def update_dpi_routes_atomic(
     configs_dir: str | Path,
     routes: dict[str, int],
+    *,
+    stage_dir: Path | None = None,
 ) -> tuple[Path, Path, str]:
-    """Atomically write LF-only ASCII dpi_routes.tsv and dpi_routes.ver via temp file + os.replace."""
+    """Atomically write LF-only ASCII dpi_routes.tsv and dpi_routes.ver (and staged ASCII copies) via os.replace."""
     cfg_dir = Path(configs_dir)
     cfg_dir.mkdir(parents=True, exist_ok=True)
     tsv_path = cfg_dir / "dpi_routes.tsv"
     ver_path = cfg_dir / "dpi_routes.ver"
-    tsv_tmp = cfg_dir / f".dpi_routes.{os.getpid()}.tsv.tmp"
-    ver_tmp = cfg_dir / f".dpi_routes.{os.getpid()}.ver.tmp"
 
     sanitized: list[tuple[str, int]] = []
     for dom, idx in sorted(routes.items(), key=lambda kv: str(kv[0])):
@@ -1104,30 +1158,47 @@ def update_dpi_routes_atomic(
     if tsv_path.is_file() and ver_path.is_file():
         try:
             if hashlib.sha256(tsv_path.read_bytes()).digest() == hashlib.sha256(tsv_bytes).digest():
-                existing_ver = ver_path.read_text(encoding="ascii", errors="ignore").strip()
+                existing_ver_bytes = ver_path.read_bytes()
+                existing_ver = existing_ver_bytes.decode("ascii", errors="ignore").strip()
                 if existing_ver:
+                    # Strictly sync staged .tsv before staged .ver when path is non-ASCII/has spaces.
+                    _sync_staged_ascii_copy_atomic(tsv_path, tsv_bytes, stage_dir=stage_dir)
+                    _sync_staged_ascii_copy_atomic(ver_path, existing_ver_bytes, stage_dir=stage_dir)
                     return tsv_path, ver_path, existing_ver
         except OSError:
             pass
     version_token = f"{time.time_ns()}_{os.urandom(4).hex()}"
+    ver_bytes = (version_token + "\n").encode("ascii", errors="ignore")
 
-    tsv_tmp.write_bytes(tsv_bytes)
-    os.replace(tsv_tmp, tsv_path)
-    ver_tmp.write_bytes((version_token + "\n").encode("ascii", errors="ignore"))
-    os.replace(ver_tmp, ver_path)
+    _write_bytes_atomic(tsv_path, tsv_bytes)
+    _sync_staged_ascii_copy_atomic(tsv_path, tsv_bytes, stage_dir=stage_dir)
+    _write_bytes_atomic(ver_path, ver_bytes)
+    _sync_staged_ascii_copy_atomic(ver_path, ver_bytes, stage_dir=stage_dir)
     return tsv_path, ver_path, version_token
 
 
-def bump_dpi_routes_ver_atomic(configs_dir: str | Path) -> str | None:
-    """Atomically bump dpi_routes.ver if dpi_routes.tsv exists, refreshing winws2 Lua routes without restart."""
+def bump_dpi_routes_ver_atomic(
+    configs_dir: str | Path,
+    *,
+    stage_dir: Path | None = None,
+) -> str | None:
+    """Atomically bump dpi_routes.ver (and staged ASCII copies) if dpi_routes.tsv exists."""
     cfg_dir = Path(configs_dir)
-    if not (cfg_dir / "dpi_routes.tsv").is_file():
+    tsv_path = cfg_dir / "dpi_routes.tsv"
+    if not tsv_path.is_file():
         return None
     ver_path = cfg_dir / "dpi_routes.ver"
-    ver_tmp = cfg_dir / f".dpi_routes.{os.getpid()}.ver.tmp"
     version_token = f"{time.time_ns()}_{os.urandom(4).hex()}"
-    ver_tmp.write_bytes((version_token + "\n").encode("ascii", errors="ignore"))
-    os.replace(ver_tmp, ver_path)
+    ver_bytes = (version_token + "\n").encode("ascii", errors="ignore")
+    try:
+        tsv_bytes = tsv_path.read_bytes()
+    except OSError:
+        tsv_bytes = None
+    # Strictly sync staged .tsv before staged .ver when path is non-ASCII/has spaces.
+    if tsv_bytes is not None:
+        _sync_staged_ascii_copy_atomic(tsv_path, tsv_bytes, stage_dir=stage_dir)
+    _write_bytes_atomic(ver_path, ver_bytes)
+    _sync_staged_ascii_copy_atomic(ver_path, ver_bytes, stage_dir=stage_dir)
     return version_token
 
 
@@ -2408,10 +2479,12 @@ def generate_xray_bridge_config(
             ],
         },
     }
-    if output_path and bridge_ports:
+    if output_path:
         out_file = Path(output_path)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        if bridge_ports:
+            _write_bytes_atomic(out_file, json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8"))
+        else:
+            out_file.unlink(missing_ok=True)
     return cfg, bridge_ports
 
 
@@ -2949,9 +3022,7 @@ def ensure_geosite_ru_ruleset(rules_dir: str | Path) -> tuple[str, Path]:
         except OSError:
             write_needed = True
     if write_needed:
-        tmp = rdir / f".geosite-ru.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_bytes(body)
-        os.replace(tmp, json_path)
+        _write_bytes_atomic(json_path, body)
     return "source", json_path.resolve()
 
 
@@ -2969,9 +3040,7 @@ def ensure_geosite_games_ruleset(rules_dir: str | Path) -> tuple[str, Path]:
     json_path = rdir / "geosite-category-games.json"
     body = b'{"version":3,"rules":[]}'
     if not json_path.is_file() or json_path.read_bytes() != body:
-        tmp = rdir / f".geosite-category-games.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_bytes(body)
-        os.replace(tmp, json_path)
+        _write_bytes_atomic(json_path, body)
     return "source", json_path.resolve()
 
 
@@ -3016,9 +3085,7 @@ def write_singbox_rulesets_atomic(
                     continue
             except OSError:
                 pass
-        tmp = rdir / f".{clean_tag}.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_bytes(body)
-        os.replace(tmp, target)
+        _write_bytes_atomic(target, body)
         changed_tags.append(clean_tag)
     return paths, hashes, changed_tags
 
@@ -3046,6 +3113,7 @@ def build_singbox_rulesets_payload(
     ai_route: str = "vpn_main",
     stack_mode: str | None = None,
     vpn_all_dead: bool = False,
+    has_clean_ai_vpn: bool | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Build JSON rule lists for sing-box local source rule_set files (fsnotify zero-downtime updates)."""
     bypass_list = sorted({_norm_domain(d) for d in (bypass_domains or []) if _norm_domain(d)})
@@ -3151,9 +3219,10 @@ def build_singbox_rulesets_payload(
         eff_stack_low == "hybrid"
         or (not eff_stack_low and eff_mode_low in ("vpn_first", "hybrid"))
     ) and eff_stack_low != "dpi_only" and eff_mode_low != "dpi_only"
+    eff_has_clean_ai_vpn = bool(has_usable_vpn) if has_clean_ai_vpn is None else bool(has_clean_ai_vpn)
     ai_fail_closed = (
         eff_is_hybrid
-        and (not has_usable_vpn or bool(vpn_all_dead))
+        and (not has_usable_vpn or bool(vpn_all_dead) or not eff_has_clean_ai_vpn)
         and eff_ai_route not in ("direct", "smartdns")
     )
     ai_root_affinity_active = bool(is_vpn_first and not ai_fail_closed and eff_ai_route == "vpn_main")
@@ -3680,7 +3749,7 @@ def generate_singbox_config(
                 "detour": "vpn-select",
             }
         dns_servers.append(dns_vpn_entry)
-        vpn_dns_tag = "dns-vpn"
+        vpn_dns_tag = "dns-doh" if vpn_first_degraded else "dns-vpn"
     elif base_entry is not None and not base_matches_primary:
         vpn_dns_tag = "dns-base"
     elif base_entry is not None:
@@ -3886,6 +3955,10 @@ def generate_singbox_config(
         dpi_doh_only = sorted(dpi_domains_set - set(br_vpn_dns_doms))
         if use_local_rulesets:
             dns_rules.append({"rule_set": ["rs-doh"], "server": "dns-doh"})
+            if pinned_vpn_inline:
+                dns_rules.append(
+                    _with_vpn_dns_strategy({"domain_suffix": sorted(pinned_vpn_inline), "server": vpn_dns_tag})
+                )
             if use_geosite_ru:
                 dns_rules.append({"rule_set": ["geosite-ru"], "server": "dns-local"})
             dns_rules.append({"rule_set": ["rs-direct"], "server": "dns-doh"})
@@ -3902,6 +3975,10 @@ def generate_singbox_config(
         else:
             if dpi_doh_only:
                 dns_rules.append({"domain_suffix": dpi_doh_only, "server": "dns-doh"})
+            if pinned_vpn_inline:
+                dns_rules.append(
+                    _with_vpn_dns_strategy({"domain_suffix": sorted(pinned_vpn_inline), "server": vpn_dns_tag})
+                )
             if ai_doms_inline and ai_dns_tag != "dns-local":
                 dns_rules.append(_ai_dns_rule({"domain_suffix": ai_doms_inline, "server": ai_dns_tag}))
             if ru_direct_list:
@@ -4375,7 +4452,13 @@ def generate_singbox_config(
                 if prio_match is not None:
                     default_outbound = prio_match
 
-        select_outbounds = [*((["vpn-auto"]) if auto_pool_tags else []), *ut_group_tags, *active_tags, "direct"]
+        select_outbounds = list(
+            dict.fromkeys(
+                [*(["vpn-auto"] if auto_pool_tags else []), *ut_group_tags, *auto_pool_tags, *active_tags, "direct"]
+            )
+        )
+        if default_outbound not in select_outbounds:
+            default_outbound = "vpn-auto" if "vpn-auto" in select_outbounds else "direct"
         outbounds.append(
             {
                 "type": "selector",
@@ -4385,13 +4468,20 @@ def generate_singbox_config(
             }
         )
         probe_node_tags = [e.tag for e in non_hard_blocked_entries]
-        probe_outbounds = [*((["vpn-auto"]) if auto_pool_tags else []), *probe_node_tags, "direct"]
+        probe_outbounds = list(
+            dict.fromkeys([*(["vpn-auto"] if auto_pool_tags else []), *auto_pool_tags, *probe_node_tags, "direct"])
+        )
+        probe_default = (
+            default_outbound
+            if default_outbound in probe_outbounds
+            else ("vpn-auto" if "vpn-auto" in probe_outbounds else "direct")
+        )
         outbounds.append(
             {
                 "type": "selector",
                 "tag": "vpn-probe",
                 "outbounds": probe_outbounds,
-                "default": default_outbound,
+                "default": probe_default,
             }
         )
     else:
@@ -4653,6 +4743,7 @@ def generate_singbox_config(
                 ai_route=eff_ai_route,
                 stack_mode=stack_mode,
                 vpn_all_dead=(not has_alive_vpn),
+                has_clean_ai_vpn=has_clean_ai_vpn,
             )
             write_singbox_rulesets_atomic(rs_dir, payload_local)
         else:
@@ -4903,8 +4994,7 @@ def generate_singbox_config(
 
     if output_path:
         out_file = Path(output_path)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_bytes_atomic(out_file, json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8"))
 
     return config
 
@@ -4960,13 +5050,18 @@ def build_winws2_launch_cmd(
     configs_dir: Path | None = None,
     bin_path: Path | None = None,
     at_file_threshold: int = 6000,
+    role: str | None = None,
 ) -> list[str]:
     """Build argv for winws2.exe, transparently switching to `@config` file for large Zapret2 presets (>6KB)."""
     total_chars = sum(len(a) + 1 for a in live_args)
     if configs_dir is not None and total_chars > at_file_threshold:
         configs_dir.mkdir(parents=True, exist_ok=True)
-        at_file = configs_dir / "winws2_live_at.txt"
-        at_file.write_text("\n".join(live_args) + "\n", encoding="utf-8")
+        body = "\n".join(live_args) + "\n"
+        digest = hashlib.sha1(body.encode("utf-8")).hexdigest()[:8]
+        safe_role = re.sub(r"[^A-Za-z0-9_-]+", "_", str(role or "")).strip("_")
+        at_name = f"winws2_{safe_role}_{digest}_at.txt" if safe_role else f"winws2_live_{digest}_at.txt"
+        at_file = configs_dir / at_name
+        _write_bytes_atomic(at_file, body.encode("utf-8"))
         safe_at = to_cygwin_safe_path(at_file, base_dir=bin_path)
         return [str(winws2_exe), f"@{safe_at}"]
     return [str(winws2_exe), *live_args]

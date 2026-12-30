@@ -131,7 +131,7 @@ def resolve_probe_host(
         return default_probe
     return clean
 
-_INITIALIZED_DB_SIGNATURES: dict[str, tuple[int, int, int, int, int]] = {}
+_INITIALIZED_DB_SIGNATURES: dict[str, tuple[int, int]] = {}
 _INIT_DB_LOCK = threading.Lock()
 _DB_LOCKS_GUARD = threading.Lock()
 _DB_LOCKS: dict[str, threading.RLock] = {}
@@ -155,7 +155,7 @@ class Storage:
     def __init__(self, db_path: str | Path = "netdoctor.db") -> None:
         self.db_path = Path(db_path)
         is_memory = str(db_path) == ":memory:"
-        pre_sig: tuple[int, int, int, int, int] | None = None
+        pre_sig: tuple[int, int] | None = None
         resolved_key = ""
         if not is_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -163,13 +163,7 @@ class Storage:
             try:
                 st = self.db_path.stat()
                 if st.st_size > 0:
-                    pre_sig = (
-                        int(st.st_dev),
-                        int(st.st_ino),
-                        int(st.st_ctime_ns),
-                        int(st.st_mtime_ns),
-                        int(st.st_size),
-                    )
+                    pre_sig = (int(st.st_dev), int(st.st_ino))
             except OSError:
                 pre_sig = None
         self._lock = _get_db_lock(resolved_key)
@@ -206,9 +200,6 @@ class Storage:
                                     _INITIALIZED_DB_SIGNATURES[resolved_key] = (
                                         int(st_after.st_dev),
                                         int(st_after.st_ino),
-                                        int(st_after.st_ctime_ns),
-                                        int(st_after.st_mtime_ns),
-                                        int(st_after.st_size),
                                     )
                             except OSError:
                                 pass
@@ -225,6 +216,8 @@ class Storage:
     def _init_schema(self) -> None:
         with self._lock:
             ver = self.get_schema_version()
+            if ver >= CURRENT_DB_VERSION:
+                return
             if ver < 1:
                 self.conn.executescript(
                     """
@@ -1203,9 +1196,18 @@ class Storage:
     def set_vpn_sub_auto_update_settings(self, enabled: bool, interval_hours: float) -> dict[str, Any]:
         """Persist VPN subscription auto-update settings."""
         hours = max(1.0, min(168.0, float(interval_hours or 6.0)))
-        with self._lock:
-            self.set_setting("vpn_sub_auto_update_enabled", "1" if enabled else "0")
-            self.set_setting("vpn_sub_auto_update_hours", str(int(hours) if hours.is_integer() else round(hours, 2)))
+        rows = [
+            ("vpn_sub_auto_update_enabled", "1" if enabled else "0"),
+            ("vpn_sub_auto_update_hours", str(int(hours) if hours.is_integer() else round(hours, 2))),
+        ]
+        with self._lock, self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                rows,
+            )
         return {"enabled": bool(enabled), "interval_hours": hours}
 
     def get_all_subscription_nodes(self) -> list[dict[str, Any]]:
@@ -1533,28 +1535,37 @@ class Storage:
         priorities: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Persist VPN selection mode, preferred priority node tag, AI node tag, sticky IP flag, and/or per-node priority mapping."""
-        with self._lock:
-            if mode is not None:
-                clean_mode = "priority" if str(mode).strip().lower() == "priority" else "auto"
-                self.set_setting("vpn_selection_mode", clean_mode)
-            if priority_node is not None:
-                self.set_setting("vpn_priority_node", str(priority_node).strip())
-            if ai_node is not None:
-                self.set_setting("preferred_ai_node", str(ai_node).strip())
-            if sticky_ip is not None:
-                self.set_setting("vpn_sticky_ip", "1" if sticky_ip else "0")
-            if priorities is not None:
-                sanitized: dict[str, int] = {}
-                for k, v in priorities.items():
-                    clean_tag = str(k or "").strip()
-                    if not clean_tag:
-                        continue
-                    try:
-                        sanitized[clean_tag] = max(1, min(999, int(v)))
-                    except (TypeError, ValueError):
-                        continue
-                self.set_setting("vpn_node_priorities", json.dumps(sanitized, ensure_ascii=False))
-            return self.get_vpn_selection_policy()
+        rows: list[tuple[str, str]] = []
+        if mode is not None:
+            clean_mode = "priority" if str(mode).strip().lower() == "priority" else "auto"
+            rows.append(("vpn_selection_mode", clean_mode))
+        if priority_node is not None:
+            rows.append(("vpn_priority_node", str(priority_node).strip()))
+        if ai_node is not None:
+            rows.append(("preferred_ai_node", str(ai_node).strip()))
+        if sticky_ip is not None:
+            rows.append(("vpn_sticky_ip", "1" if sticky_ip else "0"))
+        if priorities is not None:
+            sanitized: dict[str, int] = {}
+            for k, v in priorities.items():
+                clean_tag = str(k or "").strip()
+                if not clean_tag:
+                    continue
+                try:
+                    sanitized[clean_tag] = max(1, min(999, int(v)))
+                except (TypeError, ValueError):
+                    continue
+            rows.append(("vpn_node_priorities", json.dumps(sanitized, ensure_ascii=False)))
+        with self._lock, self.conn:
+            if rows:
+                self.conn.executemany(
+                    """
+                    INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    rows,
+                )
+        return self.get_vpn_selection_policy()
 
     def save_custom_dns(self, entry: dict[str, Any]) -> dict[str, Any]:
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -2240,18 +2251,16 @@ class Storage:
             return False
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         with self._lock, self.conn:
-            cur = self.conn.execute(
-                "UPDATE bundle_modes SET pinned = ?, updated_at = ? WHERE network_key = ? AND bundle_id = ?",
-                (1 if pinned else 0, now, network_key, clean_id),
+            self.conn.execute(
+                """
+                INSERT INTO bundle_modes (network_key, bundle_id, mode, custom_processes_json, pinned, updated_at)
+                VALUES (?, ?, 'direct_clean', '[]', ?, ?)
+                ON CONFLICT(network_key, bundle_id) DO UPDATE SET
+                    pinned = excluded.pinned,
+                    updated_at = excluded.updated_at
+                """,
+                (network_key, clean_id, 1 if pinned else 0, now),
             )
-            if cur.rowcount == 0:
-                self.conn.execute(
-                    """
-                    INSERT INTO bundle_modes (network_key, bundle_id, mode, custom_processes_json, pinned, updated_at)
-                    VALUES (?, ?, 'direct_clean', '[]', ?, ?)
-                    """,
-                    (network_key, clean_id, 1 if pinned else 0, now),
-                )
         return True
 
     def get_bundle_modes(self, network_key: str) -> dict[str, dict[str, Any]]:
@@ -2411,6 +2420,9 @@ class Storage:
                     """
                     INSERT INTO apps (exe_path, install_root, publisher, mtime, size, has_raw_sockets, route_mode, last_seen)
                     VALUES (?, '', '', 0, 0, 0, ?, ?)
+                    ON CONFLICT(exe_path) DO UPDATE SET
+                        route_mode = excluded.route_mode,
+                        last_seen = excluded.last_seen
                     """,
                     (exe_clean, mode, now),
                 )
@@ -2828,8 +2840,21 @@ class Storage:
             }
             if "routing_policies" not in tables:
                 return 0
+            if "settings" in tables:
+                mig_row = self.conn.execute(
+                    "SELECT value FROM settings WHERE key = 'legacy_policies_migrated'"
+                ).fetchone()
+                if mig_row and str(mig_row["value"] or "") == "1":
+                    return 0
             count = int(self.conn.execute("SELECT COUNT(*) FROM routing_policies").fetchone()[0])
             if count > 0:
+                if "settings" in tables:
+                    self.conn.execute(
+                        """
+                        INSERT INTO settings (key, value) VALUES ('legacy_policies_migrated', '1')
+                        ON CONFLICT(key) DO UPDATE SET value = '1'
+                        """
+                    )
                 return 0
 
             # 1. routing_mode / stack_mode -> scope='default', target='*'
@@ -2859,7 +2884,7 @@ class Storage:
                         SELECT domain, protocol, layer, strategy_id
                         FROM decisions
                         WHERE pinned = 1 AND network_key = ?
-                        ORDER BY updated_at ASC
+                        ORDER BY updated_at DESC
                         """,
                         (network_key,),
                     ).fetchall()
@@ -2869,7 +2894,7 @@ class Storage:
                         SELECT domain, protocol, layer, strategy_id
                         FROM decisions
                         WHERE pinned = 1
-                        ORDER BY updated_at ASC
+                        ORDER BY updated_at DESC
                         """
                     ).fetchall()
                 layer_to_action = {
@@ -2931,6 +2956,13 @@ class Storage:
                         (exe_name, act, json.dumps(meta, ensure_ascii=False), now),
                     )
                     inserted += max(0, cur.rowcount or 0)
+            if "settings" in tables:
+                self.conn.execute(
+                    """
+                    INSERT INTO settings (key, value) VALUES ('legacy_policies_migrated', '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1'
+                    """
+                )
         return inserted
 
     def list_routing_policies(
@@ -3298,45 +3330,33 @@ class Storage:
         now = float(updated_at if updated_at is not None else time.time())
         root_dom = normalize_domain_etld1(clean)
         with self._lock, self.conn:
-            cur = self.conn.execute(
-                "SELECT host, demoted_strategy_id, last_probe_at, cooldown_until FROM domain_vpn_usage WHERE host = ?",
-                (clean,),
-            ).fetchone()
-            if cur is None:
-                self.conn.execute(
-                    """
-                    INSERT INTO domain_vpn_usage (
-                        host, root_domain, vpn_bytes_total, vpn_visits,
-                        last_visit_at, status, demoted_strategy_id,
-                        last_probe_at, cooldown_until, updated_at
-                    )
-                    VALUES (?, ?, 0, 0, 0, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        clean,
-                        root_dom,
-                        status,
-                        str(demoted_strategy_id or ""),
-                        float(last_probe_at or 0.0),
-                        float(cooldown_until or 0.0),
-                        now,
-                    ),
-                )
-                return True
-            eff_strat = (
-                str(demoted_strategy_id or "")
-                if demoted_strategy_id is not None
-                else str(cur["demoted_strategy_id"] or "")
-            )
-            eff_probe = float(last_probe_at) if last_probe_at is not None else float(cur["last_probe_at"] or 0.0)
-            eff_cd = float(cooldown_until) if cooldown_until is not None else float(cur["cooldown_until"] or 0.0)
             self.conn.execute(
                 """
-                UPDATE domain_vpn_usage
-                SET status = ?, demoted_strategy_id = ?, last_probe_at = ?, cooldown_until = ?, updated_at = ?
-                WHERE host = ?
+                INSERT INTO domain_vpn_usage (
+                    host, root_domain, vpn_bytes_total, vpn_visits,
+                    last_visit_at, status, demoted_strategy_id,
+                    last_probe_at, cooldown_until, updated_at
+                )
+                VALUES (?, ?, 0, 0, 0, ?, ?, ?, ?, ?)
+                ON CONFLICT(host) DO UPDATE SET
+                    status = excluded.status,
+                    demoted_strategy_id = CASE WHEN ? THEN excluded.demoted_strategy_id ELSE domain_vpn_usage.demoted_strategy_id END,
+                    last_probe_at = CASE WHEN ? THEN excluded.last_probe_at ELSE domain_vpn_usage.last_probe_at END,
+                    cooldown_until = CASE WHEN ? THEN excluded.cooldown_until ELSE domain_vpn_usage.cooldown_until END,
+                    updated_at = excluded.updated_at
                 """,
-                (status, eff_strat, eff_probe, eff_cd, now, clean),
+                (
+                    clean,
+                    root_dom,
+                    status,
+                    str(demoted_strategy_id or ""),
+                    float(last_probe_at or 0.0),
+                    float(cooldown_until or 0.0),
+                    now,
+                    1 if demoted_strategy_id is not None else 0,
+                    1 if last_probe_at is not None else 0,
+                    1 if cooldown_until is not None else 0,
+                ),
             )
         return True
 

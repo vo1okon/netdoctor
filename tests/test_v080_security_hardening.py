@@ -690,7 +690,21 @@ def test_sec3_sec9_launcher_tray_and_bat_cyrillic_spaces_parens(
             def stop(self) -> None:
                 pass
 
+        class _FakeTray:
+            is_running = False
+            icon_added = False
+
+            def __init__(self, *, on_exit, **_kw: Any) -> None:
+                self._on_exit = on_exit
+
+            def start(self) -> None:
+                self._on_exit()
+
+            def stop(self) -> None:
+                pass
+
         monkeypatch.setattr(launcher_mod, "ApiServerThread", _FakeServer)
+        monkeypatch.setattr(launcher_mod, "NetdoctorTrayIcon", _FakeTray)
         monkeypatch.setattr(launcher_mod, "acquire_single_instance_mutex", lambda: (True, None))
         monkeypatch.setattr(launcher_mod, "release_single_instance_mutex", lambda _h: None)
         monkeypatch.setattr(launcher_mod, "is_webview2_runtime_installed", lambda: False)

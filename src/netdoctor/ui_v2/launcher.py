@@ -465,6 +465,30 @@ def launch_ui_v2(
             activated = bool(activate_existing_instance())
         return {"already_running": True, "activated": activated}
 
+    mutex_released = {"done": False}
+    teardown_lock = threading.Lock()
+    services_stopped = {"done": False}
+    teardown_thread_ref: dict[str, threading.Thread | None] = {"t": None}
+
+    def _release_mutex_once() -> None:
+        if mutex_released["done"]:
+            return
+        mutex_released["done"] = True
+        try:
+            release_single_instance_mutex(mutex_handle)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to release single-instance mutex: %s", exc, exc_info=True)
+
+    def _stop_engine_once() -> None:
+        with teardown_lock:
+            if services_stopped["done"]:
+                return
+            services_stopped["done"] = True
+        try:
+            engine.stop_services()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to stop engine services during exit: %s", exc, exc_info=True)
+
     def _fallback_to_browser(exc: Exception) -> dict[str, Any] | None:
         logger.warning(
             "UI v2 (pywebview/WebView2) unavailable (%s); falling back to system browser or native error dialog.",
@@ -482,10 +506,117 @@ def launch_ui_v2(
                 logger.warning("Failed to open UI v2 in system browser: %s", b_exc)
             if opened:
                 logger.info("Opened UI v2 in system browser at %s", fb_server.url)
+                stop_event = threading.Event()
+                fb_tray: NetdoctorTrayIcon | None = None
+
+                def _fb_show() -> None:
+                    try:
+                        webbrowser.open(url)
+                    except Exception as open_exc:  # noqa: BLE001
+                        logger.warning("Failed to reopen UI v2 in system browser: %s", open_exc)
+
+                def _fb_toggle() -> None:
+                    def _work() -> None:
+                        try:
+                            snap = engine.get_status_snapshot()
+                            if snap.get("running"):
+                                engine.stop_services()
+                            else:
+                                engine.start_autopilot(force=True)
+                            fb_server.ctx.notify_status_changed()
+                        except Exception as t_exc:  # noqa: BLE001
+                            logger.warning("Tray toggle protection failed: %s", t_exc)
+
+                    threading.Thread(target=_work, daemon=True).start()
+
+                def _fb_rotate() -> None:
+                    def _work() -> None:
+                        try:
+                            engine.rotate_vpn_node()
+                            fb_server.ctx.notify_status_changed()
+                        except Exception as r_exc:  # noqa: BLE001
+                            logger.warning("Tray rotate VPN failed: %s", r_exc)
+
+                    threading.Thread(target=_work, daemon=True).start()
+
+                def _fb_flush_dns() -> None:
+                    def _work() -> None:
+                        try:
+                            engine.flush_windows_dns_cache()
+                        except Exception as f_exc:  # noqa: BLE001
+                            logger.warning("Tray flush DNS failed: %s", f_exc)
+
+                    threading.Thread(target=_work, daemon=True).start()
+
+                def _fb_sync_tray_loop(tray_obj: NetdoctorTrayIcon) -> None:
+                    last_key: tuple[str, str, bool] | None = None
+                    while not stop_event.is_set():
+                        try:
+                            snap = engine.get_status_snapshot()
+                            state, tip = _tray_state_from_snapshot(snap)
+                            light_theme = is_windows_taskbar_light()
+                            key = (state, tip, light_theme)
+                            if key != last_key:
+                                tray_obj.set_icon_state(state, light_theme=light_theme)
+                                tray_obj.update_tooltip(tip)
+                                last_key = key
+                        except Exception as s_exc:  # noqa: BLE001
+                            logger.debug("Tray state sync skipped: %s", s_exc)
+                        stop_event.wait(2.0)
+
+                try:
+                    ico_path = Path(__file__).resolve().parent.parent / APP_ICON_FILENAME
+                    cand_tray = NetdoctorTrayIcon(
+                        on_show=_fb_show,
+                        on_toggle_protection=_fb_toggle,
+                        on_rotate_vpn=_fb_rotate,
+                        on_flush_dns=_fb_flush_dns,
+                        on_exit=stop_event.set,
+                        icon_path=ico_path,
+                    )
+                    cand_tray.start()
+                    if cand_tray.is_running and cand_tray.icon_added:
+                        fb_tray = cand_tray
+                        threading.Thread(
+                            target=_fb_sync_tray_loop,
+                            args=(fb_tray,),
+                            name="netdoctor-browser-tray-sync",
+                            daemon=True,
+                        ).start()
+                    else:
+                        try:
+                            cand_tray.stop()
+                        except Exception as st_exc:  # noqa: BLE001
+                            logger.debug("Fallback tray stop failed: %s", st_exc)
+                except Exception as tr_exc:  # noqa: BLE001
+                    logger.warning("Tray icon disabled for browser fallback: %s", tr_exc, exc_info=True)
+
+                try:
+                    while not stop_event.wait(0.5):
+                        pass
+                except KeyboardInterrupt:
+                    stop_event.set()
+                finally:
+                    stop_event.set()
+                    if fb_tray is not None:
+                        try:
+                            fb_tray.stop()
+                        except Exception as st_exc:  # noqa: BLE001
+                            logger.debug("Fallback tray stop failed: %s", st_exc)
+                    try:
+                        fb_server.stop()
+                    except Exception as srv_exc:  # noqa: BLE001
+                        logger.warning("Fallback server stop failed: %s", srv_exc, exc_info=True)
+                    _stop_engine_once()
                 return {"fallback": "browser", "url": fb_server.url}
-            fb_server.stop()
+            try:
+                fb_server.stop()
+            except Exception as srv_exc:  # noqa: BLE001
+                logger.warning("Fallback server stop failed: %s", srv_exc, exc_info=True)
         except Exception as s_exc:  # noqa: BLE001
             logger.warning("Failed to start browser fallback server: %s", s_exc)
+        finally:
+            _release_mutex_once()
         _show_error_dialog(
             APP_TITLE,
             "Не удалось открыть окно WebView2.\n"
@@ -499,9 +630,8 @@ def launch_ui_v2(
         logger.warning(msg)
         exc = RuntimeError("Microsoft Edge WebView2 Runtime is not installed")
         if allow_legacy_fallback:
-            release_single_instance_mutex(mutex_handle)
             return _fallback_to_browser(exc)
-        release_single_instance_mutex(mutex_handle)
+        _release_mutex_once()
         raise exc
 
     stored_start_minimized = False
@@ -527,9 +657,9 @@ def launch_ui_v2(
     try:
         import webview
     except Exception as exc:  # noqa: BLE001
-        release_single_instance_mutex(mutex_handle)
         if allow_legacy_fallback:
             return _fallback_to_browser(exc)
+        _release_mutex_once()
         raise
 
     dev_url = os.environ.get("NETDOCTOR_UI_DEV_URL", "").strip()
@@ -646,19 +776,21 @@ def launch_ui_v2(
         exiting["flag"] = True
 
         def _teardown() -> None:
-            try:
-                engine.stop_services()
-            except Exception:  # noqa: BLE001
-                pass
+            _stop_engine_once()
             tray = tray_ref["tray"]
             if tray is not None:
                 try:
                     tray.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-            server.stop()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Tray stop failed during exit teardown: %s", exc)
+            try:
+                server.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Server stop failed during exit teardown: %s", exc)
 
-        threading.Thread(target=_teardown, name="netdoctor-exit-teardown", daemon=True).start()
+        teardown_thread = threading.Thread(target=_teardown, name="netdoctor-exit-teardown", daemon=True)
+        teardown_thread_ref["t"] = teardown_thread
+        teardown_thread.start()
 
         win = window_ref["win"]
         if win is not None:
@@ -846,11 +978,21 @@ def launch_ui_v2(
         if tray is not None:
             try:
                 tray.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        server.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Tray stop failed in finally: %s", exc)
+        try:
+            server.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Server stop failed in finally: %s", exc)
         _destroy_icons()
-        release_single_instance_mutex(mutex_handle)
+        if fallback_exc is None:
+            teardown_thread = teardown_thread_ref["t"]
+            if teardown_thread is not None:
+                teardown_thread.join(timeout=15.0)
+                if teardown_thread.is_alive():
+                    logger.warning("Timed out waiting for exit teardown thread to finish.")
+            _stop_engine_once()
+            _release_mutex_once()
     if fallback_exc is not None:
         return _fallback_to_browser(fallback_exc)
     return None
