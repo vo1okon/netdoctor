@@ -8,8 +8,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Tako")]
 [assembly: AssemblyDescription("Tako — обход блокировок и маршрутизация")]
 [assembly: AssemblyProduct("Tako")]
-[assembly: AssemblyVersion("0.7.11.0")]
-[assembly: AssemblyFileVersion("0.7.11.0")]
+[assembly: AssemblyVersion("0.7.12.0")]
+[assembly: AssemblyFileVersion("0.7.12.0")]
 
 internal static class TakoLauncher
 {

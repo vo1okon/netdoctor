@@ -46,7 +46,7 @@ export function BugReportModal({ open, onClose }: BugReportModalProps) {
 
   if (!open) return null;
 
-  const version = status?.version ?? "0.7.11";
+  const version = status?.version ?? "0.7.12";
   const modeLabel = status?.stack_mode === "dpi_only" ? "Без VPN (DPI + SmartDNS)" : "Гибрид (DPI + VPN)";
 
   const handleSubmit = async (e: React.FormEvent) => {

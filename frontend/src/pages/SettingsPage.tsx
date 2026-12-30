@@ -372,7 +372,7 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                       ? updateInfo.update_available
                         ? `Доступна версия ${String(updateInfo.latest_version ?? "")} (текущая v${status?.version ?? ""})`
                         : `Установлена последняя версия v${String(updateInfo.current_version ?? status?.version ?? "")}`
-                      : `Tako v${status?.version ?? "0.7.11"}`}
+                      : `Tako v${status?.version ?? "0.7.12"}`}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

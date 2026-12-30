@@ -189,7 +189,7 @@ export function AppShell({ activeTab, onSelectTab, status, children }: AppShellP
           )}
           <div className="flex items-center justify-between gap-2 border-t border-subtle pt-2.5">
             <span className="rounded-md border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] leading-none text-secondary tabular-nums">
-              v{status?.version ?? "0.7.11"}
+              v{status?.version ?? "0.7.12"}
             </span>
             <button
               type="button"
