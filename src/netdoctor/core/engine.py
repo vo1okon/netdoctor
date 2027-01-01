@@ -68,6 +68,7 @@ from netdoctor.core.bundles import (
     expand_running_bundle_processes,
     load_bundles,
     match_process_to_bundle,
+    resolve_auto_escalated_bundle_rules,
 )
 from netdoctor.core.calibration import calibrate_network
 from netdoctor.core.domain_utils import is_ip_address, lookup_dpi_slot_match
@@ -3040,19 +3041,53 @@ class NetdoctorEngine:
         compiled.setdefault("enable_game_udp_dpi", False)
         mode_map = st.get_bundle_modes(net_key)
         all_bundles = load_bundles(self.bundles_path, storage=st)
+        app_override_procs_low: set[str] = {
+            Path(str(p or "").strip().replace("\\", "/")).name.strip().lower()
+            for p in (*compiled["vpn_processes"], *compiled["tcp_vpn_processes"])
+            if str(p or "").strip()
+        }
         selected_bundles = []
         pinned_direct_bundles: set[str] = set()
         vpn_first_storefront_bundles: list[Any] = []
         for b in all_bundles:
             rec = mode_map.get(b.id) or {}
             eff_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
+            b_overridden_by_app = any(
+                Path(str(p or "").strip().replace("\\", "/")).name.strip().lower() in app_override_procs_low
+                and Path(str(p or "").strip().replace("\\", "/")).name.strip().lower() not in KERNEL_ANTICHEAT_PROCESSES_LOW
+                for p in b.processes
+            )
             if eff_mode in ("vpn", "direct_dpi", "tcp_vpn_udp_direct"):
                 selected_bundles.append(b)
             elif eff_mode == "direct_clean" and bool(rec.get("pinned")):
                 pinned_direct_bundles.add(b.id)
                 selected_bundles.append(b)
-            elif eff_mode == "direct_clean" and vpn_first and getattr(b, "coupling", "") == "storefront":
+            elif (
+                eff_mode == "direct_clean"
+                and vpn_first
+                and getattr(b, "coupling", "") == "storefront"
+                and not b_overridden_by_app
+            ):
                 vpn_first_storefront_bundles.append(b)
+
+        auto_esc_ids: set[str] = set()
+        if vpn_first and hasattr(st, "get_decisions"):
+            try:
+                active_decs = st.get_decisions(net_key, active_only=True)
+            except Exception:
+                active_decs = []
+            auto_esc = resolve_auto_escalated_bundle_rules(
+                all_bundles,
+                active_decs,
+                mode_map=mode_map,
+                pinned_direct_bundle_ids=pinned_direct_bundles,
+                has_usable_vpn=bool(vpn_first),
+            )
+            auto_esc_ids = set(auto_esc.get("escalated_bundle_ids") or ())
+            if auto_esc_ids:
+                vpn_first_storefront_bundles = [
+                    b for b in vpn_first_storefront_bundles if b.id not in auto_esc_ids
+                ]
 
         # Always keep game download CDNs in winws2 pass_domains (slot 0); emit explicit sing-box
         # direct_processes/direct_domains when a VPN/TCP-VPN bundle is active OR in vpn_first/hybrid
@@ -3070,6 +3105,18 @@ class NetdoctorEngine:
             direct_procs_merged = list(dict.fromkeys([*direct_procs_merged, *KERNEL_ANTICHEAT_PROCESSES]))
             direct_doms_merged = list(dict.fromkeys([*direct_doms_merged, *GAME_DOWNLOAD_CDN_DOMAINS]))
         for b in all_bundles:
+            rec = mode_map.get(b.id) or {}
+            eff_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
+            b_overridden_by_app = any(
+                Path(str(p or "").strip().replace("\\", "/")).name.strip().lower() in app_override_procs_low
+                and Path(str(p or "").strip().replace("\\", "/")).name.strip().lower() not in KERNEL_ANTICHEAT_PROCESSES_LOW
+                for p in b.processes
+            )
+            if eff_mode == "direct_clean" and not b_overridden_by_app and b.id not in auto_esc_ids:
+                for auth_dom in b.auth_domains:
+                    auth_clean = str(auth_dom or "").strip().lower().lstrip(".")
+                    if auth_clean and auth_clean not in pass_doms_merged:
+                        pass_doms_merged.append(auth_clean)
             for cdn in b.download_cdn_domains:
                 cdn_clean = str(cdn or "").strip().lower().lstrip(".")
                 if cdn_clean and cdn_clean not in pass_doms_merged:
@@ -3079,6 +3126,7 @@ class NetdoctorEngine:
         compiled["direct_processes"] = direct_procs_merged
         compiled["direct_domains"] = direct_doms_merged
         compiled["pass_domains"] = pass_doms_merged
+        compiled["pinned_direct_bundle_ids"] = sorted(pinned_direct_bundles)
 
         if selected_bundles:
             compiled_b = compile_bundle_rules(

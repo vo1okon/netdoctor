@@ -347,6 +347,7 @@ def compile_bundle_rules(
     tcp_vpn_domains: list[str] = []
     pass_domains: list[str] = []
     dpi_auth_domains: list[str] = []
+    pinned_direct_bundle_ids: list[str] = []
     enable_game_udp_dpi = False
 
     seen_dp: set[str] = set()
@@ -392,6 +393,8 @@ def compile_bundle_rules(
         mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
         if mode not in BUNDLE_MODES:
             mode = b.default_mode if b.default_mode in BUNDLE_MODES else "direct_clean"
+        if bool(rec.get("pinned")) and mode in ("direct_clean", "direct_dpi"):
+            pinned_direct_bundle_ids.append(b.id)
         custom_procs = _clean_proc_list(rec.get("custom_processes") or [])
         inherited = _clean_proc_list((running_map or {}).get(b.id, {}).get("inherited") or [])
         all_procs = _clean_proc_list([*b.processes, *custom_procs, *inherited])
@@ -473,5 +476,95 @@ def compile_bundle_rules(
         "tcp_vpn_domains": tcp_vpn_domains,
         "pass_domains": pass_domains,
         "dpi_auth_domains": dpi_auth_domains,
+        "pinned_direct_bundle_ids": pinned_direct_bundle_ids,
         "enable_game_udp_dpi": enable_game_udp_dpi,
+    }
+
+
+def resolve_auto_escalated_bundle_rules(
+    bundles: list[AppBundle],
+    decisions: list[Any] | tuple[Any, ...],
+    *,
+    mode_map: dict[str, dict[str, Any]] | None = None,
+    pinned_direct_bundle_ids: set[str] | frozenset[str] | None = None,
+    has_usable_vpn: bool = True,
+) -> dict[str, list[str]]:
+    """Atomically escalate non-CDN core/auth domains of any bundle when one of its core domains has an active VPN decision."""
+    if not has_usable_vpn or not bundles or not decisions:
+        return {"tcp_vpn_domains": [], "vpn_domains": [], "escalated_bundle_ids": []}
+
+    pinned_bundles = set(pinned_direct_bundle_ids or ())
+    modes = mode_map or {}
+
+    def _norm_dom(val: Any) -> str:
+        return str(val or "").strip().lower().rstrip(".").lstrip(".")
+
+    def _matches_any(dom: str, targets: set[str] | list[str]) -> bool:
+        return any(dom == t or dom.endswith("." + t) for t in targets)
+
+    pinned_direct_doms: set[str] = set()
+    raw_vpn_doms: set[str] = set()
+    for d in decisions:
+        status = str(getattr(d, "status", "") or "").strip().lower()
+        if status not in ("active", "offloaded"):
+            continue
+        proto_obj = getattr(d, "protocol", "")
+        proto_val = str(getattr(proto_obj, "value", proto_obj) or "").strip().lower()
+        if proto_val == "quic":
+            continue
+        dom = _norm_dom(getattr(d, "domain", ""))
+        if not dom:
+            continue
+        layer = str(getattr(d, "layer", "") or "").strip().lower()
+        pinned = bool(getattr(d, "pinned", False))
+        if pinned and layer in ("direct", "dpi"):
+            pinned_direct_doms.add(dom)
+        elif layer == "vpn":
+            raw_vpn_doms.add(dom)
+
+    active_vpn_doms = {vd for vd in raw_vpn_doms if not _matches_any(vd, pinned_direct_doms)}
+    if not active_vpn_doms:
+        return {"tcp_vpn_domains": [], "vpn_domains": [], "escalated_bundle_ids": []}
+
+    tcp_vpn_domains: list[str] = []
+    vpn_domains: list[str] = []
+    escalated_bundle_ids: list[str] = []
+    seen_tv: set[str] = set()
+    seen_v: set[str] = set()
+
+    for b in bundles:
+        if b.id in pinned_bundles:
+            continue
+        rec = modes.get(b.id) or {}
+        if bool(rec.get("pinned")) and str(rec.get("mode") or "").strip().lower() in (
+            "direct_clean",
+            "direct_dpi",
+            "direct",
+        ):
+            continue
+        cdn_set = {_norm_dom(c) for c in b.download_cdn_domains if _norm_dom(c)}
+        auth_list = [_norm_dom(a) for a in b.auth_domains if _norm_dom(a)]
+        if not auth_list:
+            continue
+        triggered = any(
+            not _matches_any(vd, cdn_set) and _matches_any(vd, auth_list)
+            for vd in active_vpn_doms
+        )
+        if not triggered:
+            continue
+        escalated_bundle_ids.append(b.id)
+        is_game = str(b.category or "").strip().lower() == "game"
+        target_list = tcp_vpn_domains if is_game else vpn_domains
+        seen_set = seen_tv if is_game else seen_v
+        for ad in auth_list:
+            if _matches_any(ad, pinned_direct_doms):
+                continue
+            if ad not in seen_set:
+                seen_set.add(ad)
+                target_list.append(ad)
+
+    return {
+        "tcp_vpn_domains": tcp_vpn_domains,
+        "vpn_domains": vpn_domains,
+        "escalated_bundle_ids": escalated_bundle_ids,
     }

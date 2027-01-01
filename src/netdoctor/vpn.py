@@ -852,6 +852,51 @@ def _is_truthy_flag(val: Any) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes")
 
 
+_ALLOW_INSECURE_KEYS_LOW: frozenset[str] = frozenset({
+    "allowinsecure",
+    "allow_insecure",
+    "insecure",
+    "skip-cert-verify",
+    "skip_cert_verify",
+})
+
+
+def _extract_allow_insecure(mapping: dict[str, Any] | None) -> bool | None:
+    """Extract allowInsecure/insecure/allow_insecure/skip-cert-verify tri-state (True, False, or None if absent)."""
+    if not isinstance(mapping, dict):
+        return None
+    found_false = False
+    for raw_k, raw_v in mapping.items():
+        if str(raw_k).strip().lower() not in _ALLOW_INSECURE_KEYS_LOW:
+            continue
+        val = raw_v[0] if isinstance(raw_v, list) and raw_v else raw_v
+        if val is True or _is_truthy_flag(val):
+            return True
+        if val is False or (val is not None and str(val).strip().lower() in ("0", "false", "no")):
+            found_false = True
+    return False if found_false else None
+
+
+def _normalize_outbound_tls_insecure(ob: dict[str, Any]) -> None:
+    """Normalize any allowInsecure/allow_insecure/insecure aliases on a sing-box outbound dict to tls.insecure."""
+    tls = ob.get("tls")
+    if not isinstance(tls, dict):
+        return
+    flag = _extract_allow_insecure(tls)
+    if flag is None:
+        flag = _extract_allow_insecure(ob)
+    for k in list(tls.keys()):
+        if str(k).strip().lower() in ("allowinsecure", "allow_insecure", "skip-cert-verify", "skip_cert_verify"):
+            tls.pop(k, None)
+    for k in list(ob.keys()):
+        if str(k).strip().lower() in ("allowinsecure", "allow_insecure", "skip-cert-verify", "skip_cert_verify"):
+            ob.pop(k, None)
+    if flag is True:
+        tls["insecure"] = True
+    elif flag is False:
+        tls["insecure"] = False
+
+
 def _apply_v2ray_transport(
     outbound: dict[str, Any],
     net_type: str,
@@ -968,6 +1013,7 @@ def _extract_xray_last_config_outbounds(
                 tag_seed = base_tag or fallback_tag
                 node_tag = tag_seed if not nodes else f"{tag_seed}-{idx}"
             ob_copy = sanitize_outbound_dict(ob, _root_tag=node_tag.lower())
+            _normalize_outbound_tls_insecure(ob_copy)
             ob_copy["tag"] = node_tag
             ob_copy["server"] = server
             ob_copy["server_port"] = port
@@ -1086,8 +1132,9 @@ def _extract_xray_last_config_outbounds(
             alpn_hy2 = _parse_alpn(ts.get("alpn"))
             if alpn_hy2:
                 tls_obj_hy2["alpn"] = alpn_hy2
-            if _is_truthy_flag(ts.get("allowInsecure")) or _is_truthy_flag(ts.get("insecure")):
-                tls_obj_hy2["insecure"] = True
+            ins_hy2 = _extract_allow_insecure(ts)
+            if ins_hy2 is not None:
+                tls_obj_hy2["insecure"] = ins_hy2
             outbound = {
                 "type": "hysteria2",
                 "server": server,
@@ -1162,8 +1209,9 @@ def _extract_xray_last_config_outbounds(
                 alpn = _parse_alpn(ts.get("alpn"))
                 if alpn:
                     tls_obj["alpn"] = alpn
-                if _is_truthy_flag(ts.get("allowInsecure")) or _is_truthy_flag(ts.get("insecure")):
-                    tls_obj["insecure"] = True
+                ins_tls = _extract_allow_insecure(ts)
+                if ins_tls is not None:
+                    tls_obj["insecure"] = ins_tls
                 outbound["tls"] = tls_obj
 
             net = str(stream.get("network") or "tcp").strip().lower()
@@ -1365,7 +1413,7 @@ def _build_tls_obj(
     sni: str = "",
     fp: str = "",
     alpn: list[str] | None = None,
-    allow_insecure: bool = False,
+    allow_insecure: bool | None = None,
     pbk: str = "",
     sid: str = "",
 ) -> dict[str, Any]:
@@ -1377,8 +1425,10 @@ def _build_tls_obj(
         tls_obj["utls"] = {"enabled": True, "fingerprint": fp}
     if alpn:
         tls_obj["alpn"] = alpn
-    if allow_insecure:
+    if allow_insecure is True:
         tls_obj["insecure"] = True
+    elif allow_insecure is False:
+        tls_obj["insecure"] = False
     if pbk:
         tls_obj["reality"] = {
             "enabled": True,
@@ -1527,7 +1577,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     sni=str(p.get("servername") or p.get("sni") or server),
                     fp=str(p.get("client-fingerprint") or ("chrome" if ropts else "")),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                     pbk=str(ropts.get("public-key") or ""),
                     sid=str(ropts.get("short-id") or ""),
                 )
@@ -1561,7 +1611,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     sni=str(p.get("servername") or p.get("sni") or server),
                     fp=str(p.get("client-fingerprint") or ""),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                 )
             net = str(p.get("network") or "tcp").lower()
             ws_opts = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
@@ -1587,7 +1637,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     sni=str(p.get("sni") or server),
                     fp=str(p.get("client-fingerprint") or ""),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                     pbk=str(ropts.get("public-key") or ""),
                     sid=str(ropts.get("short-id") or ""),
                 ),
@@ -1624,7 +1674,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     server,
                     sni=str(p.get("sni") or server),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                 ),
             }
             if p.get("ports"):
@@ -1650,7 +1700,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     server,
                     sni=str(p.get("sni") or server),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                 ),
             }
         elif ptype == "tuic":
@@ -1666,7 +1716,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     server,
                     sni=str(p.get("sni") or server),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                 ),
             }
         elif ptype == "anytls":
@@ -1681,7 +1731,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     sni=str(p.get("sni") or server),
                     fp=str(p.get("client-fingerprint") or ""),
                     alpn=_parse_alpn(p.get("alpn")),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                 ),
             }
         elif ptype == "wireguard":
@@ -1726,7 +1776,7 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                 outbound["tls"] = _build_tls_obj(
                     server,
                     sni=str(p.get("sni") or server),
-                    allow_insecure=_is_truthy_flag(p.get("skip-cert-verify")),
+                    allow_insecure=_extract_allow_insecure(p),
                 )
 
         if outbound is None:
@@ -1787,7 +1837,7 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                 sni=str(data.get("sni") or data.get("host") or server),
                 fp=str(data.get("fp") or "").strip(),
                 alpn=_parse_alpn(data.get("alpn")),
-                allow_insecure=_is_truthy_flag(data.get("allowInsecure")) or _is_truthy_flag(data.get("insecure")),
+                allow_insecure=_extract_allow_insecure(data),
             )
         _apply_v2ray_transport(
             outbound,
@@ -1847,9 +1897,7 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
     user = urllib.parse.unquote(parsed.username or "")
     password_part = urllib.parse.unquote(parsed.password or "")
     full_secret = f"{user}:{password_part}" if password_part else user
-    allow_insecure = _is_truthy_flag(qs.get("allowInsecure", ["0"])[0]) or _is_truthy_flag(
-        qs.get("insecure", ["0"])[0]
-    )
+    allow_insecure = _extract_allow_insecure(qs)
     alpn_list = _parse_alpn(qs.get("alpn", [""])[0])
 
     if scheme == "vless":
@@ -1951,11 +1999,12 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
     if scheme in ("hy2", "hysteria2"):
         if not server:
             return None
-        tls_obj = {
+        tls_obj: dict[str, Any] = {
             "enabled": True,
             "server_name": qs.get("sni", [server])[0] or server,
-            "insecure": allow_insecure,
         }
+        if allow_insecure is not None:
+            tls_obj["insecure"] = allow_insecure
         if alpn_list:
             tls_obj["alpn"] = alpn_list
         outbound = {
@@ -2326,6 +2375,7 @@ def _parse_json_subscription(text: str, subscription_id: str) -> list[VpnNode] |
                 raw_tag = str(item.get("tag") or item.get("remarks") or f"{ob_type}-{idx}").strip()
                 tag = _dedup_tag(raw_tag, seen_json_tags, idx)
                 ob_copy = sanitize_outbound_dict(item, _root_tag=tag.lower())
+                _normalize_outbound_tls_insecure(ob_copy)
                 ob_copy["type"] = ob_type
                 ob_copy["tag"] = tag
                 nodes.append(
@@ -2364,6 +2414,7 @@ def _parse_json_subscription(text: str, subscription_id: str) -> list[VpnNode] |
             port = _parse_int_opt(ob.get("server_port")) or 443
             tag = _dedup_tag(str(ob.get("tag") or f"{ob_type}-{idx}"), seen_json_tags, idx)
             ob_copy = sanitize_outbound_dict(ob, _root_tag=tag.lower())
+            _normalize_outbound_tls_insecure(ob_copy)
             ob_copy["type"] = ob_type
             ob_copy["tag"] = tag
             nodes.append(

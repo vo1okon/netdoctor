@@ -445,3 +445,502 @@ def test_heal_one_skips_short_direct_probe_on_16kb_stall_and_launcher_not_game_o
     assert dec_after.layer != "direct", "16kb_stall MUST NOT seal domain back into direct on <16KB reply"
     for call in backend.apply_dpi_route_hot_reload.call_args_list:
         assert call.kwargs.get("layer") != "direct"
+
+
+def test_allow_insecure_parsing_and_ip_sni_auto_enable(tmp_path: Path) -> None:
+    import base64
+
+    from netdoctor.config_gen import generate_xray_bridge_config
+    from netdoctor.vpn import parse_single_uri, parse_subscription_payload
+
+    # 1. vless:// variants
+    n_vless_ai = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443?security=tls&sni=example.org&type=xhttp&allowInsecure=1#VL1"
+    )
+    n_vless_in = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443?security=tls&sni=example.org&type=xhttp&insecure=true#VL2"
+    )
+    n_vless_sn = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443?security=tls&sni=example.org&type=xhttp&allow_insecure=1#VL3"
+    )
+    n_vless_ip_omitted = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@203.0.113.11:443?security=tls&sni=10.10.10.10&type=xhttp#VL-IP"
+    )
+    n_vless_ip_explicit_false = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@203.0.113.12:443?security=tls&sni=10.10.10.10&type=xhttp&insecure=0#VL-IP-Strict"
+    )
+    n_vless_dom_omitted = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443?security=tls&sni=valid.example.org&type=xhttp#VL-DOM"
+    )
+    assert n_vless_ai and n_vless_ai.raw_outbound["tls"].get("insecure") is True
+    assert n_vless_in and n_vless_in.raw_outbound["tls"].get("insecure") is True
+    assert n_vless_sn and n_vless_sn.raw_outbound["tls"].get("insecure") is True
+    assert n_vless_ip_omitted and "insecure" not in n_vless_ip_omitted.raw_outbound["tls"]
+    assert n_vless_ip_explicit_false and n_vless_ip_explicit_false.raw_outbound["tls"].get("insecure") is False
+
+    # 2. vmess:// variants
+    vmess_payload = base64.b64encode(
+        json.dumps(
+            {
+                "v": "2",
+                "ps": "VM1",
+                "add": "203.0.113.20",
+                "port": "443",
+                "id": "22222222-2222-2222-2222-222222222222",
+                "tls": "tls",
+                "sni": "vm.example.org",
+                "allow_insecure": "true",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    n_vmess = parse_single_uri(f"vmess://{vmess_payload}")
+    assert n_vmess and n_vmess.raw_outbound["tls"].get("insecure") is True
+
+    # 3. trojan:// variants
+    n_trojan = parse_single_uri(
+        "trojan://secret@203.0.113.30:443?security=tls&sni=tr.example.org&allow_insecure=1#TR1"
+    )
+    assert n_trojan and n_trojan.raw_outbound["tls"].get("insecure") is True
+
+    # 4. JSON subscriptions (sing-box outbounds with allowInsecure / allow_insecure + Xray last_config)
+    sub_json = json.dumps(
+        {
+            "outbounds": [
+                {
+                    "type": "trojan",
+                    "tag": "JSON-SB-AI",
+                    "server": "203.0.113.40",
+                    "server_port": 443,
+                    "password": "pw",
+                    "tls": {"enabled": True, "server_name": "js.example.org", "allowInsecure": True},
+                },
+                {
+                    "type": "vless",
+                    "tag": "JSON-SB-SN",
+                    "server": "203.0.113.41",
+                    "server_port": 443,
+                    "uuid": "33333333-3333-3333-3333-333333333333",
+                    "tls": {"enabled": True, "server_name": "js2.example.org", "allow_insecure": "1"},
+                },
+            ]
+        }
+    )
+    json_nodes = parse_subscription_payload(sub_json, subscription_id="sub-json")
+    assert len(json_nodes) == 2
+    for jn in json_nodes:
+        assert jn.raw_outbound["tls"].get("insecure") is True
+        assert "allowInsecure" not in jn.raw_outbound["tls"]
+        assert "allow_insecure" not in jn.raw_outbound["tls"]
+
+    xray_json = json.dumps(
+        [
+            {
+                "remarks": "XRAY-AI",
+                "outbounds": [
+                    {
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [
+                                {
+                                    "address": "203.0.113.50",
+                                    "port": 443,
+                                    "users": [{"id": "44444444-4444-4444-4444-444444444444"}],
+                                }
+                            ]
+                        },
+                        "streamSettings": {
+                            "network": "xhttp",
+                            "security": "tls",
+                            "tlsSettings": {"serverName": "xr.example.org", "allow_insecure": 1},
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+    xray_nodes = parse_subscription_payload(xray_json, subscription_id="sub-xr")
+    assert len(xray_nodes) == 1
+    assert xray_nodes[0].raw_outbound["tls"].get("insecure") is True
+
+    # 5. Xray bridge config propagation + auto IP-literal SNI
+    xr_cfg, _ports = generate_xray_bridge_config(
+        [n_vless_ai, n_vless_ip_omitted, n_vless_ip_explicit_false, n_vless_dom_omitted, xray_nodes[0]]
+    )
+    xr_by_sni = {
+        ob["streamSettings"]["tlsSettings"]["serverName"]: ob["streamSettings"]["tlsSettings"]
+        for ob in xr_cfg["outbounds"]
+        if ob.get("streamSettings", {}).get("security") == "tls"
+    }
+    assert xr_by_sni["xr.example.org"].get("allowInsecure") is True
+    assert xr_by_sni["valid.example.org"].get("allowInsecure") is None
+    # Two nodes share 10.10.10.10 SNI — verify per-outbound in order
+    ip_tls_settings = [
+        ob["streamSettings"]["tlsSettings"]
+        for ob in xr_cfg["outbounds"]
+        if ob.get("streamSettings", {}).get("tlsSettings", {}).get("serverName") == "10.10.10.10"
+    ]
+    assert len(ip_tls_settings) == 2
+    assert ip_tls_settings[0].get("allowInsecure") is True
+    assert ip_tls_settings[1].get("allowInsecure") is None
+
+    # 6. Native sing-box TLS outbound consistency (IP SNI auto-enables insecure, aliases stripped)
+    native_ip_node = VpnNode(
+        tag="Native-IP-TLS",
+        protocol="trojan",
+        server="203.0.113.60",
+        server_port=443,
+        raw_outbound={
+            "type": "trojan",
+            "tag": "Native-IP-TLS",
+            "server": "203.0.113.60",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {"enabled": True, "server_name": "10.10.10.10", "allowInsecure": 0},
+        },
+    )
+    # Explicit allowInsecure=0 keeps insecure off
+    sb_strict = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=[native_ip_node],
+        output_path=tmp_path / "sb_strict.json",
+        ruleset_dir=tmp_path / "rules_strict",
+        enable_tun=False,
+    )
+    ob_strict = next(o for o in sb_strict["outbounds"] if o.get("tag") == "Native-IP-TLS")
+    assert "allowInsecure" not in ob_strict["tls"]
+    assert not ob_strict["tls"].get("insecure")
+
+    native_ip_auto = VpnNode(
+        tag="Native-IP-Auto",
+        protocol="trojan",
+        server="203.0.113.61",
+        server_port=443,
+        raw_outbound={
+            "type": "trojan",
+            "tag": "Native-IP-Auto",
+            "server": "203.0.113.61",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {"enabled": True, "server_name": "10.10.10.10"},
+        },
+    )
+    sb_auto = generate_singbox_config(
+        decisions=[],
+        vpn_nodes=[native_ip_auto],
+        output_path=tmp_path / "sb_auto.json",
+        ruleset_dir=tmp_path / "rules_auto",
+        enable_tun=False,
+    )
+    ob_auto = next(o for o in sb_auto["outbounds"] if o.get("tag") == "Native-IP-Auto")
+    assert ob_auto["tls"].get("insecure") is True
+
+
+def test_bundle_tcp_vpn_overrides_rs_direct_and_keeps_udp_direct(tmp_path: Path) -> None:
+    from netdoctor.core.bundles import AppBundle
+
+    synth_bundle = AppBundle(
+        id="synthgame",
+        name="Synthetic Game",
+        category="game",
+        coupling="storefront",
+        processes=["SynthLauncher.exe", "SynthGame.exe"],
+        auth_domains=["synthgame.example", "synthauth.example"],
+        download_cdn_domains=["dl.synthgame.example"],
+        builtin=False,
+    )
+    real_bundles = load_bundles()
+    real_bundle = next(b for b in real_bundles if b.category == "game" and b.auth_domains)
+    all_bundles = [*real_bundles, synth_bundle]
+
+    mode_map = {
+        "synthgame": {"mode": "tcp_vpn_udp_direct"},
+        real_bundle.id: {"mode": "tcp_vpn_udp_direct"},
+    }
+    br = compile_bundle_rules(all_bundles, mode_map)
+
+    # Even with an unpinned direct decision and a pinned direct decision on an unrelated host:
+    decs = [
+        Decision(
+            network_key="net1",
+            domain="synthgame.example",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id="auto_demotion",
+            status="active",
+            pinned=False,
+        ),
+        Decision(
+            network_key="net1",
+            domain="pinned-override.example",
+            protocol=Protocol.TLS,
+            layer="direct",
+            strategy_id="direct",
+            status="active",
+            pinned=True,
+        ),
+    ]
+    node = VpnNode(
+        tag="Test-SS",
+        protocol="ss",
+        server="198.51.100.5",
+        server_port=8388,
+        raw_outbound={
+            "type": "shadowsocks",
+            "tag": "Test-SS",
+            "server": "198.51.100.5",
+            "server_port": 8388,
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "dGVzdHBhc3N3b3JkMTIzNA==",
+        },
+    )
+    rules_dir = tmp_path / "rules"
+    cfg_path = tmp_path / "sing-box.json"
+    sb = generate_singbox_config(
+        decisions=decs,
+        vpn_nodes=[node],
+        output_path=cfg_path,
+        ruleset_dir=rules_dir,
+        bundle_rules=br,
+        bundles=all_bundles,
+        routing_mode="vpn_first",
+        cdn_games_direct=True,
+        country_cc="ru",
+        write_rulesets=True,
+        enable_tun=False,
+    )
+
+    rs_direct = json.loads((rules_dir / "rs-direct.json").read_text(encoding="utf-8"))
+    rs_tcp_vpn = json.loads((rules_dir / "rs-bundles-tcp-vpn.json").read_text(encoding="utf-8"))
+    direct_doms = {d for r in rs_direct.get("rules", []) for d in r.get("domain_suffix", [])}
+    tcp_vpn_doms = {d for r in rs_tcp_vpn.get("rules", []) for d in r.get("domain_suffix", [])}
+    tcp_vpn_procs = {p for r in rs_tcp_vpn.get("rules", []) for p in r.get("process_name", [])}
+
+    assert "synthgame.example" in tcp_vpn_doms
+    assert "synthauth.example" in tcp_vpn_doms
+    assert "SynthGame.exe" in tcp_vpn_procs
+    assert real_bundle.auth_domains[0].lower() in tcp_vpn_doms
+    assert "synthgame.example" not in direct_doms
+    assert "synthauth.example" not in direct_doms
+    assert real_bundle.auth_domains[0].lower() not in direct_doms
+    assert "pinned-override.example" in direct_doms
+
+    rules = sb["route"]["rules"]
+    idx_pinned_dir = next(
+        i for i, r in enumerate(rules) if r.get("outbound") == "direct" and "pinned-override.example" in (r.get("domain_suffix") or [])
+    )
+    idx_tcp_vpn = next(
+        i
+        for i, r in enumerate(rules)
+        if r.get("rule_set") == ["rs-bundles-tcp-vpn"]
+        and r.get("network") == "tcp"
+        and r.get("outbound") == "vpn-select"
+    )
+    idx_rs_direct = next(i for i, r in enumerate(rules) if "rs-direct" in (r.get("rule_set") or []))
+    idx_apps_direct = next(i for i, r in enumerate(rules) if r.get("rule_set") == ["rs-apps-direct"])
+    idx_udp_direct = next(
+        i
+        for i, r in enumerate(rules)
+        if r.get("rule_set") == ["rs-bundles-tcp-vpn"]
+        and r.get("network") == "udp"
+        and r.get("outbound") == "direct"
+    )
+    assert idx_pinned_dir < idx_tcp_vpn < idx_rs_direct < idx_apps_direct < idx_udp_direct
+
+    dns_rules = sb["dns"]["rules"]
+    assert any("rs-bundles-tcp-vpn" in (r.get("rule_set") or []) for r in dns_rules)
+
+    sb_exe = Path("bin") / "sing-box.exe"
+    if sb_exe.is_file():
+        chk = subprocess.run([str(sb_exe), "check", "-c", str(cfg_path)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"sing-box check failed: {chk.stdout}\n{chk.stderr}"
+        assert "WARN" not in (chk.stdout + chk.stderr)
+
+
+def test_active_vpn_decision_atomically_escalates_bundle_and_respects_pins_and_dpi_only() -> None:
+    from netdoctor.core.bundles import AppBundle
+
+    game_b = AppBundle(
+        id="synth_auto_game",
+        name="Auto Game",
+        category="game",
+        processes=["AutoGame.exe"],
+        auth_domains=["core-game.example", "auth-game.example"],
+        download_cdn_domains=["dl-game.example"],
+        builtin=False,
+    )
+    app_b = AppBundle(
+        id="synth_auto_app",
+        name="Auto App",
+        category="app",
+        processes=["AutoApp.exe"],
+        auth_domains=["core-app.example", "auth-app.example"],
+        download_cdn_domains=[],
+        builtin=False,
+    )
+    pinned_b = AppBundle(
+        id="synth_pinned_direct",
+        name="Pinned Direct Game",
+        category="game",
+        processes=["PinnedGame.exe"],
+        auth_domains=["pinned-core.example", "pinned-auth.example"],
+        download_cdn_domains=[],
+        builtin=False,
+    )
+    bundles = [game_b, app_b, pinned_b]
+    br = compile_bundle_rules(
+        bundles,
+        {"synth_pinned_direct": {"mode": "direct_clean", "pinned": True}},
+    )
+    decs = [
+        # Core domain of game_b -> escalates sibling auth-game.example into tcp_vpn_domains
+        Decision(
+            network_key="net1",
+            domain="api.core-game.example",
+            protocol=Protocol.TLS,
+            layer="vpn",
+            strategy_id="vpn-select",
+            status="active",
+            pinned=False,
+        ),
+        # Core domain of app_b -> escalates sibling auth-app.example into vpn_domains
+        Decision(
+            network_key="net1",
+            domain="core-app.example",
+            protocol=Protocol.TLS,
+            layer="vpn",
+            strategy_id="vpn-select",
+            status="active",
+            pinned=False,
+        ),
+        # Domain of pinned_b -> must NOT escalate because bundle is pinned direct
+        Decision(
+            network_key="net1",
+            domain="pinned-core.example",
+            protocol=Protocol.TLS,
+            layer="vpn",
+            strategy_id="vpn-select",
+            status="active",
+            pinned=False,
+        ),
+    ]
+
+    # Hybrid / vpn_first
+    payload_vpn = build_singbox_rulesets_payload(
+        decs,
+        bundle_rules=br,
+        bundles=bundles,
+        routing_mode="vpn_first",
+        has_usable_vpn=True,
+        country_cc="ru",
+    )
+    tv_doms = {d for r in payload_vpn["rs-bundles-tcp-vpn"] for d in r.get("domain_suffix", [])}
+    vpn_doms = {d for r in payload_vpn["rs-vpn"] for d in r.get("domain_suffix", [])}
+    dir_doms = {d for r in payload_vpn["rs-direct"] for d in r.get("domain_suffix", [])}
+    assert {"core-game.example", "auth-game.example"} <= tv_doms
+    assert {"core-app.example", "auth-app.example"} <= vpn_doms
+    assert "core-game.example" not in dir_doms
+    assert "auth-game.example" not in dir_doms
+    assert "core-app.example" not in dir_doms
+    assert "auth-app.example" not in dir_doms
+    assert "pinned-auth.example" not in tv_doms
+    assert "pinned-auth.example" not in vpn_doms
+
+    # CDN-only VPN decision must NOT trigger whole-bundle escalation
+    cdn_only_payload = build_singbox_rulesets_payload(
+        [
+            Decision(
+                network_key="net1",
+                domain="dl-game.example",
+                protocol=Protocol.TLS,
+                layer="vpn",
+                strategy_id="vpn-select",
+                status="active",
+                pinned=False,
+            )
+        ],
+        bundle_rules={},
+        bundles=[game_b],
+        routing_mode="vpn_first",
+        has_usable_vpn=True,
+        country_cc="ru",
+    )
+    cdn_tv_doms = {d for r in cdn_only_payload["rs-bundles-tcp-vpn"] for d in r.get("domain_suffix", [])}
+    assert not cdn_tv_doms
+
+    # dpi_only mode (no VPN) -> safe no-op
+    payload_dpi = build_singbox_rulesets_payload(
+        decs,
+        bundle_rules=br,
+        bundles=bundles,
+        routing_mode="dpi_only",
+        has_usable_vpn=False,
+        country_cc="ru",
+    )
+    dpi_tv_doms = {d for r in payload_dpi["rs-bundles-tcp-vpn"] for d in r.get("domain_suffix", [])}
+    assert not dpi_tv_doms
+
+
+def test_direct_clean_bundle_all_domains_pass_in_dpi_routes(tmp_path: Path) -> None:
+    import yaml
+
+    from netdoctor.config_gen import build_dpi_routes_and_palette, update_dpi_routes_atomic
+    from netdoctor.models import Strategy
+
+    eng = _make_engine(tmp_path)
+    custom_bundles_path = tmp_path / "configs" / "bundles.yaml"
+    real_bundles = load_bundles()
+    real_direct_clean = next(b for b in real_bundles if b.default_mode == "direct_clean" and b.auth_domains)
+    custom_bundles_path.write_text(
+        yaml.safe_dump(
+            {
+                "bundles": [
+                    real_direct_clean.model_dump(exclude={"builtin"}),
+                    {
+                        "id": "synth_clean",
+                        "name": "Synth Clean Bundle",
+                        "category": "game",
+                        "coupling": "tight",
+                        "default_mode": "direct_clean",
+                        "processes": ["SynthClean.exe"],
+                        "auth_domains": ["clean-auth.example", "clean-api.example"],
+                        "download_cdn_domains": ["clean-dl.example"],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    eng.bundles_path = custom_bundles_path
+
+    st = eng._get_storage()
+    compiled = eng._compile_dynamic_routing_rules(st, "net-test", vpn_first=True)
+    pass_set = set(compiled["pass_domains"])
+    assert "clean-auth.example" in pass_set
+    assert "clean-api.example" in pass_set
+    assert "clean-dl.example" in pass_set
+    for dom in real_direct_clean.auth_domains:
+        assert dom.lower() in pass_set
+
+    strats = {
+        "strat-1": Strategy(id="strat-1", name="Test", protocol=Protocol.TLS, family="general", args_template=[]),
+    }
+    _pal, _pal_idx, routes, _ = build_dpi_routes_and_palette(
+        [],
+        strats,
+        bundle_pass_domains=compiled["pass_domains"],
+        is_vpn_first=True,
+        country_cc="ru",
+    )
+    tsv_path, _ver_path, _ = update_dpi_routes_atomic(tmp_path / "configs", routes)
+    tsv_lines = {
+        line.split("\t", 1)[0]: line.split("\t", 1)[1]
+        for line in tsv_path.read_text(encoding="utf-8").splitlines()
+        if "\t" in line
+    }
+    for expected_pass in (
+        "clean-auth.example",
+        "clean-api.example",
+        "clean-dl.example",
+        *(d.lower() for d in real_direct_clean.auth_domains),
+    ):
+        assert tsv_lines.get(expected_pass) == "0", f"{expected_pass} must get VERDICT_PASS (0) in dpi_routes.tsv"
