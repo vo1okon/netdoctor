@@ -1355,11 +1355,24 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
     default_on_dpi = _is_engine_default_on_dpi(engine)
     dpi_map, slot_to_sid = _load_dpi_maps(engine, default_on_dpi=default_on_dpi)
     ai_domains_conn: set[str] | None = None
+    game_filter_conn = bool(getattr(engine, "_last_game_udp_dpi", True))
+    winws2_udp_active_conn = False
+    try:
+        _procs_fn = getattr(engine, "_collect_processes_state", None)
+        if callable(_procs_fn):
+            _ps = _procs_fn() or {}
+            winws2_udp_active_conn = bool(
+                (_ps.get("winws2-udp") or {}).get("running")
+                or (_ps.get("winws2") or {}).get("running")
+            )
+    except Exception:  # noqa: BLE001
+        winws2_udp_active_conn = False
     try:
         st_c = Storage(engine.db_path)
         try:
             _sm = st_c.get_setting("stack_mode", "hybrid").strip().lower() or "hybrid"
             _ar = st_c.get_setting("routing_ai_route", "vpn_ai").strip().lower() or "vpn_ai"
+            game_filter_conn = st_c.get_setting("game_filter", "1") == "1" or game_filter_conn
         finally:
             st_c.close()
         if _sm != "dpi_only":
@@ -1390,6 +1403,8 @@ def _list_monitor_connections(engine: Any, q: str, layer: str, process: str = ""
                 ai_domains=ai_domains_conn,
                 dpi_routes_map=dpi_map or {},
                 default_on_dpi=default_on_dpi,
+                winws2_udp_active=winws2_udp_active_conn,
+                game_filter=game_filter_conn,
             )
             if raw_chains or c_layer in ("ai", "vpn", "dpi"):
                 eff_layer = c_layer

@@ -1310,6 +1310,7 @@ class NetdoctorEngine:
             if stack_mode not in ("hybrid", "dpi_only"):
                 stack_mode = "hybrid"
             expert_mode = storage.get_setting("expert_mode", "0") == "1"
+            game_filter = storage.get_setting("game_filter", "1") == "1"
             def_pol = PolicyEngine(storage).get_default_policy()
             local_cc_setting = self.geo_region.get_local_country_setting(storage)
             direct_cc = self.geo_region.get_effective_country(net_key, storage=storage)
@@ -1434,6 +1435,7 @@ class NetdoctorEngine:
             ),
             "vpn_refresh_phase": vpn_refresh_phase,
             "active_dpi_strategy": active_dpi_strategy,
+            "game_filter": game_filter,
             "preflight": self._get_cached_preflight_checks(stack_mode=stack_mode),
         }
 
@@ -1521,7 +1523,7 @@ class NetdoctorEngine:
             all_dns = self._merge_dns_ping_cache(self.orchestrator.dns.get_all_dns_servers(storage))
             dns_mode = storage.get_setting("dns_selection_mode", "auto").strip().lower() or "auto"
             smartdns_state = self._compute_smartdns_state(storage, decisions, all_dns)
-            game_filter = storage.get_setting("game_filter", "0") == "1"
+            game_filter = storage.get_setting("game_filter", "1") == "1"
             auto_start_protection = storage.get_setting("auto_start_protection", "0") == "1"
             auto_heal_enabled = storage.get_setting("auto_heal_enabled", "1") != "0"
             byedpi_fallback = storage.get_setting("byedpi_fallback", "0") == "1"
@@ -2103,6 +2105,13 @@ class NetdoctorEngine:
 
                     pe = PolicyEngine(storage)
                     country_cc = self.geo_region.get_effective_country(resolved_key, storage=storage)
+                    winws2_udp_active = bool(
+                        (proc_state.get("winws2-udp") or {}).get("running")
+                        or (proc_state.get("winws2") or {}).get("running")
+                    )
+                    game_filter_active = storage.get_setting("game_filter", "1") == "1" or bool(
+                        getattr(self, "_last_game_udp_dpi", False)
+                    )
                     for conn in active_connections:
                         cur_layer = str(conn.get("layer") or "").strip().lower()
                         raw_route = str(conn.get("route_display") or "").strip().lower()
@@ -2112,6 +2121,8 @@ class NetdoctorEngine:
                             c_layer, matched_outbound = classify_clash_connection(
                                 conn,
                                 dpi_routes_map=dpi_routes_map,
+                                winws2_udp_active=winws2_udp_active,
+                                game_filter=game_filter_active,
                             )
                             if c_layer in ("ai", "vpn"):
                                 conn["layer"] = c_layer
@@ -3071,6 +3082,7 @@ class NetdoctorEngine:
                 vpn_first_storefront_bundles.append(b)
 
         auto_esc_ids: set[str] = set()
+        auto_esc: dict[str, list[str]] = {}
         if vpn_first and hasattr(st, "get_decisions"):
             try:
                 active_decs = st.get_decisions(net_key, active_only=True)
@@ -3088,6 +3100,25 @@ class NetdoctorEngine:
                 vpn_first_storefront_bundles = [
                     b for b in vpn_first_storefront_bundles if b.id not in auto_esc_ids
                 ]
+                if auto_esc.get("tcp_vpn_domains"):
+                    compiled["tcp_vpn_domains"] = list(
+                        dict.fromkeys([*compiled["tcp_vpn_domains"], *auto_esc["tcp_vpn_domains"]])
+                    )
+                auto_esc_game_bundles = [
+                    b
+                    for b in all_bundles
+                    if b.id in auto_esc_ids and str(b.category or "").strip().lower() == "game"
+                ]
+                if auto_esc_game_bundles:
+                    compiled_auto_games = compile_bundle_rules(
+                        auto_esc_game_bundles,
+                        {b.id: {"mode": "tcp_vpn_udp_direct"} for b in auto_esc_game_bundles},
+                        running_map=expand_running_bundle_processes(auto_esc_game_bundles),
+                    )
+                    for key in ("tcp_vpn_processes", "tcp_vpn_path_regexes", "tcp_vpn_domains"):
+                        compiled[key] = list(
+                            dict.fromkeys([*compiled[key], *(compiled_auto_games.get(key) or ())])
+                        )
 
         # Always keep game download CDNs in winws2 pass_domains (slot 0); emit explicit sing-box
         # direct_processes/direct_domains when a VPN/TCP-VPN bundle is active OR in vpn_first/hybrid
@@ -4728,7 +4759,7 @@ class NetdoctorEngine:
                     str(match["content"]),
                     bin_dir=self.bin_dir,
                     lists_dir=self.lists_dir,
-                    game_filter=storage.get_setting("game_filter", "0") == "1",
+                    game_filter=storage.get_setting("game_filter", "1") == "1",
                 )
                 storage.set_setting("active_zapret_preset_id", clean_id)
                 active_name = str(match["name"])
@@ -6344,7 +6375,11 @@ class NetdoctorEngine:
             hr_country_cc = self.geo_region.get_effective_country(eff_nk, storage=st)
             _hr_geo_r = st.get_setting("routing_geo_services_mode", "auto_region").strip().lower()
             hr_geo_mode = _hr_geo_r if _hr_geo_r in ("auto_region", "always_vpn", "direct") else "auto_region"
-            compiled_dyn = self._compile_dynamic_routing_rules(st, eff_nk)
+            compiled_dyn = self._compile_dynamic_routing_rules(
+                st,
+                eff_nk,
+                vpn_first=(st.get_setting("stack_mode", "hybrid").strip().lower() != "dpi_only"),
+            )
             bundle_pass_domains = list(compiled_dyn.get("pass_domains") or ())
             bundle_dpi_domains = list(compiled_dyn.get("dpi_auth_domains") or ())
             if not has_real_vpn:
@@ -7296,7 +7331,7 @@ class NetdoctorEngine:
                 if strategy_filter is not None:
                     decisions = [d for d in decisions if d.strategy_id == strategy_filter]
                 vpn_nodes = [VpnNode(**n) for n in raw_vpn_nodes]
-                game_filter = storage.get_setting("game_filter", "0") == "1"
+                game_filter = storage.get_setting("game_filter", "1") == "1"
                 raw_active_id = storage.get_setting("active_dns_id", "quad9").strip()
                 dns_mode = storage.get_setting("dns_selection_mode", "auto_fast").strip().lower() or "auto_fast"
                 is_manual_dns = dns_mode == "manual"
@@ -9815,7 +9850,7 @@ class NetdoctorEngine:
                                     "latency_ms": sh_res.get("latency_ms"),
                                     "bytes": int(sh_res.get("bytes_read") or 0),
                                     "throughput_kbps": float(sh_res.get("sustained_kbps") or 0.0),
-                                    "ggc_verified": bool(pb_path) and int(sh_res.get("bytes_read") or 0) >= 16384,
+                                    "ggc_verified": bool(pb_path) and int(sh_res.get("bytes_read") or 0) >= 65536,
                                     "error": str(sh_res.get("error") or ""),
                                 }
                     with httpx.Client(
@@ -10020,7 +10055,7 @@ class NetdoctorEngine:
                                 if fam == "video" and ok_r and (
                                     probe_fn is not None
                                     or bool(r.get("ggc_verified"))
-                                    or int(r.get("bytes") or 0) >= 16384
+                                    or int(r.get("bytes") or 0) >= 65536
                                 ):
                                     video_ggc_verified = True
                                 item_r = {

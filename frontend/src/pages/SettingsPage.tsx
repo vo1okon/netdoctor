@@ -368,6 +368,24 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                 />
               </div>
 
+              <div className="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
+                    <span>Game Filter (UDP DPI)</span>
+                    <InfoTip text="Подключает обход DPI на UDP-портах 1024–65535 для онлайн-игр и голосовых каналов Discord без использования VPN." />
+                  </div>
+                  <div className="text-xs text-muted">
+                    Улучшает подключение к игровым UDP-серверам без VPN
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(settings.game_filter)}
+                  ariaLabel="Game Filter (UDP DPI)"
+                  onChange={(checked) => patch({ game_filter: checked })}
+                  accent="emerald"
+                />
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-4 p-4">
                 <div>
                   <div className="text-sm font-medium text-primary">Обновления</div>
@@ -609,24 +627,6 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                     value={settings.tun_stack}
                     options={TUN_STACK_OPTIONS}
                     onChange={(val) => patch({ tun_stack: val })}
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-4 p-4">
-                  <div>
-                    <div className="flex items-center gap-1.5 text-sm font-medium text-primary">
-                      <span>Game Filter (UDP DPI)</span>
-                      <InfoTip text="Подключает обход DPI на UDP-портах 1024–65535. Нужен для онлайн-игр и голосовых каналов Discord." />
-                    </div>
-                    <div className="text-xs text-muted">
-                      Обход DPI на портах 1024–65535 для игр и голосового Discord
-                    </div>
-                  </div>
-                  <Switch
-                    checked={Boolean(settings.game_filter)}
-                    ariaLabel="Game Filter (UDP DPI)"
-                    onChange={(checked) => patch({ game_filter: checked })}
-                    accent="purple"
                   />
                 </div>
 

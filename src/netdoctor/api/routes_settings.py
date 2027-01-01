@@ -45,7 +45,7 @@ def _read_settings(engine) -> SettingsResponse:
         tun_stack = st.get_setting("tun_stack", "mixed").strip().lower() or "mixed"
         if tun_stack not in ("mixed", "gvisor", "system"):
             tun_stack = "mixed"
-        game_filter = st.get_setting("game_filter", "0") == "1"
+        game_filter = st.get_setting("game_filter", "1") == "1"
         winws2_debug_log = st.get_setting("winws2_debug_log", "0") == "1"
         unlocker_guard = st.get_setting("unlocker_guard", "1") != "0"
         unlocker_exclusions = st.get_setting("unlocker_exclusions", "") or ""

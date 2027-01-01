@@ -588,7 +588,7 @@ DEFAULT_REPORT_SETTINGS: dict[str, str] = {
     "telegram_mode": "mtproto",
     "stack_mode": "hybrid",
     "tun_stack": "mixed",
-    "game_filter": "0",
+    "game_filter": "1",
     "auto_start_protection": "0",
     "auto_heal_enabled": "1",
     "byedpi_fallback": "0",

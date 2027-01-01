@@ -1433,6 +1433,116 @@ class Storage:
                 ),
             )
 
+    def batch_upsert_vpn_node_health(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        half_open_tags: list[str] | None = None,
+    ) -> None:
+        """Persist multiple `vpn_node_health` records and optional `half_open` CB resets in a single SQLite transaction."""
+        if not records and not half_open_tags:
+            return
+        rows: list[tuple[Any, ...]] = []
+        now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        for record in records:
+            node_tag = str(record.get("node_tag") or record.get("tag") or "").strip()
+            if not node_tag:
+                continue
+            verified_country = str(record.get("verified_country") or "").strip().upper()
+            if len(verified_country) != 2 or not verified_country.isalpha():
+                verified_country = ""
+            raw_ttfb = record.get("http_ttfb_ms")
+            http_ttfb_ms = (
+                int(round(raw_ttfb))
+                if isinstance(raw_ttfb, (int, float)) and not isinstance(raw_ttfb, bool) and raw_ttfb >= 0
+                else None
+            )
+            effective_geo = str(
+                record.get("effective_geo") or record.get("egress_country") or verified_country or ""
+            ).strip().upper()
+            egress_country = str(record.get("egress_country") or effective_geo or verified_country).strip().upper()
+            ru_egress = (1 if record.get("ru_egress") else 0) if "ru_egress" in record else (1 if verified_country == "RU" else 0)
+            if verified_country == "RU":
+                ru_egress = 1
+                effective_geo = "RU"
+                egress_country = "RU"
+            geo_ru_tainted = (
+                (1 if (record.get("geo_ru_tainted") or ru_egress) else 0)
+                if "geo_ru_tainted" in record
+                else (1 if (effective_geo == "RU" or ru_egress) else 0)
+            )
+            if "target_caps_json" in record and isinstance(record["target_caps_json"], str):
+                target_caps_json = record["target_caps_json"]
+            elif isinstance(record.get("target_caps"), dict):
+                target_caps_json = json.dumps(record["target_caps"])
+            elif isinstance(record.get("target_caps_json"), dict):
+                target_caps_json = json.dumps(record["target_caps_json"])
+            else:
+                target_caps_json = "{}"
+            ewma_raw = record.get("ewma_rtt_ms")
+            rows.append(
+                (
+                    node_tag,
+                    str(record.get("subscription_id") or "default"),
+                    str(record.get("cb_state") or "closed"),
+                    int(record.get("consecutive_fails") or 0),
+                    str(record.get("quarantined_until") or ""),
+                    float(ewma_raw) if ewma_raw is not None else None,
+                    1 if record.get("protocol_ok", True) else 0,
+                    str(record.get("egress_ip") or ""),
+                    egress_country,
+                    effective_geo,
+                    geo_ru_tainted,
+                    str(record.get("geo_checked_at") or ""),
+                    1 if record.get("https_verified") else 0,
+                    verified_country,
+                    http_ttfb_ms,
+                    ru_egress,
+                    target_caps_json,
+                    str(record.get("last_error") or ""),
+                    str(record.get("last_checked_at") or now_iso) if "last_checked_at" in record else now_iso,
+                )
+            )
+        clean_ho = [(str(t).strip(),) for t in (half_open_tags or ()) if str(t or "").strip()]
+        with self._lock, self.conn:
+            if clean_ho:
+                self.conn.executemany(
+                    "UPDATE vpn_node_health SET cb_state = 'half_open' WHERE node_tag = ?",
+                    clean_ho,
+                )
+            if rows:
+                self.conn.executemany(
+                    """
+                    INSERT INTO vpn_node_health (
+                        node_tag, subscription_id, cb_state, consecutive_fails, quarantined_until,
+                        ewma_rtt_ms, protocol_ok, egress_ip, egress_country, effective_geo,
+                        geo_ru_tainted, geo_checked_at, https_verified, verified_country,
+                        http_ttfb_ms, ru_egress, target_caps_json, last_error, last_checked_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(node_tag) DO UPDATE SET
+                        subscription_id = excluded.subscription_id,
+                        cb_state = excluded.cb_state,
+                        consecutive_fails = excluded.consecutive_fails,
+                        quarantined_until = excluded.quarantined_until,
+                        ewma_rtt_ms = excluded.ewma_rtt_ms,
+                        protocol_ok = excluded.protocol_ok,
+                        egress_ip = excluded.egress_ip,
+                        egress_country = excluded.egress_country,
+                        effective_geo = excluded.effective_geo,
+                        geo_ru_tainted = excluded.geo_ru_tainted,
+                        geo_checked_at = excluded.geo_checked_at,
+                        https_verified = excluded.https_verified,
+                        verified_country = excluded.verified_country,
+                        http_ttfb_ms = excluded.http_ttfb_ms,
+                        ru_egress = excluded.ru_egress,
+                        target_caps_json = excluded.target_caps_json,
+                        last_error = excluded.last_error,
+                        last_checked_at = excluded.last_checked_at
+                    """,
+                    rows,
+                )
+
     def get_vpn_node_health_map(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute("SELECT * FROM vpn_node_health ORDER BY node_tag ASC").fetchall()

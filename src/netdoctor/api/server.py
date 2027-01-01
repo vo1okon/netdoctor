@@ -245,6 +245,8 @@ class ApiContext:
         *,
         dpi_routes_map: dict[str, int] | None = None,
         default_on_dpi: bool = False,
+        winws2_udp_active: bool = False,
+        game_filter: bool = False,
     ) -> str:
         layer, _ = classify_clash_connection(
             conn,
@@ -253,6 +255,8 @@ class ApiContext:
             smartdns_domains=smartdns_domains,
             dpi_routes_map=dpi_routes_map,
             default_on_dpi=default_on_dpi,
+            winws2_udp_active=winws2_udp_active,
+            game_filter=game_filter,
         )
         return layer
 
@@ -380,6 +384,15 @@ class ApiContext:
                                 ai_domains.update(r for r, kind in _locked.items() if kind == "ai")
                         except Exception:  # noqa: BLE001
                             ai_domains = None
+                    procs_snap = snap.get("processes") if isinstance(snap.get("processes"), dict) else {}
+                    winws2_udp_active = bool(
+                        (procs_snap.get("winws2-udp") or {}).get("running")
+                        or (procs_snap.get("winws2") or {}).get("running")
+                    )
+                    if "game_filter" in snap:
+                        game_filter_active = bool(snap.get("game_filter"))
+                    else:
+                        game_filter_active = bool(getattr(self.engine, "_last_game_udp_dpi", True))
                     live_sockets = len(conns)
                     seen_hosts_batch: list[str] = []
                     for c in conns:
@@ -395,6 +408,8 @@ class ApiContext:
                             smartdns_domains=smartdns_domains,
                             dpi_routes_map=dpi_map or {},
                             default_on_dpi=default_on_dpi,
+                            winws2_udp_active=winws2_udp_active,
+                            game_filter=game_filter_active,
                         )
                         if bucket not in layers:
                             bucket = "direct"

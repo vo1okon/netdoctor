@@ -1022,7 +1022,7 @@ def test_settings_v1_ported_fields_and_validation(tmp_path: Path) -> None:
         assert s0["start_minimized"] is False
         assert s0["minimize_to_tray"] is True
         assert s0["tun_stack"] in ("mixed", "gvisor", "system")
-        assert s0["game_filter"] is False
+        assert s0["game_filter"] is True
         assert s0["winws2_debug_log"] is False
         assert s0["unlocker_guard"] is True
         assert s0["tg_ws_port"] == 10808
@@ -1037,7 +1037,7 @@ def test_settings_v1_ported_fields_and_validation(tmp_path: Path) -> None:
                 "start_minimized": True,
                 "minimize_to_tray": False,
                 "tun_stack": "gvisor",
-                "game_filter": True,
+                "game_filter": False,
                 "winws2_debug_log": True,
                 "unlocker_guard": False,
                 "unlocker_exclusions": "myapp.exe, example.org",
@@ -1050,7 +1050,7 @@ def test_settings_v1_ported_fields_and_validation(tmp_path: Path) -> None:
         assert s1["start_minimized"] is True
         assert s1["minimize_to_tray"] is False
         assert s1["tun_stack"] == "gvisor"
-        assert s1["game_filter"] is True
+        assert s1["game_filter"] is False
         assert s1["winws2_debug_log"] is True
         assert s1["unlocker_guard"] is False
         assert s1["unlocker_exclusions"] == "myapp.exe, example.org"

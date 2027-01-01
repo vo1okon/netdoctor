@@ -491,7 +491,7 @@ def resolve_auto_escalated_bundle_rules(
 ) -> dict[str, list[str]]:
     """Atomically escalate non-CDN core/auth domains of any bundle when one of its core domains has an active VPN decision."""
     if not has_usable_vpn or not bundles or not decisions:
-        return {"tcp_vpn_domains": [], "vpn_domains": [], "escalated_bundle_ids": []}
+        return {"tcp_vpn_domains": [], "tcp_vpn_processes": [], "vpn_domains": [], "escalated_bundle_ids": []}
 
     pinned_bundles = set(pinned_direct_bundle_ids or ())
     modes = mode_map or {}
@@ -524,12 +524,14 @@ def resolve_auto_escalated_bundle_rules(
 
     active_vpn_doms = {vd for vd in raw_vpn_doms if not _matches_any(vd, pinned_direct_doms)}
     if not active_vpn_doms:
-        return {"tcp_vpn_domains": [], "vpn_domains": [], "escalated_bundle_ids": []}
+        return {"tcp_vpn_domains": [], "tcp_vpn_processes": [], "vpn_domains": [], "escalated_bundle_ids": []}
 
     tcp_vpn_domains: list[str] = []
+    tcp_vpn_processes: list[str] = []
     vpn_domains: list[str] = []
     escalated_bundle_ids: list[str] = []
     seen_tv: set[str] = set()
+    seen_tvp: set[str] = set()
     seen_v: set[str] = set()
 
     for b in bundles:
@@ -562,9 +564,19 @@ def resolve_auto_escalated_bundle_rules(
             if ad not in seen_set:
                 seen_set.add(ad)
                 target_list.append(ad)
+        if is_game:
+            for proc in b.processes:
+                p_clean = str(proc or "").strip()
+                p_base = p_clean.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+                if not p_clean or p_base in KERNEL_ANTICHEAT_PROCESSES_LOW:
+                    continue
+                if p_base not in seen_tvp:
+                    seen_tvp.add(p_base)
+                    tcp_vpn_processes.append(p_clean)
 
     return {
         "tcp_vpn_domains": tcp_vpn_domains,
+        "tcp_vpn_processes": tcp_vpn_processes,
         "vpn_domains": vpn_domains,
         "escalated_bundle_ids": escalated_bundle_ids,
     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import math
 import os
 import subprocess
@@ -48,6 +49,32 @@ def _host_matches_any_suffix(host: str, domains: Iterable[str] | None) -> bool:
     return False
 
 
+def _is_private_or_local_ip(ip_str: str) -> bool:
+    raw = str(ip_str or "").strip().strip("[]")
+    if not raw:
+        return True
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return True
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _is_winws2_udp_dpi_port(port: int, *, game_filter: bool = False) -> bool:
+    if port <= 0 or port in (53, 123, 443):
+        return False
+    if (19294 <= port <= 19344) or (50000 <= port <= 50100):
+        return True
+    return bool(game_filter and (1024 <= port <= 65535))
+
+
 def classify_clash_connection(
     conn: dict[str, Any],
     dpi_domains: Iterable[str] | None = None,
@@ -56,6 +83,8 @@ def classify_clash_connection(
     *,
     dpi_routes_map: Mapping[str, int] | None = None,
     default_on_dpi: bool = False,
+    winws2_udp_active: bool = False,
+    game_filter: bool = False,
 ) -> tuple[str, str]:
     """Classify a Clash API `/connections` object into `(effective_layer, matched_outbound)`.
 
@@ -163,6 +192,38 @@ def classify_clash_connection(
                 pass
         if not explicit_direct:
             return "dpi", (raw_chains[0] if raw_chains else "dpi")
+
+    # 3d) winws2-udp DPI (Discord voice/STUN + optional Game Filter UDP ports on external IPs)
+    if winws2_udp_active:
+        net_low = str(meta.get("network") or conn.get("network") or conn.get("protocol") or "").strip().lower()
+        if net_low == "udp":
+            dst_ip = str(
+                meta.get("destinationIP")
+                or conn.get("destinationIP")
+                or conn.get("dst_ip")
+                or conn.get("remote_ip")
+                or conn.get("ip")
+                or ""
+            ).strip()
+            raw_port = (
+                meta.get("destinationPort")
+                if meta.get("destinationPort") is not None
+                else (
+                    conn.get("destinationPort")
+                    if conn.get("destinationPort") is not None
+                    else (
+                        conn.get("dst_port")
+                        if conn.get("dst_port") is not None
+                        else (conn.get("remote_port") if conn.get("remote_port") is not None else conn.get("port"))
+                    )
+                )
+            )
+            try:
+                dst_port = int(str(raw_port).strip()) if raw_port is not None and str(raw_port).strip() else 0
+            except (TypeError, ValueError):
+                dst_port = 0
+            if not _is_private_or_local_ip(dst_ip) and _is_winws2_udp_dpi_port(dst_port, game_filter=game_filter):
+                return "dpi", "winws2-udp"
 
     # 4) Direct layer
     return "direct", (raw_chains[0] if raw_chains else "direct")

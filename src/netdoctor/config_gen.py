@@ -1667,11 +1667,11 @@ def generate_winws2_udp_config(
     xray_hosts, xray_ips = extract_xray_server_targets(eff_xray_path)
 
     combined_exclude_ips = [*(vpn_server_ips or []), *sorted(xray_hosts), *sorted(xray_ips), *(dns_infra_ips or [])]
-    resolved_vpn_ips = resolve_vpn_ips(combined_exclude_ips)
+    resolved_vpn_ips = sorted(set(resolve_vpn_ips(combined_exclude_ips)) | set(_WINWS2_UDP_LAN_EXCLUDE_CIDRS))
     exclude_ipset_path = lists_path / "exclude_vpn_ips.txt"
     _write_text_if_changed(
         exclude_ipset_path,
-        ("\n".join(resolved_vpn_ips) + "\n") if resolved_vpn_ips else "# No VPN server IPs configured\n",
+        "\n".join(resolved_vpn_ips) + "\n",
     )
 
     args: list[str] = [
@@ -2581,6 +2581,32 @@ def _domain_conflicts_with_set(dom: str, targets: set[str]) -> bool:
     return any(d_low.endswith("." + t) or t.endswith("." + d_low) for t in targets)
 
 
+def _is_same_or_subdomain(dom: str, targets: set[str]) -> bool:
+    """Return True if `dom` equals or is a subdomain of any domain in `targets` (preserves parent suffix)."""
+    d_low = _norm_domain(dom)
+    if not d_low or not targets:
+        return False
+    if d_low in targets:
+        return True
+    return any(d_low.endswith("." + t) for t in targets)
+
+
+_WINWS2_UDP_LAN_EXCLUDE_CIDRS: tuple[str, ...] = (
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+)
+
+
 def _bundle_domains_for_vpn_processes(vpn_processes: list[str] | None) -> set[str]:
     """Collect auth & CDN domains for bundles matched by explicit per-process VPN overrides."""
     proc_lows = {
@@ -2922,7 +2948,7 @@ def _collect_singbox_domain_buckets(
     direct_domains_set = {
         d
         for d in direct_domains_set
-        if d in pinned_direct_domains or not _domain_conflicts_with_set(d, direct_conflict_doms)
+        if d in pinned_direct_domains or not _is_same_or_subdomain(d, direct_conflict_doms)
     }
     vpn_select_set -= pinned_direct_domains
     vpn_select_set -= direct_domains_set
@@ -3054,6 +3080,24 @@ def _collect_singbox_domain_buckets(
             if not _is_bypassed(yt_q):
                 quic_reject_set.add(yt_q)
 
+    game_auth_doms: set[str] = set()
+    if is_vpn_first and any(
+        d.layer == "dpi" and d.status == "active" and d.protocol != Protocol.QUIC and bool(d.strategy_id)
+        for d in decisions
+    ):
+        from netdoctor.core.bundles import load_bundles as _load_bundles_cfg
+
+        eff_bundles_cfg = bundles if bundles is not None else _load_bundles_cfg()
+        for _b in eff_bundles_cfg:
+            if str(getattr(_b, "category", "") or "").strip().lower() == "game":
+                for _ad in getattr(_b, "auth_domains", ()) or ():
+                    _nad = _norm_domain(str(_ad or ""))
+                    if _nad:
+                        game_auth_doms.add(_nad)
+
+    def _is_game_auth_domain(dom: str) -> bool:
+        return bool(game_auth_doms) and any(dom == ga or dom.endswith("." + ga) for ga in game_auth_doms)
+
     dpi_domains_set: set[str] = set()
     for d in decisions:
         norm_dom = _norm_domain(d.domain)
@@ -3067,6 +3111,11 @@ def _collect_singbox_domain_buckets(
             and (
                 not is_vpn_first
                 or bool(getattr(d, "pinned", False))
+                or (
+                    d.status == "active"
+                    and bool(d.strategy_id)
+                    and _is_game_auth_domain(norm_dom)
+                )
                 or (
                     offload_enabled
                     and d.status == "offloaded"
@@ -3471,7 +3520,7 @@ def build_singbox_rulesets_payload(
     rs_direct_doms = {
         d
         for d in rs_direct_doms
-        if d in pinned_direct_only or not _domain_conflicts_with_set(d, rs_direct_conflict_doms)
+        if d in pinned_direct_only or not _is_same_or_subdomain(d, rs_direct_conflict_doms)
     }
     eff_vpn_doms -= rs_direct_doms
     # Keep unpinned AI domains and AI-root subdomains exclusively in rs-ai so they never get shadowed by rs-vpn.
@@ -3480,12 +3529,19 @@ def build_singbox_rulesets_payload(
         for d in eff_vpn_doms
         if (d in pinned_vpn_only) or not any(d == a or d.endswith("." + a) for a in ai_doms_set)
     }
+    # Exact FQDN entries in rs-vpn whose parent suffix remains in rs-direct (e.g. rr2.googlevideo.com vs googlevideo.com).
+    vpn_exact_override_doms = sorted(
+        v for v in eff_vpn_doms if any(v != d and v.endswith("." + d) for d in rs_direct_doms)
+    )
+    vpn_suffix_doms = sorted(eff_vpn_doms - set(vpn_exact_override_doms))
     rs_direct_rules: list[dict[str, Any]] = (
         [{"domain_suffix": sorted(rs_direct_doms)}] if rs_direct_doms else []
     )
     rs_vpn_rules: list[dict[str, Any]] = []
-    if eff_vpn_doms:
-        rs_vpn_rules.append({"domain_suffix": sorted(eff_vpn_doms)})
+    if vpn_exact_override_doms:
+        rs_vpn_rules.append({"domain": vpn_exact_override_doms})
+    if vpn_suffix_doms:
+        rs_vpn_rules.append({"domain_suffix": vpn_suffix_doms})
     if eff_tg_route == "vpn" or (
         eff_tg_route != "direct"
         and str(telegram_mode or "mtproto").strip().lower() == "transparent"
@@ -4104,6 +4160,28 @@ def generate_singbox_config(
         ".intranet",
         ".corp",
     )
+    _vpn_exact_cand = (
+        set(buckets.get("vpn_override_domains") or ())
+        | set(buckets.get("vpn_select_set") or ())
+        | set(buckets.get("auto_vpn_domains") or ())
+        | set(br_vpn_dns_doms)
+    ) - pinned_direct_inline
+    _direct_base_cand = (
+        set(direct_domains_set)
+        | set(dpi_domains_set)
+        | set(br_direct_doms)
+    ) - pinned_vpn_inline
+    vpn_exact_override_doms = (
+        sorted(
+            v
+            for v in _vpn_exact_cand
+            if ((v in pinned_vpn_inline) or not any(v == a or v.endswith("." + a) for a in ai_doms_inline_set_all))
+            and any(v != d and v.endswith("." + d) for d in _direct_base_cand)
+        )
+        if is_vpn_first
+        else []
+    )
+
     if is_vpn_first:
         # Mode «С VPN»: explicit DPI -> dns-doh; RU/local/game-cdn -> dns-local; non-RU rs-direct -> dns-doh;
         # AI (+ AI roots) -> ai_dns_tag; final -> dns-vpn (or dns-doh when degraded so ISP DNS never leaks).
@@ -4120,6 +4198,10 @@ def generate_singbox_config(
             if pinned_vpn_inline:
                 dns_rules.append(
                     _with_vpn_dns_strategy({"domain_suffix": sorted(pinned_vpn_inline), "server": vpn_dns_tag})
+                )
+            if vpn_exact_override_doms:
+                dns_rules.append(
+                    _with_vpn_dns_strategy({"domain": vpn_exact_override_doms, "server": vpn_dns_tag})
                 )
             if use_geosite_ru:
                 dns_rules.append({"rule_set": ["geosite-ru"], "server": "dns-local"})
@@ -4979,6 +5061,8 @@ def generate_singbox_config(
                 route_rules.append({"domain_suffix": sorted(pinned_direct_inline), "outbound": "direct"})
             if pinned_vpn_inline:
                 route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
+            if vpn_exact_override_doms:
+                route_rules.append({"domain": vpn_exact_override_doms, "outbound": "vpn-select"})
             _append_tcp_vpn_udp_direct_rules(
                 "rule_set",
                 ["rs-bundles-tcp-vpn"],
@@ -5096,13 +5180,15 @@ def generate_singbox_config(
                             and not (has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(d))
                         ),
                     )
-                    if d in pinned_direct_inline or not _domain_conflicts_with_set(d, inline_conflict_doms)
+                    if d in pinned_direct_inline or not _is_same_or_subdomain(d, inline_conflict_doms)
                 }
             )
             if pinned_direct_inline:
                 route_rules.append({"domain_suffix": sorted(pinned_direct_inline), "outbound": "direct"})
             if pinned_vpn_inline:
                 route_rules.append({"domain_suffix": sorted(pinned_vpn_inline), "outbound": "vpn-select"})
+            if vpn_exact_override_doms:
+                route_rules.append({"domain": vpn_exact_override_doms, "outbound": "vpn-select"})
             _append_tcp_vpn_udp_direct_rules("process_name", filtered_tbp, allow_udp_direct=False, include_tcp=True, include_udp=False)
             _append_tcp_vpn_udp_direct_rules("process_path_regex", filtered_tbr, allow_udp_direct=False, include_tcp=True, include_udp=False)
             _append_tcp_vpn_udp_direct_rules("domain_suffix", filtered_tbd, allow_udp_direct=False, include_tcp=True, include_udp=False)

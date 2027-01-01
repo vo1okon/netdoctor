@@ -355,7 +355,7 @@ class SettingsResponse(BaseModel):
     adblock_dns_enabled: bool = False
     stack_mode: Literal["hybrid", "dpi_only"] = "hybrid"
     tun_stack: Literal["mixed", "gvisor", "system"] = "mixed"
-    game_filter: bool = False
+    game_filter: bool = True
     winws2_debug_log: bool = False
     unlocker_guard: bool = True
     unlocker_exclusions: str = ""

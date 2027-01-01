@@ -1288,7 +1288,7 @@ async def evaluate_domain_parallel_waves(
         res = await probe_stall(
             ip,
             domain,
-            expected_min_bytes=65536 if eff_require_tp else 16384,
+            expected_min_bytes=65536,
             timeout=eff_timeout,
             url_path=probe_path,
             iface_idx=effective_iface,

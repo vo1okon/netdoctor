@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 CLEAN_HTTP_STATUSES: frozenset[int] = frozenset({200, 204, 301, 302, 304, 307, 308})
 CDN_COMPARABLE_STATUSES: frozenset[int] = frozenset({400, 403, 404})
+HTTP_PROBE_READ_LIMIT: int = 65536
+MIN_CDN_MATCH_BYTES: int = 65536
 BYTES_THRESHOLD: int = 5 * 1024 * 1024  # 5 MB
 VISITS_THRESHOLD: int = 3
 MIN_VISIT_BYTES: int = 1024 * 1024  # 1 MB
@@ -236,6 +238,15 @@ def _evaluate_probe_with_vpn_ref(
         # Protected geo/AI/session roots and token-gated streaming endpoints always return 403 on bare GET.
         if res.get("status_code") == 403 and host and _is_protected_403_host(host):
             return False, False
+        raw_b = res.get("bytes_read")
+        bytes_read = (
+            int(raw_b)
+            if isinstance(raw_b, (int, float)) and not isinstance(raw_b, bool)
+            else len(str(res.get("body") or res.get("body_head") or "").encode("utf-8", errors="ignore"))
+        )
+        # Short 404/403 responses (< 64 KB) do not prove absence of 16KB DPI throttling.
+        if bytes_read < MIN_CDN_MATCH_BYTES:
+            return False, False
         vpn_ref = get_vpn_ref()
         if (
             isinstance(vpn_ref, dict)
@@ -280,15 +291,16 @@ async def _default_http_probe(
                 buf = bytearray()
                 async for chunk in resp.aiter_bytes():
                     buf.extend(chunk)
-                    if len(buf) >= 16384:
+                    if len(buf) >= HTTP_PROBE_READ_LIMIT:
                         break
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                body_head = bytes(buf).decode("utf-8", errors="ignore")
+                body_head = bytes(buf[:8192]).decode("utf-8", errors="ignore")
                 waf = is_waf_or_geo_403(status_code, body_head, loc)
                 return {
                     "ok": (status_code in CLEAN_HTTP_STATUSES and not waf),
                     "status_code": status_code,
                     "latency_ms": elapsed_ms,
+                    "bytes_read": len(buf),
                     "is_waf_or_geo_403": waf,
                     "body_head": body_head,
                     "location": loc,

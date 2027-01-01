@@ -2582,6 +2582,8 @@ class VpnLayerOrchestrator:
         verified_country: str | None = None,
         http_ttfb_ms: int | None = None,
         ru_egress: bool | None = None,
+        existing_health: dict[str, Any] | None = None,
+        persist: bool = True,
     ) -> dict[str, Any]:
         """Update Circuit Breaker state (`closed` / `open` / `half_open`) and EWMA RTT in Storage.
 
@@ -2595,7 +2597,11 @@ class VpnLayerOrchestrator:
         now_dt = datetime.now(timezone.utc).astimezone()
         now_iso = now_dt.isoformat(timespec="seconds")
 
-        existing = storage.get_vpn_node_health_map().get(tag) or {}
+        existing = (
+            existing_health
+            if existing_health is not None
+            else (storage.get_vpn_node_health_map().get(tag) or {})
+        )
         prev_ewma = existing.get("ewma_rtt_ms")
         prev_fails = int(existing.get("consecutive_fails") or 0)
         prev_state = str(existing.get("cb_state") or "closed")
@@ -2707,7 +2713,8 @@ class VpnLayerOrchestrator:
             "last_error": last_error,
             "last_checked_at": now_iso,
         }
-        storage.upsert_vpn_node_health(record)
+        if persist:
+            storage.upsert_vpn_node_health(record)
         return record
 
     def should_switch_active_node(
@@ -3519,8 +3526,9 @@ class VpnLayerOrchestrator:
         ai_elapsed = time.perf_counter() - t_ai0
 
         # Stage 2 (v0.7.10): Real HTTPS verification of Top-5 fastest alive non-RU candidates via cdn-cgi/trace.
+        t_trace0 = time.perf_counter()
         trace_results: dict[str, dict[str, Any]] = {}
-        trace_timeout = min(max(float(timeout), 1.0), 3.5)
+        trace_timeout = min(max(float(timeout), 1.0), 2.5)
         top5_candidates = [
             e
             for e in probed
@@ -3595,8 +3603,27 @@ class VpnLayerOrchestrator:
                     if t_tag and t_res:
                         trace_results[t_tag] = t_res
             else:
-                bridged_cands = [c for c in top5_candidates if str(c.get("tag") or "").strip() in bridge_map]
-                native_cands = [c for c in top5_candidates if str(c.get("tag") or "").strip() not in bridge_map]
+                remaining_cands: list[dict[str, Any]] = []
+                for c in top5_candidates:
+                    ct = str(c.get("tag") or "").strip()
+                    already_geo = geo_results.get(ct) or ""
+                    if ct in clean_probed_tags and len(already_geo) == 2 and already_geo.isalpha():
+                        ping_raw = c.get("ping_ms")
+                        trace_results[ct] = {
+                            "https_verified": True,
+                            "verified_country": already_geo,
+                            "http_ttfb_ms": (
+                                int(round(ping_raw))
+                                if isinstance(ping_raw, (int, float)) and not isinstance(ping_raw, bool)
+                                else None
+                            ),
+                            "ru_egress": (already_geo == "RU"),
+                            "error": "",
+                        }
+                    else:
+                        remaining_cands.append(c)
+                bridged_cands = [c for c in remaining_cands if str(c.get("tag") or "").strip() in bridge_map]
+                native_cands = [c for c in remaining_cands if str(c.get("tag") or "").strip() not in bridge_map]
                 if bridged_cands:
                     for t_tag, t_res in await asyncio.gather(*(_run_trace_for_node(c) for c in bridged_cands)):
                         if t_tag and t_res:
@@ -3611,28 +3638,43 @@ class VpnLayerOrchestrator:
                         )
                         switched_psel = False
                         try:
-                            for e in native_cands:
-                                t = str(e.get("tag") or "").strip()
-                                raw_t = str(e.get("tag") or "")
-                                c_tag = raw_t if raw_t in proxies else (t if t in proxies else None)
-                                if not c_tag:
-                                    continue
-                                if has_probe_sel:
-                                    if not await clash_client.select_outbound("vpn-probe", c_tag):
+                            # Disable keep-alive so switching `vpn-probe` never reuses a socket pinned to the previous outbound.
+                            async with httpx.AsyncClient(
+                                proxy=vpn_probe_proxy_url,
+                                timeout=trace_timeout,
+                                limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
+                                follow_redirects=False,
+                                trust_env=False,
+                            ) as shared_trace_client:
+                                for e in native_cands:
+                                    t = str(e.get("tag") or "").strip()
+                                    raw_t = str(e.get("tag") or "")
+                                    c_tag = raw_t if raw_t in proxies else (t if t in proxies else None)
+                                    if not c_tag:
                                         continue
-                                    switched_psel = True
-                                elif c_tag != active_leaf_geo:
-                                    continue
-                                t_res = await probe_https_trace_via_proxy(vpn_probe_proxy_url, timeout=trace_timeout)
-                                trace_results[t] = t_res
+                                    if has_probe_sel:
+                                        if not await clash_client.select_outbound("vpn-probe", c_tag):
+                                            continue
+                                        switched_psel = True
+                                    elif c_tag != active_leaf_geo:
+                                        continue
+                                    t_res = await probe_https_trace_via_proxy(
+                                        vpn_probe_proxy_url,
+                                        timeout=trace_timeout,
+                                        client=shared_trace_client,
+                                    )
+                                    trace_results[t] = t_res
                         finally:
                             if switched_psel and orig_psel:
                                 try:
                                     await clash_client.select_outbound("vpn-probe", orig_psel)
                                 except Exception:
                                     pass
+        trace_elapsed = time.perf_counter() - t_trace0
 
         geo_now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        batch_health_records: list[dict[str, Any]] = []
+        batch_half_open_tags: list[str] = []
         for enriched in probed:
             enriched.pop("_clash_tag", None)
             enriched.pop("_is_udp_proto", None)
@@ -3712,8 +3754,10 @@ class VpnLayerOrchestrator:
                 enriched["clean_egress_reason"] = str(prev_tcaps.get("clean_egress_reason") or "")
             enriched["target_caps"] = merged_tcaps_out
             if storage is not None and db_tag and not skip_cb_record:
+                eff_prev_health = dict(prev_health)
                 if prev_cb == "half_open" and not is_transient_fail:
-                    storage.set_vpn_node_cb_state(db_tag, "half_open")
+                    batch_half_open_tags.append(db_tag)
+                    eff_prev_health["cb_state"] = "half_open"
                 node_for_db = dict(enriched)
                 node_for_db["tag"] = db_tag
                 tcap_update: dict[str, Any] = {}
@@ -3740,7 +3784,10 @@ class VpnLayerOrchestrator:
                     verified_country=tr_verified_country,
                     http_ttfb_ms=tr_http_ttfb_ms,
                     ru_egress=tr_ru_egress,
+                    existing_health=eff_prev_health,
+                    persist=False,
                 )
+                batch_health_records.append(rec)
                 enriched["cb_state"] = rec["cb_state"]
                 enriched["consecutive_fails"] = rec["consecutive_fails"]
                 enriched["ewma_rtt_ms"] = rec["ewma_rtt_ms"]
@@ -3770,6 +3817,18 @@ class VpnLayerOrchestrator:
                 enriched["effective_geo"] = eff_geo
                 enriched["geo_ru_tainted"] = (eff_geo == "RU") if new_geo else is_egress_ru_tainted(prev_health)
                 enriched["geo_checked_at"] = geo_now_iso if new_geo else str(prev_health.get("geo_checked_at") or "")
+
+        if storage is not None and (batch_health_records or batch_half_open_tags):
+            if hasattr(storage, "batch_upsert_vpn_node_health"):
+                storage.batch_upsert_vpn_node_health(
+                    batch_health_records,
+                    half_open_tags=batch_half_open_tags,
+                )
+            else:
+                for ho_tag in batch_half_open_tags:
+                    storage.set_vpn_node_cb_state(ho_tag, "half_open")
+                for rec in batch_health_records:
+                    storage.upsert_vpn_node_health(rec)
 
         sel_mode = str(policy.get("mode") or "auto")
         pref_node = str(policy.get("priority_node") or "").strip()
@@ -3830,13 +3889,14 @@ class VpnLayerOrchestrator:
         real_alive = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)) and n.get("alive"))
         elapsed_vpn = time.perf_counter() - probe_t0
         logger.info(
-            "VPN test breakdown: total=%d tcp_alive=%d tested=%d | tcp=%.2fs http=%.2fs ai=%.2fs total_time=%.2fs",
+            "VPN test breakdown: total=%d tcp_alive=%d tested=%d | tcp=%.2fs http=%.2fs ai=%.2fs trace=%.2fs total_time=%.2fs",
             real_total,
             tcp_alive_count,
             tested_count,
             tcp_elapsed,
             http_elapsed,
             ai_elapsed,
+            trace_elapsed,
             elapsed_vpn,
         )
         logger.info("VPN test finished: %d nodes (alive=%d) in %.2fs", real_total, real_alive, elapsed_vpn)
@@ -8111,7 +8171,7 @@ class RealtimeConnectionMonitor:
                             is_16kb_reason
                             and not probe_failed
                             and getattr(probes.stall, "result", "") == "ok"
-                            and int(getattr(probes.stall, "bytes_read", 0) or 0) < 16384
+                            and int(getattr(probes.stall, "bytes_read", 0) or 0) < 65536
                         ):
                             report.verdicts.append(VerdictClass.THROTTLE)
                             probe_failed = True
@@ -8400,7 +8460,7 @@ class RealtimeConnectionMonitor:
                                     supports_16kb = "min_https_bytes" in inspect.signature(DnsLayerOrchestrator.roll_dns_for_domain).parameters
                                     roll_kw: dict[str, Any] = {"network_key": target_nk, "storage": st_local, "timeout": min(timeout, 1.5)}
                                     if is_transport_stall and supports_16kb:
-                                        roll_kw["min_https_bytes"] = 16384
+                                        roll_kw["min_https_bytes"] = 65536
                                     rolled_dns = await DnsLayerOrchestrator().roll_dns_for_domain(target_dom, **roll_kw)
                                     if isinstance(rolled_dns, Decision) and rolled_dns.layer == "dns" and (
                                         rolled_dns.ttfb_ms is not None or (not effective_vpn_avail and not (is_transport_stall and supports_16kb))

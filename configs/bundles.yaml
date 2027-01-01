@@ -44,6 +44,7 @@ bundles:
       - riotcdn.net
       - playvalorant.com
       - leagueoflegends.com
+      - pvp.net
     download_cdn_domains: []
 
   - id: ea
@@ -136,6 +137,7 @@ bundles:
       - EasyAntiCheat_EOS.exe
     auth_domains:
       - epicgames.com
+      - epicgames.dev
       - unrealengine.com
     download_cdn_domains:
       - epicgames-download1.akamaized.net

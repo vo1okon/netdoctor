@@ -468,8 +468,8 @@ def test_adaptive_demotion_media_cdn_differential_probe(tmp_path: Path) -> None:
             "d123.cloudfront.net",
             storage=st,
             network_key=nk,
-            direct_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 120.0},
-            vpn_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 200.0},
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 120.0, "bytes_read": 65536},
+            vpn_probe_fn=lambda _h: {"ok": False, "status_code": 404, "latency_ms": 200.0, "bytes_read": 65536},
             now=t0,
         )
         assert r_cdn["action"] == "demoted_direct"
@@ -481,8 +481,8 @@ def test_adaptive_demotion_media_cdn_differential_probe(tmp_path: Path) -> None:
             "blocked.example.com",
             storage=st,
             network_key=nk,
-            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 100.0},
-            vpn_probe_fn=lambda _h: {"ok": True, "status_code": 200, "latency_ms": 180.0},
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 100.0, "bytes_read": 65536},
+            vpn_probe_fn=lambda _h: {"ok": True, "status_code": 200, "latency_ms": 180.0, "bytes_read": 65536},
             now=t0,
         )
         assert r_geo["action"] == "vpn_verified"
@@ -497,9 +497,10 @@ def test_adaptive_demotion_media_cdn_differential_probe(tmp_path: Path) -> None:
                 "ok": False,
                 "status_code": 403,
                 "latency_ms": 90.0,
+                "bytes_read": 65536,
                 "body": "Access Denied Reference #18.abc",
             },
-            vpn_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 180.0},
+            vpn_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 180.0, "bytes_read": 65536},
             now=t0,
         )
         assert r_waf["action"] == "vpn_verified"
@@ -687,8 +688,8 @@ def test_v074_vpn_ref_none_sets_short_retry_cooldown_instead_of_vpn_verified(tmp
             "d123.cloudfront.net",
             storage=st,
             network_key=nk,
-            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 671.0, "body_head": "forbidden"},
-            dpi_probe_fn=lambda _h, _s: {"ok": False, "status_code": 403, "latency_ms": 1632.0, "body_head": "forbidden"},
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 671.0, "bytes_read": 65536, "body_head": "forbidden"},
+            dpi_probe_fn=lambda _h, _s: {"ok": False, "status_code": 403, "latency_ms": 1632.0, "bytes_read": 65536, "body_head": "forbidden"},
             vpn_probe_fn=lambda _h: None,  # type: ignore[return-value]
             now=t0,
         )
@@ -708,8 +709,8 @@ def test_v074_vpn_ref_none_sets_short_retry_cooldown_instead_of_vpn_verified(tmp
             "d123.cloudfront.net",
             storage=st,
             network_key=nk,
-            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 500.0, "body_head": "forbidden"},
-            dpi_probe_fn=lambda _h, _s: {"ok": False, "status_code": 403, "latency_ms": 900.0, "body_head": "forbidden"},
+            direct_probe_fn=lambda _h: {"ok": False, "status_code": 403, "latency_ms": 500.0, "bytes_read": 65536, "body_head": "forbidden"},
+            dpi_probe_fn=lambda _h, _s: {"ok": False, "status_code": 403, "latency_ms": 900.0, "bytes_read": 65536, "body_head": "forbidden"},
             vpn_probe_fn=lambda _h: {"ok": False, "status_code": None, "timeout": True},
             now=t0,
         )
