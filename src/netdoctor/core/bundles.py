@@ -358,17 +358,32 @@ def compile_bundle_rules(
     seen_pass: set[str] = set()
     seen_dpi_auth: set[str] = set()
 
-    # Kernel anti-cheats and heavy game download CDNs are ALWAYS forced to direct / pass (never VPN/DPI).
+    # Collect download CDNs from bundles explicitly switched to `vpn` so they are never forced to direct/pass.
+    vpn_mode_cdn_doms: set[str] = set()
+    for b in bundles:
+        rec = modes.get(b.id) or {}
+        b_mode = str(rec.get("mode") or b.default_mode or "direct_clean").strip().lower()
+        if b_mode not in BUNDLE_MODES:
+            b_mode = b.default_mode if b.default_mode in BUNDLE_MODES else "direct_clean"
+        if b_mode == "vpn":
+            for cdn in b.download_cdn_domains:
+                cdn_c = cdn.strip().lower().lstrip(".")
+                if cdn_c:
+                    vpn_mode_cdn_doms.add(cdn_c)
+
+    # Kernel anti-cheats and heavy game download CDNs are forced to direct / pass unless their bundle is in `vpn` mode.
     for ac_proc in KERNEL_ANTICHEAT_PROCESSES:
         if ac_proc.lower() not in seen_dp:
             seen_dp.add(ac_proc.lower())
             direct_procs.append(ac_proc)
     for cdn_dom in GAME_DOWNLOAD_CDN_DOMAINS:
         cdn_clean = cdn_dom.strip().lower().lstrip(".")
-        if cdn_clean and cdn_clean not in seen_dd:
+        if not cdn_clean or cdn_clean in vpn_mode_cdn_doms:
+            continue
+        if cdn_clean not in seen_dd:
             seen_dd.add(cdn_clean)
             direct_domains.append(cdn_clean)
-        if cdn_clean and cdn_clean not in seen_pass:
+        if cdn_clean not in seen_pass:
             seen_pass.add(cdn_clean)
             pass_domains.append(cdn_clean)
 
@@ -382,14 +397,15 @@ def compile_bundle_rules(
         all_procs = _clean_proc_list([*b.processes, *custom_procs, *inherited])
         all_regex = list(dict.fromkeys([*b.path_patterns, *((running_map or {}).get(b.id, {}).get("path_regexes") or [])]))
 
-        # Storefront download CDNs always stay direct & pass so game downloads never saturate VPN or get DPI-mangled
-        for cdn in b.download_cdn_domains:
-            if cdn not in seen_dd:
-                seen_dd.add(cdn)
-                direct_domains.append(cdn)
-            if cdn not in seen_pass:
-                seen_pass.add(cdn)
-                pass_domains.append(cdn)
+        # Storefront download CDNs stay direct & pass unless the bundle is explicitly routed via VPN.
+        if mode != "vpn":
+            for cdn in b.download_cdn_domains:
+                if cdn not in seen_dd:
+                    seen_dd.add(cdn)
+                    direct_domains.append(cdn)
+                if cdn not in seen_pass:
+                    seen_pass.add(cdn)
+                    pass_domains.append(cdn)
 
         if mode == "vpn":
             for p in all_procs:
@@ -401,7 +417,7 @@ def compile_bundle_rules(
             for rx in all_regex:
                 if rx not in vpn_regex:
                     vpn_regex.append(rx)
-            for dom in b.auth_domains:
+            for dom in (*b.auth_domains, *b.download_cdn_domains):
                 if dom not in seen_vd:
                     seen_vd.add(dom)
                     vpn_domains.append(dom)

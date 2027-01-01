@@ -777,44 +777,52 @@ def _extract_subscription_hosts(storage: Storage) -> list[str]:
 
 
 def _recover_xray_bridge_ports_from_disk(configs_dir: Path) -> dict[str, int]:
-    """Recover live `{node_tag: local_socks_port}` map from sing-box.json intersected with xray.json."""
+    """Recover live `{node_tag: local_socks_port}` map from sing-box.json intersected with xray.json (or xray.json inbounds fallback)."""
     sb_path = configs_dir / "sing-box.json"
     xr_path = configs_dir / "xray.json"
-    if not sb_path.is_file():
-        return {}
-    try:
-        sb = json.loads(sb_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return {}
+    xray_inbounds_map: dict[str, int] = {}
     xray_ports: set[int] | None = None
     if xr_path.is_file():
         try:
             xr = json.loads(xr_path.read_text(encoding="utf-8-sig"))
-            xray_ports = {
-                int(ib["port"])
-                for ib in (xr.get("inbounds") or [])
-                if isinstance(ib, dict)
-                and str(ib.get("protocol") or "").lower() == "socks"
-                and isinstance(ib.get("port"), int)
-            }
+            parsed_ports: set[int] = set()
+            for ib in (xr.get("inbounds") or []):
+                if (
+                    isinstance(ib, dict)
+                    and str(ib.get("protocol") or "").lower() == "socks"
+                    and isinstance(ib.get("port"), int)
+                ):
+                    port = int(ib["port"])
+                    parsed_ports.add(port)
+                    ib_tag = str(ib.get("tag") or f"in-{port}").strip() or f"in-{port}"
+                    xray_inbounds_map[ib_tag] = port
+            xray_ports = parsed_ports
         except (OSError, ValueError, TypeError):
             xray_ports = None
+            xray_inbounds_map = {}
     recovered: dict[str, int] = {}
-    for ob in sb.get("outbounds") or []:
-        if not isinstance(ob, dict):
-            continue
-        if str(ob.get("type") or "").lower() != "socks":
-            continue
-        if str(ob.get("server") or "").strip() != "127.0.0.1":
-            continue
-        port = ob.get("server_port")
-        tag = str(ob.get("tag") or "").strip()
-        if not tag or not isinstance(port, int):
-            continue
-        if xray_ports is not None and port not in xray_ports:
-            continue
-        recovered[tag] = port
-    return recovered
+    if sb_path.is_file():
+        try:
+            sb = json.loads(sb_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            sb = {}
+        for ob in sb.get("outbounds") or []:
+            if not isinstance(ob, dict):
+                continue
+            if str(ob.get("type") or "").lower() != "socks":
+                continue
+            if str(ob.get("server") or "").strip() != "127.0.0.1":
+                continue
+            port = ob.get("server_port")
+            tag = str(ob.get("tag") or "").strip()
+            if not tag or not isinstance(port, int):
+                continue
+            if xray_ports is not None and port not in xray_ports:
+                continue
+            recovered[tag] = port
+    if recovered:
+        return recovered
+    return dict(xray_inbounds_map)
 
 
 class NetdoctorEngine:
@@ -2439,6 +2447,7 @@ class NetdoctorEngine:
                         storage=storage,
                         vpn_probe_proxy_url=probe_proxy_url,
                         force_geo=False,
+                        xray_bridge_ports=dict(self._running_xray_bridge_ports or self._xray_bridge_ports) or None,
                     )
                 )
                 probed_list = list(health.get("nodes") or [])
@@ -8225,6 +8234,9 @@ class NetdoctorEngine:
                 if owned is not None and owned not in eff_used:
                     return owned
                 if pref in running_ports and running_map.get(tag) != pref:
+                    pref_owners = [k for k, v in running_map.items() if v == pref]
+                    if pref not in eff_used and pref_owners and all(k.startswith("in-") for k in pref_owners):
+                        return pref
                     # Never steal a running port owned by another node.
                     return pick_free_local_port(pref, exclude=used | eff_used | running_ports)
                 return pick_free_local_port(pref, exclude=used | eff_used | (running_ports - {pref}))
@@ -8293,7 +8305,7 @@ class NetdoctorEngine:
             "vpn_probe_port": self._vpn_probe_port,
             "tg_ws_port": self.get_tg_ws_port(),
             "xray_ports": sorted(set(self._running_xray_bridge_ports.values() or self._xray_bridge_ports.values())),
-            "xray_bridge_ports": dict(self._running_xray_bridge_ports),
+            "xray_bridge_ports": dict(self._running_xray_bridge_ports or self._xray_bridge_ports),
         }
 
     def get_telegram_proxy_info(
@@ -8852,6 +8864,26 @@ class NetdoctorEngine:
                     self._last_xray_hash = hashlib.sha256(xray_file.read_bytes()).hexdigest()
                 except OSError:
                     self._last_xray_hash = ""
+                xray_ports_on_disk: set[int] = set()
+                try:
+                    xr_data = json.loads(xray_file.read_text(encoding="utf-8-sig"))
+                    xray_ports_on_disk = {
+                        int(ib["port"])
+                        for ib in (xr_data.get("inbounds") or [])
+                        if isinstance(ib, dict)
+                        and str(ib.get("protocol") or "").lower() == "socks"
+                        and isinstance(ib.get("port"), int)
+                    }
+                except (OSError, ValueError, TypeError):
+                    xray_ports_on_disk = set()
+                if self._xray_bridge_ports and set(self._xray_bridge_ports.values()) == xray_ports_on_disk:
+                    self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
+                else:
+                    recovered = _recover_xray_bridge_ports_from_disk(self.configs_dir)
+                    if recovered:
+                        self._running_xray_bridge_ports = dict(recovered)
+                if self._supervisor is not None and hasattr(self._supervisor, "set_runtime_meta"):
+                    self._supervisor.set_runtime_meta(self._runtime_meta_snapshot())
                 return {"ok": True, "reloaded": True, "pid": proc.pid}
             except RuntimeError as exc:
                 return {"ok": False, "reloaded": False, "rate_limited": True, "error": str(exc)}
@@ -9260,6 +9292,7 @@ class NetdoctorEngine:
                     }
 
                 xray_cfg_str = str(applied.get("xray_config") or "").strip()
+                self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
                 if hasattr(sup, "set_runtime_meta"):
                     sup.set_runtime_meta(self._runtime_meta_snapshot())
                 self._supervisor = sup
@@ -9289,7 +9322,6 @@ class NetdoctorEngine:
                     )
                 except OSError:
                     self._last_xray_hash = ""
-                self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
                 self._last_singbox_reload_ts = time.monotonic()
                 self._last_gateway_ip = self._detect_local_gateway_ip()
                 self._gw_change_pending = ""
@@ -10961,6 +10993,7 @@ class NetdoctorEngine:
                 except Exception:
                     pass
         elif xray_needed:
+            prev_running_set = set(self._running_xray_bridge_ports.values())
             if _try_recover_aux("xray", self._restart_xray):
                 restarted.append("xray")
                 xray_running = True
@@ -10978,24 +11011,46 @@ class NetdoctorEngine:
                         }
                     except (OSError, ValueError, TypeError):
                         pass
-                    running_set = set(self._running_xray_bridge_ports.values())
-                    if xray_only_ports and (not running_set or xray_only_ports != running_set or not disk_xray_ports):
-                        if self._active_working_connections(service="sing-box"):
-                            self._pending_singbox_reload = True
-                            self._note_pending_reason("singbox", "Синхронизация портов Xray")
-                        else:
-                            if self._xray_bridge_ports:
-                                self._running_xray_bridge_ports = dict(self._xray_bridge_ports)
-                            try:
-                                sb_sync = self.reload_singbox_if_changed(
-                                    min_interval_sec=0.0,
-                                    defer_if_active=False,
-                                    reason="Синхронизация портов Xray",
-                                )
-                                if sb_sync.get("reloaded") and "sing-box" not in restarted:
-                                    restarted.append("sing-box")
-                            except Exception:  # noqa: BLE001
-                                pass
+                    sb_socks_ports: set[int] = set()
+                    sb_cfg_path = self.configs_dir / "sing-box.json"
+                    try:
+                        if sb_cfg_path.is_file():
+                            sb_data = json.loads(sb_cfg_path.read_text(encoding="utf-8-sig"))
+                            sb_socks_ports = {
+                                int(ob["server_port"])
+                                for ob in (sb_data.get("outbounds") or [])
+                                if isinstance(ob, dict)
+                                and str(ob.get("type") or "").lower() == "socks"
+                                and str(ob.get("server") or "").strip() == "127.0.0.1"
+                                and isinstance(ob.get("server_port"), int)
+                            }
+                    except (OSError, ValueError, TypeError):
+                        sb_socks_ports = set()
+                    ports_changed = bool(
+                        xray_only_ports
+                        and (
+                            xray_only_ports != sb_socks_ports
+                            or (prev_running_set and xray_only_ports != prev_running_set)
+                            or not disk_xray_ports
+                        )
+                    )
+                    if ports_changed or self._pending_singbox_reload:
+                        if self._pending_singbox_reload or xray_only_ports != sb_socks_ports:
+                            self._last_singbox_hash = ""
+                        if self._xray_bridge_ports or disk_xray_ports:
+                            self._running_xray_bridge_ports = dict(self._xray_bridge_ports or disk_xray_ports)
+                        try:
+                            sb_sync = self.reload_singbox_if_changed(
+                                min_interval_sec=0.0,
+                                defer_if_active=False,
+                                reason="Синхронизация портов Xray",
+                            )
+                            if sb_sync.get("reloaded") and "sing-box" not in restarted:
+                                restarted.append("sing-box")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if self._supervisor is not None and hasattr(self._supervisor, "set_runtime_meta"):
+                            self._supervisor.set_runtime_meta(self._runtime_meta_snapshot())
             if sb_running:
                 try:
                     self.notify_active_vpn_stalls(tunnel_down=True)

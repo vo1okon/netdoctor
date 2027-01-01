@@ -2535,6 +2535,37 @@ def _resolve_effective_telegram_route(telegram_route: str | None, telegram_mode:
     return "ws_proxy" if str(telegram_mode or "mtproto").strip().lower() == "mtproto" else "vpn"
 
 
+def _domain_conflicts_with_set(dom: str, targets: set[str]) -> bool:
+    """Return True if `dom` equals, is a subdomain of, or is a parent of any domain in `targets`."""
+    d_low = _norm_domain(dom)
+    if not d_low or not targets:
+        return False
+    if d_low in targets:
+        return True
+    return any(d_low.endswith("." + t) or t.endswith("." + d_low) for t in targets)
+
+
+def _bundle_domains_for_vpn_processes(vpn_processes: list[str] | None) -> set[str]:
+    """Collect auth & CDN domains for bundles matched by explicit per-process VPN overrides."""
+    proc_lows = {
+        Path(str(p or "").strip().replace("\\", "/")).name.strip().lower()
+        for p in (vpn_processes or ())
+        if str(p or "").strip()
+    }
+    if not proc_lows:
+        return set()
+    from netdoctor.core.bundles import load_bundles
+
+    out: set[str] = set()
+    for b in load_bundles():
+        if any(Path(str(bp or "").strip().replace("\\", "/")).name.strip().lower() in proc_lows for bp in b.processes):
+            for dom in (*b.auth_domains, *b.download_cdn_domains):
+                nd = _norm_domain(str(dom or ""))
+                if nd:
+                    out.add(nd)
+    return out
+
+
 def _collect_singbox_domain_buckets(
     decisions: list[Decision],
     *,
@@ -2544,6 +2575,7 @@ def _collect_singbox_domain_buckets(
     quic_blocked_domains: list[str] | None = None,
     catalog_map: dict[str, dict[str, Any]] | None = None,
     bundle_rules: dict[str, Any] | None = None,
+    vpn_processes: list[str] | None = None,
     is_vpn_first: bool = False,
     country_cc: str | None = None,
     offload_enabled: bool = True,
@@ -2775,11 +2807,32 @@ def _collect_singbox_domain_buckets(
         )
     }
     eff_tg_route = _resolve_effective_telegram_route(telegram_route, telegram_mode)
+    active_vpn_decisions = {
+        _norm_domain(d.domain)
+        for d in decisions
+        if d.status in ("active", "offloaded")
+        and d.protocol != Protocol.QUIC
+        and d.layer == "vpn"
+        and _norm_domain(d.domain)
+        and not _is_bypassed(d.domain)
+    } - pinned_direct_domains
+    bundle_vpn_doms = {
+        _norm_domain(d)
+        for d in ((bundle_rules or {}).get("vpn_domains") or ())
+        if _norm_domain(d) and not _is_bypassed(d)
+    }
+    proc_vpn_bundle_doms = {
+        d for d in _bundle_domains_for_vpn_processes(vpn_processes) if not _is_bypassed(d)
+    }
+    vpn_override_doms = (active_vpn_decisions | bundle_vpn_doms | proc_vpn_bundle_doms) - pinned_direct_domains
+    vpn_select_set |= vpn_override_doms
     if is_vpn_first:
         if cdn_games_direct:
             for raw_cdn_dom in get_direct_cdn_domains(country_cc=country_cc):
                 cdn_dom = _norm_domain(raw_cdn_dom)
                 if cdn_dom and not _is_bypassed(cdn_dom):
+                    if cdn_dom not in pinned_direct_domains and _domain_conflicts_with_set(cdn_dom, vpn_override_doms):
+                        continue
                     direct_domains_set.add(cdn_dom)
         if eff_geo_mode == "direct":
             for raw_geo_dom in get_geo_vpn_domains(country_cc=country_cc, ignore_country=True):
@@ -2805,6 +2858,11 @@ def _collect_singbox_domain_buckets(
                 if not _is_bypassed(tg_dom):
                     direct_domains_set.add(tg_dom)
     direct_domains_set -= pinned_vpn_only
+    direct_domains_set = {
+        d
+        for d in direct_domains_set
+        if d in pinned_direct_domains or not _domain_conflicts_with_set(d, vpn_override_doms)
+    }
     vpn_select_set -= pinned_direct_domains
     vpn_select_set -= direct_domains_set
     all_vpn_route_domains = vpn_select_set
@@ -2981,6 +3039,7 @@ def _collect_singbox_domain_buckets(
         "dpi_domains_set": dpi_domains_set,
         "pinned_direct_domains": pinned_direct_domains,
         "pinned_vpn_domains": pinned_vpn_domains,
+        "vpn_override_domains": vpn_override_doms,
         "demoted_direct_domains": demoted_direct_domains,
         "demoted_dpi_domains": demoted_dpi_domains,
         "doh_domains": sorted(doh_set),
@@ -3134,6 +3193,7 @@ def build_singbox_rulesets_payload(
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=dns_catalog,
         bundle_rules=bundle_rules,
+        vpn_processes=vpn_processes,
         is_vpn_first=is_vpn_first,
         country_cc=country_cc,
         offload_enabled=offload_enabled,
@@ -3313,12 +3373,21 @@ def build_singbox_rulesets_payload(
         and not (is_vpn_first and has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(d))
     }
 
-    eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or []))
+    vpn_override_doms = (
+        set(buckets.get("vpn_override_domains") or ())
+        | set(_filter_bundle_domains(br.get("vpn_domains") or []))
+    ) - pinned_direct_only
+    eff_vpn_doms = set(vpn_select_set) | set(_filter_bundle_domains(br.get("vpn_domains") or [])) | vpn_override_doms
     if eff_vpn_doms & _YOUTUBE_VPN_TRIGGERS:
         for yt_dom in _YOUTUBE_VPN_REQUIRED:
             if not any(yt_dom == b or yt_dom.endswith("." + b) for b in bypass_list):
                 eff_vpn_doms.add(yt_dom)
     rs_direct_doms -= pinned_vpn_only
+    rs_direct_doms = {
+        d
+        for d in rs_direct_doms
+        if d in pinned_direct_only or not _domain_conflicts_with_set(d, vpn_override_doms)
+    }
     eff_vpn_doms -= rs_direct_doms
     # Keep unpinned AI domains and AI-root subdomains exclusively in rs-ai so they never get shadowed by rs-vpn.
     eff_vpn_doms = {
@@ -3527,6 +3596,7 @@ def generate_singbox_config(
         quic_blocked_domains=quic_blocked_domains,
         catalog_map=catalog_map,
         bundle_rules=bundle_rules,
+        vpn_processes=vpn_processes,
         is_vpn_first=is_vpn_first,
         country_cc=eff_country_cc,
         offload_enabled=offload_enabled,
@@ -3536,6 +3606,7 @@ def generate_singbox_config(
         telegram_mode=telegram_mode,
         ai_route=ai_route,
     )
+    vpn_override_doms_inline: set[str] = set(buckets.get("vpn_override_domains") or ())
     per_dns_domains: dict[str, list[str]] = buckets["per_dns_domains"]
     per_dns_override_hosts: set[str] = buckets["per_dns_override_hosts"]
     explicit_smartdns_hosts: set[str] = buckets["explicit_smartdns_hosts"]
@@ -4646,10 +4717,14 @@ def generate_singbox_config(
             route_rules.append(r_spec)
 
     rs_direct_check_set: set[str] = {
-        *direct_domains_set,
-        *br_direct_doms,
-        *(dpi_domains_set - vpn_select_set if is_vpn_first else ()),
-        *bypass_list,
+        d
+        for d in (
+            *direct_domains_set,
+            *br_direct_doms,
+            *(dpi_domains_set - vpn_select_set if is_vpn_first else ()),
+            *bypass_list,
+        )
+        if d in pinned_direct_inline or not _domain_conflicts_with_set(d, vpn_override_doms_inline - pinned_direct_inline)
     }
 
     def _append_cluster_raw_tcp_rules() -> None:
@@ -4860,12 +4935,16 @@ def generate_singbox_config(
             dpi_direct_inline = sorted(dpi_domains_set - set(br_vpn_dns_doms))
             ru_direct_inline = sorted(
                 {
-                    *ru_direct_list,
-                    *(
-                        d for d in (*br_direct_doms, *dpi_direct_inline)
-                        if ((d in direct_preserve_inline) or not _conflicts_with_ai_domains(d, ai_doms_inline_set))
-                        and not (has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(d))
-                    ),
+                    d
+                    for d in (
+                        *ru_direct_list,
+                        *(
+                            d for d in (*br_direct_doms, *dpi_direct_inline)
+                            if ((d in direct_preserve_inline) or not _conflicts_with_ai_domains(d, ai_doms_inline_set))
+                            and not (has_usable_vpn and eff_tg_route != "direct" and _is_tg_ws_fronting_host(d))
+                        ),
+                    )
+                    if d in pinned_direct_inline or not _domain_conflicts_with_set(d, vpn_override_doms_inline - pinned_direct_inline)
                 }
             )
             if pinned_vpn_inline:

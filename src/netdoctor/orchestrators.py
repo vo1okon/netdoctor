@@ -517,6 +517,21 @@ _RDNS_PTR_SUFFIXES: tuple[str, ...] = tuple(
     dict.fromkeys([*sorted(get_multi_tenant_cdn_suffixes() & _RDNS_PTR_CDN_KEYS), *_PTR_ONLY_SUFFIXES])
 )
 _WEB_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
+_STOREFRONT_LAUNCHER_PROCESSES_LOW: frozenset[str] = frozenset(
+    {
+        "epicgameslauncher.exe",
+        "epicwebhelper.exe",
+        "steam.exe",
+        "steamwebhelper.exe",
+        "steamservice.exe",
+        "eadesktop.exe",
+        "galaxyclient.exe",
+        "battle.net.exe",
+        "minecraftlauncher.exe",
+        "riotclientservices.exe",
+        "riotclientux.exe",
+    }
+)
 _RDNS_PTR_PREFIX_RE = re.compile(
     r"^(?:a\d+-\d+-\d+-\d+|ec2-\d+-\d+-\d+-\d+|server-\d+-\d+-\d+-\d+|(?:\d{1,3}-){3}\d{1,3})\.",
     re.IGNORECASE,
@@ -2932,6 +2947,7 @@ class VpnLayerOrchestrator:
         is_udp: bool,
         prev_proto_ok: bool,
         timeout: float,
+        bridge_port: int | None = None,
     ) -> tuple[str, bool, bool]:
         """Classify a Clash delay failure into `(probe_err, protocol_ok, skip_cb_record)`."""
         if _is_clash_controller_error(err_msg):
@@ -2941,6 +2957,10 @@ class VpnLayerOrchestrator:
         err_low = str(err_msg or "").lower()
         if "127.0.0.1" in err_low and ("refused" in err_low or "reset" in err_low or "10061" in err_low or "i/o timeout" in err_low):
             return "bridge_unavailable", prev_proto_ok, True
+        if isinstance(bridge_port, int) and bridge_port > 0:
+            local_res = await probe_tcp("127.0.0.1", port=bridge_port, timeout=min(timeout, 0.4))
+            if local_res.result != "ok":
+                return "xray_bridge_down", prev_proto_ok, True
         if is_udp or not server:
             return err_msg, prev_proto_ok, False
         if any(k in err_low for k in ("eof", "reset", "tls", "x509", "handshake", "protocol", "unexpected")):
@@ -3000,7 +3020,7 @@ class VpnLayerOrchestrator:
         tcp_timeout = 1.2
         per_node_timeout = min(max(float(timeout), 1.5), 3.0)
         clash_delay_timeout_ms = min(int(per_node_timeout * 1000), 2500)
-        bridge_elapsed = 0.0
+        bridge_map = xray_bridge_ports or {}
         tcp_elapsed = 0.0
         http_elapsed = 0.0
         ai_elapsed = 0.0
@@ -3295,6 +3315,7 @@ class VpnLayerOrchestrator:
                                 is_udp=bool(e.get("_is_udp_proto")),
                                 prev_proto_ok=bool((e.get("_prev_health") or {}).get("protocol_ok", 1)),
                                 timeout=min(per_node_timeout, 1.0),
+                                bridge_port=bridge_map.get(str(e.get("tag") or "").strip()),
                             )
                             _apply_e2e_result(e, False, None, probe_err)
                             e["protocol_ok"] = proto_ok
@@ -3352,7 +3373,7 @@ class VpnLayerOrchestrator:
         quorum_pool = [
             n
             for n in probed
-            if not n.get("_skip_cb_record") and n.get("probe_result") not in ("clash_unavailable", "bridge_unavailable")
+            if not n.get("_skip_cb_record") and n.get("probe_result") not in ("clash_unavailable", "bridge_unavailable", "xray_bridge_down")
         ]
         alive_count = sum(1 for n in quorum_pool if n.get("alive"))
         channel_outage = False
@@ -3500,7 +3521,6 @@ class VpnLayerOrchestrator:
         # Stage 2 (v0.7.10): Real HTTPS verification of Top-5 fastest alive non-RU candidates via cdn-cgi/trace.
         trace_results: dict[str, dict[str, Any]] = {}
         trace_timeout = min(max(float(timeout), 1.0), 3.5)
-        bridge_map = xray_bridge_ports or {}
         top5_candidates = [
             e
             for e in probed
@@ -3810,12 +3830,11 @@ class VpnLayerOrchestrator:
         real_alive = sum(1 for n in probed if not n.get("is_placeholder") and bool(n.get("enabled", True)) and n.get("alive"))
         elapsed_vpn = time.perf_counter() - probe_t0
         logger.info(
-            "VPN test breakdown: total=%d tcp_alive=%d tested=%d | tcp=%.2fs bridge=%.2fs http=%.2fs ai=%.2fs total_time=%.2fs",
+            "VPN test breakdown: total=%d tcp_alive=%d tested=%d | tcp=%.2fs http=%.2fs ai=%.2fs total_time=%.2fs",
             real_total,
             tcp_alive_count,
             tested_count,
             tcp_elapsed,
-            bridge_elapsed,
             http_elapsed,
             ai_elapsed,
             elapsed_vpn,
@@ -8223,7 +8242,11 @@ class RealtimeConnectionMonitor:
 
                         st_local = Storage(backend.db_path)
                         try:
-                            is_game_origin = is_game_process(proc_name)
+                            proc_base_low = Path(str(proc_name or "").replace("\\", "/")).name.strip().lower()
+                            is_game_origin = (
+                                is_game_process(proc_name)
+                                and proc_base_low not in _STOREFRONT_LAUNCHER_PROCESSES_LOW
+                            )
                             effective_vpn_avail = False if is_game_origin else has_real_vpn
                             new_dec: Decision | None = None
                             action = ""
@@ -8255,7 +8278,7 @@ class RealtimeConnectionMonitor:
                                     action = f"VPN-first ({reason}) -> vpn/vpn-select"
                                 else:
                                     recovered_direct = False
-                                    if winws_running_pre and _is_admin():
+                                    if winws_running_pre and _is_admin() and not is_16kb_reason:
                                         direct_dec = Decision(
                                             network_key=net_key,
                                             domain=dom,
