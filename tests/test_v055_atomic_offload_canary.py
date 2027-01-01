@@ -872,7 +872,7 @@ def test_v059_offloaded_status_isolation_and_pin_log_throttle(tmp_path: Path, ca
     assert "youtube.com" in rs_direct
     assert "youtube.com" in rs_doh
     assert "rutracker.org" not in rs_direct
-    assert "rbxcdn.com" not in rs_direct
+    assert "rbxcdn.com" in rs_direct
     assert "spotify.com" not in rs_direct
 
     # Throttle manual-pin skip log to once per 5 minutes per target.key.

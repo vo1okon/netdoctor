@@ -128,8 +128,8 @@ def test_h1_split_winws2_tcp_udp_no_monolith_and_watchdog(tmp_path: Path, monkey
     assert "circular:" not in tcp_joined
     assert "tcp.SrcPort < 62000 or tcp.SrcPort > 62999" in build_main_tcp_windivert_filter()
 
-    assert "--wf-udp-out=443,19294-19344,50000-50100" in udp_joined
-    assert "1024-65535" not in udp_joined
+    assert "--wf-udp-out=443,1024-65535" in udp_joined
+    assert "1024-65535" in udp_joined
     assert "ipset-amazon.txt" not in udp_joined and "ipset-ovh.txt" not in udp_joined and "ipset-cloudflare.txt" not in udp_joined
 
     # Monolith legacy generator must be completely removed

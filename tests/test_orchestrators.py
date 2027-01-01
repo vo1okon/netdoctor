@@ -1762,6 +1762,7 @@ def test_run_diag_sync_rotates_fallback_when_bypass_active_and_dpi_still_fails(
             quic=QuicProbeResult(result="timeout"),
         )
 
+    monkeypatch.setattr(gb_mod, "_is_admin", lambda: False)
     monkeypatch.setattr(gb_mod, "detect_bypass_active", lambda: True)
     monkeypatch.setattr(gb_mod, "detect_network_fingerprint", fake_net)
     monkeypatch.setattr(gb_mod, "run_domain_probes", fake_probes)

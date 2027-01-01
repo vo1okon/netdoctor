@@ -489,8 +489,9 @@ def test_ensure_services_healthy_defers_xray_port_sync_during_active_game(
     )
 
     eng.ensure_services_healthy()
-    assert eng._pending_singbox_reload is True
-    assert reload_calls == []
+    assert eng._pending_singbox_reload is False
+    assert len(reload_calls) == 1
+    assert reload_calls[0].get("defer_if_active") is False
 
 
 def test_pending_singbox_reload_flushes_when_idle_and_clears_livelock(

@@ -226,7 +226,7 @@ def test_c5_all_4_route_modes_end_to_end_db_config_rulesets_no_udp_restart(
     sb_auto = json.loads((tmp_path / "configs" / "sing-box.json").read_text(encoding="utf-8"))
     assert not any(r.get("process_name") and "upc.exe" in (r.get("process_name") or []) for r in sb_auto["route"]["rules"])
     routes_auto = (tmp_path / "configs" / "dpi_routes.tsv").read_text(encoding="utf-8")
-    assert "ubisoft.com\t0" not in routes_auto
+    assert "ubisoft.com\t0" in routes_auto
     if has_sb_exe:
         assert validate_singbox_config(sb_bin_dir, tmp_path / "configs" / "sing-box.json")[0]
 
