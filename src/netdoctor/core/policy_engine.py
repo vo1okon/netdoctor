@@ -18,7 +18,7 @@ from netdoctor.core.services import (
 logger = logging.getLogger(__name__)
 
 VALID_SCOPES: frozenset[str] = frozenset({"domain", "app", "service", "country", "default"})
-VALID_ACTIONS: frozenset[str] = frozenset({"auto", "direct", "dpi", "vpn", "ai", "tcp_vpn", "block", "off"})
+VALID_ACTIONS: frozenset[str] = frozenset({"auto", "direct", "dpi", "vpn", "ai", "tcp_vpn", "block", "off", "dns"})
 VALID_SOURCES: frozenset[str] = frozenset({"user", "adaptive", "catalog"})
 
 BROWSER_PROCESS_NAMES: frozenset[str] = frozenset(

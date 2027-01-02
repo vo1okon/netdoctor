@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bug,
@@ -75,9 +75,12 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
 
   const [bundleModalOpen, setBundleModalOpen] = useState(false);
 
+  const hasSettingsRef = useRef(settings !== null);
+  hasSettingsRef.current = settings !== null;
+
   useEffect(() => {
-    void refreshSettings({ silent: settings !== null });
-  }, [settings, refreshSettings]);
+    void refreshSettings({ silent: hasSettingsRef.current });
+  }, [refreshSettings]);
 
   useEffect(() => {
     if (settings) {
@@ -120,7 +123,9 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
     try {
       const info = await api.checkUpdates(true);
       setUpdateInfo(info);
-      if (info.update_available) {
+      if (info.ok === false || info.error) {
+        pushToast("error", String(info.error || "Не удалось проверить обновления"));
+      } else if (info.update_available) {
         pushToast("info", `Доступно обновление: ${String(info.latest_version ?? "")}`);
       } else {
         pushToast("info", "Установлена актуальная версия");

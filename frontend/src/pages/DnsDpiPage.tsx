@@ -191,7 +191,7 @@ export function DnsDpiPage() {
     runCoalescedMutation({
       key: "dns:active_dns_id",
       value: dnsId,
-      baseline: dns.active_dns_id,
+      baseline: dns.mode === "manual" ? dns.active_dns_id : "",
       applyLocal: (val) => {
         setDns((prev) => {
           if (!prev) return prev;

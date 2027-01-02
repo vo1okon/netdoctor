@@ -1081,7 +1081,8 @@ def get_locked_session_roots(
             continue
         for dom in (*(cl.get("domains") or ()), *(cl.get("companion_domains") or ())):
             root = _extract_etld1(str(dom or ""))
-            if not root or "." not in root or root in excluded:
+            # Bare microsoft.com hosts Teams/OneDrive/Office/Store; only copilot.microsoft.com belongs to rs-ai.
+            if not root or "." not in root or root in excluded or root == "microsoft.com":
                 continue
             if is_ai:
                 locked[root] = "ai"

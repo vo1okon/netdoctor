@@ -1501,6 +1501,26 @@ async def probe_stall(
         elapsed = max(time.perf_counter() - t0, 0.001)
         kbps = round((total_read * 8 / 1000.0) / elapsed, 2)
 
+        # A TCP FIN before the declared Content-Length is a truncated body (DPI cut), never "ok".
+        if (
+            eof_clean
+            and not body_complete
+            and content_length is not None
+            and header_len > 0
+            and body_received < content_length
+        ):
+            return StallProbeResult(
+                result="stall",
+                bytes_read=total_read,
+                throughput_kbps=kbps if total_read > 0 else None,
+                http_status=http_status,
+                geo_block_detected=geo_block,
+                location=location,
+                content_length=content_length,
+                eof_clean=eof_clean,
+                cf_challenge=cf_challenge,
+            )
+
         # Cleanly finished short HTTP response (EOF or full Content-Length < 16KB) is NOT a 16KB stall
         # unless require_min_bytes=True (e.g., real GGC /videoplayback media stream verification).
         if (eof_clean or body_complete) and total_read > 0:
@@ -2204,18 +2224,18 @@ async def probe_domain_connectivity(
                     "error": "Таймаут чтения тела ответа (tarpit/DPI)",
                 }
             except (httpx.RemoteProtocolError, httpx.ReadError, OSError):
-                if min_bytes > 0:
-                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                    return {
-                        "domain": clean_dom,
-                        "service_group": group,
-                        "url": target_url,
-                        "ok": False,
-                        "status_code": status_code,
-                        "latency_ms": elapsed_ms,
-                        "stage": "throttle_16kb",
-                        "error": f"Обрыв/троттлинг потока ({bytes_read} из {min_bytes} байт)",
-                    }
+                # Mid-body reset/abort is a failure even when min_bytes == 0
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return {
+                    "domain": clean_dom,
+                    "service_group": group,
+                    "url": target_url,
+                    "ok": False,
+                    "status_code": status_code,
+                    "latency_ms": elapsed_ms,
+                    "stage": "throttle_16kb" if min_bytes > 0 else "body_reset",
+                    "error": (f"Обрыв/троттлинг потока ({bytes_read} из {min_bytes} байт)" if min_bytes > 0 else f"Обрыв соединения посреди тела ответа ({bytes_read} байт)"),
+                }
             is_text_like = any(t in ctype for t in ("html", "json", "text")) or not ctype
             body_head = bytes(sample).decode("utf-8", errors="ignore").lower() if is_text_like else ""
 

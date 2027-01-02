@@ -66,6 +66,8 @@ _SECRET_KEYS = (
     "user",
     "private_key_passphrase",
     "plugin_opts",
+    "x-api-key",
+    "x_api_key",
 )
 _SECRET_KEYS_LOWER = frozenset(k.lower() for k in _SECRET_KEYS)
 
@@ -90,7 +92,7 @@ _CLI_SECRET_ARG_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
 _AUTH_URL_RE = re.compile(r"(?i)(https?://)([^/\s@]+)(@)")
 _URI_RE = re.compile(
-    r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ|vpn|wg|awg|wireguard|hy|hysteria|anytls|shadowtls|naive\+https|socks|socks5|socks5h|ssh|v2raytun|hiddify|sing-box|streisand|tg)://[^\s\"'<>\]]+"
+    r"(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|happ|vpn|wg|awg|wireguard|hy|hysteria|anytls|shadowtls|naive\+https|naive\+quic|ssr|socks|socks4|socks4a|socks5|socks5h|ssh|v2raytun|hiddify|sing-box|streisand|tg)://[^\s\"'<>\]]+"
 )
 _CYGWIN_USERS_RE = re.compile(r"(?i)(/cygdrive/[a-z]/Users/)([^/\"'\s<>]+)")
 _WIN_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\"'\s<>]+)")
@@ -239,7 +241,9 @@ def scrub_secrets(
     # Match known local usernames (raw and JSON \uXXXX-escaped, incl. spaces/Cyrillic) strictly BEFORE _WIN_USERS_RE.
     for name in _collect_local_usernames(extra_usernames):
         escaped_name = json.dumps(name, ensure_ascii=True)[1:-1]
-        for variant in {name, escaped_name}:
+        # Also cover regex-escaped names (e.g. "John\ Doe") as stored in process_path_regex, raw and JSON-escaped.
+        regex_name = re.escape(name)
+        for variant in {name, escaped_name, regex_name, json.dumps(regex_name, ensure_ascii=True)[1:-1]}:
             if not variant:
                 continue
             out = re.sub(
@@ -346,6 +350,8 @@ _DB_NODE_SECRET_KEYS = frozenset(
         "sid",
         "auth_key",
         "control_url",
+        "auth",
+        "obfs",
     }
 )
 
@@ -819,6 +825,15 @@ def build_diagnostics_bundle(
         s = str(es or "").strip()
         if len(s) >= 8:
             secret_literals_set.add(s)
+    if isinstance(sup_state, dict):
+        stack = [sup_state]
+        while stack:
+            cur = stack.pop()
+            for k, v in cur.items():
+                if isinstance(v, dict):
+                    stack.append(v)
+                elif str(k).lower() == "clash_api_secret" and isinstance(v, str) and len(v.strip()) >= 6:
+                    secret_literals_set.add(v.strip())
     secret_literals = sorted(secret_literals_set, key=len, reverse=True)
     logging.getLogger("netdoctor.diagnostics").info("Exporting diagnostics bundle to %s", zip_path.name)
     for h in logging.getLogger("netdoctor").handlers:

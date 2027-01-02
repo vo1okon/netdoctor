@@ -446,6 +446,22 @@ def detect_host_ipv6_available() -> bool:
     return False
 
 
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _safe_child_path(base_dir: Path, filename: str, *ids: str) -> Path | None:
+    """Return base_dir/filename only if every id is a plain tag and the result stays inside base_dir."""
+    if not all(isinstance(i, str) and _SAFE_TAG_RE.fullmatch(i) for i in ids):
+        return None
+    target = Path(base_dir) / filename
+    try:
+        if not target.resolve().is_relative_to(Path(base_dir).resolve()):
+            return None
+    except (OSError, ValueError):
+        return None
+    return target
+
+
 def _write_text_if_changed(path: Path, text: str) -> bool:
     """Write UTF-8 text to `path` only when content changed, preventing winws2 hostlist reload storms."""
     try:
@@ -1700,7 +1716,10 @@ def generate_winws2_udp_config(
         strat = strategies[sid]
         if not strat.args_template:
             continue
-        list_file = lists_path / f"{sid}_udp.txt"
+        list_file = _safe_child_path(lists_path, f"{sid}_udp.txt", sid)
+        if list_file is None:
+            logger.warning("Skipping QUIC hostlist with unsafe strategy id: %r", sid)
+            continue
         _write_text_if_changed(list_file, "\n".join(sorted(set(doms))) + "\n")
         if profile_count > 0:
             args.append("--new")
@@ -3366,19 +3385,23 @@ def write_singbox_rulesets_atomic(
     merged: dict[str, list[dict[str, Any]]] = {tag: [] for tag in DEFAULT_RULESET_TAGS}
     for raw_tag, rules in (payload or {}).items():
         clean_tag = str(raw_tag or "").strip()
-        if clean_tag:
+        if clean_tag and _SAFE_TAG_RE.fullmatch(clean_tag):
             merged[clean_tag] = list(rules or [])
+        elif clean_tag:
+            logger.warning("Dropping rule_set with unsafe tag: %r", clean_tag)
     # Reset stale per-provider SmartDNS rule_set files no longer in payload so fsnotify clears them.
     for existing in rdir.glob("rs-smartdns-*.json"):
         stem = existing.stem
-        if stem not in merged:
+        if stem not in merged and _SAFE_TAG_RE.fullmatch(stem):
             merged[stem] = []
 
     paths: dict[str, Path] = {}
     hashes: dict[str, str] = {}
     changed_tags: list[str] = []
     for clean_tag in sorted(merged.keys()):
-        target = rdir / f"{clean_tag}.json"
+        target = _safe_child_path(rdir, f"{clean_tag}.json", clean_tag)
+        if target is None:
+            continue
         body = json.dumps(
             {"version": 3, "rules": merged[clean_tag]},
             ensure_ascii=False,
@@ -3471,13 +3494,19 @@ def build_singbox_rulesets_payload(
     for prov_id, doms in smart_provider_doms.items():
         srv = eff_cat.get(prov_id)
         prov_ok = (
-            eff_smartdns_avail
+            _SAFE_TAG_RE.fullmatch(str(prov_id)) is not None
+            and eff_smartdns_avail
             and isinstance(srv, dict)
             and not srv.get("doh_broken")
             and srv.get("pool_enabled", True) is not False
             and srv.get("alive") is not False
             and srv.get("proxy_valid") is not False
         )
+        if not _SAFE_TAG_RE.fullmatch(str(prov_id)):
+            logger.warning("Ignoring SmartDNS provider with unsafe id: %r", prov_id)
+            if has_usable_vpn:
+                vpn_select_set = vpn_select_set | set(doms)
+            continue
         if prov_ok:
             provider_rulesets[f"rs-smartdns-{prov_id}"] = [{"domain_suffix": doms}]
         else:
@@ -3816,6 +3845,24 @@ def generate_singbox_config(
         for n in vpn_nodes
         if getattr(n, "enabled", True) and not is_placeholder_node(n) and not _is_unbridged_xray_only(n)
     ]
+
+    def _node_is_non_ru_valid(n: VpnNode) -> bool:
+        raw_ob = n.raw_outbound if isinstance(n.raw_outbound, dict) else {}
+        ob_type = str(raw_ob.get("type") or n.protocol or "").strip().lower()
+        proto = str(n.protocol or "").strip().lower()
+        if ob_type in _FORBIDDEN_OUTBOUND_TYPES or proto in _FORBIDDEN_OUTBOUND_TYPES:
+            return False
+        if ob_type not in _ALLOWED_SINGBOX_NODE_TYPES:
+            return False
+        raw_region = getattr(n, "region", None)
+        if raw_region and raw_region != "other":
+            region = str(raw_region).lower()
+        else:
+            region = infer_node_region(getattr(n, "display_name", "") or n.tag, n.server)
+        return region != "ru"
+
+    # Fail-Closed must reflect what is actually emitted: RU-region / invalid nodes never enter vpn-auto.
+    usable_vpn_nodes = [n for n in usable_vpn_nodes if _node_is_non_ru_valid(n)]
     has_usable_vpn = bool(usable_vpn_nodes)
     dead_tags = set(quarantined_tags or ()) | set(hard_blocked_tags or ())
     has_alive_vpn = any(
@@ -4398,7 +4445,7 @@ def generate_singbox_config(
 
             for prov_id in sorted(smartdns_provider_domains):
                 prov_srv = cat_map.get(prov_id)
-                if _is_smart_cand_ok(prov_srv):
+                if _SAFE_TAG_RE.fullmatch(str(prov_id)) and _is_smart_cand_ok(prov_srv):
                     prov_tag = f"dns-smartdns-{prov_id}"
                     prov_entry = _build_catalog_dns_entry(prov_srv, prov_tag, allow_broken_doh=False)
                     if prov_entry is not None:
@@ -4849,6 +4896,8 @@ def generate_singbox_config(
         )
         if default_outbound not in select_outbounds:
             default_outbound = "vpn-auto" if "vpn-auto" in select_outbounds else "direct"
+        if default_outbound == "direct" and eff_is_hybrid and eff_ai_route not in ("direct", "smartdns"):
+            ai_fail_closed = True
         outbounds.append(
             {
                 "type": "selector",
@@ -5205,6 +5254,9 @@ def generate_singbox_config(
                 route_rules.append({"rule_set": ["rs-ai"], "outbound": ai_outbound})
             route_rules.append({"rule_set": ["rs-vpn"], "outbound": "vpn-select"})
 
+        if not is_vpn_first and ai_fail_closed:
+            # Fail-Closed rs-ai must sit ABOVE rs-apps-direct so direct apps cannot leak AI traffic.
+            route_rules.append({"rule_set": ["rs-ai"], "action": "reject"})
         rs_apps_direct_rule: dict[str, Any] = {"rule_set": ["rs-apps-direct"], "outbound": "direct"}
         if enable_tun:
             rs_apps_direct_rule["inbound"] = ["tun-in"]
@@ -5256,8 +5308,6 @@ def generate_singbox_config(
             if route_stun_vpn:
                 route_rules.append({"protocol": ["tls", "http"], "outbound": "vpn-select"})
         else:
-            if ai_fail_closed:
-                route_rules.append({"rule_set": ["rs-ai"], "action": "reject"})
             route_rules.append({"rule_set": direct_route_rs, "outbound": "direct"})
             if use_geoip_local:
                 route_rules.append({"rule_set": ["geoip-local"], "outbound": geoip_local_outbound})

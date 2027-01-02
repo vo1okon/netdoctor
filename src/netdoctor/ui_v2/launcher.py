@@ -1125,7 +1125,7 @@ def launch_ui_v2(
         last_key: tuple[str, str, bool] | None = None
         while not exiting["flag"]:
             try:
-                snap = engine.get_status_snapshot()
+                snap = engine.get_fast_status_snapshot()
                 state, tip = _tray_state_from_snapshot(snap)
                 light_theme = is_windows_taskbar_light()
                 key = (state, tip, light_theme)

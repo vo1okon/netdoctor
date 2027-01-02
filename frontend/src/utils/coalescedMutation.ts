@@ -38,6 +38,7 @@ export class CoalescedMutationManager {
   private readonly seqs = new Map<string, number>();
   private readonly timers = new Map<string, number>();
   private readonly baselines = new Map<string, unknown>();
+  private readonly inflight = new Map<string, { value: unknown; promise: Promise<unknown> }>();
 
   lock(key: string, value: unknown, ttlMs = 15000): void {
     this.locks.set(key, { value, expiresAt: Date.now() + ttlMs });
@@ -124,21 +125,33 @@ export class CoalescedMutationManager {
       this.timers.delete(key);
       if (this.seqs.get(key) !== mySeq) return;
 
-      const baseVal = this.baselines.get(key) as T;
+      const pending = this.inflight.get(key);
+      const baseVal = (pending ? pending.value : this.baselines.get(key)) as T;
       if (isEqual(value, baseVal)) {
-        this.baselines.delete(key);
-        if (!skipLock) this.clear(key);
+        if (!pending) {
+          this.baselines.delete(key);
+          if (!skipLock) this.clear(key);
+        }
         return;
       }
 
-      void commit(value)
+      // Serialize behind any in-flight commit so A -> B -> A is sent as B then A.
+      const run = (pending ? pending.promise.catch(() => undefined) : Promise.resolve()).then(() => commit(value));
+      const entry = { value, promise: run };
+      this.inflight.set(key, entry);
+      void run
         .then((res) => {
-          if (this.seqs.get(key) !== mySeq) return;
+          if (this.inflight.get(key) === entry) this.inflight.delete(key);
+          if (this.seqs.get(key) !== mySeq) {
+            this.baselines.set(key, value);
+            return;
+          }
           this.baselines.delete(key);
           if (!skipLock) this.release(key, 1200);
           onSuccess?.(res, value);
         })
         .catch((err: unknown) => {
+          if (this.inflight.get(key) === entry) this.inflight.delete(key);
           if (this.seqs.get(key) !== mySeq) return;
           this.baselines.delete(key);
           if (!skipLock) this.clear(key);
@@ -146,7 +159,6 @@ export class CoalescedMutationManager {
           onError?.(err, baseVal);
         });
     }, delayMs);
-
     this.timers.set(key, tid);
   }
 

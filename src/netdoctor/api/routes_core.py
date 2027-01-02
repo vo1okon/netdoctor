@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,8 @@ from netdoctor.diagnostics_bundle import (
 )
 from netdoctor.storage import Storage
 from netdoctor.vpn import is_egress_ru_tainted
+
+logger = logging.getLogger(__name__)
 
 TRACKED_PROCESSES: tuple[str, ...] = ("sing-box", "xray", "winws2-tcp", "winws2-udp", "tg-ws-proxy")
 

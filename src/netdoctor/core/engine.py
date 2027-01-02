@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Coroutine, Iterable, Sequence, TypeVar
@@ -876,6 +877,9 @@ class NetdoctorEngine:
         self._demotion_thread: threading.Thread | None = None
         self._auto_heal_stop_event = threading.Event()
         self._auto_heal_thread: threading.Thread | None = None
+        self._health_watchdog_stop_event = threading.Event()
+        self._health_watchdog_thread: threading.Thread | None = None
+        self._health_watchdog_interval_sec = 13.0
         self._auto_heal_poll_interval_sec: float = 2.0
         self._dpi_calib_in_progress: bool = False
         self._toast_callback: Callable[[str, str], None] | None = None
@@ -1185,6 +1189,7 @@ class NetdoctorEngine:
         """Close the cached Storage connection if open (useful for clean shutdown/tests)."""
         self._stop_demotion_loop()
         self._stop_auto_heal_loop()
+        self._stop_health_watchdog_loop()
         with self._storage_lock:
             cached = self._storage_cache
             self._storage_cache = None
@@ -3406,6 +3411,25 @@ class NetdoctorEngine:
             self.reload_singbox_if_changed(min_interval_sec=0.0, defer_if_active=defer_if_active)
         return {"ok": True, "route_mode": clean_mode, "updated_exes": updated, "applied": applied}
 
+    def _build_rulesets_payload(self, st: Storage, decisions: list[Any], **kwargs: Any) -> dict[str, Any]:
+        """Single entry point for build_singbox_rulesets_payload so live sync and full apply never drift."""
+        with self._lock:
+            from netdoctor.orchestrators import VpnToDpiOffloadManager
+
+            opts: dict[str, Any] = {}
+            opts["offload_enabled"] = VpnToDpiOffloadManager.is_enabled(st)
+            cdn_r = st.get_setting("routing_cdn_games_direct", "1").strip().lower()
+            opts["cdn_games_direct"] = cdn_r not in ("0", "false", "no", "off")
+            geo_r = st.get_setting("routing_geo_services_mode", "auto_region").strip().lower()
+            opts["geo_services_mode"] = geo_r if geo_r in ("auto_region", "always_vpn", "direct") else "auto_region"
+            tg_r = st.get_setting("routing_telegram_route", "").strip().lower()
+            opts["telegram_route"] = (
+                "ws_proxy" if tg_r == "dpi" else (tg_r if tg_r in ("ws_proxy", "vpn", "direct") else None)
+            )
+            quic_r = st.get_setting("routing_quic_policy", "reject").strip().lower()
+            opts["quic_policy"] = quic_r if quic_r in ("reject", "allow") else "reject"
+            opts.update(kwargs)
+            return build_singbox_rulesets_payload(decisions, **opts)
     def sync_rulesets_live(self, *, storage: Storage | None = None) -> dict[str, Any]:
         """Update served JSON rule-sets in-place without regenerating or restarting sing-box."""
         own_st = storage is None
@@ -3491,7 +3515,8 @@ class NetdoctorEngine:
                     for tag in usable_tags
                 )
             )
-            payload = build_singbox_rulesets_payload(
+            payload = self._build_rulesets_payload(
+                st,
                 sb_decs,
                 bypass_domains=bypass_domains,
                 enable_byedpi=byedpi_fallback,
@@ -7976,7 +8001,8 @@ class NetdoctorEngine:
                 and eligible_vpn_tags
                 and eligible_vpn_tags.issubset(quarantined_tags | hard_blocked_tags | geo_ru_tainted_tags)
             )
-            rulesets_payload = build_singbox_rulesets_payload(
+            rulesets_payload = self._build_rulesets_payload(
+                storage,
                 singbox_decisions,
                 bypass_domains=exclude_domains,
                 enable_byedpi=byedpi_fallback,
@@ -9456,6 +9482,7 @@ class NetdoctorEngine:
                     self._stop_demotion_loop()
                     self._schedule_dpi_only_calibration_if_needed()
                 self._start_auto_heal_loop()
+                self._start_health_watchdog_loop()
                 self.schedule_first_run_dns_pick()
                 self._schedule_clock_drift_check()
                 logger.info("Services started (mode=%s): %s", stack_mode, [s[0] for s in specs])
@@ -9543,6 +9570,40 @@ class NetdoctorEngine:
     def _stop_auto_heal_loop(self) -> None:
         self._auto_heal_stop_event.set()
         self._auto_heal_thread = None
+
+    def _start_health_watchdog_loop(self) -> None:
+        """Start the daemon thread that periodically calls ensure_services_healthy()."""
+        if self._health_watchdog_thread is not None and self._health_watchdog_thread.is_alive():
+            return
+        stop_evt = threading.Event()
+        self._health_watchdog_stop_event = stop_evt
+
+        # Weak ref: an abandoned engine (e.g. in unit tests) must not be kept alive by its own watchdog.
+        engine_ref = weakref.ref(self)
+        interval = self._health_watchdog_interval_sec
+
+        def _loop() -> None:
+            while not stop_evt.wait(interval):
+                eng = engine_ref()
+                if eng is None:
+                    return
+                if eng._shutting_down or eng._stopping or not eng._desired_running:
+                    continue
+                try:
+                    eng.ensure_services_healthy()
+                except Exception:  # noqa: BLE001
+                    logger.warning("Health watchdog tick failed", exc_info=True)
+                finally:
+                    del eng
+
+        self._health_watchdog_thread = threading.Thread(
+            target=_loop, name="netdoctor-health-watchdog", daemon=True
+        )
+        self._health_watchdog_thread.start()
+
+    def _stop_health_watchdog_loop(self) -> None:
+        self._health_watchdog_stop_event.set()
+        self._health_watchdog_thread = None
 
     def schedule_demotion_tick_if_due(self) -> bool:
         """Schedule a non-blocking AdaptiveDemotion tick with live DPI/VPN differential probes and reload."""
@@ -10041,6 +10102,10 @@ class NetdoctorEngine:
                 )
                 fam_best_score: dict[str, tuple[int, float, int, float]] = {}
                 target_best_by_id: dict[str, dict[str, Any]] = {}
+                if probe_fn is None and all_cands:
+                    # The default probe never applies strat_id, so every candidate would get identical fake scores.
+                    logger.warning("DPI-only calibration fallback skipped: no probe_fn can apply candidate strategies")
+                    all_cands = []
                 for strat_id in all_cands:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.4:
@@ -10409,6 +10474,7 @@ class NetdoctorEngine:
         self._invalidate_preflight_cache()
         self._stop_demotion_loop()
         self._stop_auto_heal_loop()
+        self._stop_health_watchdog_loop()
         logger.info("Stopping services")
         try:
             with self._lock:

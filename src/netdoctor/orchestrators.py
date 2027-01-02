@@ -3036,11 +3036,15 @@ class VpnLayerOrchestrator:
             t_s = time.perf_counter()
             writer: asyncio.StreamWriter | None = None
             try:
+                from netdoctor.probes import _open_physical_connection
+
+                target = server
+                if not _is_ip_literal(server):
+                    infos = await asyncio.to_thread(socket.getaddrinfo, server, port, type=socket.SOCK_STREAM)
+                    target = str(infos[0][4][0]).split("%", 1)[0]
                 async with tcp_prefilter_sem:
-                    _, writer = await asyncio.wait_for(
-                        asyncio.open_connection(server, port),
-                        timeout=tcp_timeout,
-                    )
+                    # Bind to the physical NIC: through tako-tun a dead node would otherwise "connect" to the local TUN stack.
+                    _, writer = await _open_physical_connection(target, port, timeout=tcp_timeout)
                 rtt = round((time.perf_counter() - t_s) * 1000.0, 1)
                 return True, rtt, "ok"
             except (OSError, asyncio.TimeoutError):
@@ -3459,7 +3463,7 @@ class VpnLayerOrchestrator:
                 )
                 switched_probe = False
                 use_legacy_clean_fn = probe_clean_egress_via_proxy is not _ORIG_PROBE_CLEAN_EGRESS
-                shared_limits = httpx.Limits(max_connections=16, max_keepalive_connections=8)
+                shared_limits = httpx.Limits(max_connections=16, max_keepalive_connections=0)
                 try:
                     async with httpx.AsyncClient(
                         proxy=vpn_probe_proxy_url,
