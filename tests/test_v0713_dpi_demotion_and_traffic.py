@@ -241,7 +241,8 @@ def test_game_filter_default_on_winws2_udp_and_respects_explicit_zero(tmp_path: 
     )
     assert "--wf-udp-out=443,1024-65535" in udp_on
     assert "--filter-udp=19294-19344,50000-50100" in udp_on
-    assert "--filter-udp=1024-65535" in udp_on
+    assert "--filter-udp=1024-19293,19345-49999,50101-65535" in udp_on
+    assert "--filter-udp=1024-65535" not in udp_on
     assert any(a.startswith("--ipset-exclude=") for a in udp_on)
     excl_text = (lists_dir / "exclude_vpn_ips.txt").read_text(encoding="utf-8")
     assert "198.51.100.20" in excl_text
@@ -270,6 +271,7 @@ def test_game_filter_default_on_winws2_udp_and_respects_explicit_zero(tmp_path: 
         enable_game_udp_first_packet=False,
     )
     assert "--wf-udp-out=443,19294-19344,50000-50100" in udp_off
+    assert "--filter-udp=1024-19293,19345-49999,50101-65535" not in udp_off
     assert "--filter-udp=1024-65535" not in udp_off
 
 

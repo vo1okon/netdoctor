@@ -562,28 +562,32 @@ def test_allow_insecure_parsing_and_ip_sni_auto_enable(tmp_path: Path) -> None:
     assert len(xray_nodes) == 1
     assert xray_nodes[0].raw_outbound["tls"].get("insecure") is True
 
-    # 5. Xray bridge config propagation + auto IP-literal SNI
-    xr_cfg, _ports = generate_xray_bridge_config(
-        [n_vless_ai, n_vless_ip_omitted, n_vless_ip_explicit_false, n_vless_dom_omitted, xray_nodes[0]]
+    # 5. Xray 26.x bridge config NEVER emits allowInsecure, and forwards pcs/vcn
+    fake_pcs = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    n_vless_pinned = parse_single_uri(
+        f"vless://11111111-1111-1111-1111-111111111111@203.0.113.13:443"
+        f"?security=tls&sni=10.10.10.10&type=xhttp&pcs={fake_pcs}&vcn=cert.example.org#VL-PIN"
     )
-    xr_by_sni = {
-        ob["streamSettings"]["tlsSettings"]["serverName"]: ob["streamSettings"]["tlsSettings"]
-        for ob in xr_cfg["outbounds"]
-        if ob.get("streamSettings", {}).get("security") == "tls"
-    }
-    assert xr_by_sni["xr.example.org"].get("allowInsecure") is True
-    assert xr_by_sni["valid.example.org"].get("allowInsecure") is None
-    # Two nodes share 10.10.10.10 SNI — verify per-outbound in order
-    ip_tls_settings = [
+    assert n_vless_pinned is not None
+    assert n_vless_pinned.raw_outbound["tls"].get("pinnedPeerCertSha256") == fake_pcs
+    assert n_vless_pinned.raw_outbound["tls"].get("verifyPeerCertByName") == "cert.example.org"
+
+    xr_cfg, _ports = generate_xray_bridge_config(
+        [n_vless_ai, n_vless_ip_omitted, n_vless_ip_explicit_false, n_vless_dom_omitted, n_vless_pinned, xray_nodes[0]]
+    )
+    xr_tls_outbounds = [
         ob["streamSettings"]["tlsSettings"]
         for ob in xr_cfg["outbounds"]
-        if ob.get("streamSettings", {}).get("tlsSettings", {}).get("serverName") == "10.10.10.10"
+        if ob.get("streamSettings", {}).get("security") == "tls"
     ]
-    assert len(ip_tls_settings) == 2
-    assert ip_tls_settings[0].get("allowInsecure") is True
-    assert ip_tls_settings[1].get("allowInsecure") is None
+    assert len(xr_tls_outbounds) == 6
+    for ts in xr_tls_outbounds:
+        assert "allowInsecure" not in ts
+    pinned_ts = [ts for ts in xr_tls_outbounds if ts.get("pinnedPeerCertSha256") == fake_pcs]
+    assert len(pinned_ts) == 1
+    assert pinned_ts[0].get("verifyPeerCertByName") == "cert.example.org"
 
-    # 6. Native sing-box TLS outbound consistency (IP SNI auto-enables insecure, aliases stripped)
+    # 6. Native sing-box TLS outbound consistency (IP SNI auto-enables insecure, aliases & Xray-only fields stripped)
     native_ip_node = VpnNode(
         tag="Native-IP-TLS",
         protocol="trojan",
@@ -595,10 +599,18 @@ def test_allow_insecure_parsing_and_ip_sni_auto_enable(tmp_path: Path) -> None:
             "server": "203.0.113.60",
             "server_port": 443,
             "password": "secret",
-            "tls": {"enabled": True, "server_name": "10.10.10.10", "allowInsecure": 0},
+            "tls": {
+                "enabled": True,
+                "server_name": "10.10.10.10",
+                "allowInsecure": 0,
+                "pinnedPeerCertSha256": fake_pcs,
+                "verifyPeerCertByName": "cert.example.org",
+                "pcs": fake_pcs,
+                "vcn": "cert.example.org",
+            },
         },
     )
-    # Explicit allowInsecure=0 keeps insecure off
+    # Explicit allowInsecure=0 keeps insecure off, and Xray-only TLS fields never leak into sing-box.json
     sb_strict = generate_singbox_config(
         decisions=[],
         vpn_nodes=[native_ip_node],
@@ -607,7 +619,8 @@ def test_allow_insecure_parsing_and_ip_sni_auto_enable(tmp_path: Path) -> None:
         enable_tun=False,
     )
     ob_strict = next(o for o in sb_strict["outbounds"] if o.get("tag") == "Native-IP-TLS")
-    assert "allowInsecure" not in ob_strict["tls"]
+    for forbidden_k in ("allowInsecure", "pinnedPeerCertSha256", "verifyPeerCertByName", "pcs", "vcn"):
+        assert forbidden_k not in ob_strict["tls"]
     assert not ob_strict["tls"].get("insecure")
 
     native_ip_auto = VpnNode(

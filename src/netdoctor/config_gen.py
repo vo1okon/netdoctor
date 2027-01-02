@@ -1746,8 +1746,10 @@ def generate_winws2_udp_config(
     )
 
     if enable_game_udp_first_packet:
+        game_ipset_path = _build_game_udp_ipset(lists_path, cfg_dir)
         args.append("--new")
-        args.append("--filter-udp=1024-65535")
+        args.append(f"--filter-udp={_GAME_UDP_FILTER_PORTS}")
+        args.append(f"--ipset={to_cygwin_safe_path(game_ipset_path, base_dir=Path(bin_dir))}")
         if exclude_arg:
             args.append(exclude_arg)
         args.extend(
@@ -2275,6 +2277,51 @@ def _is_ip_literal(value: str) -> bool:
         return False
 
 
+_XRAY_PCS_KEYS_LOW: frozenset[str] = frozenset({
+    "pcs",
+    "pinnedpeercertsha256",
+    "pinsha256",
+    "pinned_peer_cert_sha256",
+    "pin_sha256",
+})
+_XRAY_VCN_KEYS_LOW: frozenset[str] = frozenset({
+    "vcn",
+    "verifypeercertbyname",
+    "verifypeercertinnames",
+    "verify_peer_cert_by_name",
+    "verify_peer_cert_in_names",
+})
+_XRAY_TLS_ONLY_KEYS_LOW: frozenset[str] = _XRAY_PCS_KEYS_LOW | _XRAY_VCN_KEYS_LOW
+_SINGBOX_STRIP_TLS_KEYS_LOW: frozenset[str] = _XRAY_TLS_ONLY_KEYS_LOW | {
+    "allowinsecure",
+    "allow_insecure",
+    "skip-cert-verify",
+    "skip_cert_verify",
+}
+
+
+def _extract_xray_tls_verify_fields(tls: dict[str, Any], ob: dict[str, Any]) -> tuple[str, str]:
+    """Extract Xray 26.x pinnedPeerCertSha256 and verifyPeerCertByName from tls or outbound dicts."""
+    pcs = ""
+    vcn = ""
+    for mapping in (tls, ob):
+        if not isinstance(mapping, dict):
+            continue
+        for raw_k, raw_v in mapping.items():
+            kl = str(raw_k).strip().lower()
+            if isinstance(raw_v, (list, tuple)):
+                val = ",".join(str(x).strip() for x in raw_v if str(x or "").strip())
+            elif raw_v is None or isinstance(raw_v, bool):
+                val = ""
+            else:
+                val = str(raw_v).strip()
+            if not pcs and kl in _XRAY_PCS_KEYS_LOW and val:
+                pcs = val
+            elif not vcn and kl in _XRAY_VCN_KEYS_LOW and val:
+                vcn = val
+    return pcs, vcn
+
+
 def _resolve_tls_allow_insecure(tls: dict[str, Any], ob: dict[str, Any], *, sni: str) -> bool:
     """Determine TLS allowInsecure/insecure: honor explicit truthy/falsy flags, else auto-enable on IP-literal SNI."""
     explicit_false = False
@@ -2470,8 +2517,12 @@ def generate_xray_bridge_config(
             alpn = tls.get("alpn")
             if isinstance(alpn, list) and alpn:
                 tls_settings["alpn"] = [str(a) for a in alpn]
-            if _resolve_tls_allow_insecure(tls, ob, sni=sni):
-                tls_settings["allowInsecure"] = True
+            # Xray 26.2.6+ removed allowInsecure; forward only pinnedPeerCertSha256 / verifyPeerCertByName.
+            pcs, vcn = _extract_xray_tls_verify_fields(tls, ob)
+            if pcs:
+                tls_settings["pinnedPeerCertSha256"] = pcs
+            if vcn:
+                tls_settings["verifyPeerCertByName"] = vcn
             stream_settings["tlsSettings"] = tls_settings
         else:
             stream_settings["security"] = "none"
@@ -2605,6 +2656,82 @@ _WINWS2_UDP_LAN_EXCLUDE_CIDRS: tuple[str, ...] = (
     "fe80::/10",
     "ff00::/8",
 )
+
+# Excludes Discord voice ranges (19294-19344, 50000-50100) so profile 2 never overlaps profile 1.
+_GAME_UDP_FILTER_PORTS = "1024-19293,19345-49999,50101-65535"
+_GAME_UDP_IPSET_FILES: tuple[str, ...] = (
+    "ipset-amazon.txt",
+    "ipset-ovh.txt",
+    "ipset-roblox.txt",
+    "ipset-cloudflare.txt",
+    "ipset-hetzner.txt",
+    "ipset-digitalocean.txt",
+    "ipset-lol-euw.txt",
+    "ipset-lol-ru.txt",
+    "ipset-tankix.txt",
+)
+_GAME_UDP_CORE_AWS_CIDRS: tuple[str, ...] = ("18.156.0.0/14", "18.157.0.0/16")
+_VALVE_SDR_EXCLUDE_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("155.133.0.0/16"),
+    ipaddress.ip_network("146.66.0.0/16"),
+    ipaddress.ip_network("162.254.0.0/16"),
+)
+
+
+def _subtract_ipv4_nets(
+    net: ipaddress.IPv4Network,
+    excludes: tuple[ipaddress.IPv4Network, ...],
+) -> list[ipaddress.IPv4Network]:
+    remaining = [net]
+    for exc in excludes:
+        next_rem: list[ipaddress.IPv4Network] = []
+        for cur in remaining:
+            if not cur.overlaps(exc):
+                next_rem.append(cur)
+            elif exc.supernet_of(cur) or cur == exc:
+                continue
+            else:
+                next_rem.extend(cur.address_exclude(exc))
+        remaining = next_rem
+        if not remaining:
+            break
+    return remaining
+
+
+def _build_game_udp_ipset(lists_path: Path, cfg_dir: Path) -> Path:
+    """Build scoped game UDP ipset covering AWS/game clouds while excluding Valve SDR (CS2)."""
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    v4_nets: list[ipaddress.IPv4Network] = [
+        ipaddress.ip_network(cidr, strict=False) for cidr in _GAME_UDP_CORE_AWS_CIDRS
+    ]
+    v6_nets: list[ipaddress.IPv6Network] = []
+    search_dirs = (lists_path / "zapret2", lists_path)
+    for fname in _GAME_UDP_IPSET_FILES:
+        src = next((d / fname for d in search_dirs if (d / fname).is_file()), None)
+        if src is None:
+            continue
+        try:
+            raw_lines = src.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for raw_line in raw_lines:
+            tok = raw_line.strip().split("#", 1)[0].strip()
+            if not tok:
+                continue
+            try:
+                parsed = ipaddress.ip_network(tok, strict=False)
+            except ValueError:
+                continue
+            if isinstance(parsed, ipaddress.IPv4Network):
+                v4_nets.extend(_subtract_ipv4_nets(parsed, _VALVE_SDR_EXCLUDE_NETS))
+            else:
+                v6_nets.append(parsed)
+
+    collapsed_v4 = [str(n) for n in ipaddress.collapse_addresses(v4_nets)]
+    collapsed_v6 = [str(n) for n in ipaddress.collapse_addresses(v6_nets)]
+    out_path = cfg_dir / "game_udp_ipset.txt"
+    _write_text_if_changed(out_path, "\n".join([*collapsed_v4, *collapsed_v6]) + "\n")
+    return out_path
 
 
 def _bundle_domains_for_vpn_processes(vpn_processes: list[str] | None) -> set[str]:
@@ -4580,16 +4707,17 @@ def generate_singbox_config(
             ):
                 eff_sni = str(tls_d.get("server_name") or srv_host).strip() or srv_host
                 eff_insecure = _resolve_tls_allow_insecure(tls_d, ob, sni=eff_sni)
-                for k in list(tls_d.keys()):
-                    if str(k).strip().lower() in ("allowinsecure", "allow_insecure"):
-                        tls_d.pop(k, None)
-                for k in list(ob.keys()):
-                    if str(k).strip().lower() in ("allowinsecure", "allow_insecure"):
-                        ob.pop(k, None)
                 if eff_insecure:
                     tls_d["insecure"] = True
                 elif "insecure" in tls_d and not isinstance(tls_d["insecure"], bool):
                     tls_d["insecure"] = False
+            if isinstance(tls_d, dict):
+                for k in list(tls_d.keys()):
+                    if str(k).strip().lower() in _SINGBOX_STRIP_TLS_KEYS_LOW:
+                        tls_d.pop(k, None)
+            for k in list(ob.keys()):
+                if str(k).strip().lower() in _SINGBOX_STRIP_TLS_KEYS_LOW:
+                    ob.pop(k, None)
             outbounds.append(ob)
 
         raw_prio = getattr(node, "priority", 100)

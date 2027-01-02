@@ -1005,27 +1005,41 @@ class NetdoctorEngine:
                     break
         return hasher.hexdigest()
 
+    def _is_winws2_debug_log_enabled(self) -> bool:
+        try:
+            st = self._get_storage()
+            return st.get_setting("winws2_debug_log", "0") == "1"
+        except Exception:  # noqa: BLE001
+            return False
+
     @staticmethod
     def _winws2_split_hash(applied: dict[str, Any]) -> str:
+        dbg_marker = ["--DEBUG-LOG=1"] if applied.get("winws2_debug_log") else []
         tcp_args = applied.get("winws2_tcp_args")
         udp_args = applied.get("winws2_udp_args")
         if tcp_args is not None or udp_args is not None:
-            combined = [*(tcp_args or []), "--SPLIT-UDP--", *(udp_args or [])]
+            combined = [*(tcp_args or []), "--SPLIT-UDP--", *(udp_args or []), *dbg_marker]
             return NetdoctorEngine._winws2_args_hash(combined)
-        return NetdoctorEngine._winws2_args_hash(list(applied.get("winws2_args") or []))
+        return NetdoctorEngine._winws2_args_hash([*list(applied.get("winws2_args") or []), *dbg_marker])
 
     def _record_winws2_hashes(self, applied: dict[str, Any]) -> None:
-        self._last_winws2_hash = self._winws2_split_hash(applied)
+        dbg = (
+            bool(applied.get("winws2_debug_log"))
+            if "winws2_debug_log" in applied
+            else self._is_winws2_debug_log_enabled()
+        )
+        dbg_marker = ["--DEBUG-LOG=1"] if dbg else []
+        self._last_winws2_hash = self._winws2_split_hash({**applied, "winws2_debug_log": dbg})
         svc_hashes: dict[str, str] = {}
         tcp_args = applied.get("winws2_tcp_args")
         udp_args = applied.get("winws2_udp_args")
         if tcp_args is not None or udp_args is not None:
             if tcp_args:
-                svc_hashes["winws2-tcp"] = self._winws2_args_hash(list(tcp_args))
+                svc_hashes["winws2-tcp"] = self._winws2_args_hash([*list(tcp_args), *dbg_marker])
             if udp_args:
-                svc_hashes["winws2-udp"] = self._winws2_args_hash(list(udp_args))
+                svc_hashes["winws2-udp"] = self._winws2_args_hash([*list(udp_args), *dbg_marker])
         elif applied.get("winws2_args"):
-            svc_hashes["winws2"] = self._winws2_args_hash(list(applied["winws2_args"]))
+            svc_hashes["winws2"] = self._winws2_args_hash([*list(applied["winws2_args"]), *dbg_marker])
         self._last_winws2_svc_hashes = svc_hashes
 
     def _hydrate_adopted_hashes(self, persisted_procs: dict[str, Any]) -> None:
@@ -1053,6 +1067,15 @@ class NetdoctorEngine:
             if (persisted_procs.get("winws2") or {}).get("running") and leg_f.is_file() and not applied_snap:
                 applied_snap["winws2_args"] = _read_args(leg_f)
             if applied_snap:
+                adopted_cmds: list[Any] = []
+                for svc_name in ("winws2-tcp", "winws2-udp", "winws2"):
+                    proc_info = persisted_procs.get(svc_name) or {}
+                    if proc_info.get("running") and isinstance(proc_info.get("cmd"), list):
+                        adopted_cmds.extend(proc_info["cmd"])
+                if adopted_cmds:
+                    applied_snap["winws2_debug_log"] = any(str(a).strip() == "--debug=1" for a in adopted_cmds)
+                else:
+                    applied_snap["winws2_debug_log"] = self._is_winws2_debug_log_enabled()
                 self._record_winws2_hashes(applied_snap)
         except OSError:
             pass
@@ -8242,6 +8265,7 @@ class NetdoctorEngine:
                 "winws2_args": winws_args,
                 "winws2_tcp_args": winws2_tcp_args,
                 "winws2_udp_args": winws2_udp_args,
+                "winws2_debug_log": self._is_winws2_debug_log_enabled(),
                 "dpi_palette": palette_idx,
                 "active_preset_id": active_preset_id,
                 "active_preset_name": active_preset_name,
@@ -8535,15 +8559,7 @@ class NetdoctorEngine:
         lists_path = self.lists_dir.resolve()
         configs_path = self.configs_dir.resolve()
         winws2_exe = bin_path / "winws2.exe"
-        debug_log = False
-        try:
-            st = self._get_storage()
-            try:
-                debug_log = st.get_setting("winws2_debug_log", "0") == "1"
-            finally:
-                pass
-        except Exception:  # noqa: BLE001
-            debug_log = False
+        debug_log = self._is_winws2_debug_log_enabled()
         live_args = _resolve_winws2_live_args(
             winws_args,
             lists_path,
@@ -10534,14 +10550,21 @@ class NetdoctorEngine:
             pid_map: dict[str, int | None] = {}
             restarted_services: list[str] = []
             procs_cur = self._collect_processes_state()
+            dbg = (
+                bool(applied.get("winws2_debug_log"))
+                if "winws2_debug_log" in applied
+                else self._is_winws2_debug_log_enabled()
+            )
+            dbg_marker = ["--DEBUG-LOG=1"] if dbg else []
             try:
                 for svc_name, svc_args in targets:
                     svc_running = bool((procs_cur.get(svc_name) or {}).get("running"))
-                    svc_hash = self._winws2_args_hash(svc_args)
+                    svc_hash = self._winws2_args_hash([*svc_args, *dbg_marker])
                     if not force and svc_running and self._last_winws2_svc_hashes.get(svc_name) == svc_hash:
                         pid_map[svc_name] = (procs_cur.get(svc_name) or {}).get("pid")
                         continue
-                    cmd = self._build_winws2_cmd(svc_args)
+                    role = "tcp" if svc_name == "winws2-tcp" else "udp" if svc_name == "winws2-udp" else None
+                    cmd = self._build_winws2_cmd(svc_args, role=role)
                     winws_log_path = self.logs_dir / f"{svc_name}.log"
                     try:
                         pre_log_size = winws_log_path.stat().st_size if winws_log_path.is_file() else 0

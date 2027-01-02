@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Bug,
   Copy,
   Download,
@@ -630,13 +631,32 @@ export function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-4 p-4">
+                <div className="flex items-start justify-between gap-4 p-4">
                   <div>
                     <div className="text-sm font-medium text-primary">
                       Подробный лог winws2
                     </div>
                     <div className="text-xs text-muted">
-                      Записывает подробную отладку в winws2-tcp.log и winws2-udp.log
+                      Записывает подробную отладку каждого пакета в winws2-tcp.log и winws2-udp.log
+                    </div>
+                    <div
+                      className={
+                        settings.winws2_debug_log
+                          ? "mt-2 flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200"
+                          : "mt-1.5 flex items-start gap-1.5 text-[11px] text-amber-300/90"
+                      }
+                    >
+                      <AlertTriangle
+                        className={
+                          settings.winws2_debug_log
+                            ? "mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400"
+                            : "mt-0.5 h-3 w-3 shrink-0"
+                        }
+                      />
+                      <span>
+                        Запись каждого пакета на диск вызывает сильные лаги и фризы в играх и
+                        голосовых чатах (Discord) — включайте только на время сбора диагностики.
+                      </span>
                     </div>
                   </div>
                   <Switch

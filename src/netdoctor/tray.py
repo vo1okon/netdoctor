@@ -63,12 +63,29 @@ WM_QUIT = 0x0012
 WM_CANCELMODE = 0x001F
 WM_CONTEXTMENU = 0x007B
 WM_COMMAND = 0x0111
+WM_TIMER = 0x0113
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
 WM_APP = 0x8000
 WM_TRAYICON = WM_APP + 1
+WM_ENSURE_TRAY_ICON = WM_APP + 2
 NIN_BALLOONUSERCLICK = 0x0405
+_TRAY_RETRY_TIMER_ID = 1
+_TRAY_RETRY_DELAYS_MS: tuple[int, ...] = (
+    500,
+    1000,
+    2000,
+    5000,
+    5000,
+    5000,
+    5000,
+    5000,
+    5000,
+    5000,
+    5000,
+    5000,
+)
 
 # Shell_NotifyIcon constants
 NIM_ADD = 0x00000000
@@ -345,6 +362,10 @@ class _Win32Api:
         u32.FindWindowW.restype = wintypes.HWND
         u32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
         u32.ShowWindowAsync.restype = wintypes.BOOL
+        u32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+        u32.SetTimer.restype = ctypes.c_size_t
+        u32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        u32.KillTimer.restype = wintypes.BOOL
         u32.TrackPopupMenu.argtypes = [
             wintypes.HMENU,
             wintypes.UINT,
@@ -1032,6 +1053,8 @@ class NetdoctorTrayIcon:
         self._wm_activate: int = 0
         self._icon_added: bool = False
         self._delete_pending: bool = False
+        self._retry_attempt: int = 0
+        self._retry_timer_active: bool = False
         self._wndproc_ref: WNDPROC | None = None
         self._balloon_click_cb: Callable[[], Any] | None = None
 
@@ -1130,26 +1153,79 @@ class NetdoctorTrayIcon:
         api.user32.SetMenuDefaultItem(hmenu, 0, True)
         return hmenu
 
-    def _add_tray_icon(self, api: _Win32Api, hwnd: int) -> bool:
+    def _cancel_retry_timer(self, api: _Win32Api, hwnd: int) -> None:
+        with self._lock:
+            was_active = self._retry_timer_active
+            self._retry_timer_active = False
+            self._retry_attempt = 0
+        if hwnd and was_active:
+            try:
+                api.user32.KillTimer(hwnd, _TRAY_RETRY_TIMER_ID)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("KillTimer failed: %s", exc)
+
+    def _schedule_retry_timer(self, api: _Win32Api, hwnd: int, *, reset: bool = False) -> bool:
+        if not hwnd or self._stop_event.is_set():
+            return False
+        with self._lock:
+            if reset:
+                self._retry_attempt = 0
+            if self._retry_attempt >= len(_TRAY_RETRY_DELAYS_MS):
+                self._retry_timer_active = False
+                logger.warning(
+                    "Shell_NotifyIconW(NIM_ADD) exhausted %d retry attempts",
+                    len(_TRAY_RETRY_DELAYS_MS),
+                )
+                return False
+            delay_ms = _TRAY_RETRY_DELAYS_MS[self._retry_attempt]
+            self._retry_attempt += 1
+            self._retry_timer_active = True
+        try:
+            api.user32.SetTimer(hwnd, _TRAY_RETRY_TIMER_ID, delay_ms, None)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._retry_timer_active = False
+            logger.debug("SetTimer failed: %s", exc)
+            return False
+
+    def ensure_icon(self) -> bool:
+        """Asynchronously request tray icon registration on the tray message-loop thread."""
+        if os.name != "nt" or self._stop_event.is_set():
+            return False
+        with self._lock:
+            hwnd = self._hwnd
+        if not hwnd:
+            return False
+        api = _get_win32()
+        if api is None:
+            return False
+        try:
+            return bool(api.user32.PostMessageW(hwnd, WM_ENSURE_TRAY_ICON, 0, 0))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("PostMessageW(WM_ENSURE_TRAY_ICON) failed: %s", exc)
+            return False
+
+    def _add_tray_icon(self, api: _Win32Api, hwnd: int, *, from_timer: bool = False) -> bool:
         nid = self._build_nid(hwnd, flags=NIF_MESSAGE | NIF_ICON | NIF_TIP)
         ok = bool(api.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
-        if not ok:
-            logger.warning(
-                "Shell_NotifyIconW(NIM_ADD) failed (Win32 error %d); retrying...",
-                ctypes.get_last_error(),
-            )
-            time.sleep(0.25)
-            ok = bool(api.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
-            if not ok:
-                logger.warning(
-                    "Shell_NotifyIconW(NIM_ADD) retry failed (Win32 error %d)",
-                    ctypes.get_last_error(),
-                )
-        with self._lock:
-            self._icon_added = ok
-            if ok:
+        if ok:
+            with self._lock:
+                self._icon_added = True
                 self._delete_pending = True
-        return ok
+            self._cancel_retry_timer(api, hwnd)
+            return True
+        err = ctypes.get_last_error()
+        with self._lock:
+            self._icon_added = False
+            attempt = self._retry_attempt + (0 if from_timer else 1)
+        logger.warning(
+            "Shell_NotifyIconW(NIM_ADD) failed (Win32 error %d, attempt=%d); scheduling retry",
+            err,
+            attempt,
+        )
+        self._schedule_retry_timer(api, hwnd, reset=not from_timer)
+        return False
 
     def _delete_tray_icon(self, api: _Win32Api, hwnd: int) -> None:
         if not hwnd:
@@ -1188,9 +1264,27 @@ class NetdoctorTrayIcon:
             self._dispatch_command(cmd_id)
             return 0
 
+        if msg == WM_TIMER and int(wparam) == _TRAY_RETRY_TIMER_ID:
+            try:
+                api.user32.KillTimer(hwnd, _TRAY_RETRY_TIMER_ID)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("KillTimer failed: %s", exc)
+            with self._lock:
+                self._retry_timer_active = False
+            if not self._stop_event.is_set() and not self.icon_added:
+                self._add_tray_icon(api, hwnd, from_timer=True)
+            return 0
+
+        if msg == WM_ENSURE_TRAY_ICON:
+            if not self._stop_event.is_set() and not self.icon_added:
+                self._add_tray_icon(api, hwnd, from_timer=False)
+            return 0
+
         if self._taskbar_created_msg and msg == self._taskbar_created_msg:
             if not self._stop_event.is_set():
-                self._add_tray_icon(api, hwnd)
+                with self._lock:
+                    self._icon_added = False
+                self._add_tray_icon(api, hwnd, from_timer=False)
             return 0
 
         if self._wm_activate and msg == self._wm_activate:
@@ -1281,7 +1375,8 @@ class NetdoctorTrayIcon:
                 logger.warning("CreateWindowExW failed with Win32 error %d", ctypes.get_last_error())
                 return
 
-            if self._wm_activate:
+            uipi_msgs = tuple(m for m in (self._wm_activate, self._taskbar_created_msg) if m)
+            if uipi_msgs:
                 try:
                     change_filter = getattr(api.user32, "ChangeWindowMessageFilterEx", None)
                     if change_filter is not None:
@@ -1292,7 +1387,8 @@ class NetdoctorTrayIcon:
                             ctypes.c_void_p,
                         ]
                         change_filter.restype = wintypes.BOOL
-                        change_filter(hwnd, self._wm_activate, MSGFLT_ALLOW, None)
+                        for allowed_msg in uipi_msgs:
+                            change_filter(hwnd, allowed_msg, MSGFLT_ALLOW, None)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("ChangeWindowMessageFilterEx failed: %s", exc)
 
@@ -1324,6 +1420,7 @@ class NetdoctorTrayIcon:
 
     def _cleanup_resources(self, api: _Win32Api, hwnd: int, class_registered: bool) -> None:
         if hwnd:
+            self._cancel_retry_timer(api, hwnd)
             self._delete_tray_icon(api, hwnd)
             api.user32.DestroyWindow(hwnd)
 
@@ -1380,7 +1477,10 @@ class NetdoctorTrayIcon:
                 return
             nid = self._build_nid(hwnd, flags=NIF_TIP)
         # Invoke Explorer RPC outside self._lock to prevent GUI/Explorer deadlocks
-        api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        if not bool(api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))):
+            with self._lock:
+                self._icon_added = False
+            self.ensure_icon()
 
     def set_icon_state(self, state: str, *, light_theme: bool | None = None) -> None:
         """Update the tray icon ('active'/'green', 'dpi_only'/'amber', 'stopped'/'idle'/'blue')."""
@@ -1415,7 +1515,10 @@ class NetdoctorTrayIcon:
             self._hicon = new_hicon
             self._owns_icon = new_owns
             nid = self._build_nid(hwnd, flags=NIF_ICON)
-        api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        if not bool(api.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))):
+            with self._lock:
+                self._icon_added = False
+            self.ensure_icon()
         if old_hicon and old_owns:
             api.user32.DestroyIcon(old_hicon)
 

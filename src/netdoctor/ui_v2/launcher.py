@@ -53,6 +53,7 @@ _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 _DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
 _SMTO_NORMAL = 0x0000
 _SMTO_ABORTIFHUNG = 0x0002
+_SW_MINIMIZE = 6
 _SW_RESTORE = 9
 
 _WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -220,6 +221,213 @@ def _tray_state_from_snapshot(snap: dict[str, Any]) -> tuple[str, str]:
     if str(snap.get("stack_mode") or "").strip().lower() == "dpi_only":
         return ("dpi_only", "Tako — Режим DPI")
     return ("active", "Tako — Защита активна")
+
+
+def _iter_webview2_controls(native: Any) -> list[Any]:
+    """Collect unique WebView2 controls attached to a WinForms host form."""
+    if native is None:
+        return []
+    candidates: list[Any] = []
+    seen: set[int] = set()
+
+    def _maybe_add(ctrl: Any) -> None:
+        if ctrl is None or id(ctrl) in seen:
+            return
+        if any(
+            hasattr(ctrl, attr)
+            for attr in ("CoreWebView2", "CoreWebView2Controller", "_coreWebView2Controller", "Reload")
+        ):
+            seen.add(id(ctrl))
+            candidates.append(ctrl)
+
+    _maybe_add(getattr(native, "webview", None))
+    browser = getattr(native, "browser", None)
+    if browser is not None:
+        _maybe_add(getattr(browser, "webview", None))
+    controls = getattr(native, "Controls", None)
+    if controls is not None:
+        try:
+            for ctrl in list(controls):
+                _maybe_add(ctrl)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Enumerating WinForms controls failed: %s", exc)
+    return candidates
+
+
+def _get_webview2_controller(wv: Any) -> Any:
+    """Resolve CoreWebView2Controller via public property or private WebView2 WinForms field."""
+    ctrl = getattr(wv, "CoreWebView2Controller", None)
+    if ctrl is not None:
+        return ctrl
+    get_type = getattr(wv, "GetType", None)
+    if get_type is None:
+        return None
+    try:
+        import System.Reflection  # type: ignore[import-not-found]
+
+        flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance
+        field = get_type().GetField("_coreWebView2Controller", flags)
+        if field is not None:
+            return field.GetValue(wv)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Reflecting _coreWebView2Controller failed: %s", exc)
+    return None
+
+
+def _refresh_webview2_surface(native: Any) -> bool:
+    """Force WebView2 visibility, position sync, layout, and repaint on the WinForms UI thread."""
+    if native is None:
+        return False
+    refreshed = False
+    for wv in _iter_webview2_controls(native):
+        ctrl = _get_webview2_controller(wv)
+        if ctrl is not None:
+            try:
+                ctrl.IsVisible = True
+                refreshed = True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("CoreWebView2Controller.IsVisible failed: %s", exc)
+            try:
+                if hasattr(ctrl, "NotifyParentWindowPositionChanged"):
+                    ctrl.NotifyParentWindowPositionChanged()
+                    refreshed = True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("NotifyParentWindowPositionChanged failed: %s", exc)
+        try:
+            if hasattr(wv, "Visible"):
+                wv.Visible = True
+                refreshed = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("WebView2.Visible failed: %s", exc)
+        for method_name in ("PerformLayout", "Invalidate", "Update"):
+            fn = getattr(wv, method_name, None)
+            if fn is None:
+                continue
+            try:
+                if method_name == "Invalidate":
+                    try:
+                        fn(True)
+                    except TypeError:
+                        fn()
+                else:
+                    fn()
+                refreshed = True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("WebView2.%s failed: %s", method_name, exc)
+    for method_name in ("PerformLayout", "Invalidate", "Update"):
+        fn = getattr(native, method_name, None)
+        if fn is None:
+            continue
+        try:
+            if method_name == "Invalidate":
+                try:
+                    fn(True)
+                except TypeError:
+                    fn()
+            else:
+                fn()
+            refreshed = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Form.%s failed: %s", method_name, exc)
+    return refreshed
+
+
+def _attach_webview2_process_failed_handler(
+    native: Any,
+    attached_ids: set[int],
+    handler_refs: list[Any],
+) -> bool:
+    """Subscribe to CoreWebView2.ProcessFailed and reload instead of staying stuck on a black screen."""
+    attached_any = False
+    for wv in _iter_webview2_controls(native):
+        core = getattr(wv, "CoreWebView2", None)
+        if core is None or id(core) in attached_ids:
+            continue
+
+        def _on_process_failed(_sender: Any, args: Any, _wv: Any = wv, _core: Any = core) -> None:
+            kind = getattr(args, "ProcessFailedKind", "unknown")
+            logger.warning("WebView2 process failed (%s); reloading UI", kind)
+            try:
+                if hasattr(_wv, "Reload"):
+                    _wv.Reload()
+                elif hasattr(_core, "Reload"):
+                    _core.Reload()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WebView2 reload after ProcessFailed failed: %s", exc)
+
+        try:
+            core.ProcessFailed += _on_process_failed
+            attached_ids.add(id(core))
+            handler_refs.append(_on_process_failed)
+            attached_any = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Subscribing to CoreWebView2.ProcessFailed failed: %s", exc)
+    return attached_any
+
+
+def _minimize_window_to_taskbar(window: Any, title: str = APP_TITLE) -> bool:
+    """Minimize window to the taskbar without killing Tako or active VPN/DPI services."""
+    if window is None:
+        return False
+    native = getattr(window, "native", None)
+    if native is not None:
+
+        def _do_minimize() -> None:
+            import System.Windows.Forms  # type: ignore[import-not-found]
+
+            native.WindowState = System.Windows.Forms.FormWindowState.Minimized
+
+        if _begin_invoke_winforms(native, _do_minimize):
+            return True
+    minimize_fn = getattr(window, "minimize", None)
+    if callable(minimize_fn):
+        try:
+            minimize_fn()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("pywebview window.minimize() failed: %s", exc)
+    if sys.platform == "win32":
+        hwnd = _resolve_win32_hwnd(window, title)
+        if hwnd:
+            try:
+                user32 = ctypes.windll.user32
+                user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.ShowWindowAsync.restype = wintypes.BOOL
+                return bool(user32.ShowWindowAsync(hwnd, _SW_MINIMIZE))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Win32 ShowWindowAsync(SW_MINIMIZE) failed: %s", exc)
+    return False
+
+
+def _handle_window_closing(
+    window: Any,
+    tray: Any,
+    *,
+    exiting: bool,
+    minimize_to_tray: bool,
+    exit_app: Callable[[], None],
+    title: str = APP_TITLE,
+) -> bool:
+    """Keep Tako alive when closing with minimize-to-tray enabled, even if the tray icon is temporarily absent."""
+    if exiting:
+        return True
+    if minimize_to_tray:
+        if tray is not None and bool(getattr(tray, "icon_added", False)):
+            try:
+                window.hide()
+                return False
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("window.hide() failed; minimizing to taskbar instead: %s", exc)
+        _minimize_window_to_taskbar(window, title=title)
+        if tray is not None and hasattr(tray, "ensure_icon"):
+            try:
+                tray.ensure_icon()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("tray.ensure_icon() failed on close fallback: %s", exc)
+        logger.info("ui_v2: tray icon unavailable on close; minimized to taskbar instead of exiting")
+        return False
+    exit_app()
+    return True
 
 
 def _apply_win32_window_chrome(window: Any, title: str, icon_holders: list[int]) -> bool:
@@ -692,6 +900,8 @@ def launch_ui_v2(
     window_ref: dict[str, Any] = {"win": None}
     tray_ref: dict[str, NetdoctorTrayIcon | None] = {"tray": None}
     icon_holders: list[int] = []
+    process_failed_ids: set[int] = set()
+    process_failed_handlers: list[Any] = []
     chrome_lock = threading.Lock()
     chrome_state = {"scheduled": False, "applied": False}
 
@@ -714,6 +924,7 @@ def launch_ui_v2(
         if win is None or exiting["flag"]:
             return
         native = getattr(win, "native", None)
+        invoked_winforms = False
         if native is not None:
 
             def _do_show() -> None:
@@ -728,12 +939,21 @@ def launch_ui_v2(
                     native.TopMost = True
                     native.Activate()
                     native.TopMost = prev_top
+                    if hasattr(native, "ShowIcon"):
+                        native.ShowIcon = True
+                    _refresh_webview2_surface(native)
+                    _attach_webview2_process_failed_handler(
+                        native,
+                        process_failed_ids,
+                        process_failed_handlers,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("WinForms async show failed: %s", exc)
 
-            _begin_invoke_winforms(native, _do_show)
+            invoked_winforms = _begin_invoke_winforms(native, _do_show)
 
-        if sys.platform == "win32":
+        # Only use direct Win32 ShowWindowAsync when WinForms UI marshaling is unavailable.
+        if not invoked_winforms and sys.platform == "win32":
             hwnd = _resolve_win32_hwnd(win, APP_TITLE)
             if hwnd:
                 try:
@@ -746,6 +966,9 @@ def launch_ui_v2(
                     user32.SetForegroundWindow(hwnd)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Win32 show/foreground failed: %s", exc)
+
+        if not chrome_state["applied"]:
+            _apply_chrome_async()
 
     def _toggle_protection() -> None:
         def _work() -> None:
@@ -829,8 +1052,6 @@ def launch_ui_v2(
     logger.info("ui_v2: window_created")
 
     def _on_closing() -> bool:
-        if exiting["flag"]:
-            return True
         minimize_to_tray = True
         try:
             _st = Storage(engine.db_path)
@@ -840,15 +1061,14 @@ def launch_ui_v2(
                 _st.close()
         except Exception as exc:  # noqa: BLE001
             logger.debug("Failed to read minimize_to_tray: %s", exc)
-        tray = tray_ref["tray"]
-        if minimize_to_tray and tray is not None and tray.icon_added:
-            try:
-                window.hide()
-                return False
-            except Exception:  # noqa: BLE001
-                return True
-        _exit_app()
-        return True
+        return _handle_window_closing(
+            window,
+            tray_ref["tray"],
+            exiting=exiting["flag"],
+            minimize_to_tray=minimize_to_tray,
+            exit_app=_exit_app,
+            title=APP_TITLE,
+        )
 
     window.events.closing += _on_closing
 
@@ -885,8 +1105,21 @@ def launch_ui_v2(
         if not effective_minimized:
             _show_window()
 
+    def _on_loaded() -> None:
+        _apply_chrome_async()
+        native = getattr(window, "native", None)
+        if native is not None:
+            _begin_invoke_winforms(
+                native,
+                lambda: _attach_webview2_process_failed_handler(
+                    native,
+                    process_failed_ids,
+                    process_failed_handlers,
+                ),
+            )
+
     window.events.shown += _on_shown
-    window.events.loaded += _apply_chrome_async
+    window.events.loaded += _on_loaded
 
     def _sync_tray_state_loop(tray: NetdoctorTrayIcon) -> None:
         last_key: tuple[str, str, bool] | None = None
@@ -924,7 +1157,7 @@ def launch_ui_v2(
                 except Exception:  # noqa: BLE001
                     pass
                 return
-            if tray.is_running and tray.icon_added:
+            if tray.is_running:
                 tray_ref["tray"] = tray
                 threading.Thread(
                     target=_sync_tray_state_loop,
@@ -932,7 +1165,10 @@ def launch_ui_v2(
                     name="netdoctor-tray-sync",
                     daemon=True,
                 ).start()
-                logger.info("ui_v2: tray_started")
+                if tray.icon_added:
+                    logger.info("ui_v2: tray_started")
+                else:
+                    logger.info("ui_v2: tray_started (icon_retry_pending)")
             else:
                 logger.warning(
                     "Tray icon failed to register (is_running=%s, icon_added=%s)",

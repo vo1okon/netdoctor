@@ -877,24 +877,74 @@ def _extract_allow_insecure(mapping: dict[str, Any] | None) -> bool | None:
     return False if found_false else None
 
 
+_XRAY_PCS_KEYS_LOW: frozenset[str] = frozenset({
+    "pcs",
+    "pinnedpeercertsha256",
+    "pinsha256",
+    "pinned_peer_cert_sha256",
+    "pin_sha256",
+})
+_XRAY_VCN_KEYS_LOW: frozenset[str] = frozenset({
+    "vcn",
+    "verifypeercertbyname",
+    "verifypeercertinnames",
+    "verify_peer_cert_by_name",
+    "verify_peer_cert_in_names",
+})
+_XRAY_TLS_VERIFY_KEYS_LOW: frozenset[str] = _XRAY_PCS_KEYS_LOW | _XRAY_VCN_KEYS_LOW
+
+
+def _stringify_xray_tls_val(raw_v: Any) -> str:
+    if isinstance(raw_v, (list, tuple)):
+        return ",".join(str(x).strip() for x in raw_v if str(x or "").strip())
+    if raw_v is None or isinstance(raw_v, bool):
+        return ""
+    return str(raw_v).strip()
+
+
+def _extract_xray_tls_verify(mapping: dict[str, Any] | None) -> tuple[str, str]:
+    """Extract Xray 26.x pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)."""
+    if not isinstance(mapping, dict):
+        return "", ""
+    pcs = ""
+    vcn = ""
+    for raw_k, raw_v in mapping.items():
+        kl = str(raw_k).strip().lower()
+        if not pcs and kl in _XRAY_PCS_KEYS_LOW:
+            pcs = _stringify_xray_tls_val(raw_v)
+        elif not vcn and kl in _XRAY_VCN_KEYS_LOW:
+            vcn = _stringify_xray_tls_val(raw_v)
+    return pcs, vcn
+
+
 def _normalize_outbound_tls_insecure(ob: dict[str, Any]) -> None:
-    """Normalize any allowInsecure/allow_insecure/insecure aliases on a sing-box outbound dict to tls.insecure."""
+    """Normalize allowInsecure aliases to tls.insecure and canonicalize Xray pcs/vcn fields on tls."""
     tls = ob.get("tls")
     if not isinstance(tls, dict):
         return
     flag = _extract_allow_insecure(tls)
     if flag is None:
         flag = _extract_allow_insecure(ob)
+    pcs, vcn = _extract_xray_tls_verify(tls)
+    if not pcs or not vcn:
+        ob_pcs, ob_vcn = _extract_xray_tls_verify(ob)
+        pcs = pcs or ob_pcs
+        vcn = vcn or ob_vcn
+    strip_keys = {"allowinsecure", "allow_insecure", "skip-cert-verify", "skip_cert_verify"} | _XRAY_TLS_VERIFY_KEYS_LOW
     for k in list(tls.keys()):
-        if str(k).strip().lower() in ("allowinsecure", "allow_insecure", "skip-cert-verify", "skip_cert_verify"):
+        if str(k).strip().lower() in strip_keys:
             tls.pop(k, None)
     for k in list(ob.keys()):
-        if str(k).strip().lower() in ("allowinsecure", "allow_insecure", "skip-cert-verify", "skip_cert_verify"):
+        if str(k).strip().lower() in strip_keys:
             ob.pop(k, None)
     if flag is True:
         tls["insecure"] = True
     elif flag is False:
         tls["insecure"] = False
+    if pcs:
+        tls["pinnedPeerCertSha256"] = pcs
+    if vcn:
+        tls["verifyPeerCertByName"] = vcn
 
 
 def _apply_v2ray_transport(
@@ -1212,6 +1262,11 @@ def _extract_xray_last_config_outbounds(
                 ins_tls = _extract_allow_insecure(ts)
                 if ins_tls is not None:
                     tls_obj["insecure"] = ins_tls
+                pcs_tls, vcn_tls = _extract_xray_tls_verify(ts)
+                if pcs_tls:
+                    tls_obj["pinnedPeerCertSha256"] = pcs_tls
+                if vcn_tls:
+                    tls_obj["verifyPeerCertByName"] = vcn_tls
                 outbound["tls"] = tls_obj
 
             net = str(stream.get("network") or "tcp").strip().lower()
@@ -1416,6 +1471,8 @@ def _build_tls_obj(
     allow_insecure: bool | None = None,
     pbk: str = "",
     sid: str = "",
+    pcs: str = "",
+    vcn: str = "",
 ) -> dict[str, Any]:
     tls_obj: dict[str, Any] = {
         "enabled": True,
@@ -1429,6 +1486,10 @@ def _build_tls_obj(
         tls_obj["insecure"] = True
     elif allow_insecure is False:
         tls_obj["insecure"] = False
+    if pcs and pcs.strip():
+        tls_obj["pinnedPeerCertSha256"] = pcs.strip()
+    if vcn and vcn.strip():
+        tls_obj["verifyPeerCertByName"] = vcn.strip()
     if pbk:
         tls_obj["reality"] = {
             "enabled": True,
@@ -1558,6 +1619,11 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
         if not server or not ptype:
             continue
 
+        pcs_c, vcn_c = _extract_xray_tls_verify(p)
+        if (not pcs_c or not vcn_c) and isinstance(p.get("tls-opts"), dict):
+            opt_pcs, opt_vcn = _extract_xray_tls_verify(p["tls-opts"])
+            pcs_c = pcs_c or opt_pcs
+            vcn_c = vcn_c or opt_vcn
         outbound: dict[str, Any] | None = None
         out_proto = ptype
 
@@ -1580,6 +1646,8 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     allow_insecure=_extract_allow_insecure(p),
                     pbk=str(ropts.get("public-key") or ""),
                     sid=str(ropts.get("short-id") or ""),
+                    pcs=pcs_c,
+                    vcn=vcn_c,
                 )
             net = str(p.get("network") or "tcp").lower()
             ws_opts = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
@@ -1612,6 +1680,8 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     fp=str(p.get("client-fingerprint") or ""),
                     alpn=_parse_alpn(p.get("alpn")),
                     allow_insecure=_extract_allow_insecure(p),
+                    pcs=pcs_c,
+                    vcn=vcn_c,
                 )
             net = str(p.get("network") or "tcp").lower()
             ws_opts = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
@@ -1640,6 +1710,8 @@ def _parse_clash_yaml_proxies(data: dict[str, Any], subscription_id: str = "defa
                     allow_insecure=_extract_allow_insecure(p),
                     pbk=str(ropts.get("public-key") or ""),
                     sid=str(ropts.get("short-id") or ""),
+                    pcs=pcs_c,
+                    vcn=vcn_c,
                 ),
             }
             net = str(p.get("network") or "tcp").lower()
@@ -1832,12 +1904,15 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
         }
         tls_flag = str(data.get("tls") or "").strip().lower()
         if tls_flag in ("tls", "1", "true"):
+            pcs_vm, vcn_vm = _extract_xray_tls_verify(data)
             outbound["tls"] = _build_tls_obj(
                 server,
                 sni=str(data.get("sni") or data.get("host") or server),
                 fp=str(data.get("fp") or "").strip(),
                 alpn=_parse_alpn(data.get("alpn")),
                 allow_insecure=_extract_allow_insecure(data),
+                pcs=pcs_vm,
+                vcn=vcn_vm,
             )
         _apply_v2ray_transport(
             outbound,
@@ -1898,6 +1973,7 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
     password_part = urllib.parse.unquote(parsed.password or "")
     full_secret = f"{user}:{password_part}" if password_part else user
     allow_insecure = _extract_allow_insecure(qs)
+    pcs_qs, vcn_qs = _extract_xray_tls_verify(qs)
     alpn_list = _parse_alpn(qs.get("alpn", [""])[0])
 
     if scheme == "vless":
@@ -1929,6 +2005,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                 allow_insecure=allow_insecure,
                 pbk=qs.get("pbk", [""])[0] if security == "reality" else "",
                 sid=qs.get("sid", [""])[0] if security == "reality" else "",
+                pcs=pcs_qs,
+                vcn=vcn_qs,
             )
         net_type = qs.get("type", ["tcp"])[0]
         net_low = net_type.strip().lower()
@@ -1985,6 +2063,8 @@ def parse_single_uri(uri: str, index: int = 0) -> VpnNode | None:
                 allow_insecure=allow_insecure,
                 pbk=pbk,
                 sid=sid,
+                pcs=pcs_qs,
+                vcn=vcn_qs,
             ),
         }
         _apply_v2ray_transport(
